@@ -1,6 +1,7 @@
 // composite.wgsl -- fullscreen composite (vertex + fragment).
-// Layout: t0 = albedo/scene (RGBA8), t1 = world display radiance+vis
-// (RGBA16F, world-anchored), t2 = occ/emissive (RGBA8), u = 256-byte Params.
+// Layout: t0 = albedo/scene (RGBA8), t1 = world display radiance
+// (RGBA16F, world-anchored, alpha = 1), t2 = occ/emissive (RGBA8),
+// u = 256-byte Params. Visibility is computed per pixel via 32 px tile DDA.
 // Composite = warm ambient + bilinear swept radiance with LOS base +
 // inline smooth emission bloom + additive cursor flashlight beam + direct
 // emissive discs gated by LOS.

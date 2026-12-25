@@ -1,6 +1,7 @@
-// material.wgsl -- build the world-grid material map once per bake.
+// material.wgsl -- build the world-grid material map every frame.
 // One texel per light cell: RGB = area-averaged emission density scaled by
-// cell size (resolution independent transport), A = transmission (1 open, 0 solid).
+// cell size (resolution independent transport), A = transmission (1 open,
+// 0 solid, player_gain inside the player AABB).
 struct Params {
   scene_w: u32,
   scene_h: u32,
@@ -102,5 +103,14 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   }
   let density = sum * (1.0 / 16.0);
   let cell_scale = 0.5 * (cw + ch) / 8.0 * 1.5;
-  textureStore(outImg, vec2i(lx, ly), vec4f(density * cell_scale, 1.0));
+  var em = density * cell_scale;
+  var trans: f32 = 1.0;
+  let sx = (f32(lx) + 0.5) * f32(u.scene_w) / f32(max(u.light_w, 1u));
+  let sy = (f32(ly) + 0.5) * f32(u.scene_h) / f32(max(u.light_h, 1u));
+  let gain = clamp(u.player_gain, 0.0, 1.0);
+  if (abs(sx - u.player_x) <= 11.0 && abs(sy - u.player_y) <= 17.0) {
+    em *= gain;
+    trans = gain;
+  }
+  textureStore(outImg, vec2i(lx, ly), vec4f(em, trans));
 }

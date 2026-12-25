@@ -1,7 +1,8 @@
 // sweep.wgsl -- Radiance Sweeping compute pass (one dispatch per sweep step).
-// Layout: t0 = previous sweep state, t1 = precomputed material grid (RGB =
-// cell emission, A = transmission 0/1), u = 256-byte Params, outImg = current
-// sweep state. Cells are world-anchored (light_w x light_h covers the scene).
+// Layout: t0 = previous sweep state, t1 = per-frame material grid (RGB =
+// cell emission density, A = transmission with player absorption), u =
+// 256-byte Params, outImg = current sweep state. Cells are world-anchored
+// (light_w x light_h covers the scene).
 // State texture: width = max(light_w, light_h), height = state_rows +
 // bins*light_h where state_rows = bins*(dirs_per_bin+1). Saved bin averages
 // live at (pixel.x, state_rows + bin*light_h + pixel.y).
