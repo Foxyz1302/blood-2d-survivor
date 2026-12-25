@@ -182,11 +182,15 @@ int      ge_pipeline(uint64_t ctx, uint32_t slot, uint32_t compute, const char *
 int      ge_texture(uint64_t ctx, uint32_t slot, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage);
 int      ge_buffer(uint64_t ctx, uint32_t slot, uint32_t bytes);
 int      ge_upload_tex(uint64_t ctx, uint32_t slot, const uint8_t *rgba, uint32_t len);
+int      ge_upload_tex_rect(uint64_t ctx, uint32_t slot, uint32_t x, uint32_t y,
+                            uint32_t w, uint32_t h, const uint8_t *rgba, uint32_t row_bytes);
 int      ge_upload_buf(uint64_t ctx, uint32_t slot, const uint8_t *data, uint32_t len);
 int      ge_set_u32(uint64_t ctx, uint32_t slot, uint32_t offset, uint32_t val);
 int      ge_set_f32(uint64_t ctx, uint32_t slot, uint32_t offset, float val);
 int      ge_bind(uint64_t ctx, uint32_t slot, const uint32_t *res, uint32_t count);
 int      ge_dispatch(uint64_t ctx, uint32_t pipe, uint32_t bind, uint32_t x, uint32_t y, uint32_t z);
+int      ge_sweep(uint64_t ctx, uint32_t pipe, uint32_t bind_even, uint32_t bind_odd,
+                  uint32_t steps, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t step_offset);
 int      ge_draw(uint64_t ctx, uint32_t pipe, uint32_t bind, uint32_t target_tex);
 int      ge_readback(uint64_t ctx, uint8_t *out_rgba);
 int      ge_present(uint64_t ctx);
