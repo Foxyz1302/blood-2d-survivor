@@ -26,13 +26,15 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Finite-range lamps, soft viewer cone**: see `shaders/sweep.wgsl`
-  attenuation and `shaders/composite.wgsl` multi-origin disc-LOS visibility
-  (thin walls block LOS; corners soften/round without sawtooth artifacts).
-- **Floor readability**: brighter floor tiles with grout seams/bevel; dark-room
-  readability comes from stronger dark-gated personal light, not visual-only
-  tweaks. Physics remains the simple Box2D box/rect prototype until the proper
-  character controller lands.
+- **Smooth vision + memory**: `shaders/project.wgsl` computes continuous
+  SDF-traced soft visibility per display cell into display alpha (finite viewer
+  radius, smooth penumbra, outer wall layer visible, thick walls block behind).
+  Explored tiles are remembered on the CPU and stored in the top-left `occ`
+  green bytes; `shaders/composite.wgsl` renders out-of-sight explored tiles as
+  a dim grey-blue memory layer with no lamp/radiance leak. Dark-gated personal
+  light (radius 96) reveals nearby floor in darkness.
+- **Physics**: simple Box2D box/rect prototype for now; proper character
+  controller deferred (rounded/segment/CCD experiment reverted).
 - **Frametime profiler**: web overlay (settings panel or `P`) with graph,
   p50/p95/max, JS step/frame timings and spike ring; native `P`/periodic
   rolling stats, hotkeys `1..5` / `[` `]` for grid presets, window-title HUD.

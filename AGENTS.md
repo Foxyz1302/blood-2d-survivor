@@ -77,16 +77,26 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Visibility is computed per pixel in `composite.wgsl` as the smooth average of
-  simple point LOS DDAs from 5 lateral origins on the player disc
-  (vision_radius 22, wall_depth 2 / wall_fade 34). Do not reintroduce the old
-  silhouette/neighbor-corner tile tracking — it caused corner sawtooth spikes.
-  `material.wgsl` uses analytic AABB/cell overlap for player absorption and
+- Vision: `project.wgsl` computes continuous SDF-sphere-traced soft visibility
+  per visible display cell (`sdf_at` over 5x5 tiles, open cells cone trace with
+  `vision_radius`, solid cells `vis_wall` showing only the outer wall layer) and
+  stores it in display alpha. `composite.wgsl` bilinearly samples alpha for
+  current visibility; no per-pixel tile DDA or silhouette corner tracking (both
+  caused sawtooth/band artifacts). Do not reintroduce discrete multi-ray
+  average bands.
+- Explored memory: `Game.memory` is a COLS*ROWS byte map; `update_memory` in
+  `game_core.blood` marks tiles seen via tile-center DDA (radius 24 tiles) and
+  writes 255 to `occ.G` at scene pixel (tile_x, tile_y) — i.e. the top-left
+  128x56 px of the occ texture (border solid pixels; R stays 255, material/
+  bloom ignore GBA on solid cells). `raster_tile_base` restores those G bytes
+  from `g.memory`. `composite.wgsl::memory_at` bilinearly samples occ.g and
+  draws grey-blue desaturated memory where current vis is low; memory never
+  includes lamp emission/radiance, so lamps cannot bleed through walls.
+- `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
   luminance approaches 0.18); radius 96/gain 0.55 reveals dark-room floor while
-  staying invisible in lit rooms. `project.wgsl` only reconstructs saved-bin
-  radiance (alpha 1.0).
+  staying invisible in lit rooms.
 - `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
 - Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
