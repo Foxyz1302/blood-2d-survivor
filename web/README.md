@@ -27,17 +27,18 @@ against mock WebGPU/DOM layers).
 
 ```sh
 python3 serve.py        # 0.0.0.0:8081, Cache-Control: no-store
-# open http://localhost:8081/?v=5
+# open http://localhost:8081/?v=6
 ```
 
 Serve over `http://localhost` or HTTPS (WebGPU secure-context requirement).
 `serve.py` sends `no-store` headers. When JS changes, bump the `?v=` module
-cache-buster in `index.html` (`app.js?v=5`) and the `host.js` import in
-`app.js` (`host.js?v=5`) so phone/browser caches drop the old bundle.
+cache-buster in `index.html` (`app.js?v=6`) and the `host.js` import in
+`app.js` (`host.js?v=6`) so phone/browser caches drop the old bundle.
 
 ## Files
 
 - `app.js` — boot, input, HUD/panel, presets, Auto tuning, 30 FPS cap,
+  optional frametime profiler (`P` / panel toggle, `getProfile()`), and
   optional feature-detected debug hooks on `window.__bloodWeb`.
 - `host.js` — WebGPU implementation of the generic GpuExec imports
   (`ge_*`), uniform arena, batched `ge_sweep`.
@@ -101,7 +102,24 @@ Low; desktop Auto starts at Medium. The HUD reports the active grid as
 | Cycle flashlight (Off/Full/Half/Strobe) | 🔦 | V |
 | Reseed world | ⟳ Reseed | R |
 | Quality / 30 FPS cap | ⚙ panel | — |
+| Frametime profiler | ⚙ panel | P |
 
 URL parameter `?seed=<u64>` selects the initial world seed (default `42`).
 The ⚙ panel shows render size, active light grid/dirs, lighting status,
 flashlight mode, seed, and a Reseed button.
+
+## Frametime profiler
+
+Toggle it with `P` or the ⚙ panel's Profiler row (persisted in
+`localStorage`). When enabled it draws a top-left overlay (non-interactive,
+`pointer-events: none`) with the last 120 rAF deltas as bars, plus avg/median/
+p95/max ms, current FPS, JS `web_step` and `web_frame` call wall time, spike
+counts (>25 ms, >33 ms), preset/render/light-grid context, host dispatch/draw
+counts, and adapter info. The DOM/canvas refresh at most 4 times per second;
+the ring buffers are preallocated and recording only runs while enabled.
+
+Spikes (>25 ms) are kept in a 64-entry ring with breakdown
+`{frame, dt, steps, stepMs, frameMs, preset, tick}`; >33 ms spikes also log a
+throttled `console.warn`. `window.__bloodWeb.getProfile()` returns the current
+stats, context, host counters, renderer info, recent samples and spike ring;
+`window.__bloodWeb.setProfiler(bool)` toggles recording from code.

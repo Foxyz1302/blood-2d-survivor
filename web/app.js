@@ -1,4 +1,4 @@
-import { GpuExecHost, SHADER_PATHS } from "./host.js?v=5";
+import { GpuExecHost, SHADER_PATHS } from "./host.js?v=6";
 
 const FIXED_MS = 1000 / 60;
 const IN_LEFT = 1;
@@ -19,6 +19,13 @@ const QUALITY_KEYS = ["auto", "low", "medium", "high", "ultra"];
 const STORAGE_KEY = "bloodrc2.web.settings";
 const FLASH_NAMES = ["Off", "Full", "Half", "Strobe"];
 
+const PROF_RING = 120;
+const PROF_SPIKE_RING = 64;
+const PROF_UI_MS = 250;
+const PROF_SPIKE_MS = 25;
+const PROF_BIG_SPIKE_MS = 33;
+const PROF_WARN_MS = 2000;
+
 // Auto tuning thresholds (milliseconds between rAF callbacks, averaged over 60 frames).
 const AUTO_SLOW_MS = 21.5;
 const AUTO_FAST_MS = 12.5;
@@ -35,6 +42,15 @@ const statusEl = $("status");
 const panelEl = $("panel");
 const panelInfoEl = $("panel-info");
 const flashLabelEl = $("flash-label");
+const profilerEl = $("profiler");
+const profGraphEl = $("prof-graph");
+const profSummaryEl = $("prof-summary");
+const profDetailEl = $("prof-detail");
+const profBtnEl = $("btn-prof-toggle");
+let profGraphCtx = null;
+if (profGraphEl && typeof profGraphEl.getContext === "function") {
+  try { profGraphCtx = profGraphEl.getContext("2d"); } catch { profGraphCtx = null; }
+}
 
 let device = null;
 let context = null;
@@ -62,6 +78,30 @@ let frameCounter = 0;
 let lastFlash = -1;
 let lastInfo = null;
 let profileOverride = null;
+let rendererInfo = "WebGPU";
+
+const profiler = {
+  enabled: false,
+  head: 0,
+  count: 0,
+  frameSeq: 0,
+  dt: new Float64Array(PROF_RING),
+  stepMs: new Float64Array(PROF_RING),
+  frameMs: new Float64Array(PROF_RING),
+  steps: new Uint32Array(PROF_RING),
+  rendered: new Uint8Array(PROF_RING),
+  sorted: new Float64Array(PROF_RING),
+  spikeHead: 0,
+  spikeCount: 0,
+  spikes: Array.from({ length: PROF_SPIKE_RING }, () => ({
+    frame: 0, dt: 0, steps: 0, stepMs: 0, frameMs: 0, preset: "", tick: 0,
+  })),
+  totalSpikes25: 0,
+  totalSpikes33: 0,
+  lastWarn: 0,
+  lastUi: 0,
+};
+profiler.enabled = settings.profiler;
 
 const timing = { sum: 0, n: 0, fastStreak: 0 };
 
@@ -74,12 +114,12 @@ let lastRaf = 0;
 let lastRender = 0;
 
 function loadSettings() {
-  const fallback = { quality: "auto", fpsCap: 60 };
+  const fallback = { quality: "auto", fpsCap: 60, profiler: false };
   try {
     const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
     const quality = QUALITY_KEYS.includes(raw.quality) ? raw.quality : "auto";
     const fpsCap = raw.fpsCap === 30 ? 30 : 60;
-    return { quality, fpsCap };
+    return { quality, fpsCap, profiler: raw.profiler === true };
   } catch {
     return fallback;
   }
@@ -87,7 +127,7 @@ function loadSettings() {
 
 function saveSettings() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ quality: settings.quality, fpsCap: settings.fpsCap }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ quality: settings.quality, fpsCap: settings.fpsCap, profiler: settings.profiler }));
   } catch {
     // localStorage can be unavailable in private mode; settings stay session-only.
   }
@@ -274,6 +314,301 @@ function modeText() {
   return effectivePreset().label;
 }
 
+function fmtMs(ms) {
+  return ms >= 100 || ms === 0 ? ms.toFixed(0) : ms < 10 ? ms.toFixed(2) : ms.toFixed(1);
+}
+
+function computeProfileStats() {
+  const n = profiler.count;
+  const stats = {
+    samples: n,
+    renderedSamples: 0,
+    avgMs: 0,
+    medianMs: 0,
+    p95Ms: 0,
+    maxMs: 0,
+    stepAvgMs: 0,
+    stepMaxMs: 0,
+    frameAvgMs: 0,
+    frameMaxMs: 0,
+    stepsAvg: 0,
+    avgFps: 0,
+    fps: currentFps(),
+    spikes25: 0,
+    spikes33: 0,
+    totalSpikes25: profiler.totalSpikes25,
+    totalSpikes33: profiler.totalSpikes33,
+  };
+  if (n === 0) return stats;
+  let sumDt = 0;
+  let sumStep = 0;
+  let sumFrame = 0;
+  let sumSteps = 0;
+  let stepMax = 0;
+  let frameMax = 0;
+  let rendered = 0;
+  for (let i = 0; i < n; i++) {
+    const dt = profiler.dt[i];
+    const sm = profiler.stepMs[i];
+    const fm = profiler.frameMs[i];
+    sumDt += dt;
+    sumStep += sm;
+    sumSteps += profiler.steps[i];
+    if (sm > stepMax) stepMax = sm;
+    if (profiler.rendered[i]) {
+      rendered += 1;
+      sumFrame += fm;
+      if (fm > frameMax) frameMax = fm;
+    }
+    const peak = Math.max(dt, sm, fm);
+    if (peak > PROF_SPIKE_MS) stats.spikes25 += 1;
+    if (peak > PROF_BIG_SPIKE_MS) stats.spikes33 += 1;
+    profiler.sorted[i] = dt;
+  }
+  const view = profiler.sorted.subarray(0, n);
+  view.sort();
+  stats.renderedSamples = rendered;
+  stats.avgMs = sumDt / n;
+  stats.medianMs = n % 2 === 0 ? (view[n / 2 - 1] + view[n / 2]) / 2 : view[(n - 1) / 2];
+  stats.p95Ms = view[Math.min(n - 1, Math.ceil(n * 0.95) - 1)];
+  stats.maxMs = view[n - 1];
+  stats.stepAvgMs = sumStep / n;
+  stats.stepMaxMs = stepMax;
+  stats.frameAvgMs = rendered > 0 ? sumFrame / rendered : 0;
+  stats.frameMaxMs = frameMax;
+  stats.stepsAvg = sumSteps / n;
+  stats.avgFps = stats.avgMs > 0 ? 1000 / stats.avgMs : 0;
+  return stats;
+}
+
+function drawProfilerGraph() {
+  if (!profGraphEl || !profGraphCtx) return;
+  const ctx = profGraphCtx;
+  const w = profGraphEl.width || 240;
+  const h = profGraphEl.height || 56;
+  ctx.clearRect(0, 0, w, h);
+  const n = profiler.count;
+  let maxDt = 0;
+  for (let i = 0; i < n; i++) {
+    if (profiler.dt[i] > maxDt) maxDt = profiler.dt[i];
+  }
+  const scaleMax = Math.max(34, Math.ceil(maxDt / 10) * 10);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(147, 161, 189, 0.28)";
+  ctx.beginPath();
+  for (const guide of [16.6667, 33.3333]) {
+    if (guide >= scaleMax) continue;
+    const y = Math.round(h - (guide / scaleMax) * h) + 0.5;
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+  }
+  ctx.stroke();
+  if (n === 0) return;
+  const bw = w / PROF_RING;
+  const start = n < PROF_RING ? 0 : profiler.head;
+  for (let i = 0; i < n; i++) {
+    const idx = (start + i) % PROF_RING;
+    const dt = profiler.dt[idx];
+    const bh = Math.max(1, Math.min(h, (dt / scaleMax) * h));
+    const x = Math.floor((PROF_RING - n + i) * bw);
+    ctx.fillStyle = dt > PROF_BIG_SPIKE_MS ? "#ff6b5e" : dt > PROF_SPIKE_MS ? "#ffb347" : "#67d3ff";
+    ctx.fillRect(x, Math.floor(h - bh), Math.max(1, Math.ceil(bw - 0.5)), Math.ceil(bh));
+  }
+}
+
+function syncProfilerButton() {
+  if (!profBtnEl) return;
+  profBtnEl.textContent = profiler.enabled ? "On" : "Off";
+  profBtnEl.classList.toggle("on", profiler.enabled);
+  if (typeof profBtnEl.setAttribute === "function") {
+    profBtnEl.setAttribute("aria-pressed", profiler.enabled ? "true" : "false");
+  }
+  if (profilerEl && typeof profilerEl.setAttribute === "function") {
+    profilerEl.setAttribute("aria-hidden", profiler.enabled ? "false" : "true");
+  }
+}
+
+function syncProfilerUI() {
+  if (profilerEl) profilerEl.classList.toggle("hidden", !profiler.enabled);
+  syncProfilerButton();
+}
+
+function resetProfiler() {
+  profiler.head = 0;
+  profiler.count = 0;
+  profiler.frameSeq = 0;
+  profiler.spikeHead = 0;
+  profiler.spikeCount = 0;
+  profiler.totalSpikes25 = 0;
+  profiler.totalSpikes33 = 0;
+  profiler.lastWarn = 0;
+  profiler.lastUi = 0;
+}
+
+function setProfiler(enabled) {
+  const on = !!enabled;
+  if (settings.profiler !== on) {
+    settings.profiler = on;
+    saveSettings();
+  }
+  profiler.enabled = on;
+  if (on) resetProfiler();
+  syncProfilerUI();
+  if (on) updateProfilerUI();
+  updatePanel();
+}
+
+function recordProfile(dt, steps, stepMs, frameMs, rendered, now) {
+  if (!profiler.enabled) return;
+  const idx = profiler.head;
+  profiler.dt[idx] = dt;
+  profiler.stepMs[idx] = stepMs;
+  profiler.frameMs[idx] = frameMs;
+  profiler.steps[idx] = steps;
+  profiler.rendered[idx] = rendered ? 1 : 0;
+  profiler.head = (idx + 1) % PROF_RING;
+  if (profiler.count < PROF_RING) profiler.count += 1;
+  profiler.frameSeq += 1;
+  const peak = Math.max(dt, stepMs, frameMs);
+  if (peak > PROF_SPIKE_MS) {
+    if (peak > PROF_BIG_SPIKE_MS) profiler.totalSpikes33 += 1;
+    profiler.totalSpikes25 += 1;
+    const sp = profiler.spikes[profiler.spikeHead];
+    sp.frame = profiler.frameSeq;
+    sp.dt = dt;
+    sp.steps = steps;
+    sp.stepMs = stepMs;
+    sp.frameMs = frameMs;
+    sp.preset = effectiveKey();
+    const info = readInfo();
+    sp.tick = info ? info.tick : 0;
+    profiler.spikeHead = (profiler.spikeHead + 1) % PROF_SPIKE_RING;
+    if (profiler.spikeCount < PROF_SPIKE_RING) profiler.spikeCount += 1;
+    if (peak > PROF_BIG_SPIKE_MS) {
+      const t = performance.now();
+      if (t - profiler.lastWarn >= PROF_WARN_MS) {
+        profiler.lastWarn = t;
+        const p = effectivePreset();
+        console.warn(
+          `[blood web] frame spike ${dt.toFixed(1)}ms (step ${stepMs.toFixed(1)}ms, frame ${frameMs.toFixed(1)}ms) ` +
+          `preset=${effectiveKey()} ${outW}x${outH} light=${lightW || p.lightW}x${lightH || p.lightH} d${p.dirs}`
+        );
+      }
+    }
+  }
+  if (profiler.lastUi === 0 || now - profiler.lastUi >= PROF_UI_MS || now < profiler.lastUi) {
+    profiler.lastUi = now;
+    updateProfilerUI();
+  }
+}
+
+function spikeList() {
+  const out = [];
+  const start = profiler.spikeCount < PROF_SPIKE_RING ? 0 : profiler.spikeHead;
+  for (let i = 0; i < profiler.spikeCount; i++) {
+    const s = profiler.spikes[(start + i) % PROF_SPIKE_RING];
+    out.push({
+      frame: s.frame,
+      dt: s.dt,
+      steps: s.steps,
+      stepMs: s.stepMs,
+      frameMs: s.frameMs,
+      preset: s.preset,
+      tick: s.tick,
+    });
+  }
+  return out;
+}
+
+function profileSamples() {
+  const n = profiler.count;
+  const dt = new Array(n);
+  const stepMs = new Array(n);
+  const frameMs = new Array(n);
+  const steps = new Array(n);
+  const rendered = new Array(n);
+  const start = n < PROF_RING ? 0 : profiler.head;
+  for (let i = 0; i < n; i++) {
+    const idx = (start + i) % PROF_RING;
+    dt[i] = profiler.dt[idx];
+    stepMs[i] = profiler.stepMs[idx];
+    frameMs[i] = profiler.frameMs[idx];
+    steps[i] = profiler.steps[idx];
+    rendered[i] = profiler.rendered[idx] !== 0;
+  }
+  return { dt, stepMs, frameMs, steps, rendered };
+}
+
+function updateProfilerUI() {
+  const stats = computeProfileStats();
+  const p = effectivePreset();
+  if (profSummaryEl) {
+    profSummaryEl.textContent = stats.samples === 0
+      ? `${currentFps()} fps · waiting for frames…`
+      : `${stats.avgFps.toFixed(0)} fps · avg ${fmtMs(stats.avgMs)} · p95 ${fmtMs(stats.p95Ms)} · max ${fmtMs(stats.maxMs)} ms`;
+  }
+  if (profDetailEl) {
+    const hostStats = host && host.stats ? host.stats : null;
+    const lines = [];
+    const mode = settings.quality === "auto" ? `auto→${p.label}` : p.label;
+    lines.push(
+      `render ${outW}×${outH} · ${mode} (${effectiveKey()}) · light ${lightW || p.lightW}×${lightH || p.lightH} d${p.dirs}` +
+      (settings.fpsCap === 30 ? " · cap 30" : "")
+    );
+    lines.push(
+      `frame avg ${fmtMs(stats.avgMs)} · med ${fmtMs(stats.medianMs)} · p95 ${fmtMs(stats.p95Ms)} · max ${fmtMs(stats.maxMs)} ms`
+    );
+    lines.push(
+      `js step ${fmtMs(stats.stepAvgMs)} ms (max ${fmtMs(stats.stepMaxMs)}) · web_frame ${fmtMs(stats.frameAvgMs)} ms (max ${fmtMs(stats.frameMaxMs)}) · steps ${stats.stepsAvg.toFixed(1)}`
+    );
+    lines.push(
+      `spikes >25ms ${stats.spikes25} (${stats.totalSpikes25}) · >33ms ${stats.spikes33} (${stats.totalSpikes33}) · window ${stats.samples}/${PROF_RING}`
+    );
+    if (hostStats) {
+      lines.push(`host frames ${hostStats.frames} · dispatches ${hostStats.dispatches} · draws ${hostStats.draws}`);
+    }
+    if (rendererInfo) lines.push(`gpu ${rendererInfo}`);
+    profDetailEl.textContent = lines.join("\n");
+  }
+  drawProfilerGraph();
+  syncProfilerButton();
+}
+
+function getProfile() {
+  const p = effectivePreset();
+  const hostStats = host && host.stats
+    ? {
+        frames: host.stats.frames,
+        dispatches: host.stats.dispatches,
+        draws: host.stats.draws,
+        drawsThisFrame: host.stats.drawsThisFrame,
+      }
+    : null;
+  return {
+    enabled: profiler.enabled,
+    windowSize: PROF_RING,
+    samples: profiler.count,
+    totalFrames: profiler.frameSeq,
+    stats: computeProfileStats(),
+    context: {
+      quality: settings.quality,
+      preset: effectiveKey(),
+      presetLabel: p.label,
+      outW,
+      outH,
+      lightW: lightW || p.lightW,
+      lightH: lightH || p.lightH,
+      dirs: p.dirs,
+      fpsCap: settings.fpsCap,
+      fps: currentFps(),
+    },
+    host: hostStats,
+    renderer: rendererInfo,
+    spikes: spikeList(),
+    recent: profileSamples(),
+  };
+}
+
 function updateStatus() {
   const p = effectivePreset();
   const parts = [];
@@ -305,7 +640,9 @@ function updatePanel() {
   if (wasm && (typeof wasm.web_move_emissive === "function" || typeof wasm.web_break_tile === "function")) {
     lines.push(`Debug hooks: <b>__bloodWeb.moveEmissive / breakTile</b>`);
   }
+  if (profiler.enabled) lines.push(`Profiler: <b>On</b> · frametime overlay top-left (P)`);
   panelInfoEl.innerHTML = lines.join("\n");
+  syncProfilerButton();
 }
 
 function fail(message) {
@@ -372,6 +709,9 @@ function attachInput() {
   for (const b of document.querySelectorAll("#fps-seg button")) {
     b.addEventListener("click", () => setFpsCap(Number(b.dataset.fps)));
   }
+  if (profBtnEl) {
+    profBtnEl.addEventListener("click", () => setProfiler(!profiler.enabled));
+  }
 
   const updateAim = (clientX, clientY) => {
     const rect = canvas.getBoundingClientRect();
@@ -430,6 +770,9 @@ function attachInput() {
       case "KeyR":
         if (!e.repeat) pendingPulse |= IN_RESTART;
         break;
+      case "KeyP":
+        if (!e.repeat) setProfiler(!profiler.enabled);
+        break;
       case "Escape":
         panelEl.classList.add("hidden");
         break;
@@ -487,6 +830,8 @@ function frame(now) {
   }
   let rawDt = now - lastRaf;
   lastRaf = now;
+  const profileOn = profiler.enabled;
+  const observedDt = profileOn ? (rawDt >= 0 && rawDt < 10000 ? rawDt : 0) : 0;
   if (!(rawDt >= 0) || rawDt > 250) rawDt = FIXED_MS;
   sampleTiming(rawDt);
 
@@ -504,6 +849,7 @@ function frame(now) {
 
   acc += rawDt;
   let steps = 0;
+  let stepMs = 0;
   while (acc >= FIXED_MS && steps < 5) {
     const bits =
       (input.left ? IN_LEFT : 0) |
@@ -513,7 +859,9 @@ function frame(now) {
     pendingPulse = 0;
     let rc = 1;
     try {
+      const t0 = profileOn ? performance.now() : 0;
       rc = wasm.web_step(handle, bits, FIXED_MS / 1000);
+      if (profileOn) stepMs += performance.now() - t0;
     } catch (err) {
       fail("wasm trap in web_step: " + (err && err.message ? err.message : err));
       return;
@@ -528,7 +876,10 @@ function frame(now) {
   if (steps === 5) acc = 0;
 
   const renderInterval = settings.fpsCap === 30 ? 32.5 : 0;
-  if (renderInterval > 0 && now - lastRender < renderInterval - 2.0) return;
+  if (renderInterval > 0 && now - lastRender < renderInterval - 2.0) {
+    if (profileOn) recordProfile(observedDt, steps, stepMs, 0, false, now);
+    return;
+  }
   if (lastRender > 0) {
     const rd = now - lastRender;
     if (rd > 0 && rd < 1000) renderEma = renderEma === 0 ? rd : renderEma * 0.85 + rd * 0.15;
@@ -545,8 +896,11 @@ function frame(now) {
     ay = aim.y * outH;
   }
   let rc = 1;
+  let frameMs = 0;
   try {
+    const t0 = profileOn ? performance.now() : 0;
     rc = wasm.web_frame(handle, ax, ay, hasAim, alpha, outW, outH);
+    if (profileOn) frameMs = performance.now() - t0;
   } catch (err) {
     fail("wasm trap in web_frame: " + (err && err.message ? err.message : err));
     return;
@@ -556,6 +910,7 @@ function frame(now) {
     return;
   }
 
+  if (profileOn) recordProfile(observedDt, steps, stepMs, frameMs, true, now);
   frameCounter += 1;
   if (frameCounter % 10 === 0 || frameCounter === 2) {
     lastInfo = readInfo();
@@ -590,6 +945,7 @@ async function boot() {
   });
   const info = adapter.info || {};
   const adapterDesc = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" ");
+  rendererInfo = adapterDesc || "WebGPU";
   showBootMessage("Loading shaders + game.wasm…" + (adapterDesc ? `\n(${adapterDesc})` : ""));
 
   const [shaderEntries, wasmBytes] = await Promise.all([
@@ -646,6 +1002,7 @@ async function boot() {
   if (lastInfo) lastFlash = lastInfo.flash;
   hideBoot();
   updatePanel();
+  syncProfilerUI();
   updateStatus();
   running = true;
   lastRaf = performance.now();
@@ -676,7 +1033,9 @@ async function boot() {
     setProfile(name) { profileOverride = name && PRESETS[name] ? name : null; applyEffectivePreset(); },
     setQuality,
     setFpsCap,
-    getState() { return { quality: settings.quality, fpsCap: settings.fpsCap, outW, outH, preset: effectivePreset().key, autoLevel, autoCeiling, fps: currentFps(), info: readInfo(), stats: host.stats }; },
+    setProfiler,
+    getProfile,
+    getState() { return { quality: settings.quality, fpsCap: settings.fpsCap, profiler: settings.profiler, outW, outH, preset: effectivePreset().key, autoLevel, autoCeiling, fps: currentFps(), info: readInfo(), stats: host.stats }; },
   };
 }
 

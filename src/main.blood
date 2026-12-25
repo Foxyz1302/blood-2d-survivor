@@ -34,17 +34,91 @@ priv fn key_bit(scan: u32) -> u32 {
     0
 }
 
+const NATIVE_PRESET_COUNT: u32 = 5u32
+const FRAME_STATS_WINDOW: u64 = 300u64
+
+priv fn preset_label(idx: u32) -> str {
+    if idx == 0u32 { return "Minimal" }
+    if idx == 1u32 { return "Low" }
+    if idx == 2u32 { return "Medium" }
+    if idx == 3u32 { return "High" }
+    "Ultra"
+}
+
+priv fn preset_dims(idx: u32) -> (u32, u32, u32) {
+    if idx == 0u32 { return (128u32, 56u32, 8u32) }
+    if idx == 1u32 { return (256u32, 112u32, 8u32) }
+    if idx == 2u32 { return (256u32, 112u32, 16u32) }
+    if idx == 3u32 { return (512u32, 224u32, 8u32) }
+    (512u32, 224u32, 16u32)
+}
+
+priv fn update_window_title(win: u64, idx: u32) needs { Sdl } {
+    let (lw, lh, dirs) = preset_dims(idx)
+    let label = preset_label(idx)
+    let title = "Blood 2D Survivor [${label} ${lw}x${lh} d${dirs}]"
+    provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) ?? c"Blood 2D Survivor"
+        let _ = Sdl.set_window_title(win, ctitle)
+    }
+}
+
+priv fn print_hotkeys() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("native presets: 1 Minimal 128x56 d8 | 2 Low 256x112 d8 | 3 Medium 256x112 d16 | 4 High 512x224 d8 | 5 Ultra 512x224 d16")
+    std.sys.Stdio.eprintln("hotkeys: [ / ] cycle quality | P frame-time summary | H or ? help | Esc quit")
+}
+
+priv fn print_frame_stats(samples: [u64], count: u64, total: u64) needs { std.sys.Stdio } {
+    if count == 0u64 {
+        std.sys.Stdio.eprintln("frame-stats: no frames sampled yet")
+        return
+    }
+    let sorted = Vec.with_capacity<u64>(count)
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let v = samples[i]
+        sorted.push(v)
+        sum += v
+        i += 1
+    }
+    sorted.sort()
+    let p50_i = (count - 1u64) / 2u64
+    let p95_raw = (count * 95u64 + 99u64) / 100u64
+    let p95_i = std.num.min(count - 1u64, p95_raw - 1u64)
+    let p50 = sorted[p50_i].to_f64() / 1000000.0
+    let p95 = sorted[p95_i].to_f64() / 1000000.0
+    let mx = sorted[count - 1u64].to_f64() / 1000000.0
+    let avg = sum.to_f64() / 1000000.0 / count.to_f64()
+    let r2: f64 = 100.0
+    std.sys.Stdio.eprintln("frame-stats: last ${count}/${FRAME_STATS_WINDOW} frames p50=${std.f64.round(p50 * r2) / r2} p95=${std.f64.round(p95 * r2) / r2} max=${std.f64.round(mx * r2) / r2} avg=${std.f64.round(avg * r2) / r2} ms (total ${total})")
+}
+
+priv fn apply_native_quality(mut g: Game, win: u64, idx: u32) needs { GpuExec, Sdl, std.sys.Stdio } {
+    let (lw, lh, dirs) = preset_dims(idx)
+    if Passes.configure(mut g.passes, lw, lh, dirs, false) == 0u32 {
+        std.sys.Stdio.eprintln("quality: configure failed")
+        return
+    }
+    update_window_title(win, idx)
+    std.sys.Stdio.eprintln("quality: ${preset_label(idx)} ${lw}x${lh} d${dirs}")
+}
+
 priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
     let ev = Vec.filled<u64>(16, 0)
     let mx = Vec.filled<f32>(1, 0.0)
     let my = Vec.filled<f32>(1, 0.0)
     let wbuf = Vec.filled<i32>(1, 0)
     let hbuf = Vec.filled<i32>(1, 0)
+    let frame_samples = Vec.filled<u64>(FRAME_STATS_WINDOW, 0u64)
     let held: u32 = 0
     let last = Sdl.ticks_ns()
     let acc: u64 = 0
-    let frame_ns: u64 = 0
-    let frame_n: u64 = 0
+    let frame_total: u64 = 0u64
+    let frame_count: u64 = 0u64
+    let quality: u32 = 4u32
+    update_window_title(win, quality)
+    print_hotkeys()
     loop {
         while Sdl.poll_event(mut ev.slice_mut(0, 16)) != 0 {
             let event = ev[0] & 0xffffffff
@@ -53,6 +127,25 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, 
                 let scan = (ev[3] & 0xffffffff).to_u32()
                 let down = event == 0x300
                 if scan == 41 && down { return 0 }
+                if down {
+                    if scan >= 30u32 && scan <= 34u32 {
+                        let idx = scan - 30u32
+                        if idx != quality {
+                            quality = idx
+                            apply_native_quality(mut g, win, quality)
+                        }
+                    } else if scan == 47u32 {
+                        quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
+                        apply_native_quality(mut g, win, quality)
+                    } else if scan == 48u32 {
+                        quality = (quality + 1u32) % NATIVE_PRESET_COUNT
+                        apply_native_quality(mut g, win, quality)
+                    } else if scan == 19u32 {
+                        print_frame_stats(frame_samples, frame_count, frame_total)
+                    } else if scan == 11u32 || scan == 56u32 {
+                        print_hotkeys()
+                    }
+                }
                 let bit = key_bit(scan)
                 if down { held = held | bit } else { held = held & (0xffffffff ^ bit) }
             }
@@ -81,12 +174,13 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, 
         let fy = std.f32.sin(g.facing)
         let ft0 = Sdl.ticks_ns()
         let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, false)
-        frame_ns += Sdl.ticks_ns() - ft0
-        frame_n += 1u64
-        if frame_n % 120u64 == 0u64 {
-            std.sys.Stdio.eprintln("perf: ${frame_ns.to_f64() / 1000000.0 / frame_n.to_f64()} ms/frame")
-            frame_ns = 0u64
-            frame_n = 0u64
+        let ft_ns = Sdl.ticks_ns() - ft0
+        let slot = frame_total % FRAME_STATS_WINDOW
+        frame_samples[slot] = ft_ns
+        frame_total += 1u64
+        if frame_count < FRAME_STATS_WINDOW { frame_count += 1u64 }
+        if frame_total % FRAME_STATS_WINDOW == 0u64 {
+            print_frame_stats(frame_samples, frame_count, frame_total)
         }
         g.dirty = false
         g.dirty_rects.clear()
