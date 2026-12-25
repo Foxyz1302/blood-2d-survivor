@@ -1,5 +1,5 @@
 // WebGPU implementation of the frozen GpuExec C API (gpu_exec.h) for the
-// browser build. Mirrors gpu_exec.c: fixed 5-entry bind group layout with a
+// browser build. Mirrors gpu_exec.c: fixed 6-entry bind group layout with a
 // dynamically-offset 256-byte uniform, CPU shadow for ge_set_*/ge_upload_buf,
 // snapshots into a uniform arena on every dispatch/draw, all compute batched
 // into one pass, then one composite render pass to the canvas texture.
@@ -9,10 +9,12 @@ export const SHADER_PATHS = [
   "shaders/project.wgsl",
   "shaders/composite.wgsl",
   "shaders/material.wgsl",
+  "shaders/vis_raw.wgsl",
+  "shaders/vis_blur.wgsl",
 ];
 
-const ENTRY_POINTS = ["cs", "cs", "fs", "cs"];
-const IS_COMPUTE = [true, true, false, true];
+const ENTRY_POINTS = ["cs", "cs", "fs", "cs", "cs", "cs"];
+const IS_COMPUTE = [true, true, false, true, true, true];
 
 const FMT = { 0: "rgba8unorm", 1: "rgba16float" };
 const UNIFORM_SIZE = 256;
@@ -43,6 +45,7 @@ export class GpuExecHost {
         { binding: 2, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT | GPUShaderStage.VERTEX, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT | GPUShaderStage.VERTEX, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: UNIFORM_SIZE } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
       ],
     });
     this.pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.bindGroupLayout] });
@@ -102,7 +105,7 @@ export class GpuExecHost {
       storage: { texture: storage, view: storage.createView() },
       uniform: { buffer: zeroBuf, size: UNIFORM_SIZE, shadow: zeroShadow, view: new DataView(zeroShadow.buffer) },
     };
-    // Extra default sampled texture for unbound slots 1/2.
+    // Extra default sampled texture for unbound sampled slots.
     const sampled2 = device.createTexture({
       label: "ge-default-sampled2",
       size: [1, 1],
@@ -112,7 +115,7 @@ export class GpuExecHost {
     this.defaults.sampled2 = { texture: sampled2, view: sampled2.createView() };
   }
 
-  // Preload shader texts and build/validate all four pipelines before Blood
+  // Preload shader texts and build/validate all six pipelines before Blood
   // calls ge_shader/ge_pipeline synchronously during Passes setup.
   async preload(shaderTexts) {
     const { device } = this;
@@ -261,14 +264,14 @@ export class GpuExecHost {
     const { device } = this;
     this._ensureArena();
     const entries = [];
-    for (let binding = 0; binding <= 4; binding++) {
+    for (let binding = 0; binding <= 5; binding++) {
       if (binding === 3) {
         entries.push({ binding: 3, resource: { buffer: this.arena.buffer, offset: 0, size: UNIFORM_SIZE } });
       } else if (binding === 4) {
         const tex = this.textures.get(spec[4]) ?? this.defaults.storage;
         entries.push({ binding: 4, resource: tex.view });
       } else {
-        const fallback = binding === 0 ? this.defaults.sampled : this.defaults.sampled2;
+        const fallback = binding === 0 || binding === 5 ? this.defaults.sampled : this.defaults.sampled2;
         const tex = this.textures.get(spec[binding]) ?? fallback;
         entries.push({ binding, resource: tex.view });
       }
@@ -393,7 +396,7 @@ export class GpuExecHost {
         return 0;
       },
       ge_bind: (_ctx, slot, resPtr, count) => {
-        const n = Math.min(count >>> 0, 5);
+        const n = Math.min(count >>> 0, 6);
         const spec = host._readU32Array(resPtr, n);
         while (spec.length < 3) spec.push(0xffffffff);
         const entry = { spec };

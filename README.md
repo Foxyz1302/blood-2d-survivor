@@ -21,14 +21,16 @@ presets, and test lighting/visibility/player-absorption behaviour.
   static-baked: destructible tiles and moving/added/removed emissive lamps or
   fruit lights update through compact RGBA region uploads and appear in the
   next sweep.
-- **Per-pixel visibility** (`shaders/composite.wgsl`): 32px tile-DDA line of
-  sight gives continuous vision/shadow boundaries at any resolution.
+- **Finite-size, analytic viewer visibility** (`shaders/vis_raw.wgsl`,
+  `vis_blur.wgsl`, sampled by `composite.wgsl`): a view-space mask (max 640 px)
+  computes the exact visible fraction of the 22×34 player-sized emitter
+  ellipse through 32 px solid tiles (closed-form penumbra, no ray sampling
+  bands), normalized separable blur, and crisp whole-tile outer wall blocks
+  filled from visible open neighbours. No memory layer, SDF/polar tables, or
+  per-pixel DDA.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Vision**: restored exact per-pixel 32px tile-DDA baseline (`wall_depth=32`,
-  `wall_fade=12`) — no thin-wall/outer-block rules, no memory layer,
-  polar/SDF tables, or multi-ray bands.
 - **Lighting keepers**: finite-range sweep attenuation, subtle dark-gated
   personal light (radius 64, gain 0.28), analytic player-cell absorption +
   denser emitter sampling, runtime dynamic sweep, fruit demo.
@@ -151,22 +153,31 @@ current working directory.
   averages ping-pong between slots 2/3 by step parity.
 - **Display pass** (`shaders/project.wgsl`): reconstructs averaged saved-bin
   radiance for the visible world-grid window into slot 4.
-- **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
-  restored per-pixel 32px tile-DDA visibility (wall depth 32 / fade 12),
-  subtle dark-gated personal light (radius 64/gain 0.28), flashlight cone,
-  emissive bloom from `occ`, and player overlay. Sweep transports attenuated
-  radiance (`light_atten`); material uses analytic player-AABB/cell overlap +
-  8x8 emitter-cell samples. Floor tile albedo is back to baseline.
+- **Visibility mask** (`shaders/vis_raw.wgsl`, `shaders/vis_blur.wgsl`):
+  view-space mask (slots 6/7/8, 640×640 RGBA16F, active dims scale with output
+  aspect up to 640 px). `vis_raw` computes the exact area fraction of the
+  emitter ellipse (semi-axes 10.25×16.25, inscribed in the player box) visible
+  through 32 px solid tiles by intersecting the emitter cone with the solid
+  tiles in front (tile-DDA candidates + 1-tile ring), merging blocked angular
+  intervals and evaluating the closed-form disc-area CDF. `vis_blur` runs a
+  separable 9-tap normalized Gaussian blur (horizontal/vertical) and a combine
+  pass that keeps blurred visibility on open texels and fills solid texels with
+  whole-tile wall visibility from visible open neighbours (8-neighbourhood).
+- **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample and
+  bilinear visibility-mask sample (binding 5), subtle dark-gated personal light
+  (radius 64/gain 0.28), flashlight cone, emissive bloom from `occ`, and
+  player overlay. Sweep transports attenuated radiance (`light_atten`);
+  material uses analytic player-AABB/cell overlap + 8x8 emitter-cell samples.
 - **Dynamic updates** (`src/game_core.blood`): `DirtyRect` queue +
   `raster_tile`/`set_tile_live` (destructible tiles), `move_emissive` /
   `add_emissive` / `remove_emissive` (moving lamps/fruit lights) upload only
   changed regions through `ge_upload_tex_rect`; full upload only on
   world regen.
-- **Executor** (`gpu_exec.c`, `web/host.js`): fixed 5-binding layout
-  (3 sampled textures, 256-byte uniform, rgba16float storage), plus batched
-  `ge_sweep` and `ge_upload_tex_rect`; uniform offsets 68/72/76 hold
-  `cell_x0`/`cell_y0`/`bin_set` (u32), offset 64 is player transmission
-  (0.5).
+- **Executor** (`gpu_exec.c`, `web/host.js`): fixed 6-binding layout
+  (bindings 0–2 + 5 sampled textures, 256-byte uniform at 3, rgba16float
+  storage at 4), plus batched `ge_sweep` and `ge_upload_tex_rect`; uniform
+  offsets 68/72/76 hold `cell_x0`/`cell_y0`/`bin_set` (u32), offset 64 is
+  player transmission (0.5), offsets 164/168 are visibility pass mode flags.
 - Historical design notes (initial contract/audit, bounce report, lighting
   research, world units/streaming/destruction/layers architecture) are in
   `docs/notes/`.
