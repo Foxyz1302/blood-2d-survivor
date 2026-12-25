@@ -2,11 +2,10 @@
 
 ## Overview
 Browser/WebGPU + native Linux proof of concept for a 2D survivor-like built in
-Blood 0.0.22 with Box2D 3.2, procedural 128×56-tile rooms, a runtime
-world-anchored radiance sweep plus a view-space visibility mask (material →
-sweep → display → vis_raw → vis_blur → combine → composite every frame).
-Native uses SDL3 + wgpu-native; web compiles the same shared core to wasm32
-and drives it from plain JS WebGPU (`web/host.js`).
+Blood 0.0.22 with Box2D 3.2, procedural 128×56-tile rooms, and a runtime
+world-anchored radiance sweep (material → sweep → display → composite every
+frame). Native uses SDL3 + wgpu-native; web compiles the same shared core to
+wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 
 ## Commands
 - Blood compiler: `BLOOD=<path-to-blood-0.0.22/bin/blood>` (or `blood` on PATH).
@@ -49,10 +48,9 @@ and drives it from plain JS WebGPU (`web/host.js`).
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
-  160 = personal_radius, 164/168 = vis_blur pass flags (reserved0/1; 170..204
-  reserved), 208 = step, 216..228 = view rect, 232/236 = out dims, 248/252 =
-  wall depth/fade (kept in the layout; composite visibility no longer uses
-  them).
+  160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
+  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/30; keep
+  wall_depth < tile width to avoid see-through walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
   via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.
@@ -62,11 +60,9 @@ and drives it from plain JS WebGPU (`web/host.js`).
   deferred. Keep build_physics simple until that lands.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
-  (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> visibility
-  mask (raw `pipe4 bind5` -> blurH `pipe5 bind6` -> blurV `pipe5 bind7` ->
-  combine `pipe5 bind8`) -> composite (`pipe2 bind3`). Frame uniforms (incl.
-  player_x/y for 50% absorption) must be set before the material dispatch.
-  Full texture upload only on world dirty;
+  (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite
+  (`pipe2 bind3`). Frame uniforms (incl. player_x/y for 50% absorption) must be
+  set before the material dispatch. Full texture upload only on world dirty;
   dynamic changes use `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`) from
   `Game.dirty_rects`; `ge_sweep` batches step uniform snapshots + ping-pong
   dispatches in C and JS host identically.
@@ -81,34 +77,18 @@ and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision is a view-space visibility mask (slots 6/7/8, 640x640 RGBA16F,
-  active dims scale with `out_w/out_h` max 640; grid = ceil(mask dims / 8)):
-  `vis_raw.wgsl` computes exact analytic coverage of the player-sized emitter
-  ellipse (semi-axes 10.25x16.25, inscribed in the 22x34 player box) against
-  32px solid tiles — candidate tiles from the centre tile-DDA plus its 1-tile
-  leading ring, blocked cone-slope intervals merged, disc area CDF -> visible
-  fraction (no multi-ray sampling, no SDF/polar/memory). Solid texels store
-  R=0,G=0 (G = open coverage); `vis_blur.wgsl` does normalized separable 9-tap
-  blur (H slot6->8, V slot8->7, reserved0 flag) and the combine mode
-  (reserved1 flag) copies blurred visibility on open texels while filling solid
-  texels with a whole-tile wall visibility = max blurred vis at open neighbour
-  tile centres (8-neighbourhood) -> final mask slot6. Composite bilinearly
-  samples slot6 via binding 5 and early-outs when vis <= 0.001. No memory
-  layer, polar/SDF tables, or silhouette corner tracking. Floor albedo pattern
-  in `raster_tile_base` is baseline. Personal light subtle dark-gated
-  radius 64/gain 0.28.
+- Vision is the exact restored baseline per-pixel tile-DDA in
+  `composite.wgsl` (same as 5acff26): trace 32px tiles from player to pixel;
+  open pixels fade `behind = dist - first_entry - wall_depth` over `wall_fade`
+  (`wall_depth=32`, `wall_fade=12`). No solid-tile neighbor rule, memory,
+  polar/SDF tables, multi-ray bands, or silhouette tracking — those were all
+  reverted after regressions. Floor albedo pattern in `raster_tile_base` is
+  also baseline. Personal light subtle dark-gated radius 64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
-  luminance approaches 0.18); radius 64/gain 0.28 reveals dark-room floor while
+  luminance approaches 0.18); radius 96/gain 0.55 reveals dark-room floor while
   staying invisible in lit rooms.
-- Executor fixed bind layout has 6 entries: binding 0-2 sampled, 3 uniform,
-  4 rgba16float storage (compute), 5 extra sampled (compute+fragment). A bind
-  group may not alias sampled + storage textures (composite binds storage dummy
-  slot 8, sampled mask slot 6). Shader/pipeline slots 0 sweep, 1 project,
-  2 composite, 3 material, 4 vis_raw, 5 vis_blur; native reload paths count 6.
-  Uniform offsets 164/168 are vis_blur pass mode flags (H blur / combine) and
-  are reset to 0 after the mask passes.
 - `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
 - Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.

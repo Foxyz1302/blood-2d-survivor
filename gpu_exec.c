@@ -603,8 +603,8 @@ static void destroy_ctx(GeCtx *c) {
 /* --------------------------------------------------------------- create */
 
 static int build_layout(GeCtx *c) {
-    WGPUBindGroupLayoutEntry e[6];
-    for (int i = 0; i < 6; i++) e[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    WGPUBindGroupLayoutEntry e[5];
+    for (int i = 0; i < 5; i++) e[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 
     WGPUTextureBindingLayout texLayout = WGPU_TEXTURE_BINDING_LAYOUT_INIT;
     texLayout.sampleType = WGPUTextureSampleType_Float;
@@ -630,14 +630,10 @@ static int build_layout(GeCtx *c) {
     e[4].visibility = WGPUShaderStage_Compute;
     e[4].storageTexture = storLayout;
 
-    e[5].binding = 5;
-    e[5].visibility = WGPUShaderStage_Compute | WGPUShaderStage_Fragment;
-    e[5].texture = texLayout;
-
     wgpuDevicePushErrorScope(c->device, WGPUErrorFilter_Validation);
     WGPUBindGroupLayoutDescriptor bglDesc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bglDesc.label = sv("ge fixed bgl");
-    bglDesc.entryCount = 6;
+    bglDesc.entryCount = 5;
     bglDesc.entries = e;
     c->bgl = wgpuDeviceCreateBindGroupLayout(c->device, &bglDesc);
     int bad = pop_scope(c, "bind group layout validation failed");
@@ -1116,15 +1112,15 @@ int ge_bind(uint64_t ctx, uint32_t slot, const uint32_t *res, uint32_t count) {
     GeCtx *c = get_ctx(ctx);
     if (!c) { diag("invalid context", NULL); return -1; }
     if (slot >= GE_MAX_BINDS) { diag("bind slot out of range", NULL); return -1; }
-    if (count > 6u) { diag("bind: count must be <= 6", NULL); return -1; }
+    if (count > 5u) { diag("bind: count must be <= 5", NULL); return -1; }
     if (count > 0 && !res) { diag("bind: null resource list", NULL); return -1; }
     if (flush_pending(c) != 0) return -1;
 
-    WGPUBindGroupEntry e[6];
-    for (int i = 0; i < 6; i++) e[i] = WGPU_BIND_GROUP_ENTRY_INIT;
+    WGPUBindGroupEntry e[5];
+    for (int i = 0; i < 5; i++) e[i] = WGPU_BIND_GROUP_ENTRY_INIT;
     uint32_t uniform_slot = GE_UNIFORM_NONE;
 
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < 5; i++) {
         e[i].binding = i;
         if (i < count) {
             uint32_t s = res[i];
@@ -1162,14 +1158,12 @@ int ge_bind(uint64_t ctx, uint32_t slot, const uint32_t *res, uint32_t count) {
     e[3].size = GE_UNIFORM_SIZE;
     if (count > 4) e[4].textureView = c->textures[res[4]].view;
     else e[4].textureView = c->default_storage_view;
-    if (count > 5) e[5].textureView = c->textures[res[5]].view;
-    else e[5].textureView = c->default_sample_view;
 
     wgpuDevicePushErrorScope(c->device, WGPUErrorFilter_Validation);
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.label = sv("ge bind group");
     bgd.layout = c->bgl;
-    bgd.entryCount = 6;
+    bgd.entryCount = 5;
     bgd.entries = e;
     WGPUBindGroup bg = wgpuDeviceCreateBindGroup(c->device, &bgd);
     int bad = pop_scope(c, "bind group validation failed");

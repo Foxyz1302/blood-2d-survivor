@@ -13,12 +13,10 @@
  *   @binding(4) var outImg: texture_storage_2d<rgba16float, write>
  *                                                  (compute output; not visible
  *                                                   to fragment stage)
- *   @binding(5) var t3: texture_2d<f32>            (extra sampled texture;
- *                                                   compute + fragment)
  *
  * ge_bind(ctx, slot, res, count): res is a flat array of slot indices,
- * res[i] is the resource bound at binding i (0..count-1; count <= 6):
- *   binding 0,1,2,4,5 -> texture slot; binding 3 -> buffer slot (uniform).
+ * res[i] is the resource bound at binding i (0..count-1; count <= 5):
+ *   binding 0,1,2,4 -> texture slot; binding 3 -> buffer slot (uniform).
  * Missing entries are filled with safe defaults (1x1 textures / zero uniform).
  * The buffer bound at binding 3 is snapshotted (256 bytes) into an internal
  * uniform arena at every ge_dispatch()/ge_draw(), so callers may update the
@@ -84,11 +82,10 @@
  *   bind slots: 0 = sweep even (t0=A, t1=occ, t3=uniform, out=B),
  *               1 = sweep odd  (t0=B, t1=occ, t3=uniform, out=A),
  *               2 = project    (t0=A, t1=B, t3=uniform, out=radiance),
- *               3 = composite  (t0=albedo, t1=radiance, t2=occ, t3=uniform,
- *                               binding 5 = visibility mask; binding 4 must
- *                               be a dummy storage texture distinct from every
- *                               sampled texture, because a bind group may not
- *                               alias sampled + storage)
+ *               3 = composite  (t0=albedo, t1=radiance, t2=occ, t3=uniform;
+ *                               omit binding 4 or use a dummy storage texture
+ *                               distinct from every sampled texture, because a
+ *                               bind group may not alias sampled + storage)
  *   dispatch grids: sweep  x=ceil(light_w/64), y=dirs_per_bin+1, z=bins
  *                   project x=ceil(light_w/64), y=light_h, z=1
  *   render pipeline: vertex entry "vs", fragment entry supplied to ge_pipeline
