@@ -1,4 +1,4 @@
-import { GpuExecHost, SHADER_PATHS } from "./host.js?v=4";
+import { GpuExecHost, SHADER_PATHS } from "./host.js?v=5";
 
 const FIXED_MS = 1000 / 60;
 const IN_LEFT = 1;
@@ -10,7 +10,7 @@ const IN_RESTART = 64;
 const PRESETS = {
   minimal: { key: "minimal", label: "Minimal", renderWidth: 360, lightW: 128, lightH: 56, dirs: 8, maxPixels: 360 * 202 },
   low: { key: "low", label: "Low", renderWidth: 480, lightW: 256, lightH: 112, dirs: 8, maxPixels: 480 * 270 },
-  medium: { key: "medium", label: "Medium", renderWidth: 640, lightW: 256, lightH: 112, dirs: 8, maxPixels: 640 * 360 },
+  medium: { key: "medium", label: "Medium", renderWidth: 640, lightW: 256, lightH: 112, dirs: 16, maxPixels: 640 * 360 },
   high: { key: "high", label: "High", renderWidth: 960, lightW: 256, lightH: 112, dirs: 16, maxPixels: 960 * 540 },
   ultra: { key: "ultra", label: "Ultra", renderWidth: 1280, lightW: 512, lightH: 224, dirs: 16, maxPixels: 1280 * 720 },
 };
@@ -49,6 +49,7 @@ let outW = 0;
 let outH = 0;
 let lightW = 0;
 let lightH = 0;
+let lightDirs = 0;
 let resizePending = true;
 
 let settings = loadSettings();
@@ -154,9 +155,10 @@ function syncCanvasSize(preset) {
 }
 
 function syncLightDims(preset, forceConfigure) {
-  const changed = preset.lightW !== lightW || preset.lightH !== lightH;
+  const changed = preset.lightW !== lightW || preset.lightH !== lightH || preset.dirs !== lightDirs;
   lightW = preset.lightW;
   lightH = preset.lightH;
+  lightDirs = preset.dirs;
   if ((changed || forceConfigure) && wasm && handle) {
     const rc = wasm.web_configure(handle, lightW, lightH, preset.dirs, 0);
     if (rc !== 0) console.warn("web_configure returned", rc);
@@ -296,10 +298,13 @@ function updatePanel() {
     lines.push(`Auto level: <b>${p.label}</b> (ceiling ${PRESETS[AUTO_LADDER[autoCeiling]].label})`);
   }
   lines.push(`Render: <b>${outW}×${outH}</b> → CSS upscale`);
-  lines.push(`Light map: <b>${lightW || p.lightW}×${lightH || p.lightH}</b> world cells, dirs <b>${p.dirs}</b>`);
-  lines.push(`Lighting: baked world map + per-frame view/player pass`);
+  lines.push(`Light grid: <b>${lightW || p.lightW}×${lightH || p.lightH}</b> world cells, dirs <b>${p.dirs}</b> (square cells)`);
+  lines.push(`Lighting: runtime dynamic sweep (material + sweep + display + composite)`);
   lines.push(`Flashlight: <b>${FLASH_NAMES[lastFlash >= 0 ? lastFlash : 1]}</b> · seed <b>${seedText(lastInfo)}</b>`);
   if (isTouchDevice) lines.push(`Touch device detected (Auto starts at Low)`);
+  if (wasm && (typeof wasm.web_move_emissive === "function" || typeof wasm.web_break_tile === "function")) {
+    lines.push(`Debug hooks: <b>__bloodWeb.moveEmissive / breakTile</b>`);
+  }
   panelInfoEl.innerHTML = lines.join("\n");
 }
 
@@ -652,7 +657,22 @@ async function boot() {
   window.__bloodWeb = {
     get host() { return host; },
     get wasm() { return wasm; },
+    get raw() { return wasm; },
     get handle() { return handle; },
+    get debugExports() {
+      return {
+        moveEmissive: !!(wasm && typeof wasm.web_move_emissive === "function"),
+        breakTile: !!(wasm && typeof wasm.web_break_tile === "function"),
+      };
+    },
+    moveEmissive(idx, x, y, cr, cg, cb) {
+      if (!wasm || typeof wasm.web_move_emissive !== "function") return null;
+      return wasm.web_move_emissive(handle, idx, x, y, cr, cg, cb);
+    },
+    breakTile(tx, ty) {
+      if (!wasm || typeof wasm.web_break_tile !== "function") return null;
+      return wasm.web_break_tile(handle, tx, ty);
+    },
     setProfile(name) { profileOverride = name && PRESETS[name] ? name : null; applyEffectivePreset(); },
     setQuality,
     setFpsCap,
