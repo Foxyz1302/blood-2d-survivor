@@ -49,7 +49,7 @@ frame(480, 270);
 let a = info();
 console.log("after 60 idle steps:", { seed: a[0], tick: a[2], flash: a[3], grounded: a[4], px: a[5], py: a[6], lamps: a[7], calls: { ...calls } });
 if (calls.draw !== 1) throw new Error("expected 1 draw");
-if (calls.dispatch !== 1 + 256 + 112 + 1) throw new Error("expected 370 dispatches on low frame (material + 256 h + 112 v sweeps + display), got " + calls.dispatch);
+if (calls.dispatch !== 1 + 256 + 112 + 1 + 1 + 1 + 1) throw new Error("expected 373 dispatches on low frame (material + sweeps + display + vis raw/blur), got " + calls.dispatch);
 if (calls.sweeps !== 2) throw new Error("expected 2 batched sweeps per frame, got " + calls.sweeps);
 const y0 = a[6];
 const x0 = a[5];
@@ -59,7 +59,7 @@ calls.dispatch = 0; calls.sweeps = 0;
 frame(480, 270);
 console.log("after 30 right steps:", { px: a[5], py: a[6], grounded: a[4], frameDispatches: calls.dispatch });
 if (a[5] <= x0) throw new Error("player did not move right: " + a[5] + " vs " + x0);
-if (calls.dispatch !== 370) throw new Error("runtime frame expected 370 dispatches, got " + calls.dispatch);
+if (calls.dispatch !== 373) throw new Error("runtime frame expected 373 dispatches, got " + calls.dispatch);
 if (calls.sweeps !== 2) throw new Error("runtime frame should sweep every frame");
 // Jump: press and hold jump for 12 steps.
 run(1, 16);
@@ -79,15 +79,15 @@ if (s[0] === 42) throw new Error("seed did not change on restart");
 calls.dispatch = 0; calls.sweeps = 0;
 if (e.web_configure(h, 256, 112, 16, 0) !== 0) throw new Error("web_configure high failed");
 frame(960, 540);
-console.log("high frame dispatches:", calls.dispatch, "(expect 1 + 256 + 112 + 1 = 370)");
-if (calls.dispatch !== 370) throw new Error("unexpected high dispatch count");
+console.log("high frame dispatches:", calls.dispatch, "(expect 1 + 256 + 112 + 1 + 1 + 1 + 1 = 373)");
+if (calls.dispatch !== 373) throw new Error("unexpected high dispatch count");
 if (calls.sweeps !== 2) throw new Error("expected 2 sweeps on high frame");
 // Ultra grid.
 calls.dispatch = 0; calls.sweeps = 0;
 if (e.web_configure(h, 512, 224, 16, 0) !== 0) throw new Error("web_configure ultra failed");
 frame(1280, 720);
-console.log("ultra frame dispatches:", calls.dispatch, "(expect 1 + 512 + 224 + 1 = 738)");
-if (calls.dispatch !== 738) throw new Error("unexpected ultra dispatch count");
+console.log("ultra frame dispatches:", calls.dispatch, "(expect 1 + 512 + 224 + 1 + 1 + 1 + 1 = 741)");
+if (calls.dispatch !== 741) throw new Error("unexpected ultra dispatch count");
 // Dynamic update hooks if present.
 if (typeof e.web_move_emissive === "function") {
   if (e.web_move_emissive(h, 0, 128, 128, 1, 0.5, 0.2) !== 0) throw new Error("web_move_emissive failed");

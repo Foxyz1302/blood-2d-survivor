@@ -1,10 +1,10 @@
 // composite.wgsl -- fullscreen composite (vertex + fragment).
 // Layout: t0 = albedo/scene (RGBA8), t1 = world display radiance
 // (RGBA16F, world-anchored, alpha = 1), t2 = occ/emissive (RGBA8),
-// u = 256-byte Params. Visibility is computed per pixel via 32 px tile DDA.
-// Composite = warm ambient + bilinear swept radiance with LOS base +
+// u = 256-byte Params, binding 5 = blurred visibility mask (slot 7).
+// Composite = warm ambient + bilinear swept radiance with mask visibility base +
 // inline smooth emission bloom + additive cursor flashlight beam + direct
-// emissive discs gated by LOS.
+// emissive discs gated by visibility.
 
 struct Params {
   scene_w: u32,
@@ -77,6 +77,7 @@ struct Params {
 @group(0) @binding(1) var t1: texture_2d<f32>;
 @group(0) @binding(2) var t2: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> u: Params;
+@group(0) @binding(5) var t3: texture_2d<f32>;
 
 @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
   var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
@@ -101,53 +102,33 @@ fn occ_at(p: vec2f) -> vec4f {
   return textureLoad(t2, c, 0);
 }
 
-fn tile_solid(tx: i32, ty: i32) -> bool {
-  let maxx = max(i32(u.scene_w) / 32 - 1, 0);
-  let maxy = max(i32(u.scene_h) / 32 - 1, 0);
-  let cx = clamp(tx, 0, maxx);
-  let cy = clamp(ty, 0, maxy);
-  let c = vec2i(cx * 32 + 16, cy * 32 + 16);
-  return textureLoad(t2, c, 0).r > 0.5;
+const MASK_MAX: f32 = 640.0;
+
+fn mask_dims() -> vec2i {
+  let od = vec2f(f32(max(u.out_w, 1u)), f32(max(u.out_h, 1u)));
+  let sc = min(1.0, MASK_MAX / max(od.x, od.y));
+  return vec2i(max(i32(round(od.x * sc)), 1), max(i32(round(od.y * sc)), 1));
 }
 
-fn visibility_at(p: vec2f) -> f32 {
-  let pp = vec2f(u.player_x, u.player_y);
-  let d = p - pp;
-  let dist = length(d);
-  if (dist < 2.0) { return 1.0; }
-  let dir = d / dist;
-  var tx = i32(floor(pp.x / 32.0));
-  var ty = i32(floor(pp.y / 32.0));
-  var first_entry: f32 = -1.0;
-  if (tile_solid(tx, ty)) {
-    first_entry = 0.0;
-  } else {
-    let stepx = select(-1, 1, dir.x > 0.0);
-    let stepy = select(-1, 1, dir.y > 0.0);
-    var tmaxx: f32 = 1e30;
-    var tmaxy: f32 = 1e30;
-    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
-    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
-    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
-    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
-    let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
-    let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
-    var t: f32 = 0.0;
-    var n: i32 = 0;
-    loop {
-      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-      else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-      if (t >= dist) { break; }
-      if (tile_solid(tx, ty)) { first_entry = t; break; }
-      n += 1;
-      if (n > 128) { break; }
-    }
-  }
-  if (first_entry < 0.0) { return 1.0; }
-  let wall_end = first_entry + max(u.wall_depth, 0.0);
-  if (dist <= wall_end) { return 1.0; }
-  let behind = dist - wall_end;
-  return 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
+fn mask_visibility(uv: vec2f) -> f32 {
+  let md = mask_dims();
+  let mdf = vec2f(f32(md.x), f32(md.y));
+  let f = clamp(uv, vec2f(0.0), vec2f(1.0)) * mdf - vec2f(0.5);
+  let fl = floor(f);
+  let lo = vec2i(i32(fl.x), i32(fl.y));
+  let fr = f - fl;
+  let mx = md - vec2i(1, 1);
+  let c00 = clamp(lo, vec2i(0, 0), mx);
+  let c10 = clamp(lo + vec2i(1, 0), vec2i(0, 0), mx);
+  let c01 = clamp(lo + vec2i(0, 1), vec2i(0, 0), mx);
+  let c11 = clamp(lo + vec2i(1, 1), vec2i(0, 0), mx);
+  let v00 = textureLoad(t3, c00, 0).r;
+  let v10 = textureLoad(t3, c10, 0).r;
+  let v01 = textureLoad(t3, c01, 0).r;
+  let v11 = textureLoad(t3, c11, 0).r;
+  let a = mix(v00, v10, fr.x);
+  let b = mix(v01, v11, fr.x);
+  return clamp(mix(a, b, fr.y), 0.0, 1.0);
 }
 
 fn flashlight_beam(p: vec2f, vis: f32) -> f32 {
@@ -213,7 +194,7 @@ fn bloom_emission(p: vec2f) -> vec3f {
                  vec2i(0, 0), vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1));
   let uv = sp / scene_dims;
   let rad = sample_radiance(uv);
-  let vis = visibility_at(sp);
+  let vis = mask_visibility(pos.xy / outdims);
   let pp = vec2f(u.player_x, u.player_y);
   if (vis <= 0.001) {
     var col = vec3f(0.0);

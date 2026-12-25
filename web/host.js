@@ -9,10 +9,12 @@ export const SHADER_PATHS = [
   "shaders/project.wgsl",
   "shaders/composite.wgsl",
   "shaders/material.wgsl",
+  "shaders/vis_raw.wgsl",
+  "shaders/vis_blur.wgsl",
 ];
 
-const ENTRY_POINTS = ["cs", "cs", "fs", "cs"];
-const IS_COMPUTE = [true, true, false, true];
+const ENTRY_POINTS = ["cs", "cs", "fs", "cs", "cs", "cs"];
+const IS_COMPUTE = [true, true, false, true, true, true];
 
 const FMT = { 0: "rgba8unorm", 1: "rgba16float" };
 const UNIFORM_SIZE = 256;
@@ -43,6 +45,7 @@ export class GpuExecHost {
         { binding: 2, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT | GPUShaderStage.VERTEX, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT | GPUShaderStage.VERTEX, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: UNIFORM_SIZE } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
       ],
     });
     this.pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.bindGroupLayout] });
@@ -261,7 +264,7 @@ export class GpuExecHost {
     const { device } = this;
     this._ensureArena();
     const entries = [];
-    for (let binding = 0; binding <= 4; binding++) {
+    for (let binding = 0; binding <= 5; binding++) {
       if (binding === 3) {
         entries.push({ binding: 3, resource: { buffer: this.arena.buffer, offset: 0, size: UNIFORM_SIZE } });
       } else if (binding === 4) {
@@ -393,7 +396,7 @@ export class GpuExecHost {
         return 0;
       },
       ge_bind: (_ctx, slot, resPtr, count) => {
-        const n = Math.min(count >>> 0, 5);
+        const n = Math.min(count >>> 0, 6);
         const spec = host._readU32Array(resPtr, n);
         while (spec.length < 3) spec.push(0xffffffff);
         const entry = { spec };
