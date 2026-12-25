@@ -46,8 +46,17 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 ## Gotchas
 - All four WGSL `Params` structs must stay byte-identical to the 256-byte
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
-  (u32), 76 = bin_set (u32), 208 = step, 216..228 = view rect, 232/236 = out
-  dims, 248/252 = wall depth/fade.
+  (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
+  148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
+  160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
+  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/30; keep
+  wall_depth < tile width to avoid see-through walls).
+- Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
+  H help; window title shows current preset/grid/dirs. Web profiler toggles
+  via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.
+- Physics uses seam-free merged segment colliders on an 8px occupancy grid,
+  a rounded player box (7,13,4 px), safetyFactor 0.05 CCD and tile-aware
+  anti-wedge release; keep build_physics consistent if changing tile handling.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
   (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite

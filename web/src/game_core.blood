@@ -57,6 +57,7 @@ pub struct Game {
     pub jump_buf: u32,
     pub jump_hold: u32,
     pub air_jumps: u32,
+    pub stuck_ticks: u32,
     pub albedo: Vec<u8>,
     pub occ: Vec<u8>,
     pub dirty: bool,
@@ -114,6 +115,7 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         jump_buf: 0u32,
         jump_hold: 0u32,
         air_jumps: 0u32,
+        stuck_ticks: 0u32,
         albedo: Vec.filled<u8>(SCENE_RGBA, 0u8),
         occ: Vec.filled<u8>(SCENE_RGBA, 0u8),
         dirty: true,
@@ -144,70 +146,79 @@ pub fn build_physics(mut g: Game) needs { Box2d } {
     g.world_id = Box2d.b2CreateWorld(wd)
     g.world_ok = true
     let sd = Box2d.b2DefaultShapeDef()
-    let visited = Vec.filled<u8>(TILE_COUNT, 0u8)
-    let row: u64 = 0
-    while row < ROWS {
-        let col: u64 = 0
-        while col < COLS {
-            let idx = row * COLS + col
-            let t = g.tiles[idx]
-            if t == TILE_SOLID && visited[idx] == 0u8 {
-                let w: u64 = 0
-                while col + w < COLS && g.tiles[row * COLS + col + w] == TILE_SOLID && visited[row * COLS + col + w] == 0u8 {
-                    w += 1
+    let gw: u64 = SCENE_W / 8u64
+    let gh: u64 = SCENE_H / 8u64
+    let cells = Vec.filled<u8>(gw * gh, 0u8)
+    let ty: u64 = 0
+    while ty < ROWS {
+        let tx: u64 = 0
+        while tx < COLS {
+            let t = g.tiles[ty * COLS + tx]
+            if t == TILE_SOLID {
+                let yy: u64 = 0
+                while yy < 4u64 {
+                    let base = (ty * 4u64 + yy) * gw + tx * 4u64
+                    cells[base] = 1u8
+                    cells[base + 1u64] = 1u8
+                    cells[base + 2u64] = 1u8
+                    cells[base + 3u64] = 1u8
+                    yy += 1u64
                 }
-                let h: u64 = 1
-                while row + h < ROWS {
-                    let ok: bool = true
-                    let k: u64 = 0
-                    while k < w {
-                        let j = (row + h) * COLS + col + k
-                        if g.tiles[j] != TILE_SOLID || visited[j] != 0u8 { ok = false; break }
-                        k += 1
-                    }
-                    if !ok { break }
-                    h += 1
-                }
-                let rr: u64 = row
-                while rr < row + h {
-                    let cc: u64 = col
-                    while cc < col + w {
-                        visited[rr * COLS + cc] = 1u8
-                        cc += 1
-                    }
-                    rr += 1
-                }
-                let cx = (col.to_f32() + w.to_f32() * 0.5) * 32.0
-                let cy = (row.to_f32() + h.to_f32() * 0.5) * 32.0
-                let bd = Box2d.b2DefaultBodyDef()
-                bd.type = B2_STATIC_BODY
-                bd.position = b2Vec2 { x: to_m(cx), y: to_my(cy) }
-                let body = Box2d.b2CreateBody(g.world_id, bd)
-                let poly = Box2d.b2MakeBox(to_m(w.to_f32() * 16.0), to_m(h.to_f32() * 16.0))
-                let _ = Box2d.b2CreatePolygonShape(body, sd, poly)
-                col += w
-                continue()
+            } else if t == TILE_PLATFORM {
+                let base = (ty * 4u64 + 3u64) * gw + tx * 4u64
+                cells[base] = 1u8
+                cells[base + 1u64] = 1u8
+                cells[base + 2u64] = 1u8
+                cells[base + 3u64] = 1u8
             }
-            if t == TILE_PLATFORM {
-                let start_c = col
-                while col < COLS && g.tiles[row * COLS + col] == TILE_PLATFORM {
-                    col += 1
-                }
-                let end_c = col - 1u64
-                let cx = (start_c + end_c + 1u64).to_f32() * 16.0
-                let cy = row.to_f32() * 32.0 + 28.0
-                let hw = (end_c - start_c + 1u64).to_f32() * 16.0
-                let bd = Box2d.b2DefaultBodyDef()
-                bd.type = B2_STATIC_BODY
-                bd.position = b2Vec2 { x: to_m(cx), y: to_my(cy) }
-                let body = Box2d.b2CreateBody(g.world_id, bd)
-                let poly = Box2d.b2MakeBox(to_m(hw), to_m(4.0))
-                let _ = Box2d.b2CreatePolygonShape(body, sd, poly)
-                continue()
-            }
-            col += 1
+            tx += 1u64
         }
-        row += 1
+        ty += 1u64
+    }
+    let sbd = Box2d.b2DefaultBodyDef()
+    sbd.type = B2_STATIC_BODY
+    let world_body = Box2d.b2CreateBody(g.world_id, sbd)
+    let r: u64 = 1u64
+    while r < gh {
+        let c: u64 = 0u64
+        while c < gw {
+            if cells[(r - 1u64) * gw + c] != cells[r * gw + c] {
+                let c0 = c
+                c += 1u64
+                while c < gw && cells[(r - 1u64) * gw + c] != cells[r * gw + c] {
+                    c += 1u64
+                }
+                let seg = b2Segment {
+                    point1: b2Vec2 { x: to_m(c0.to_f32() * 8.0), y: to_my(r.to_f32() * 8.0) },
+                    point2: b2Vec2 { x: to_m(c.to_f32() * 8.0), y: to_my(r.to_f32() * 8.0) }
+                }
+                let _ = Box2d.b2CreateSegmentShape(world_body, sd, seg)
+            } else {
+                c += 1u64
+            }
+        }
+        r += 1u64
+    }
+    let c: u64 = 1u64
+    while c < gw {
+        let r2: u64 = 0u64
+        while r2 < gh {
+            if cells[r2 * gw + c - 1u64] != cells[r2 * gw + c] {
+                let r0 = r2
+                r2 += 1u64
+                while r2 < gh && cells[r2 * gw + c - 1u64] != cells[r2 * gw + c] {
+                    r2 += 1u64
+                }
+                let seg = b2Segment {
+                    point1: b2Vec2 { x: to_m(c.to_f32() * 8.0), y: to_my(r0.to_f32() * 8.0) },
+                    point2: b2Vec2 { x: to_m(c.to_f32() * 8.0), y: to_my(r2.to_f32() * 8.0) }
+                }
+                let _ = Box2d.b2CreateSegmentShape(world_body, sd, seg)
+            } else {
+                r2 += 1u64
+            }
+        }
+        c += 1u64
     }
     let dd = Box2d.b2DefaultShapeDef()
     dd.density = 1.0
@@ -215,10 +226,12 @@ pub fn build_physics(mut g: Game) needs { Box2d } {
     let pbd = Box2d.b2DefaultBodyDef()
     pbd.type = B2_DYNAMIC_BODY
     pbd.position = b2Vec2 { x: to_m(g.px), y: to_my(g.py) }
+    pbd.linearVelocity = b2Vec2 { x: to_m(g.vx), y: -to_m(g.vy) }
     pbd.motionLocks.angularZ = true
+    pbd.safetyFactor = 0.05
     g.player_body = Box2d.b2CreateBody(g.world_id, pbd)
     g.player_ok = true
-    let ppoly = Box2d.b2MakeBox(to_m(11.0), to_m(17.0))
+    let ppoly = Box2d.b2MakeRoundedBox(to_m(7.0), to_m(13.0), to_m(4.0))
     let _ = Box2d.b2CreatePolygonShape(g.player_body, dd, ppoly)
 }
 
@@ -236,6 +249,7 @@ pub fn regenerate(mut g: Game) needs { Box2d } {
     g.jump_buf = 0u32
     g.jump_hold = 0u32
     g.air_jumps = 0u32
+    g.stuck_ticks = 0u32
     build_physics(mut g)
     setup_fruits(mut g)
     raster_world(mut g)
@@ -283,6 +297,39 @@ priv fn animate_fruits(mut g: Game) {
         }
         i += 1
     }
+}
+
+priv fn round_penetration(g: Game, px: f32, py: f32) -> f32 {
+    let cx0 = px - 7.0
+    let cx1 = px + 7.0
+    let cy0 = py - 13.0
+    let cy1 = py + 13.0
+    let tx0 = if (px - 16.0) < 0.0 { 0u64 } else { ((px - 16.0) / 32.0).to_u64() }
+    let tx1 = if (px + 16.0) < 0.0 { 0u64 } else { ((px + 16.0) / 32.0).to_u64() }
+    let ty0 = if (py - 22.0) < 0.0 { 0u64 } else { ((py - 22.0) / 32.0).to_u64() }
+    let ty1 = if (py + 22.0) < 0.0 { 0u64 } else { ((py + 22.0) / 32.0).to_u64() }
+    let worst: f32 = 0.0
+    let ty = ty0
+    while ty <= ty1 && ty < ROWS {
+        let tx = tx0
+        while tx <= tx1 && tx < COLS {
+            let t = g.tiles[ty * COLS + tx]
+            if t == TILE_SOLID || t == TILE_PLATFORM {
+                let bx0 = tx.to_f32() * 32.0
+                let bx1 = bx0 + 32.0
+                let by0 = if t == TILE_PLATFORM { ty.to_f32() * 32.0 + 24.0 } else { ty.to_f32() * 32.0 }
+                let by1 = by0 + if t == TILE_PLATFORM { 8.0 } else { 32.0 }
+                let gx = std.num.max(0.0, std.num.max(bx0 - cx1, cx0 - bx1))
+                let gy = std.num.max(0.0, std.num.max(by0 - cy1, cy0 - by1))
+                let dist = std.f32.sqrt(gx * gx + gy * gy)
+                let pen = 4.0 - dist
+                if pen > worst { worst = pen }
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    worst
 }
 
 pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
@@ -333,6 +380,30 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
         g.vy = -to_px(vel2.y)
         g.grounded = vel2.y.abs() < 0.7 && probe_ground(g)
         if g.grounded { g.air_jumps = 1u32 }
+        let moved_y = (g.py - g.prev_py).abs()
+        if !g.grounded && dir != 0.0 && moved_y < 0.05 && g.vx * dir < 30.0 && g.vy.abs() < 120.0 {
+            g.stuck_ticks += 1u32
+        } else {
+            g.stuck_ticks = 0u32
+        }
+        if g.stuck_ticks >= 3u32 {
+            g.stuck_ticks = 0u32
+            let nx = g.px - dir * 3.0
+            let ny = g.py + 3.0
+            if round_penetration(g, nx, ny) <= 0.3 {
+                Box2d.b2Body_SetTransform(g.player_body, b2Vec2 { x: to_m(nx), y: to_my(ny) }, b2Rot { c: 1.0, s: 0.0 })
+                g.px = nx
+                g.py = ny
+                g.vy = 0.0
+            } else if round_penetration(g, nx, g.py) <= 0.3 {
+                Box2d.b2Body_SetTransform(g.player_body, b2Vec2 { x: to_m(nx), y: to_my(g.py) }, b2Rot { c: 1.0, s: 0.0 })
+                g.px = nx
+            } else if round_penetration(g, g.px, ny) <= 0.3 {
+                Box2d.b2Body_SetTransform(g.player_body, b2Vec2 { x: to_m(g.px), y: to_my(ny) }, b2Rot { c: 1.0, s: 0.0 })
+                g.py = ny
+                g.vy = 0.0
+            }
+        }
         let _ = g.ecs.set_velocity(0u32, g.vx, g.vy)
     }
     animate_fruits(mut g)
@@ -444,23 +515,25 @@ priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
                 ar = 0.55 * shade * mortar
                 ag = 0.58 * shade * mortar
                 ab = 0.65 * shade * mortar
+            } else if t == TILE_NEON || t == TILE_CRYSTAL {
+                ar = 0.30
+                ag = 0.32
+                ab = 0.40
+            } else if t == TILE_PLATFORM && ly >= 24u64 {
+                let top = ly == 24u64 || ly == 25u64
+                ar = if top { 0.82 } else { 0.58 }
+                ag = if top { 0.64 } else { 0.42 }
+                ab = if top { 0.38 } else { 0.26 }
             } else {
-                let checker = if ((tx + ty) % 2u64) == 0u64 { 1.0 } else { 0.86 }
-                ar = ar * checker
-                ag = ag * checker
-                ab = ab * checker
-                if t == TILE_NEON || t == TILE_CRYSTAL {
-                    ar = 0.30
-                    ag = 0.32
-                    ab = 0.40
-                } else if t == TILE_PLATFORM {
-                    if ly >= 24u64 {
-                        let top = ly == 24u64 || ly == 25u64
-                        ar = if top { 0.82 } else { 0.58 }
-                        ag = if top { 0.64 } else { 0.42 }
-                        ab = if top { 0.38 } else { 0.26 }
-                    }
-                }
+                let checker = if ((tx + ty) % 2u64) == 0u64 { 1.0 } else { 0.84 }
+                let seam = lx == 0u64 || ly == 0u64 || lx == 31u64 || ly == 31u64
+                let hi = lx == 1u64 || ly == 1u64
+                let lo = lx == 30u64 || ly == 30u64
+                let bevel = if seam { 0.70 } else if hi { 1.10 } else if lo { 0.91 } else { 1.0 }
+                let f = checker * bevel
+                ar = 0.30 * f
+                ag = 0.33 * f
+                ab = 0.42 * f
             }
             let x = tx * 32u64 + lx
             let y = ty * 32u64 + ly

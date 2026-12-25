@@ -26,6 +26,14 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
+- **Finite-range lamps, soft viewer cone**: see `shaders/sweep.wgsl` attenuation
+  and `shaders/composite.wgsl` analytic disc-emitter visibility penumbra
+  (thin walls block LOS; view wraps softly around corners).
+- **Seam-free physics**: merged static boundary segments, rounded player box,
+  near-continuous CCD, anti-wedge release; brighter floor tiles with grout/bevel.
+- **Frametime profiler**: web overlay (settings panel or `P`) with graph,
+  p50/p95/max, JS step/frame timings and spike ring; native `P`/periodic
+  rolling stats, hotkeys `1..5` / `[` `]` for grid presets, window-title HUD.
 - **Flashlight + player light**: mouse/touch aim mapped through the camera,
   cone beam, subtle personal aura, no player self-emission in the light
   field.
@@ -54,6 +62,11 @@ cache-buster for `index.html`/`app.js`/`host.js`.
 On a phone connected via SSH local port forwarding (Termius Local rule:
 phone local 8081 → PC 127.0.0.1:8081), open `http://localhost:8081/?v=4`.
 
+Native runs with `./v2 [seed]`; hotkeys: `1` Minimal `128×56 d8`,
+`2` Low `256×112 d8`, `3` Medium `256×112 d16`, `4` High `512×224 d8`,
+`5` Ultra `512×224 d16`, `[`/`]` cycle, `P` print frame-time summary,
+`H` help. Web settings panel has quality/FPS cap/profiler; `P` toggles it.
+
 Controls:
 
 | Action | Touch | Keyboard / mouse |
@@ -74,7 +87,7 @@ Presets in `web/app.js`:
 | Minimal | 360 px wide / ≤72.7k px | 128×56 | 8 |
 | Low | 480 px wide / ≤129.6k px | 256×112 | 8 |
 | Medium | 640 px wide / ≤230.4k px | 256×112 | 8 |
-| High | 960 px wide / ≤518.4k px | 256×112 | 16 |
+| High | 960 px wide / ≤518.4k px | 512×224 | 8 |
 | Ultra | 1280 px wide / ≤921.6k px | 512×224 | 16 |
 
 Native default matches Ultra (`512×224`, dirs 16, bins 8).
@@ -136,8 +149,12 @@ current working directory.
 - **Display pass** (`shaders/project.wgsl`): reconstructs averaged saved-bin
   radiance for the visible world-grid window into slot 4.
 - **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
-  per-pixel 32 px tile-DDA `visibility_at`, personal light, flashlight cone,
-  emissive bloom from `occ`, and player overlay.
+  per-pixel 32 px tile-DDA visibility with finite-radius/soft disc-emitter
+  penumbra (wall depth 2 px, wall fade 30 px), subtle dark-gated personal
+  light, flashlight cone, emissive bloom from `occ`, and player overlay.
+  Sweep transports attenuated radiance (`light_atten`) so light has finite
+  reach; material uses analytic player-AABB/cell overlap + denser emitter
+  sampling to avoid moving blockiness.
 - **Dynamic updates** (`src/game_core.blood`): `DirtyRect` queue +
   `raster_tile`/`set_tile_live` (destructible tiles), `move_emissive` /
   `add_emissive` / `remove_emissive` (moving lamps/fruit lights) upload only
@@ -148,8 +165,9 @@ current working directory.
   `ge_sweep` and `ge_upload_tex_rect`; uniform offsets 68/72/76 hold
   `cell_x0`/`cell_y0`/`bin_set` (u32), offset 64 is player transmission
   (0.5).
-- Historical design notes from the initial build/audit and the bounce/RC
-  research report are kept in `docs/notes/`.
+- Historical design notes (initial contract/audit, bounce report, lighting
+  research, world units/streaming/destruction/layers architecture) are in
+  `docs/notes/`.
 
 ## Repo layout
 

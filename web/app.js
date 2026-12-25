@@ -1,4 +1,4 @@
-import { GpuExecHost, SHADER_PATHS } from "./host.js?v=6";
+import { GpuExecHost, SHADER_PATHS } from "./host.js?v=7";
 
 const FIXED_MS = 1000 / 60;
 const IN_LEFT = 1;
@@ -11,7 +11,7 @@ const PRESETS = {
   minimal: { key: "minimal", label: "Minimal", renderWidth: 360, lightW: 128, lightH: 56, dirs: 8, maxPixels: 360 * 202 },
   low: { key: "low", label: "Low", renderWidth: 480, lightW: 256, lightH: 112, dirs: 8, maxPixels: 480 * 270 },
   medium: { key: "medium", label: "Medium", renderWidth: 640, lightW: 256, lightH: 112, dirs: 16, maxPixels: 640 * 360 },
-  high: { key: "high", label: "High", renderWidth: 960, lightW: 256, lightH: 112, dirs: 16, maxPixels: 960 * 540 },
+  high: { key: "high", label: "High", renderWidth: 960, lightW: 512, lightH: 224, dirs: 8, maxPixels: 960 * 540 },
   ultra: { key: "ultra", label: "Ultra", renderWidth: 1280, lightW: 512, lightH: 224, dirs: 16, maxPixels: 1280 * 720 },
 };
 const AUTO_LADDER = ["minimal", "low", "medium", "high", "ultra"];

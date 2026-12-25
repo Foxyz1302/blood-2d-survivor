@@ -27,13 +27,13 @@ against mock WebGPU/DOM layers).
 
 ```sh
 python3 serve.py        # 0.0.0.0:8081, Cache-Control: no-store
-# open http://localhost:8081/?v=6
+# open http://localhost:8081/?v=7
 ```
 
 Serve over `http://localhost` or HTTPS (WebGPU secure-context requirement).
 `serve.py` sends `no-store` headers. When JS changes, bump the `?v=` module
-cache-buster in `index.html` (`app.js?v=6`) and the `host.js` import in
-`app.js` (`host.js?v=6`) so phone/browser caches drop the old bundle.
+cache-buster in `index.html` (`app.js?v=7`) and the `host.js` import in
+`app.js` (`host.js?v=7`) so phone/browser caches drop the old bundle.
 
 ## Files
 
