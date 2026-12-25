@@ -44,22 +44,22 @@ struct Params {
   bloom_radius: f32,
   bloom_sigma: f32,
   beam_atten: f32,
-  slope0: f32,
-  slope1: f32,
-  slope2: f32,
-  slope3: f32,
-  slope4: f32,
-  slope5: f32,
-  slope6: f32,
-  slope7: f32,
-  weight0: f32,
-  weight1: f32,
-  weight2: f32,
-  weight3: f32,
-  weight4: f32,
-  weight5: f32,
-  weight6: f32,
-  weight7: f32,
+  light_atten: f32,
+  vision_radius: f32,
+  vision_soft: f32,
+  personal_gain: f32,
+  personal_radius: f32,
+  reserved0: f32,
+  reserved1: f32,
+  reserved2: f32,
+  reserved3: f32,
+  reserved4: f32,
+  reserved5: f32,
+  reserved6: f32,
+  reserved7: f32,
+  reserved8: f32,
+  reserved9: f32,
+  reserved10: f32,
   step: u32,
   frame: u32,
   view_x: f32,
@@ -140,7 +140,9 @@ fn read_diag(row: i32, bin: i32, dir: i32, stride: i32, extent: i32) -> vec3f {
 fn incoming(row: i32, bin: i32, dir: i32, slope: f32, stride: i32, extent: i32) -> vec3f {
   let straight = textureLoad(t0, vec2i(row, bin * stride + dir), 0).rgb;
   let diagonal = read_diag(row, bin, dir, stride, extent);
-  return mix(straight, diagonal, slope);
+  let cell_px = f32(u.scene_w) / f32(max(u.light_w, 1u));
+  let decay = max(0.0, 1.0 - u.light_atten * cell_px);
+  return mix(straight, diagonal, slope) * decay;
 }
 
 fn sample_direction(row: i32, bin: i32, dir: i32, stride: i32, extent: i32) -> vec3f {

@@ -39,22 +39,22 @@ struct Params {
   bloom_radius: f32,
   bloom_sigma: f32,
   beam_atten: f32,
-  slope0: f32,
-  slope1: f32,
-  slope2: f32,
-  slope3: f32,
-  slope4: f32,
-  slope5: f32,
-  slope6: f32,
-  slope7: f32,
-  weight0: f32,
-  weight1: f32,
-  weight2: f32,
-  weight3: f32,
-  weight4: f32,
-  weight5: f32,
-  weight6: f32,
-  weight7: f32,
+  light_atten: f32,
+  vision_radius: f32,
+  vision_soft: f32,
+  personal_gain: f32,
+  personal_radius: f32,
+  reserved0: f32,
+  reserved1: f32,
+  reserved2: f32,
+  reserved3: f32,
+  reserved4: f32,
+  reserved5: f32,
+  reserved6: f32,
+  reserved7: f32,
+  reserved8: f32,
+  reserved9: f32,
+  reserved10: f32,
   step: u32,
   frame: u32,
   view_x: f32,
@@ -91,26 +91,37 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     textureStore(outImg, vec2i(lx, ly), vec4f(0.0, 0.0, 0.0, 0.0));
     return;
   }
-  var sum = vec3f(0.0);
+  var coarse = vec3f(0.0);
   for (var j = 0; j < 4; j++) {
     for (var i = 0; i < 4; i++) {
       let qx = x0 + (f32(i) + 0.5) * cw * 0.25;
       let qy = y0 + (f32(j) + 0.5) * ch * 0.25;
       let c = clamp(vec2i(i32(floor(qx)), i32(floor(qy))), vec2i(0), maxc);
       let o = textureLoad(t0, c, 0);
-      if (o.r < 0.5) { sum += o.gba; }
+      if (o.r < 0.5) { coarse += o.gba; }
     }
   }
-  let density = sum * (1.0 / 16.0);
+  var density = vec3f(0.0);
+  if (coarse.r + coarse.g + coarse.b > 0.0) {
+    var sum = vec3f(0.0);
+    for (var j = 0; j < 8; j++) {
+      for (var i = 0; i < 8; i++) {
+        let qx = x0 + (f32(i) + 0.5) * cw * 0.125;
+        let qy = y0 + (f32(j) + 0.5) * ch * 0.125;
+        let c = clamp(vec2i(i32(floor(qx)), i32(floor(qy))), vec2i(0), maxc);
+        let o = textureLoad(t0, c, 0);
+        if (o.r < 0.5) { sum += o.gba; }
+      }
+    }
+    density = sum * (1.0 / 64.0);
+  }
   let cell_scale = 0.5 * (cw + ch) / 8.0 * 1.5;
   var em = density * cell_scale;
-  var trans: f32 = 1.0;
-  let sx = (f32(lx) + 0.5) * f32(u.scene_w) / f32(max(u.light_w, 1u));
-  let sy = (f32(ly) + 0.5) * f32(u.scene_h) / f32(max(u.light_h, 1u));
   let gain = clamp(u.player_gain, 0.0, 1.0);
-  if (abs(sx - u.player_x) <= 11.0 && abs(sy - u.player_y) <= 17.0) {
-    em *= gain;
-    trans = gain;
-  }
-  textureStore(outImg, vec2i(lx, ly), vec4f(em, trans));
+  let ox = max(0.0, min(x0 + cw, u.player_x + 11.0) - max(x0, u.player_x - 11.0));
+  let oy = max(0.0, min(y0 + ch, u.player_y + 17.0) - max(y0, u.player_y - 17.0));
+  let frac = clamp(ox * oy / max(cw * ch, 1e-6), 0.0, 1.0);
+  let absorb = mix(1.0, gain, frac);
+  em *= absorb;
+  textureStore(outImg, vec2i(lx, ly), vec4f(em, absorb));
 }
