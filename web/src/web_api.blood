@@ -4,14 +4,14 @@ namespace game
 pub fn web_init(seed: u64, light_w: u32, light_h: u32, dirs: u32, blur: u32) -> u64 {
     provide { GpuExec, Box2d } {
         let g = web_new_game(seed, light_w, light_h, dirs, blur != 0u32)
-        std.hot.box_new<WebGame>(move g)
+        std.hot.box_new<Game>(move g)
     }
 }
 
 @export("web_configure")
 pub fn web_configure(handle: u64, light_w: u32, light_h: u32, dirs: u32, blur: u32) -> u32 {
-    let .Some(g) = std.hot.try_box_take<WebGame>(handle) else { return 1u32 }
-    defer { std.hot.box_put<WebGame>(handle, move g) }
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 1u32 }
+    defer { std.hot.box_put<Game>(handle, move g) }
     provide { GpuExec, Box2d } {
         if passes_configure(mut g.passes, light_w, light_h, dirs, blur != 0u32) == 0u32 { return 2u32 }
         0u32
@@ -20,8 +20,8 @@ pub fn web_configure(handle: u64, light_w: u32, light_h: u32, dirs: u32, blur: u
 
 @export("web_step")
 pub fn web_step(handle: u64, input: u32, dt: f32) -> u32 {
-    let .Some(g) = std.hot.try_box_take<WebGame>(handle) else { return 1u32 }
-    defer { std.hot.box_put<WebGame>(handle, move g) }
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 1u32 }
+    defer { std.hot.box_put<Game>(handle, move g) }
     provide { Box2d } {
         step(mut g, input, dt)
         0u32
@@ -30,45 +30,47 @@ pub fn web_step(handle: u64, input: u32, dt: f32) -> u32 {
 
 @export("web_frame")
 pub fn web_frame(handle: u64, aim_x: f32, aim_y: f32, has_aim: u32, alpha: f32, out_w: u32, out_h: u32) -> u32 {
-    let .Some(g) = std.hot.try_box_take<WebGame>(handle) else { return 1u32 }
-    defer { std.hot.box_put<WebGame>(handle, move g) }
-    provide { GpuExec, GpuSweep, Box2d } {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 1u32 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    provide { GpuExec, GpuSweep, GpuUpload, Box2d } {
         if out_w == 0u32 || out_h == 0u32 { return 2u32 }
         let a = std.num.clamp(alpha, 0.0, 1.0)
         let ipx = g.prev_px + (g.px - g.prev_px) * a
         let ipy = g.prev_py + (g.py - g.prev_py) * a
-        let vw0: f32 = 1280.0
-        let sh = SCENE_H.to_f32()
-        let sw = SCENE_W.to_f32()
-        let vh_raw = vw0 * out_h.to_f32() / out_w.to_f32()
-        let vh = std.num.min(vh_raw, std.num.min(sh, 1088.0))
-        let vw = vw0 * vh / vh_raw
-        let vx = std.num.clamp(ipx - vw * 0.5, 0.0, sw - vw)
-        let vy = std.num.clamp(ipy - vh * 0.5, 0.0, sh - vh)
-        if has_aim != 0u32 {
-            let smx = vx + (aim_x / out_w.to_f32()) * vw
-            let smy = vy + (aim_y / out_h.to_f32()) * vh
-            let dx = smx - ipx
-            let dy = smy - ipy
-            if dx * dx + dy * dy > 4.0 { g.facing = std.f32.atan2(dy, dx) }
-        } else if g.vx > 20.0 {
-            g.facing = 0.0
-        } else if g.vx < -20.0 {
-            g.facing = 3.14159265
-        }
+        let (vx, vy, vw, vh) = camera_view(ipx, ipy, out_w, out_h)
+        update_facing(mut g, aim_x, aim_y, has_aim != 0u32, ipx, ipy, vx, vy, vw, vh, out_w, out_h)
         let fx = std.f32.cos(g.facing)
         let fy = std.f32.sin(g.facing)
-        let r = passes_frame(mut g.passes, g.albedo, g.occ, g.dirty, ipx, ipy, fx, fy, g.flash_mode, g.time, vx, vy, vw, vh, out_w, out_h)
+        let r = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.flash_mode, g.time, vx, vy, vw, vh, out_w, out_h, false)
         g.dirty = false
+        g.dirty_rects.clear()
         if r != 0u8 { return 3u32 }
+        0u32
+    }
+}
+
+@export("web_move_emissive")
+pub fn web_move_emissive(handle: u64, idx: u32, x: f32, y: f32, cr: f32, cg: f32, cb: f32) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 1u32 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    if move_emissive(mut g, idx.to_u64(), x, y, cr, cg, cb) { 0u32 } else { 2u32 }
+}
+
+@export("web_break_tile")
+pub fn web_break_tile(handle: u64, tx: u32, ty: u32) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 1u32 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    if tx.to_u64() >= COLS || ty.to_u64() >= ROWS { return 2u32 }
+    provide { Box2d } {
+        set_tile_live(mut g, tx.to_u64(), ty.to_u64(), TILE_EMPTY)
         0u32
     }
 }
 
 @export("web_info")
 pub fn web_info(handle: u64, mut out: [u32]) -> u32 {
-    let .Some(g) = std.hot.try_box_take<WebGame>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebGame>(handle, move g) }
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Game>(handle, move g) }
     if out.len() < 8u64 { return 0u32 }
     out[0] = (g.seed & 0xffffffffu64).to_u32()
     out[1] = (g.seed >> 32u64).to_u32()
