@@ -77,27 +77,14 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision: `passes_core.blood::upload_polar_visibility` casts 256 tile-DDA rays
-  per rendered frame from the interpolated player position and uploads 16-bit
-  first-wall-entry distances into albedo alpha at pixels (2*i,0)/(2*i+1,0).
-  `composite.wgsl::visibility_at` bilinearly interpolates those distances over
-  angle and fades by wall_fade (14) behind the hit; open pixels use that.
-  Solid pixels use outer-layer block visibility: if any 4-neighbor open tile's
-  center is visible, the whole solid tile shows (so wall block textures are
-  readable without per-pixel slivers/teeth); otherwise solid pixel is hidden.
-  Avoid SDF sphere tracing / discrete multi-ray average / silhouette corner
-  tracking — all produced ringing, teeth, or band artifacts.
-- Explored memory: `Game.memory` is a COLS*ROWS byte map; `update_memory` in
-  `game_core.blood` marks tiles seen via tile-center DDA (radius 24 tiles) ONLY
-  when `tile_lit` says the tile is lit (personal radius 120, flashlight cone
-  & <1400px, or nearest 2 lamps <650px with lamp LOS). This prevents filling
-  memory in pitch-black unlit rooms. Writes 255 to `occ.G` at scene pixel
-  (tile_x, tile_y) — top-left 128x56 px of occ (border solid pixels). R stays
-  255; material/bloom ignore GBA on solid cells; `raster_tile_base` restores G
-  from g.memory. `composite.wgsl::memory_at` bilinearly samples occ.g and draws
-  dim grey-blue desaturated memory (factor 0.16) where current vis is low;
-  memory never includes lamp emission/radiance so lamps cannot bleed through
-  walls.
+- Vision is the clean restored per-pixel tile-DDA in `composite.wgsl`:
+  `visibility_at` traces 32px tiles from player to pixel; open pixels fade
+  behind first solid entry (`wall_depth=0`, `wall_fade=24`; walls are 32px thick
+  so thin walls block); solid pixels return 1 only when a 4-neighbor open tile
+  center passes `los_point` (whole outer wall block visible, interior hidden).
+  Do NOT add explored memory, polar/SDF tables, multi-ray bands, or silhouette
+  corner tracking — all of those caused regressions and were removed. Memory
+  storage fields in `Game`/`occ.G` are gone; keep `occ` purely occluder+emission.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
