@@ -217,7 +217,7 @@ const infoPtr = wasm.blood_alloc(32, 4) >>> 0;
 const baseWrites = device.writeTextures.length;
 for (let i = 0; i < 20; i++) expect(wasm.web_step(handle, 0, 1 / 60) === 0, "step ok");
 checkFrame("low", 1);
-expect(device.writeTextures.length === baseWrites + 3, "first frame uploads albedo+occ+polar (3 writeTexture), got " + (device.writeTextures.length - baseWrites));
+expect(device.writeTextures.length === baseWrites + 2, "first frame uploads albedo+occ (2 writeTexture), got " + (device.writeTextures.length - baseWrites));
 expect(device.writeTextures[baseWrites].dst.texture.label === "ge-tex-0" && device.writeTextures[baseWrites].size.width === 4096 && device.writeTextures[baseWrites].size.height === 1792, "albedo upload 4096x1792");
 expect(device.writeTextures[baseWrites].layout.bytesPerRow === 16384, "albedo bytesPerRow 16384");
 expect(device.writeTextures[baseWrites + 1].dst.texture.label === "ge-tex-1", "occ upload to ge-tex-1");

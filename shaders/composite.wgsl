@@ -110,50 +110,36 @@ fn tile_solid(tx: i32, ty: i32) -> bool {
   return textureLoad(t2, c, 0).r > 0.5;
 }
 
-fn memory_at(p: vec2f) -> f32 {
-  let maxx = max(i32(u.scene_w) / 32 - 1, 0);
-  let maxy = max(i32(u.scene_h) / 32 - 1, 0);
-  let g = p / 32.0 - vec2f(0.5, 0.5);
-  let fl = floor(g);
-  let fr = g - fl;
-  let x0 = clamp(i32(fl.x), 0, maxx);
-  let y0 = clamp(i32(fl.y), 0, maxy);
-  let x1 = clamp(x0 + 1, 0, maxx);
-  let y1 = clamp(y0 + 1, 0, maxy);
-  let m00 = textureLoad(t2, vec2i(x0, y0), 0).g;
-  let m10 = textureLoad(t2, vec2i(x1, y0), 0).g;
-  let m01 = textureLoad(t2, vec2i(x0, y1), 0).g;
-  let m11 = textureLoad(t2, vec2i(x1, y1), 0).g;
-  return mix(mix(m00, m10, fr.x), mix(m01, m11, fr.x), fr.y);
-}
-
-const POLAR_RAYS: i32 = 256;
-const POLAR_MAX_DIST: f32 = 4600.0;
-const PI_F: f32 = 3.14159265;
-
-fn polar_at(i: i32) -> f32 {
-  var x = i % POLAR_RAYS;
-  if (x < 0) { x += POLAR_RAYS; }
-  let lo = textureLoad(t0, vec2i(x * 2, 0), 0).a;
-  let hi = textureLoad(t0, vec2i(x * 2 + 1, 0), 0).a;
-  let code = floor(lo * 255.0 + 0.5) + floor(hi * 255.0 + 0.5) * 256.0;
-  return code * (POLAR_MAX_DIST / 65535.0);
-}
-
-fn open_vis_at(q: vec2f, pp: vec2f) -> f32 {
+fn los_point(q: vec2f) -> bool {
+  let pp = vec2f(u.player_x, u.player_y);
   let d = q - pp;
   let dist = length(d);
-  if (dist < 1.0) { return 1.0; }
-  let ang = atan2(d.y, d.x);
-  let t = ang / (2.0 * PI_F) + 0.5;
-  let f = t * f32(POLAR_RAYS);
-  let i0 = i32(floor(f));
-  let fr = f - f32(i0);
-  let d0 = polar_at(i0);
-  let d1 = polar_at(i0 + 1);
-  let lim = mix(d0, d1, fr);
-  let fade = max(u.wall_fade, 1.0);
-  return 1.0 - smooth01((dist - lim) / fade);
+  if (dist < 2.0) { return true; }
+  let dir = d / dist;
+  var tx = i32(floor(pp.x / 32.0));
+  var ty = i32(floor(pp.y / 32.0));
+  if (tile_solid(tx, ty)) { return false; }
+  let stepx = select(-1, 1, dir.x > 0.0);
+  let stepy = select(-1, 1, dir.y > 0.0);
+  var tmaxx: f32 = 1e30;
+  var tmaxy: f32 = 1e30;
+  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
+  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
+  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
+  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
+  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+  var t: f32 = 0.0;
+  var n: i32 = 0;
+  loop {
+    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+    if (t >= dist) { break; }
+    if (tile_solid(tx, ty)) { return false; }
+    n += 1;
+    if (n > 256) { break; }
+  }
+  return true;
 }
 
 fn visibility_at(p: vec2f) -> f32 {
@@ -166,12 +152,45 @@ fn visibility_at(p: vec2f) -> f32 {
       let ny = ty + select(select(0, -1, (j & 1) == 0), 1, j == 2);
       if (!tile_solid(nx, ny)) {
         let q = vec2f(f32(nx) * 32.0 + 16.0, f32(ny) * 32.0 + 16.0);
-        if (open_vis_at(q, pp) > 0.25) { return 1.0; }
+        if (los_point(q)) { return 1.0; }
       }
     }
     return 0.0;
   }
-  return open_vis_at(p, pp);
+  let d = p - pp;
+  let dist = length(d);
+  if (dist < 2.0) { return 1.0; }
+  let dir = d / dist;
+  var itx = i32(floor(pp.x / 32.0));
+  var ity = i32(floor(pp.y / 32.0));
+  var first_entry: f32 = -1.0;
+  if (tile_solid(itx, ity)) {
+    first_entry = 0.0;
+  } else {
+    let stepx = select(-1, 1, dir.x > 0.0);
+    let stepy = select(-1, 1, dir.y > 0.0);
+    var tmaxx: f32 = 1e30;
+    var tmaxy: f32 = 1e30;
+    if (dir.x > 0.0) { tmaxx = (f32(itx + 1) * 32.0 - pp.x) / dir.x; }
+    else if (dir.x < 0.0) { tmaxx = (f32(itx) * 32.0 - pp.x) / dir.x; }
+    if (dir.y > 0.0) { tmaxy = (f32(ity + 1) * 32.0 - pp.y) / dir.y; }
+    else if (dir.y < 0.0) { tmaxy = (f32(ity) * 32.0 - pp.y) / dir.y; }
+    let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+    let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+    var t: f32 = 0.0;
+    var n: i32 = 0;
+    loop {
+      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; itx += stepx; }
+      else { t = tmaxy; tmaxy += tdeltay; ity += stepy; }
+      if (t >= dist) { break; }
+      if (tile_solid(itx, ity)) { first_entry = t; break; }
+      n += 1;
+      if (n > 256) { break; }
+    }
+  }
+  if (first_entry < 0.0) { return 1.0; }
+  let behind = dist - first_entry - max(u.wall_depth, 0.0);
+  return 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
 }
 
 fn flashlight_beam(p: vec2f, vis: f32) -> f32 {
@@ -238,41 +257,41 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let uv = sp / scene_dims;
   let rad = sample_radiance(uv);
   let vis = visibility_at(sp);
-  let alb = textureLoad(t0, pi, 0).rgb;
-  let mem = memory_at(sp);
-  let lum_alb = dot(alb, vec3f(0.299, 0.587, 0.114));
-  let mem_tint = mix(vec3f(lum_alb), alb, 0.30) * vec3f(0.48, 0.55, 0.68) * 0.16;
-  let mem_col = mem_tint * mem;
   let pp = vec2f(u.player_x, u.player_y);
-  let pdist = length(sp - pp);
+  if (vis <= 0.001) {
+    var col = vec3f(0.0);
+    if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
+      let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
+      let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
+      col = base * 0.20;
+    }
+    return vec4f(col, 1.0);
+  }
+  let alb = textureLoad(t0, pi, 0).rgb;
+  let here = occ_at(sp);
   let facing = vec2f(u.facing_x, u.facing_y);
   let fc = pp + facing * u.flash_offset;
   let fscale = flash_scale(u.flash_mode, u.time);
-  var col = mem_col;
-  if (vis > 0.001) {
-    let here = occ_at(sp);
-    let beam = flashlight_beam(sp, vis);
-    let emit_near = bloom_emission(sp) * vis;
-    let lum = dot(rad.rgb * vis * u.radiance_gain, vec3f(0.2126, 0.7152, 0.0722));
-    let dark = 1.0 - smooth01(lum / 0.18);
-    let pr = max(u.personal_radius, 1.0);
-    let personal = smooth01((pr - pdist) / (pr * 0.8)) * vis * dark;
-    let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
-    var current = alb * (ambient + rad.rgb * vis * u.radiance_gain
-                         + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain
-                         + emit_near * u.emit_near_gain
-                         + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain);
-    var em = select(vec3f(0.0), here.gba, here.r < 0.5);
-    let dfc = length(sp - fc);
-    if (dfc < u.flash_radius) {
-      em += vec3f(u.beam_r, u.beam_g, u.beam_b) * (1.0 - dfc / max(u.flash_radius, 0.001)) * fscale;
-    }
-    current += em * vis * u.core_gain;
-    col = mix(mem_col, current, vis);
+  let beam = flashlight_beam(sp, vis);
+  let emit_near = bloom_emission(sp) * vis;
+  let pdist = length(sp - pp);
+  let lum = dot(rad.rgb * vis * u.radiance_gain, vec3f(0.2126, 0.7152, 0.0722));
+  let dark = 1.0 - smooth01(lum / 0.18);
+  let pr = max(u.personal_radius, 1.0);
+  let personal = smooth01((pr - pdist) / (pr * 0.8)) * vis * dark;
+  let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
+  var col = alb * (ambient + rad.rgb * vis * u.radiance_gain
+                   + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain
+                   + emit_near * u.emit_near_gain
+                   + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain);
+  var em = select(vec3f(0.0), here.gba, here.r < 0.5);
+  let dfc = length(sp - fc);
+  if (dfc < u.flash_radius) {
+    em += vec3f(u.beam_r, u.beam_g, u.beam_b) * (1.0 - dfc / max(u.flash_radius, 0.001)) * fscale;
   }
+  col += em * vis * u.core_gain;
   if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
     let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
-    let beam = flashlight_beam(sp, vis);
     let recv = 0.20 + rad.rgb * vis * u.radiance_gain
              + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain * 0.7;
     let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
