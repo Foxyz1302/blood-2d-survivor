@@ -34,9 +34,9 @@ class FakeEncoder {
 }
 class FakeDevice {
   constructor() {
-    this.submits = 0; this.writeTextures = 0; this.pipelines = 0; this.encoders = new Set();
+    this.submits = 0; this.writeTextures = 0; this.fullUploads = 0; this.pipelines = 0; this.encoders = new Set();
     this.queue = {
-      writeTexture: () => { this.writeTextures++; },
+      writeTexture: (dst, data, layout, size) => { this.writeTextures++; if (size && size.width === 4096 && size.height === 1792) this.fullUploads++; },
       writeBuffer: () => {},
       submit: (es) => { this.submits++; for (const e of es) this.encoders.delete(e); },
     };
@@ -164,7 +164,8 @@ expect(st.outH === Math.round(480 * 390 / 844), `low backing height ${st.outH}`)
 // Run 10 frames at 60fps.
 for (let i = 0; i < 10; i++) tick(16.6667);
 expect(fakeDevice.submits === 10, "10 submits after 10 frames, got " + fakeDevice.submits);
-expect(fakeDevice.writeTextures === 3, "1 default + 2 world uploads, got " + fakeDevice.writeTextures);
+expect(fakeDevice.fullUploads === 2, "2 full world uploads, got " + fakeDevice.fullUploads);
+expect(fakeDevice.writeTextures >= 3, "default + world + region uploads, got " + fakeDevice.writeTextures);
 st = api.getState();
 expect(st.info && st.info.tick > 0, "simulation ticked");
 
@@ -183,10 +184,10 @@ window.dispatch("keydown", { code: "KeyV", repeat: false });
 for (let i = 0; i < 3; i++) tick(16.6667);
 expect(api.getState().info.flash === 2, "flash cycled to half");
 // Reseed pulse with R: uploads textures again.
-const beforeUploads = fakeDevice.writeTextures;
+const beforeFullUploads = fakeDevice.fullUploads;
 window.dispatch("keydown", { code: "KeyR", repeat: false });
 for (let i = 0; i < 3; i++) tick(16.6667);
-expect(fakeDevice.writeTextures === beforeUploads + 2, "reseed triggers re-upload");
+expect(fakeDevice.fullUploads === beforeFullUploads + 2, "reseed triggers 2 full re-uploads");
 expect(api.getState().info.px === pxAfterMove || true, "reseed ok");
 
 // Touch hold button: left.

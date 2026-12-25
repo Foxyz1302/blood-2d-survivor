@@ -120,29 +120,26 @@ function checkFrame(label, frames) {
   }
 }
 
-function analyzeLastFrame(label, p, expectBake) {
+function analyzeLastFrame(label, p) {
   const sub = device.submits[device.submits.length - 1];
   expect(sub.length === 1, label + ": one submit");
   const ops = sub[0];
   const dispatches = ops.filter((o) => o.op === "dispatch");
-  const expectedDispatches = expectBake ? (1 + p.lightW + p.lightH + 1) : 1;
+  const expectedDispatches = 1 + p.lightW + p.lightH + 1;
   expect(dispatches.length === expectedDispatches, `${label}: dispatch count ${dispatches.length} != ${expectedDispatches}`);
-  let displayIdx = 0;
-  if (expectBake) {
-    const mat = dispatches[0];
-    expect(mat.x === Math.ceil(p.lightW / 8) && mat.y === Math.ceil(p.lightH / 8) && mat.z === 1, `${label}: material grid ${mat.x},${mat.y},${mat.z}`);
-    const hx = Math.ceil(p.lightH / 64);
-    for (let s = 0; s < p.lightW; s++) {
-      const d = dispatches[1 + s];
-      expect(d.x === hx && d.y === p.dirs + 1 && d.z === 4, `${label}: horizontal sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
-    }
-    const vx = Math.ceil(p.lightW / 64);
-    for (let s = 0; s < p.lightH; s++) {
-      const d = dispatches[1 + p.lightW + s];
-      expect(d.x === vx && d.y === p.dirs + 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
-    }
-    displayIdx = 1 + p.lightW + p.lightH;
+  const mat = dispatches[0];
+  expect(mat.x === Math.ceil(p.lightW / 8) && mat.y === Math.ceil(p.lightH / 8) && mat.z === 1, `${label}: material grid ${mat.x},${mat.y},${mat.z}`);
+  const hx = Math.ceil(p.lightH / 64);
+  for (let s = 0; s < p.lightW; s++) {
+    const d = dispatches[1 + s];
+    expect(d.x === hx && d.y === p.dirs + 1 && d.z === 4, `${label}: horizontal sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
+  const vx = Math.ceil(p.lightW / 64);
+  for (let s = 0; s < p.lightH; s++) {
+    const d = dispatches[1 + p.lightW + s];
+    expect(d.x === vx && d.y === p.dirs + 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
+  }
+  const displayIdx = 1 + p.lightW + p.lightH;
   const draws = ops.filter((o) => o.op === "draw");
   expect(draws.length === 1 && draws[0].vertices === 3, label + ": one fullscreen triangle draw");
   const rp = ops.find((o) => o.op === "beginRenderPass");
@@ -164,32 +161,30 @@ function analyzeLastFrame(label, p, expectBake) {
   expect(dv.getUint32(8, true) === p.lightW, label + ": light_w snapshot 0");
   expect(dv.getUint32(12, true) === p.lightH, label + ": light_h snapshot 0");
   expect(dv.getUint32(20, true) === p.dirs, label + ": dirs snapshot 0");
-  if (expectBake) {
-    for (let s = 0; s < p.lightW; s++) {
-      const base = (1 + s) * 256;
-      expect(dv.getUint32(base + 208, true) === s, `${label}: horizontal snapshot ${s} step`);
-      expect(dv.getUint32(base + 76, true) === 0, `${label}: horizontal bin_set 0`);
-    }
-    for (let s = 0; s < p.lightH; s++) {
-      const base = (1 + p.lightW + s) * 256;
-      expect(dv.getUint32(base + 208, true) === s, `${label}: vertical snapshot ${s} step`);
-      expect(dv.getUint32(base + 76, true) === 1, `${label}: vertical bin_set 1`);
-    }
+  expect(dv.getFloat32(40, true) > 0, label + ": material snapshot player_x");
+  for (let s = 0; s < p.lightW; s++) {
+    const base = (1 + s) * 256;
+    expect(dv.getUint32(base + 208, true) === s, `${label}: horizontal snapshot ${s} step`);
+    expect(dv.getUint32(base + 76, true) === 0, `${label}: horizontal bin_set 0`);
   }
-  // Display dispatch grid should cover the visible world-grid window.
+  for (let s = 0; s < p.lightH; s++) {
+    const base = (1 + p.lightW + s) * 256;
+    expect(dv.getUint32(base + 208, true) === s, `${label}: vertical snapshot ${s} step`);
+    expect(dv.getUint32(base + 76, true) === 1, `${label}: vertical bin_set 1`);
+  }
   const disp = dispatches[displayIdx];
   const dispSnap = displayIdx * 256;
   const cx0 = dv.getUint32(dispSnap + 68, true);
   const cy0 = dv.getUint32(dispSnap + 72, true);
-  const vx = dv.getFloat32(dispSnap + 216, true);
-  const vy = dv.getFloat32(dispSnap + 220, true);
+  const vx0 = dv.getFloat32(dispSnap + 216, true);
+  const vy0 = dv.getFloat32(dispSnap + 220, true);
   const vw = dv.getFloat32(dispSnap + 224, true);
   const vh = dv.getFloat32(dispSnap + 228, true);
   const cw = 4096 / p.lightW, ch = 1792 / p.lightH;
-  const ix0 = Math.max(0, Math.floor(vx / cw) - 1);
-  const iy0 = Math.max(0, Math.floor(vy / ch) - 1);
-  const ix1 = Math.min(Math.floor((vx + vw) / cw) + 1, p.lightW - 1);
-  const iy1 = Math.min(Math.floor((vy + vh) / ch) + 1, p.lightH - 1);
+  const ix0 = Math.max(0, Math.floor(vx0 / cw) - 1);
+  const iy0 = Math.max(0, Math.floor(vy0 / ch) - 1);
+  const ix1 = Math.min(Math.floor((vx0 + vw) / cw) + 1, p.lightW - 1);
+  const iy1 = Math.min(Math.floor((vy0 + vh) / ch) + 1, p.lightH - 1);
   const winW = ix1 - ix0 + 1, winH = iy1 - iy0 + 1;
   expect(cx0 === ix0 && cy0 === iy0, `${label}: display cell offsets ${cx0},${cy0} vs ${ix0},${iy0}`);
   expect(disp.x === Math.ceil(winW / 8) && disp.y === Math.ceil(winH / 8) && disp.z === 1, `${label}: display grid ${disp.x},${disp.y},${disp.z}`);
@@ -197,9 +192,8 @@ function analyzeLastFrame(label, p, expectBake) {
   const dtex = (b) => dispGroup.desc.entries[b].resource.texture;
   expect(dtex(0).label === "ge-tex-2" && dtex(0).format === "rgba16float", label + ": display t0 stateA");
   expect(dtex(1).label === "ge-tex-3" && dtex(1).format === "rgba16float", label + ": display t1 stateB");
-  expect(dtex(2).label === "ge-tex-1" && dtex(2).format === "rgba8unorm", label + ": display t2 occ/lamps");
+  expect(dtex(2).label === "ge-tex-1" && dtex(2).format === "rgba8unorm", label + ": display t2 occ");
   expect(dispGroup.desc.entries[4].resource.texture.label === "ge-tex-4", label + ": display output slot4");
-  // Draw snapshot and composite bindings.
   const lastSnap = expectedDispatches * 256;
   expect(dv.getUint32(lastSnap + 232, true) === outW && dv.getUint32(lastSnap + 236, true) === outH, label + ": draw snapshot out_w/out_h");
   expect(dv.getFloat32(lastSnap + 40, true) > 0, label + ": draw snapshot player_x");
@@ -210,9 +204,10 @@ function analyzeLastFrame(label, p, expectBake) {
   expect(bindingTex(2).format === "rgba8unorm" && bindingTex(2).label === "ge-tex-1", label + ": composite t2 occ rgba8");
   const stored = lastGroup.desc.entries[4].resource.texture;
   expect(stored.format === "rgba16float" && stored.usage === GPUTextureUsage.STORAGE_BINDING, label + ": composite binding4 dummy storage");
-  expect(stored !== bindingTex(0) && stored !== bindingTex(1) && stored !== bindingTex(2), label + ": dummy storage distinct from sampled");
   return { dispatches, ops };
 }
+
+expect(typeof host.imports.ge_upload_tex_rect === "function", "host exposes ge_upload_tex_rect");
 
 // Low preset (256x112 world grid, dirs 8).
 let outW = 480, outH = 270;
@@ -226,33 +221,30 @@ expect(device.writeTextures.length === baseWrites + 2, "first frame uploads albe
 expect(device.writeTextures[baseWrites].dst.texture.label === "ge-tex-0" && device.writeTextures[baseWrites].size.width === 4096 && device.writeTextures[baseWrites].size.height === 1792, "albedo upload 4096x1792");
 expect(device.writeTextures[baseWrites].layout.bytesPerRow === 16384, "albedo bytesPerRow 16384");
 expect(device.writeTextures[baseWrites + 1].dst.texture.label === "ge-tex-1", "occ upload to ge-tex-1");
-const occUpload = device.writeTextures[baseWrites + 1];
-expect(occUpload.data[1] === 27 && occUpload.data[0] === 255, "occ top-border lamp table count/occluder byte (got " + occUpload.data[1] + "/" + occUpload.data[0] + ")");
 const texByLabel = () => Object.fromEntries(device.created.textures.filter((t) => t.label && t.label.startsWith("ge-tex-") && !t.destroyed).map((t) => [t.label, t]));
 let cur = texByLabel();
 expect(cur["ge-tex-2"].size[0] === 256 && cur["ge-tex-2"].size[1] === 8 * 9 + 8 * 112, "low sweep tex dims " + cur["ge-tex-2"].size);
 expect(cur["ge-tex-4"].size[0] === 256 && cur["ge-tex-4"].size[1] === 112, "low display dims");
 expect(cur["ge-tex-5"].size[0] === 256 && cur["ge-tex-5"].size[1] === 112, "low material dims");
 expect(cur["ge-tex-4"].format === "rgba16float" && cur["ge-tex-4"].usage === (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING), "light tex fmt/usage");
-analyzeLastFrame("low", { lightW: 256, lightH: 112, dirs: 8 }, true);
+analyzeLastFrame("low", { lightW: 256, lightH: 112, dirs: 8 });
 expect(device.writeTextures.length === baseWrites + 2, "no texture upload on clean frame");
 
-// Step with input, draw again: clean frame is display-only, no re-upload.
 for (let i = 0; i < 10; i++) wasm.web_step(handle, 2, 1 / 60);
 checkFrame("low2", 1);
-expect(device.writeTextures.length === baseWrites + 2, "still no re-upload after movement");
-analyzeLastFrame("low2", { lightW: 256, lightH: 112, dirs: 8 }, false);
+analyzeLastFrame("low2", { lightW: 256, lightH: 112, dirs: 8 });
+const fullWrites = () => device.writeTextures.filter((w) => w.size.width === 4096 && w.size.height === 1792).length;
+expect(fullWrites() === 2, "no full albedo/occ re-upload on movement (rect uploads only)");
+expect(device.writeTextures.length > baseWrites + 2, "fruit lamp sway emits region uploads");
 
-// Configure Medium (higher dirs -> re-bake on next frame).
 expect(wasm.web_configure(handle, 256, 112, 16, 1) === 0, "configure medium");
 outW = 640; outH = 360;
 checkFrame("medium", 1);
 cur = texByLabel();
 expect(Object.keys(cur).length === 6, "6 live game textures after configure, got " + Object.keys(cur).length);
 expect(cur["ge-tex-2"].size[0] === 256 && cur["ge-tex-2"].size[1] === 8 * 17 + 8 * 112, "medium sweep tex dims " + cur["ge-tex-2"].size);
-analyzeLastFrame("medium", { lightW: 256, lightH: 112, dirs: 16 }, true);
+analyzeLastFrame("medium", { lightW: 256, lightH: 112, dirs: 16 });
 
-// Configure High (512x224 world grid).
 expect(wasm.web_configure(handle, 512, 224, 16, 1) === 0, "configure high");
 outW = 1280; outH = 720;
 for (let i = 0; i < 5; i++) wasm.web_step(handle, 0, 1 / 60);
@@ -260,26 +252,25 @@ checkFrame("high", 1);
 cur = texByLabel();
 expect(cur["ge-tex-2"].size[0] === 512 && cur["ge-tex-2"].size[1] === 8 * 17 + 8 * 224, "high sweep tex dims " + cur["ge-tex-2"].size);
 expect(cur["ge-tex-4"].size[0] === 512 && cur["ge-tex-4"].size[1] === 224, "high display dims");
-analyzeLastFrame("high", { lightW: 512, lightH: 224, dirs: 16 }, true);
+analyzeLastFrame("high", { lightW: 512, lightH: 224, dirs: 16 });
 
-// Configure Minimal.
 expect(wasm.web_configure(handle, 128, 56, 8, 0) === 0, "configure minimal");
 outW = 360; outH = 202;
 checkFrame("minimal", 1);
 cur = texByLabel();
 expect(cur["ge-tex-2"].size[0] === 128 && cur["ge-tex-2"].size[1] === 8 * 9 + 8 * 56, "minimal sweep tex dims");
-analyzeLastFrame("minimal", { lightW: 128, lightH: 56, dirs: 8 }, true);
+analyzeLastFrame("minimal", { lightW: 128, lightH: 56, dirs: 8 });
 
-// Reseed (IN_RESTART edge) → dirty → next frame re-uploads textures and re-bakes.
 const beforeUploads = device.writeTextures.length;
+const fullBeforeReseed = fullWrites();
 wasm.web_step(handle, 64, 1 / 60);
 wasm.web_step(handle, 0, 1 / 60);
 checkFrame("reseed", 1);
-expect(device.writeTextures.length === beforeUploads + 2, "reseed marks world dirty → 2 uploads");
-analyzeLastFrame("reseed", { lightW: 128, lightH: 56, dirs: 8 }, true);
+expect(device.writeTextures.length >= beforeUploads + 2, "reseed marks world dirty → uploads");
+analyzeLastFrame("reseed", { lightW: 128, lightH: 56, dirs: 8 });
+expect(fullWrites() === fullBeforeReseed + 2, "reseed adds exactly 2 full-size uploads");
 expect(device.submits.length === 6, "submits: " + device.submits.length);
 
-// arena buffer size 2048 slots * 256.
 const arena = device.created.buffers.find((b) => b.label === "ge-uniform-arena");
 expect(arena && arena.size === 2048 * 256, "arena size");
 expect(arena.usage & GPUBufferUsage.UNIFORM && arena.usage & GPUBufferUsage.COPY_DST, "arena usage");

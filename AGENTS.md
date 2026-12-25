@@ -2,16 +2,17 @@
 
 ## Overview
 Browser/WebGPU + native Linux proof of concept for a 2D survivor-like built in
-Blood 0.0.22 with Box2D 3.2, procedural 128×56-tile rooms, and a baked
-world-space radiance lightmap. Native uses SDL3 + wgpu-native; web compiles the
-same core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
+Blood 0.0.22 with Box2D 3.2, procedural 128×56-tile rooms, and a runtime
+world-anchored radiance sweep (material → sweep → display → composite every
+frame). Native uses SDL3 + wgpu-native; web compiles the same shared core to
+wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 
 ## Commands
 - Blood compiler: `BLOOD=<path-to-blood-0.0.22/bin/blood>` (or `blood` on PATH).
 - Native: `$BLOOD check`, `$BLOOD test` (9 tests), `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`.
-- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d}.blood`
+- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,game_core,passes_core}.blood`
   into `web/src`, then builds `game.wasm`).
 - Web tests: `cd web && node tools/test_wasm_logic.mjs`,
   `node tools/test_host_mock.mjs`, `node tools/test_app_mock.mjs`.
@@ -25,11 +26,16 @@ same core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   rebuild it after `web/src` or shared Blood changes.
 
 ## Structure
-- `src/`: native game (`main.blood`), pass setup/frame (`passes.blood`),
-  worldgen/ECS/Box2D bindings, tests.
+- `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
+  destructible/dynamic-light hooks (dirty rects, `raster_tile`,
+  `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`,
+  glowing fruit sway demo). `src/passes_core.blood`: shared `Passes` runtime
+  pipeline (material/sweep/display/composite, full/region uploads).
+  `src/main.blood` + `src/passes.blood`: thin native shell.
 - `shaders/`: shared WGSL used by both targets; `web/shaders/*.wgsl` are
   relative symlinks to `../../shaders/`.
-- `web/src/web_game.blood`, `web_passes.blood`, `web_api.blood`: web-only Blood.
+- `web/src/web_game.blood`, `web_passes.blood`, `web_api.blood`: thin web
+  wrappers/exports (including `web_move_emissive`, `web_break_tile`).
   Other `web/src/*.blood` files are copies synced by `web/build.sh`; edit the
   originals in `src/`.
 - `web/app.js`: presets, controls, UI, Auto tuning; `web/host.js`: generic
@@ -42,22 +48,27 @@ same core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
   (u32), 76 = bin_set (u32), 208 = step, 216..228 = view rect, 232/236 = out
   dims, 248/252 = wall depth/fade.
-- Light map is baked once per world/preset (`upload` or `passes.bake`): material
-  pass -> sweep horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical
-  bins (`bin_set=1`, `light_h` steps). Steady-state frames dispatch only the
-  display pass (`project.wgsl`) and composite.
+- Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
+  horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
+  (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite
+  (`pipe2 bind3`). Frame uniforms (incl. player_x/y for 50% absorption) must be
+  set before the material dispatch. Full texture upload only on world dirty;
+  dynamic changes use `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`) from
+  `Game.dirty_rects`; `ge_sweep` batches step uniform snapshots + ping-pong
+  dispatches in C and JS host identically.
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
   `128×56`, `256×112`, `512×224` (web), native `1024×448`. Cell size must
   divide 32 so material solidity from one occ sample is exact.
 - Sweep saved-bin parity: even step writes slot 3, odd writes slot 2; display
   reads slot 3 for even step, slot 2 for odd.
-- Lamp table lives in the GBA bytes of `occ` row 0 (solid top border, R stays
-  255): pixel 0 G = lamp count; two pixels per lamp = packed x/y (12-bit each)
-  then cr/cg/cb. `raster_world` in both `src/main.blood` and
-  `web/src/web_game.blood` must write it; never overwrite row 0 R.
-- Visibility is computed per pixel in `composite.wgsl` via 32 px tile DDA;
-  `project.wgsl` still computes grid visibility only to gate the lamp-shadow
-  loop. Keep `tile_solid` sampling occ R at `(tx*32+16, ty*32+16)`.
+- Emissive lamps are discs painted into `occ` GBA (`paint_emissive`); dynamic
+  lamps/fruit lights move via `move_emissive` (clears old disc, redraws all
+  discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
+  32px tile and rebuild Box2D if collision class changes. Never write occ R
+  into GBA; row 0 is ordinary solid border, no lamp table.
+- Visibility is computed per pixel in `composite.wgsl` via 32 px tile DDA
+  over occ R; material.wgsl applies player transmission in the sweep.
+  `project.wgsl` only reconstructs saved-bin radiance (alpha 1.0).
 - `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
 - Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.

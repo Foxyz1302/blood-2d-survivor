@@ -14,20 +14,25 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Blood 0.0.22 game core** (`src/`): fixed 60 Hz loop, SoA/ECS state,
   deterministic seeded worldgen, Box2D 3.2 direct bindings, procedural
   rasterised scene (albedo + occluder/emissive maps).
-- **World-anchored radiance lightmap** (`shaders/`): an area-averaged
-  material grid is baked once per world/preset, then swept over the whole
-  scene into saved directional bins. Static, fixed-world cells remove
-  camera-motion flicker and keep off-screen lamps contributing to visible
-  geometry.
-- **Per-frame display/visibility pass** (`shaders/project.wgsl`,
-  `shaders/composite.wgsl`): reconstructs visible radiance, applies 50%
-  player absorption from a compact lamp table, and computes per-pixel
-  tile-DDA line of sight in the composite (smooth vision edges at any
-  resolution).
+- **Runtime world-anchored radiance sweep** (`shaders/`): every frame builds
+  an area-averaged material grid (emission + occluders + player 50%
+  absorption), sweeps the whole 4096×1792 world into saved directional bins
+  (8 bins × 8/16 dirs), and reconstructs radiance for the view. Nothing is
+  static-baked: destructible tiles and moving/added/removed emissive lamps or
+  fruit lights update through compact RGBA region uploads and appear in the
+  next sweep.
+- **Per-pixel visibility** (`shaders/composite.wgsl`): 32px tile-DDA line of
+  sight gives continuous vision/shadow boundaries at any resolution.
+- **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
+  player passes; `web_move_emissive` / `web_break_tile` debug exports expose
+  moving lamps and destructible tile updates.
 - **Flashlight + player light**: mouse/touch aim mapped through the camera,
   cone beam, subtle personal aura, no player self-emission in the light
   field.
 - **Double jump** with variable jump height.
+- **Shared Blood core**: `src/game_core.blood` + `src/passes_core.blood` are
+  the single implementation used by both targets (web copies are synced by
+  `web/build.sh` and compiled to wasm).
 - **Native Linux target** (`gpu_exec.c`, SDL3 + wgpu-native) and **web/WASM
   target** (`web/`: plain-JS WebGPU host + Box2D WASM; no browser framework).
 
@@ -71,6 +76,8 @@ Presets in `web/app.js`:
 | Medium | 640 px wide / ≤230.4k px | 256×112 | 8 |
 | High | 960 px wide / ≤518.4k px | 256×112 | 16 |
 | Ultra | 1280 px wide / ≤921.6k px | 512×224 | 16 |
+
+Native default matches Ultra (`512×224`, dirs 16, bins 8).
 
 The light map is baked once on load, reseed, or when the preset's light
 grid/dirs changes; steady-state frames only run the view-window display
@@ -117,28 +124,32 @@ current working directory.
 
 - **Scene**: 128×56 tiles, 32 px/tile → 4096×1792 px; 22 generated rooms;
   lamps are 8 px emissive discs in the occluder/emissive RGBA texture.
-- **Material bake** (`shaders/material.wgsl`): one texel per light-map cell;
-  area-averages emission over a 4×4 sample grid and stores cell-size-scaled
-  density (RGB) + transmission (A). Cell sizes divide 32 px so tile
-  solidity is exact from one sample.
-- **Sweep bake** (`shaders/sweep.wgsl`): 8 bins × 8/16 dirs, run in two
-  orientation passes (`bin_set=0` horizontal bins, `bin_set=1` vertical
-  bins) over the full world grid; saved bin averages ping-pong between
-  slots 2/3 by step parity.
-- **Per-frame display** (`shaders/project.wgsl`): reads saved bins for the
-  visible world-grid window into slot 4, applies player absorption by
-  testing lamps in the border row of `occ` (pixel 0 G = count; two pixels
-  per lamp pack 12-bit x/y and 8-bit RGB), and outputs radiance + grid
-  visibility.
+- **Material pass** (`shaders/material.wgsl`, every frame): one texel per
+  light cell; area-averages emission over 4×4 samples, stores
+  cell-size-scaled density (RGB) + transmission (A), and applies 50%
+  player absorption in cells inside the player AABB. Cell sizes divide
+  32 px so tile solidity is exact from one sample.
+- **Sweep** (`shaders/sweep.wgsl`, every frame): 8 bins × 8/16 dirs, split
+  into two orientation passes (`bin_set=0` horizontal bins, `bin_set=1`
+  vertical bins) via the batched `ge_sweep` executor call; saved bin
+  averages ping-pong between slots 2/3 by step parity.
+- **Display pass** (`shaders/project.wgsl`): reconstructs averaged saved-bin
+  radiance for the visible world-grid window into slot 4.
 - **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
   per-pixel 32 px tile-DDA `visibility_at`, personal light, flashlight cone,
-  emissive bloom and player overlay.
+  emissive bloom from `occ`, and player overlay.
+- **Dynamic updates** (`src/game_core.blood`): `DirtyRect` queue +
+  `raster_tile`/`set_tile_live` (destructible tiles), `move_emissive` /
+  `add_emissive` / `remove_emissive` (moving lamps/fruit lights) upload only
+  changed regions through `ge_upload_tex_rect`; full upload only on
+  world regen.
 - **Executor** (`gpu_exec.c`, `web/host.js`): fixed 5-binding layout
-  (3 sampled textures, 256-byte uniform, rgba16float storage); uniform
-  offsets 68/72/76 hold `cell_x0`/`cell_y0`/`bin_set` (u32), offset 64 is
-  player transmission (0.5).
-- Historical design notes from the initial build/audit are kept verbatim
-  in `docs/notes/`.
+  (3 sampled textures, 256-byte uniform, rgba16float storage), plus batched
+  `ge_sweep` and `ge_upload_tex_rect`; uniform offsets 68/72/76 hold
+  `cell_x0`/`cell_y0`/`bin_set` (u32), offset 64 is player transmission
+  (0.5).
+- Historical design notes from the initial build/audit and the bounce/RC
+  research report are kept in `docs/notes/`.
 
 ## Repo layout
 
