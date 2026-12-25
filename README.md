@@ -26,11 +26,13 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Finite-range lamps, soft viewer cone**: see `shaders/sweep.wgsl` attenuation
-  and `shaders/composite.wgsl` analytic disc-emitter visibility penumbra
-  (thin walls block LOS; view wraps softly around corners).
-- **Seam-free physics**: merged static boundary segments, rounded player box,
-  near-continuous CCD, anti-wedge release; brighter floor tiles with grout/bevel.
+- **Finite-range lamps, soft viewer cone**: see `shaders/sweep.wgsl`
+  attenuation and `shaders/composite.wgsl` multi-origin disc-LOS visibility
+  (thin walls block LOS; corners soften/round without sawtooth artifacts).
+- **Floor readability**: brighter floor tiles with grout seams/bevel; dark-room
+  readability comes from stronger dark-gated personal light, not visual-only
+  tweaks. Physics remains the simple Box2D box/rect prototype until the proper
+  character controller lands.
 - **Frametime profiler**: web overlay (settings panel or `P`) with graph,
   p50/p95/max, JS step/frame timings and spike ring; native `P`/periodic
   rolling stats, hotkeys `1..5` / `[` `]` for grid presets, window-title HUD.
@@ -149,9 +151,10 @@ current working directory.
 - **Display pass** (`shaders/project.wgsl`): reconstructs averaged saved-bin
   radiance for the visible world-grid window into slot 4.
 - **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
-  per-pixel 32 px tile-DDA visibility with finite-radius/soft disc-emitter
-  penumbra (wall depth 2 px, wall fade 30 px), subtle dark-gated personal
-  light, flashlight cone, emissive bloom from `occ`, and player overlay.
+  per-pixel multi-origin disc-LOS visibility over 32 px tiles (5 lateral
+  disc samples, 22 px emitter radius, wall depth 2 px / fade 34 px), stronger
+  dark-gated personal light (invisible in lit rooms, reveals floor in dark),
+  flashlight cone, emissive bloom from `occ`, and player overlay.
   Sweep transports attenuated radiance (`light_atten`) so light has finite
   reach; material uses analytic player-AABB/cell overlap + denser emitter
   sampling to avoid moving blockiness.
