@@ -1,111 +1,8 @@
 namespace game
 
-pub const WEB_BINS: u32 = 8
-
-extern service GpuSweep {
-    fn sweep(ctx: u64, pipe: u32, bind_even: u32, bind_odd: u32, steps: u32, gx: u32, gy: u32, gz: u32, step_offset: u32) -> i32 = "ge_sweep"
-}
-
-pub struct Passes {
-    pub ctx: u64
-    pub frame: u64
-    pub light_w: u32
-    pub light_h: u32
-    pub dirs: u32
-    pub blur: bool
-    pub bake: bool
-}
-
-fn set_defaults(ctx: u64, light_w: u32, light_h: u32, dirs: u32) needs { GpuExec } {
-    let _ = GpuExec.set_u32(ctx, 0u32, 0u32, SCENE_W.to_u32())
-    let _ = GpuExec.set_u32(ctx, 0u32, 4u32, SCENE_H.to_u32())
-    let _ = GpuExec.set_u32(ctx, 0u32, 8u32, light_w)
-    let _ = GpuExec.set_u32(ctx, 0u32, 12u32, light_h)
-    let _ = GpuExec.set_u32(ctx, 0u32, 16u32, WEB_BINS)
-    let _ = GpuExec.set_u32(ctx, 0u32, 20u32, dirs)
-    let _ = GpuExec.set_f32(ctx, 0u32, 24u32, 0.16)
-    let _ = GpuExec.set_f32(ctx, 0u32, 28u32, 2.2)
-    let _ = GpuExec.set_f32(ctx, 0u32, 32u32, 0.0)
-    let _ = GpuExec.set_u32(ctx, 0u32, 36u32, 1u32)
-    let _ = GpuExec.set_f32(ctx, 0u32, 56u32, 26.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 60u32, 18.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 64u32, 0.5)
-    let _ = GpuExec.set_u32(ctx, 0u32, 68u32, 0u32)
-    let _ = GpuExec.set_u32(ctx, 0u32, 72u32, 0u32)
-    let _ = GpuExec.set_u32(ctx, 0u32, 76u32, 0u32)
-    let _ = GpuExec.set_f32(ctx, 0u32, 80u32, 2000.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 84u32, 900.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 88u32, 0.8192)
-    let _ = GpuExec.set_f32(ctx, 0u32, 92u32, 0.9659)
-    let _ = GpuExec.set_f32(ctx, 0u32, 96u32, 0.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 100u32, 0.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 104u32, 0.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 108u32, 3.2)
-    let _ = GpuExec.set_f32(ctx, 0u32, 112u32, 0.5)
-    let _ = GpuExec.set_f32(ctx, 0u32, 116u32, 0.85)
-    let _ = GpuExec.set_f32(ctx, 0u32, 120u32, 0.95)
-    let _ = GpuExec.set_f32(ctx, 0u32, 124u32, 1.00)
-    let _ = GpuExec.set_f32(ctx, 0u32, 128u32, 1.12)
-    let _ = GpuExec.set_f32(ctx, 0u32, 132u32, 18.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 136u32, 11.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 140u32, 0.0008)
-    let _ = GpuExec.set_f32(ctx, 0u32, 216u32, 0.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 220u32, 0.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 224u32, SCENE_W.to_f32())
-    let _ = GpuExec.set_f32(ctx, 0u32, 228u32, SCENE_H.to_f32())
-    let _ = GpuExec.set_f32(ctx, 0u32, 240u32, 34.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 244u32, 2.3)
-    let _ = GpuExec.set_f32(ctx, 0u32, 248u32, 32.0)
-    let _ = GpuExec.set_f32(ctx, 0u32, 252u32, 12.0)
-    let d = std.num.max(dirs, 1u32)
-    let df = d.to_f32()
-    let pi = std.f32.PI
-    let prev_frac: f32 = 0.0
-    let i: u32 = 0
-    while i < 8u32 {
-        let frac = (i + 1u32).to_f32() / df
-        let p0 = 0.5 - 0.5 * std.f32.cos(pi * prev_frac)
-        let p1 = 0.5 - 0.5 * std.f32.cos(pi * frac)
-        let mid = 0.5 * (prev_frac + frac)
-        let slope = std.f32.tan(mid * pi * 0.25)
-        let _ = GpuExec.set_f32(ctx, 0u32, 144u32 + i * 4u32, slope)
-        let _ = GpuExec.set_f32(ctx, 0u32, 176u32 + i * 4u32, p1 - p0)
-        prev_frac = frac
-        i += 1
-    }
-}
-
-fn alloc_light_textures(p: Passes) needs { GpuExec } {
-    let rows = WEB_BINS * (p.dirs + 1u32) + WEB_BINS * p.light_h
-    let state_w = std.num.max(p.light_w, p.light_h)
-    let ctx = p.ctx
-    let _ = GpuExec.texture(ctx, 2u32, state_w, rows, 1u32, 3u32)
-    let _ = GpuExec.texture(ctx, 3u32, state_w, rows, 1u32, 3u32)
-    let _ = GpuExec.texture(ctx, 4u32, p.light_w, p.light_h, 1u32, 3u32)
-    let _ = GpuExec.texture(ctx, 5u32, p.light_w, p.light_h, 1u32, 3u32)
-}
-
-fn bind_all(ctx: u64) needs { GpuExec } {
-    let b0 = [2u32, 5u32, 1u32, 0u32, 3u32]
-    let b1 = [3u32, 5u32, 1u32, 0u32, 2u32]
-    let b2 = [2u32, 3u32, 1u32, 0u32, 4u32]
-    let b3 = [0u32, 4u32, 1u32, 0u32]
-    let b4 = [1u32, 1u32, 1u32, 0u32, 5u32]
-    let _ = GpuExec.bind(ctx, 0u32, b0, 5u32)
-    let _ = GpuExec.bind(ctx, 1u32, b1, 5u32)
-    let _ = GpuExec.bind(ctx, 2u32, b2, 5u32)
-    let _ = GpuExec.bind(ctx, 3u32, b3, 4u32)
-    let _ = GpuExec.bind(ctx, 4u32, b4, 5u32)
-}
-
 pub fn passes_setup(light_w: u32, light_h: u32, dirs: u32, blur: bool) -> Passes needs { GpuExec } {
     let ctx = GpuExec.create(0u64)
-    let p = Passes { ctx: ctx, frame: 0u64, light_w: light_w, light_h: light_h, dirs: dirs, blur: blur, bake: true }
-    let _ = GpuExec.texture(ctx, 0u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
-    let _ = GpuExec.texture(ctx, 1u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
-    alloc_light_textures(p)
-    let _ = GpuExec.buffer(ctx, 0u32, 256u32)
-    set_defaults(ctx, light_w, light_h, dirs)
+    let p = Passes.init_core(ctx, light_w, light_h, dirs, blur)
     let cpaths: [std.ffi.CStr; 4] = [c"shaders/sweep.wgsl", c"shaders/project.wgsl", c"shaders/composite.wgsl", c"shaders/material.wgsl"]
     let entries: [std.ffi.CStr; 4] = [c"cs", c"cs", c"fs", c"cs"]
     let computes: [u32; 4] = [1u32, 1u32, 0u32, 1u32]
@@ -115,78 +12,13 @@ pub fn passes_setup(light_w: u32, light_h: u32, dirs: u32, blur: bool) -> Passes
         let _ = GpuExec.pipeline(ctx, i, computes[i.to_u64()], entries[i.to_u64()])
         i += 1
     }
-    bind_all(ctx)
     p
 }
 
 pub fn passes_configure(mut p: Passes, light_w: u32, light_h: u32, dirs: u32, blur: bool) -> u32 needs { GpuExec } {
-    if p.ctx == 0u64 { return 0u32 }
-    if p.light_w == light_w && p.light_h == light_h && p.dirs == dirs {
-        p.blur = blur
-        return 1u32
-    }
-    p.light_w = light_w
-    p.light_h = light_h
-    p.dirs = dirs
-    p.blur = blur
-    alloc_light_textures(p)
-    bind_all(p.ctx)
-    set_defaults(p.ctx, light_w, light_h, dirs)
-    p.bake = true
-    1u32
+    Passes.configure(mut p, light_w, light_h, dirs, blur)
 }
 
-pub fn passes_frame(mut p: Passes, albedo: [u8], occ: [u8], upload: bool, px: f32, py: f32, fx: f32, fy: f32, mode: u32, time: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32) -> u8 needs { GpuExec, GpuSweep } {
-    if p.ctx == 0u64 { return 1 }
-    p.frame += 1
-    let ctx = p.ctx
-    let lw = p.light_w
-    let lh = p.light_h
-    if upload {
-        let _ = GpuExec.upload_tex(ctx, 0u32, albedo, SCENE_RGBA.to_u32())
-        let _ = GpuExec.upload_tex(ctx, 1u32, occ, SCENE_RGBA.to_u32())
-    }
-    if upload || p.bake {
-        let _ = GpuExec.set_f32(ctx, 0u32, 216u32, 0.0)
-        let _ = GpuExec.set_f32(ctx, 0u32, 220u32, 0.0)
-        let _ = GpuExec.set_f32(ctx, 0u32, 224u32, SCENE_W.to_f32())
-        let _ = GpuExec.set_f32(ctx, 0u32, 228u32, SCENE_H.to_f32())
-        let _ = GpuExec.dispatch(ctx, 3u32, 4u32, (lw + 7u32) / 8u32, (lh + 7u32) / 8u32, 1u32)
-        let _ = GpuExec.set_u32(ctx, 0u32, 76u32, 0u32)
-        let _ = GpuSweep.sweep(ctx, 0u32, 0u32, 1u32, lw, (lh + 63u32) / 64u32, p.dirs + 1u32, WEB_BINS / 2u32, 208u32)
-        let _ = GpuExec.set_u32(ctx, 0u32, 76u32, 1u32)
-        let _ = GpuSweep.sweep(ctx, 0u32, 0u32, 1u32, lh, (lw + 63u32) / 64u32, p.dirs + 1u32, WEB_BINS / 2u32, 208u32)
-        p.bake = false
-    }
-    let _ = GpuExec.set_u32(ctx, 0u32, 36u32, mode)
-    let _ = GpuExec.set_f32(ctx, 0u32, 32u32, time)
-    let _ = GpuExec.set_f32(ctx, 0u32, 40u32, px)
-    let _ = GpuExec.set_f32(ctx, 0u32, 44u32, py)
-    let _ = GpuExec.set_f32(ctx, 0u32, 48u32, fx)
-    let _ = GpuExec.set_f32(ctx, 0u32, 52u32, fy)
-    let _ = GpuExec.set_f32(ctx, 0u32, 216u32, view_x)
-    let _ = GpuExec.set_f32(ctx, 0u32, 220u32, view_y)
-    let _ = GpuExec.set_f32(ctx, 0u32, 224u32, view_w)
-    let _ = GpuExec.set_f32(ctx, 0u32, 228u32, view_h)
-    let _ = GpuExec.set_u32(ctx, 0u32, 232u32, out_w)
-    let _ = GpuExec.set_u32(ctx, 0u32, 236u32, out_h)
-    let _ = GpuExec.set_u32(ctx, 0u32, 212u32, p.frame.to_u32())
-    let cw = SCENE_W.to_f32() / lw.to_f32()
-    let ch = SCENE_H.to_f32() / lh.to_f32()
-    let ix0r = (view_x / cw).to_u32()
-    let iy0r = (view_y / ch).to_u32()
-    let ix0 = if ix0r > 1u32 { ix0r - 1u32 } else { 0u32 }
-    let iy0 = if iy0r > 1u32 { iy0r - 1u32 } else { 0u32 }
-    let ix1r = ((view_x + view_w) / cw).to_u32() + 1u32
-    let iy1r = ((view_y + view_h) / ch).to_u32() + 1u32
-    let ix1 = std.num.min(ix1r, lw - 1u32)
-    let iy1 = std.num.min(iy1r, lh - 1u32)
-    let win_w = ix1 - ix0 + 1u32
-    let win_h = iy1 - iy0 + 1u32
-    let _ = GpuExec.set_u32(ctx, 0u32, 68u32, ix0)
-    let _ = GpuExec.set_u32(ctx, 0u32, 72u32, iy0)
-    let _ = GpuExec.dispatch(ctx, 1u32, 2u32, (win_w + 7u32) / 8u32, (win_h + 7u32) / 8u32, 1u32)
-    let _ = GpuExec.draw(ctx, 2u32, 3u32, 0u32)
-    let _ = GpuExec.present(ctx)
-    0
+pub fn passes_frame(mut p: Passes, albedo: [u8], occ: [u8], upload: bool, rects: [DirtyRect], px: f32, py: f32, fx: f32, fy: f32, mode: u32, time: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32) -> u8 needs { GpuExec, GpuSweep, GpuUpload } {
+    Passes.frame(mut p, albedo, occ, upload, rects, px, py, fx, fy, mode, time, view_x, view_y, view_w, view_h, out_w, out_h, false)
 }
