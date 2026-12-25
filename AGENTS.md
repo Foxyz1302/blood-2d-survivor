@@ -77,20 +77,19 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision is an exact finite-radius emitter visibility mask: `shaders/vis_raw.wgsl`
-  computes per open mask texel the analytic visible area fraction of a radius-22
-  emitter circle through 32px solid tiles (tile-DDA candidates, merged blocked
-  slope intervals, closed-form disc-area CDF). Solid wall texels use the clean
-  baseline tile-DDA wall-block rule (`solid_visibility`, no per-pixel wall
-  teeth, no neighbour whole-tile fill). The raw mask (slot 6) is sampled
-  bilinearly by composite via binding 5 without a post-blur pass; the analytic
-  area CDF already gives the smooth penumbra edge. Mask textures are 640×640
-  RGBA16F slots 6/7/8, fixed 80×80 dispatch grid (vis_blur shader remains
-  loaded but is not dispatched). Executor bind layout has 6 entries in native `gpu_exec.c` and
-  `web/host.js` (binding 5 sampled texture, default 1×1). No memory layer, no
-  outer-block neighbour rule, no ray-sampling bands. Floor albedo pattern in
-  `raster_tile_base` is baseline; personal light subtle dark-gated radius
-  64/gain 0.28.
+- Vision is a blurred visibility mask built from the exact clean baseline
+  per-pixel 32px tile-DDA (`shaders/vis_raw.wgsl`: same `visibility_at` and
+  `wall_depth=32`/`wall_fade=12` geometry as clean baseline `b521a9f`), then
+  `shaders/vis_blur.wgsl` runs separable 17-tap Gaussian blur passes (sigma 4
+  mask px; reserved0 horizontal raw slot 6 → slot 8, vertical slot 8 → slot 7)
+  and composite samples slot 7 bilinearly via binding 5. Mask textures are
+  640×640 RGBA16F slots 6/7/8, fixed 80×80 dispatch grid (3 mask dispatches).
+  This gives a wide smooth edge and slight corner see-around without changing
+  baseline shadow geometry/corners. Executor bind layout has 6 entries in
+  native `gpu_exec.c` and `web/host.js` (binding 5 sampled texture, default
+  1×1). No exact emitter cone mask, no memory, no outer-block neighbour rule.
+  Floor albedo pattern in `raster_tile_base` is baseline; personal light
+  subtle dark-gated radius 64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp

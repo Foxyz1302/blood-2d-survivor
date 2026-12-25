@@ -21,16 +21,17 @@ presets, and test lighting/visibility/player-absorption behaviour.
   static-baked: destructible tiles and moving/added/removed emissive lamps or
   fruit lights update through compact RGBA region uploads and appear in the
   next sweep.
-- **Visibility mask** (`shaders/vis_raw.wgsl` + `vis_blur.wgsl`): half-res
-  view-space mask of the exact visible area fraction of a radius-22 emitter
-  circle through solid tiles (walls use baseline tile-DDA), sampled bilinearly
-  by composite for smooth radius penumbra edges (no post-blur pass).
+- **Visibility mask** (`shaders/vis_raw.wgsl` + `vis_blur.wgsl`): clean
+  baseline 32px tile-DDA mask blurred by separable 17-tap Gaussian passes
+  (sigma 4 mask px), sampled bilinearly by composite for smooth edges and
+  slight corner see-around without changing baseline shadow geometry.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Vision**: analytic finite-radius emitter circle mask (640×640 slot 6, 1 raw
-  mask dispatch) — smooth penumbra and slight corner see-around; no post-blur,
-  no memory layer, outer-block fill, polar/SDF tables, or ray-sampling bands.
+- **Vision**: baseline tile-DDA visibility mask + 17-tap separable Gaussian blur
+  (640×640 slots 6/7/8, 3 mask dispatches) — wide smooth edge and slight corner
+  see-around; no memory layer, outer-block fill, polar/SDF tables, or exact
+  emitter cone shadows.
 - **Lighting keepers**: finite-range sweep attenuation, subtle dark-gated
   personal light (radius 64, gain 0.28), analytic player-cell absorption +
   denser emitter sampling, runtime dynamic sweep, fruit demo.
@@ -154,7 +155,7 @@ current working directory.
 - **Display pass** (`shaders/project.wgsl`): reconstructs averaged saved-bin
   radiance for the visible world-grid window into slot 4.
 - **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
-  bilinear visibility mask (binding 5, slot 6), subtle dark-gated
+  bilinear blurred visibility mask (binding 5, slot 7), subtle dark-gated
   personal light (radius 64/gain 0.28), flashlight cone,
   emissive bloom from `occ`, and player overlay. Sweep transports attenuated
   radiance (`light_atten`); material uses analytic player-AABB/cell overlap +

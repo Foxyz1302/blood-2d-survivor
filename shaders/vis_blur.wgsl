@@ -1,7 +1,5 @@
-// vis_blur.wgsl -- separable normalized 9-tap Gaussian blur of the visibility
-// mask. Single mode: reserved0 > 0.5 horizontal, else vertical. R = visibility;
-// G is always 1 (solid and open texels are both valid), so the blur simply
-// smooths the continuous analytic coverage without special wall fills.
+// vis_blur.wgsl -- separable 17-tap Gaussian blur (sigma 4 mask px) widening and
+// smoothing the clean baseline visibility mask. reserved0>0.5 horizontal else vertical.
 
 struct Params {
   scene_w: u32,
@@ -75,7 +73,7 @@ struct Params {
 @group(0) @binding(4) var outImg: texture_storage_2d<rgba16float, write>;
 
 const MASK_MAX: f32 = 640.0;
-const KW = array<f32, 9>(1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0);
+const KW = array<f32, 17>(0.01396019, 0.02230832, 0.03348875, 0.04722671, 0.06256523, 0.07786368, 0.09103187, 0.09997895, 0.10315262, 0.09997895, 0.09103187, 0.07786368, 0.06256523, 0.04722671, 0.03348875, 0.02230832, 0.01396019);
 
 fn mask_dims() -> vec2i {
   let od = vec2f(f32(max(u.out_w, 1u)), f32(max(u.out_h, 1u)));
@@ -93,10 +91,9 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let horiz = u.reserved0 > 0.5;
   let mx = md - vec2i(1, 1);
   var sum: f32 = 0.0;
-  for (var k: i32 = -4; k <= 4; k += 1) {
+  for (var k: i32 = -8; k <= 8; k += 1) {
     let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
-    let wgt = KW[k + 4] * 0.00390625;
-    sum += wgt * textureLoad(t0, q, 0).r;
+    sum += KW[k + 8] * textureLoad(t0, q, 0).r;
   }
   textureStore(outImg, here, vec4f(clamp(sum, 0.0, 1.0), 1.0, 0.0, 1.0));
 }
