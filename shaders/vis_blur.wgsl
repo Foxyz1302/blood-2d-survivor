@@ -1,5 +1,7 @@
-// vis_blur.wgsl -- separable 17-tap Gaussian blur (sigma 4 mask px) widening and
-// smoothing the clean baseline visibility mask. reserved0>0.5 horizontal else vertical.
+// vis_blur.wgsl -- mask passes: separable 17-tap Gaussian blur (sigma 4 mask px)
+// for smooth edges, plus max-dilation passes (reserved1>0.5) to widen visibility
+// by a radius around the baseline DDA field (finite-radius vision without exact
+// emitter cone shadows). reserved0>0.5 horizontal else vertical.
 
 struct Params {
   scene_w: u32,
@@ -90,6 +92,15 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let here = vec2i(x, y);
   let horiz = u.reserved0 > 0.5;
   let mx = md - vec2i(1, 1);
+  if (u.reserved1 > 0.5) {
+    var m: f32 = 0.0;
+    for (var k: i32 = -8; k <= 8; k += 1) {
+      let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
+      m = max(m, textureLoad(t0, q, 0).r);
+    }
+    textureStore(outImg, here, vec4f(m, 1.0, 0.0, 1.0));
+    return;
+  }
   var sum: f32 = 0.0;
   for (var k: i32 = -8; k <= 8; k += 1) {
     let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);

@@ -80,14 +80,16 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 - Vision is a blurred visibility mask built from the exact clean baseline
   per-pixel 32px tile-DDA (`shaders/vis_raw.wgsl`: same `visibility_at` and
   `wall_depth=32`/`wall_fade=12` geometry as clean baseline `b521a9f`), then
-  `shaders/vis_blur.wgsl` runs separable 17-tap Gaussian blur passes (sigma 4
-  mask px; reserved0 horizontal raw slot 6 → slot 8, vertical slot 8 → slot 7)
-  and composite samples slot 7 bilinearly via binding 5. Mask textures are
-  640×640 RGBA16F slots 6/7/8, fixed 80×80 dispatch grid (3 mask dispatches).
-  This gives a wide smooth edge and slight corner see-around without changing
-  baseline shadow geometry/corners. Executor bind layout has 6 entries in
-  native `gpu_exec.c` and `web/host.js` (binding 5 sampled texture, default
-  1×1). No exact emitter cone mask, no memory, no outer-block neighbour rule.
+  `shaders/vis_blur.wgsl` then runs max-dilation passes (reserved1>0.5; radius
+  8 mask px ≈16 scene px horizontal then vertical; raw slot 6 → 8 → 7) for
+  finite-radius see-around, followed by separable 17-tap Gaussian blur passes
+  (sigma 4 mask px; reserved1=0; 7 → 6 → 7) and composite samples slot 7
+  bilinearly via binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8,
+  fixed 80×80 dispatch grid (5 mask dispatches). This gives radius vision and
+  a wide smooth edge without changing baseline shadow geometry/corners.
+  Executor bind layout has 6 entries in native `gpu_exec.c` and `web/host.js`
+  (binding 5 sampled texture, default 1×1). No exact emitter cone mask, no
+  memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
   subtle dark-gated radius 64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and

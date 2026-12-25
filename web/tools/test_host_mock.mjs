@@ -125,7 +125,7 @@ function analyzeLastFrame(label, p) {
   expect(sub.length === 1, label + ": one submit");
   const ops = sub[0];
   const dispatches = ops.filter((o) => o.op === "dispatch");
-  const expectedDispatches = 1 + p.lightW + p.lightH + 1 + 1 + 1 + 1;
+  const expectedDispatches = 1 + p.lightW + p.lightH + 1 + 1 + 1 + 1 + 1 + 1;
   expect(dispatches.length === expectedDispatches, `${label}: dispatch count ${dispatches.length} != ${expectedDispatches}`);
   const mat = dispatches[0];
   expect(mat.x === Math.ceil(p.lightW / 8) && mat.y === Math.ceil(p.lightH / 8) && mat.z === 1, `${label}: material grid ${mat.x},${mat.y},${mat.z}`);
@@ -140,7 +140,7 @@ function analyzeLastFrame(label, p) {
     expect(d.x === vx && d.y === p.dirs + 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
   const displayIdx = 1 + p.lightW + p.lightH;
-  for (let k = 1; k <= 3; k++) {
+  for (let k = 1; k <= 5; k++) {
     const vd = dispatches[displayIdx + k];
     expect(vd.x === 80 && vd.y === 80 && vd.z === 1, `${label}: vis mask grid ${k} = ${vd.x},${vd.y},${vd.z}`);
   }
@@ -192,7 +192,7 @@ function analyzeLastFrame(label, p) {
   const winW = ix1 - ix0 + 1, winH = iy1 - iy0 + 1;
   expect(cx0 === ix0 && cy0 === iy0, `${label}: display cell offsets ${cx0},${cy0} vs ${ix0},${iy0}`);
   expect(disp.x === Math.ceil(winW / 8) && disp.y === Math.ceil(winH / 8) && disp.z === 1, `${label}: display grid ${disp.x},${disp.y},${disp.z}`);
-  const dispGroup = sbg[sbg.length - 5].group;
+  const dispGroup = sbg[sbg.length - 7].group;
   const dtex = (b) => dispGroup.desc.entries[b].resource.texture;
   expect(dtex(0).label === "ge-tex-2" && dtex(0).format === "rgba16float", label + ": display t0 stateA");
   expect(dtex(1).label === "ge-tex-3" && dtex(1).format === "rgba16float", label + ": display t1 stateB");

@@ -22,16 +22,17 @@ presets, and test lighting/visibility/player-absorption behaviour.
   fruit lights update through compact RGBA region uploads and appear in the
   next sweep.
 - **Visibility mask** (`shaders/vis_raw.wgsl` + `vis_blur.wgsl`): clean
-  baseline 32px tile-DDA mask blurred by separable 17-tap Gaussian passes
-  (sigma 4 mask px), sampled bilinearly by composite for smooth edges and
-  slight corner see-around without changing baseline shadow geometry.
+  baseline 32px tile-DDA mask widened by max-dilation (radius 8 mask px) and
+  blurred by separable 17-tap Gaussian passes (sigma 4 mask px), sampled
+  bilinearly by composite for radius see-around and smooth edges without
+  changing baseline shadow geometry.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Vision**: baseline tile-DDA visibility mask + 17-tap separable Gaussian blur
-  (640×640 slots 6/7/8, 3 mask dispatches) — wide smooth edge and slight corner
-  see-around; no memory layer, outer-block fill, polar/SDF tables, or exact
-  emitter cone shadows.
+- **Vision**: baseline tile-DDA visibility mask + dilation + 17-tap separable
+  Gaussian blur (640×640 slots 6/7/8, 5 mask dispatches) — finite radius
+  see-around and smooth edge; no memory layer, outer-block fill, polar/SDF
+  tables, or exact emitter cone shadows.
 - **Lighting keepers**: finite-range sweep attenuation, subtle dark-gated
   personal light (radius 64, gain 0.28), analytic player-cell absorption +
   denser emitter sampling, runtime dynamic sweep, fruit demo.
