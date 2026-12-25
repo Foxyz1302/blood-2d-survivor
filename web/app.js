@@ -1,4 +1,4 @@
-import { GpuExecHost, SHADER_PATHS } from "./host.js?v=9";
+import { GpuExecHost, SHADER_PATHS } from "./host.js?v=7";
 
 const FIXED_MS = 1000 / 60;
 const IN_LEFT = 1;
