@@ -54,9 +54,10 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
   via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.
-- Physics uses seam-free merged segment colliders on an 8px occupancy grid,
-  a rounded player box (7,13,4 px), safetyFactor 0.05 CCD and tile-aware
-  anti-wedge release; keep build_physics consistent if changing tile handling.
+- Physics is the prototype Box2D greedy solid rectangles/platform boxes with a
+  22x34 box player (sharp box, no CCD override); the rounded/segment/CCD
+  experiment was reverted due corner snagging — proper character controller is
+  deferred. Keep build_physics simple until that lands.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
   (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite
@@ -66,8 +67,9 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   `Game.dirty_rects`; `ge_sweep` batches step uniform snapshots + ping-pong
   dispatches in C and JS host identically.
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
-  `128×56`, `256×112`, `512×224` (web), native `1024×448`. Cell size must
-  divide 32 so material solidity from one occ sample is exact.
+  `128×56`, `256×112`, `512×224` (web + native presets; native grid of 512×224
+  = 8 px cells). Cell size must divide 32 so material solidity from one occ
+  sample is exact.
 - Sweep saved-bin parity: even step writes slot 3, odd writes slot 2; display
   reads slot 3 for even step, slot 2 for odd.
 - Emissive lamps are discs painted into `occ` GBA (`paint_emissive`); dynamic
@@ -75,9 +77,16 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Visibility is computed per pixel in `composite.wgsl` via 32 px tile DDA
-  over occ R; material.wgsl applies player transmission in the sweep.
-  `project.wgsl` only reconstructs saved-bin radiance (alpha 1.0).
+- Visibility is computed per pixel in `composite.wgsl` as the smooth average of
+  simple point LOS DDAs from 5 lateral origins on the player disc
+  (vision_radius 22, wall_depth 2 / wall_fade 34). Do not reintroduce the old
+  silhouette/neighbor-corner tile tracking — it caused corner sawtooth spikes.
+  `material.wgsl` uses analytic AABB/cell overlap for player absorption and
+  4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
+  attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
+  luminance approaches 0.18); radius 96/gain 0.55 reveals dark-room floor while
+  staying invisible in lit rooms. `project.wgsl` only reconstructs saved-bin
+  radiance (alpha 1.0).
 - `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
 - Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
