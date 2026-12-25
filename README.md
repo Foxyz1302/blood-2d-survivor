@@ -26,13 +26,16 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Smooth vision + memory**: `shaders/project.wgsl` computes continuous
-  SDF-traced soft visibility per display cell into display alpha (finite viewer
-  radius, smooth penumbra, outer wall layer visible, thick walls block behind).
-  Explored tiles are remembered on the CPU and stored in the top-left `occ`
-  green bytes; `shaders/composite.wgsl` renders out-of-sight explored tiles as
-  a dim grey-blue memory layer with no lamp/radiance leak. Dark-gated personal
-  light (radius 96) reveals nearby floor in darkness.
+- **Smooth vision + memory**: `passes_core.blood` casts 256 CPU tile-DDA rays
+  per render frame and uploads entry distances (16-bit, polar table in albedo
+  alpha row 0); `composite.wgsl` bilinearly interpolates the polar limit for
+  open pixels (smooth angular penumbra + radial fade, no SDF ringing/teeth or
+  silhouette spikes). Solid blocks show the whole outer wall layer when an
+  adjacent open tile is visible; deep walls/behind-wall are blocked. Explored
+  tiles are remembered on CPU only when actually lit (personal/flashlight/lamp
+  LOS) and stored in top-left `occ.G`; composite shows them as a dim grey-blue
+  memory layer with no lamp/radiance leak. Dark-gated personal light (radius
+  96) reveals nearby floor in darkness.
 - **Physics**: simple Box2D box/rect prototype for now; proper character
   controller deferred (rounded/segment/CCD experiment reverted).
 - **Frametime profiler**: web overlay (settings panel or `P`) with graph,

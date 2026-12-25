@@ -217,7 +217,7 @@ const infoPtr = wasm.blood_alloc(32, 4) >>> 0;
 const baseWrites = device.writeTextures.length;
 for (let i = 0; i < 20; i++) expect(wasm.web_step(handle, 0, 1 / 60) === 0, "step ok");
 checkFrame("low", 1);
-expect(device.writeTextures.length === baseWrites + 2, "first frame uploads albedo+occ (2 writeTexture), got " + (device.writeTextures.length - baseWrites));
+expect(device.writeTextures.length === baseWrites + 3, "first frame uploads albedo+occ+polar (3 writeTexture), got " + (device.writeTextures.length - baseWrites));
 expect(device.writeTextures[baseWrites].dst.texture.label === "ge-tex-0" && device.writeTextures[baseWrites].size.width === 4096 && device.writeTextures[baseWrites].size.height === 1792, "albedo upload 4096x1792");
 expect(device.writeTextures[baseWrites].layout.bytesPerRow === 16384, "albedo bytesPerRow 16384");
 expect(device.writeTextures[baseWrites + 1].dst.texture.label === "ge-tex-1", "occ upload to ge-tex-1");
@@ -228,12 +228,12 @@ expect(cur["ge-tex-4"].size[0] === 256 && cur["ge-tex-4"].size[1] === 112, "low 
 expect(cur["ge-tex-5"].size[0] === 256 && cur["ge-tex-5"].size[1] === 112, "low material dims");
 expect(cur["ge-tex-4"].format === "rgba16float" && cur["ge-tex-4"].usage === (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING), "light tex fmt/usage");
 analyzeLastFrame("low", { lightW: 256, lightH: 112, dirs: 8 });
-expect(device.writeTextures.length === baseWrites + 2, "no texture upload on clean frame");
+const fullWrites = () => device.writeTextures.filter((w) => w.size.width === 4096 && w.size.height === 1792).length;
+expect(fullWrites() === 2, "no full albedo/occ upload on clean frame");
 
 for (let i = 0; i < 10; i++) wasm.web_step(handle, 2, 1 / 60);
 checkFrame("low2", 1);
 analyzeLastFrame("low2", { lightW: 256, lightH: 112, dirs: 8 });
-const fullWrites = () => device.writeTextures.filter((w) => w.size.width === 4096 && w.size.height === 1792).length;
 expect(fullWrites() === 2, "no full albedo/occ re-upload on movement (rect uploads only)");
 expect(device.writeTextures.length > baseWrites + 2, "fruit lamp sway emits region uploads");
 

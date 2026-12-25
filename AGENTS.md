@@ -77,21 +77,27 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision: `project.wgsl` computes continuous SDF-sphere-traced soft visibility
-  per visible display cell (`sdf_at` over 5x5 tiles, open cells cone trace with
-  `vision_radius`, solid cells `vis_wall` showing only the outer wall layer) and
-  stores it in display alpha. `composite.wgsl` bilinearly samples alpha for
-  current visibility; no per-pixel tile DDA or silhouette corner tracking (both
-  caused sawtooth/band artifacts). Do not reintroduce discrete multi-ray
-  average bands.
+- Vision: `passes_core.blood::upload_polar_visibility` casts 256 tile-DDA rays
+  per rendered frame from the interpolated player position and uploads 16-bit
+  first-wall-entry distances into albedo alpha at pixels (2*i,0)/(2*i+1,0).
+  `composite.wgsl::visibility_at` bilinearly interpolates those distances over
+  angle and fades by wall_fade (14) behind the hit; open pixels use that.
+  Solid pixels use outer-layer block visibility: if any 4-neighbor open tile's
+  center is visible, the whole solid tile shows (so wall block textures are
+  readable without per-pixel slivers/teeth); otherwise solid pixel is hidden.
+  Avoid SDF sphere tracing / discrete multi-ray average / silhouette corner
+  tracking — all produced ringing, teeth, or band artifacts.
 - Explored memory: `Game.memory` is a COLS*ROWS byte map; `update_memory` in
-  `game_core.blood` marks tiles seen via tile-center DDA (radius 24 tiles) and
-  writes 255 to `occ.G` at scene pixel (tile_x, tile_y) — i.e. the top-left
-  128x56 px of the occ texture (border solid pixels; R stays 255, material/
-  bloom ignore GBA on solid cells). `raster_tile_base` restores those G bytes
-  from `g.memory`. `composite.wgsl::memory_at` bilinearly samples occ.g and
-  draws grey-blue desaturated memory where current vis is low; memory never
-  includes lamp emission/radiance, so lamps cannot bleed through walls.
+  `game_core.blood` marks tiles seen via tile-center DDA (radius 24 tiles) ONLY
+  when `tile_lit` says the tile is lit (personal radius 120, flashlight cone
+  & <1400px, or nearest 2 lamps <650px with lamp LOS). This prevents filling
+  memory in pitch-black unlit rooms. Writes 255 to `occ.G` at scene pixel
+  (tile_x, tile_y) — top-left 128x56 px of occ (border solid pixels). R stays
+  255; material/bloom ignore GBA on solid cells; `raster_tile_base` restores G
+  from g.memory. `composite.wgsl::memory_at` bilinearly samples occ.g and draws
+  dim grey-blue desaturated memory (factor 0.16) where current vis is low;
+  memory never includes lamp emission/radiance so lamps cannot bleed through
+  walls.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp

@@ -127,6 +127,53 @@ fn memory_at(p: vec2f) -> f32 {
   return mix(mix(m00, m10, fr.x), mix(m01, m11, fr.x), fr.y);
 }
 
+const POLAR_RAYS: i32 = 256;
+const POLAR_MAX_DIST: f32 = 4600.0;
+const PI_F: f32 = 3.14159265;
+
+fn polar_at(i: i32) -> f32 {
+  var x = i % POLAR_RAYS;
+  if (x < 0) { x += POLAR_RAYS; }
+  let lo = textureLoad(t0, vec2i(x * 2, 0), 0).a;
+  let hi = textureLoad(t0, vec2i(x * 2 + 1, 0), 0).a;
+  let code = floor(lo * 255.0 + 0.5) + floor(hi * 255.0 + 0.5) * 256.0;
+  return code * (POLAR_MAX_DIST / 65535.0);
+}
+
+fn open_vis_at(q: vec2f, pp: vec2f) -> f32 {
+  let d = q - pp;
+  let dist = length(d);
+  if (dist < 1.0) { return 1.0; }
+  let ang = atan2(d.y, d.x);
+  let t = ang / (2.0 * PI_F) + 0.5;
+  let f = t * f32(POLAR_RAYS);
+  let i0 = i32(floor(f));
+  let fr = f - f32(i0);
+  let d0 = polar_at(i0);
+  let d1 = polar_at(i0 + 1);
+  let lim = mix(d0, d1, fr);
+  let fade = max(u.wall_fade, 1.0);
+  return 1.0 - smooth01((dist - lim) / fade);
+}
+
+fn visibility_at(p: vec2f) -> f32 {
+  let pp = vec2f(u.player_x, u.player_y);
+  let tx = i32(floor(p.x / 32.0));
+  let ty = i32(floor(p.y / 32.0));
+  if (tile_solid(tx, ty)) {
+    for (var j = 0; j < 4; j++) {
+      let nx = tx + select(select(0, -1, (j & 1) == 0), 1, j == 1);
+      let ny = ty + select(select(0, -1, (j & 1) == 0), 1, j == 2);
+      if (!tile_solid(nx, ny)) {
+        let q = vec2f(f32(nx) * 32.0 + 16.0, f32(ny) * 32.0 + 16.0);
+        if (open_vis_at(q, pp) > 0.25) { return 1.0; }
+      }
+    }
+    return 0.0;
+  }
+  return open_vis_at(p, pp);
+}
+
 fn flashlight_beam(p: vec2f, vis: f32) -> f32 {
   if (u.flash_mode == 0u) { return 0.0; }
   let d = p - vec2f(u.player_x, u.player_y);
@@ -190,11 +237,11 @@ fn bloom_emission(p: vec2f) -> vec3f {
                  vec2i(0, 0), vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1));
   let uv = sp / scene_dims;
   let rad = sample_radiance(uv);
-  let vis = smooth01(clamp(rad.a, 0.0, 1.0));
+  let vis = visibility_at(sp);
   let alb = textureLoad(t0, pi, 0).rgb;
   let mem = memory_at(sp);
   let lum_alb = dot(alb, vec3f(0.299, 0.587, 0.114));
-  let mem_tint = mix(vec3f(lum_alb), alb, 0.35) * vec3f(0.50, 0.57, 0.70) * 0.34;
+  let mem_tint = mix(vec3f(lum_alb), alb, 0.30) * vec3f(0.48, 0.55, 0.68) * 0.16;
   let mem_col = mem_tint * mem;
   let pp = vec2f(u.player_x, u.player_y);
   let pdist = length(sp - pp);

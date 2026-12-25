@@ -71,109 +71,8 @@ struct Params {
 
 @group(0) @binding(0) var t0: texture_2d<f32>;
 @group(0) @binding(1) var t1: texture_2d<f32>;
-@group(0) @binding(2) var t2: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> u: Params;
 @group(0) @binding(4) var outImg: texture_storage_2d<rgba16float, write>;
-
-const SDF_MAX: f32 = 40.0;
-
-fn smooth01(t: f32) -> f32 {
-  let x = clamp(t, 0.0, 1.0);
-  return x * x * (3.0 - 2.0 * x);
-}
-
-fn tile_solid(tx: i32, ty: i32) -> bool {
-  let maxx = max(i32(u.scene_w) / 32 - 1, 0);
-  let maxy = max(i32(u.scene_h) / 32 - 1, 0);
-  let cx = clamp(tx, 0, maxx);
-  let cy = clamp(ty, 0, maxy);
-  return textureLoad(t2, vec2i(cx * 32 + 16, cy * 32 + 16), 0).r > 0.5;
-}
-
-fn sdf_at(p: vec2f) -> f32 {
-  let tx0 = i32(floor(p.x / 32.0));
-  let ty0 = i32(floor(p.y / 32.0));
-  var best: f32 = SDF_MAX;
-  for (var j = -2; j <= 2; j++) {
-    for (var i = -2; i <= 2; i++) {
-      let tx = tx0 + i;
-      let ty = ty0 + j;
-      if (!tile_solid(tx, ty)) { continue; }
-      let bx = f32(tx) * 32.0;
-      let by = f32(ty) * 32.0;
-      let dx = max(max(bx - p.x, p.x - (bx + 32.0)), 0.0);
-      let dy = max(max(by - p.y, p.y - (by + 32.0)), 0.0);
-      best = min(best, sqrt(dx * dx + dy * dy));
-    }
-  }
-  return best;
-}
-
-fn vis_open(p: vec2f, pp: vec2f) -> f32 {
-  let d = pp - p;
-  let dist = length(d);
-  if (dist < 1.0) { return 1.0; }
-  let dir = d / dist;
-  let r = max(u.vision_radius, 1.0);
-  var t: f32 = 0.0;
-  var min_ratio: f32 = 1.0;
-  var hit = false;
-  var i: i32 = 0;
-  loop {
-    if (i >= 48) { break; }
-    let q = p + dir * t;
-    let h = sdf_at(q);
-    if (h <= 0.35) { hit = true; break; }
-    let cone = max(r * t / dist, 0.75);
-    min_ratio = min(min_ratio, h / cone);
-    t += max(h * 0.65, 1.25);
-    if (t >= dist - 0.5) { break; }
-    i += 1;
-  }
-  if (hit) { return 0.0; }
-  return smooth01(clamp(min_ratio, 0.0, 1.0));
-}
-
-fn vis_wall(p: vec2f, pp: vec2f) -> f32 {
-  let d = pp - p;
-  let dist = length(d);
-  if (dist < 1.0) { return 1.0; }
-  let dir = d / dist;
-  var tx = i32(floor(p.x / 32.0));
-  var ty = i32(floor(p.y / 32.0));
-  let ptx = i32(floor(pp.x / 32.0));
-  let pty = i32(floor(pp.y / 32.0));
-  if (tx == ptx && ty == pty) { return 1.0; }
-  let stepx = select(-1, 1, dir.x > 0.0);
-  let stepy = select(-1, 1, dir.y > 0.0);
-  var tmaxx: f32 = 1e30;
-  var tmaxy: f32 = 1e30;
-  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - p.x) / dir.x; }
-  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - p.x) / dir.x; }
-  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - p.y) / dir.y; }
-  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - p.y) / dir.y; }
-  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
-  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
-  var t: f32 = 0.0;
-  var n: i32 = 0;
-  loop {
-    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-    if (t >= dist) { break; }
-    if (tx == ptx && ty == pty) { return 1.0; }
-    if (tile_solid(tx, ty)) { return 0.0; }
-    n += 1;
-    if (n > 256) { break; }
-  }
-  return 1.0;
-}
-
-fn vis_cell(p: vec2f, pp: vec2f) -> f32 {
-  let tx = i32(floor(p.x / 32.0));
-  let ty = i32(floor(p.y / 32.0));
-  if (tile_solid(tx, ty)) { return vis_wall(p, pp); }
-  return vis_open(p, pp);
-}
 
 fn is_vertical(bin: i32) -> bool {
   let half = i32(u.bins) / 2;
@@ -215,8 +114,5 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     sum += c.rgb;
   }
   let rad = sum / f32(max(bins, 1));
-  let sx = (f32(lx) + 0.5) * f32(u.scene_w) / f32(max(u.light_w, 1u));
-  let sy = (f32(ly) + 0.5) * f32(u.scene_h) / f32(max(u.light_h, 1u));
-  let vis = vis_cell(vec2f(sx, sy), vec2f(u.player_x, u.player_y));
-  textureStore(outImg, vec2i(lx, ly), vec4f(rad, vis));
+  textureStore(outImg, vec2i(lx, ly), vec4f(rad, 1.0));
 }
