@@ -1,12 +1,11 @@
-// vis_raw.wgsl -- viewer visibility mask (tile-exact finite-size ellipse emitter).
-// For every mask texel: analytic fraction of the player-sized emitter ellipse
+// vis_raw.wgsl -- viewer visibility mask (tile-exact finite-radius circle emitter).
+// For every open mask texel: analytic fraction of the radius-22 emitter circle
 // visible through 32 px solid tiles. No sampling / no ray bands: the cone from
 // the pixel to the emitter is intersected with the solid tiles in front of it
 // (candidate tiles come from the centre tile-DDA and its 1-ring), blocked slope
 // intervals are merged, and the exact disc area CDF gives the visible fraction.
-// Solid texels use the same coverage with their own tile ignored (the wall
-// surface itself), so walls fade in/out smoothly with no whole-tile neighbour
-// fill. t0 = occ (slot 1, R = occluder), u = Params, outImg = raw mask (slot 6).
+// Solid texels use the clean baseline wall-block DDA (no per-pixel wall teeth).
+// t0 = occ (slot 1, R = occluder), u = Params, outImg = raw mask (slot 6).
 
 struct Params {
   scene_w: u32,
@@ -82,10 +81,10 @@ struct Params {
 const MASK_MAX: f32 = 640.0;
 // Emitter ellipse semi-axes (scene px), inscribed in the 22x34 player box
 // (half extents 11x17) so it never overlaps a solid tile.
-const EMIT_A: f32 = 10.25;
-const EMIT_B: f32 = 16.25;
-const INV_A: f32 = 1.0 / 10.25;
-const INV_B: f32 = 1.0 / 16.25;
+const EMIT_A: f32 = 22.0;
+const EMIT_B: f32 = 22.0;
+const INV_A: f32 = 1.0 / 22.0;
+const INV_B: f32 = 1.0 / 22.0;
 const PI_F: f32 = 3.14159265358979;
 const MAX_IV: i32 = 8;
 
@@ -113,11 +112,10 @@ fn frac_cdf(t: f32, d: f32) -> f32 {
 // Returns (lo, hi, ok): blocked emitter-space slope interval for one solid tile,
 // or ok=0 when the tile does not block any part of the emitter cone.
 fn candidate_interval(px: vec2f, c: vec2f, q: vec2f, e: vec2f, f: vec2f, tc: f32,
-                      txi: i32, tyi: i32, stx: i32, sty: i32, skip_own: bool) -> vec3f {
+                      txi: i32, tyi: i32) -> vec3f {
   let maxx = max(i32(u.scene_w) / 32 - 1, 0);
   let maxy = max(i32(u.scene_h) / 32 - 1, 0);
   if (txi < 0 || tyi < 0 || txi > maxx || tyi > maxy) { return vec3f(0.0, 0.0, 0.0); }
-  if (skip_own && txi == stx && tyi == sty) { return vec3f(0.0, 0.0, 0.0); }
   if (!tile_solid(txi, tyi)) { return vec3f(0.0, 0.0, 0.0); }
   let x0 = f32(txi) * 32.0;
   let y0 = f32(tyi) * 32.0;
@@ -197,9 +195,6 @@ fn candidate_interval(px: vec2f, c: vec2f, q: vec2f, e: vec2f, f: vec2f, tc: f32
 
 fn visibility_at(px: vec2f) -> f32 {
   let c = vec2f(u.player_x, u.player_y);
-  let stx = i32(floor(px.x / 32.0));
-  let sty = i32(floor(px.y / 32.0));
-  let skip_own = tile_solid(stx, sty);
   let rel = px - c;
   // Inside the player's own open box every emitter point is visible.
   if (abs(rel.x) <= 11.0 && abs(rel.y) <= 17.0) { return 1.0; }
@@ -250,7 +245,7 @@ fn visibility_at(px: vec2f) -> f32 {
         ctxi = tx + ci - 1;
         ctyi = ty + stepy;
       }
-      let res = candidate_interval(pw, c, q, e, f, tc, ctxi, ctyi, stx, sty, skip_own);
+      let res = candidate_interval(pw, c, q, e, f, tc, ctxi, ctyi);
       if (res.z > 0.5) {
         var nl = res.x;
         var nh = res.y;
@@ -317,12 +312,59 @@ fn visibility_at(px: vec2f) -> f32 {
   return clamp(1.0 - blocked, 0.0, 1.0);
 }
 
+fn smooth01(t: f32) -> f32 {
+  let x = clamp(t, 0.0, 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
+// Solid wall texels: clean baseline tile-DDA (whole wall block where the ray
+// first enters the wall), avoiding per-pixel shadow teeth inside wall rows.
+fn solid_visibility(px: vec2f) -> f32 {
+  let pp = vec2f(u.player_x, u.player_y);
+  let d = px - pp;
+  let dist = length(d);
+  if (dist < 2.0) { return 1.0; }
+  let dir = d / dist;
+  var tx = i32(floor(pp.x / 32.0));
+  var ty = i32(floor(pp.y / 32.0));
+  var first_entry: f32 = -1.0;
+  if (tile_solid(tx, ty)) {
+    first_entry = 0.0;
+  } else {
+    let stepx = select(-1, 1, dir.x > 0.0);
+    let stepy = select(-1, 1, dir.y > 0.0);
+    var tmaxx: f32 = 1e30;
+    var tmaxy: f32 = 1e30;
+    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
+    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
+    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
+    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
+    let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+    let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+    var t: f32 = 0.0;
+    var n: i32 = 0;
+    loop {
+      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+      else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+      if (t >= dist) { break; }
+      if (tile_solid(tx, ty)) { first_entry = t; break; }
+      n += 1;
+      if (n > 256) { break; }
+    }
+  }
+  if (first_entry < 0.0) { return 1.0; }
+  let behind = dist - first_entry - max(u.wall_depth, 0.0);
+  return 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) id: vec3u) {
   let md = mask_dims();
   if (i32(id.x) >= md.x || i32(id.y) >= md.y) { return; }
   let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(f32(md.x), f32(md.y));
   let sp = vec2f(u.view_x, u.view_y) + uv * vec2f(u.view_w, u.view_h);
-  let vis = visibility_at(sp);
+  let tx = i32(floor(sp.x / 32.0));
+  let ty = i32(floor(sp.y / 32.0));
+  let vis = select(visibility_at(sp), solid_visibility(sp), tile_solid(tx, ty));
   textureStore(outImg, vec2i(i32(id.x), i32(id.y)), vec4f(vis, 1.0, 0.0, 1.0));
 }

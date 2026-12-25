@@ -22,13 +22,14 @@ presets, and test lighting/visibility/player-absorption behaviour.
   fruit lights update through compact RGBA region uploads and appear in the
   next sweep.
 - **Visibility mask** (`shaders/vis_raw.wgsl` + `vis_blur.wgsl`): half-res
-  view-space mask of the exact visible area fraction of the player-sized emitter
-  ellipse through solid tiles, smoothed by a separable 9-tap Gaussian and
-  sampled bilinearly by composite for smooth radius penumbra edges.
+  view-space mask of the exact visible area fraction of a radius-22 emitter
+  circle through solid tiles (walls use baseline tile-DDA), smoothed by a
+  separable 9-tap Gaussian and sampled bilinearly by composite for smooth
+  radius penumbra edges.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Vision**: analytic finite-size emitter ellipse mask + separable Gaussian
+- **Vision**: analytic finite-radius emitter circle mask + separable Gaussian
   blur (640×640 slots 6/7/8, 3 mask dispatches) — smooth penumbra and slight
   corner see-around; no memory layer, outer-block fill, polar/SDF tables, or
   ray-sampling bands.

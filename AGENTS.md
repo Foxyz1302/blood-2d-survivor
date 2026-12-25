@@ -77,20 +77,20 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision is an exact finite-size emitter visibility mask: `shaders/vis_raw.wgsl`
-  computes per mask texel the analytic visible area fraction of the player-sized
-  emitter ellipse (10.25×16.25 px semi-axes, inscribed in the 22×34 player box)
-  through 32px solid tiles (tile-DDA candidates, merged blocked slope intervals,
-  closed-form disc-area CDF); solid texels use the same coverage with only their
-  own tile ignored (smooth wall faces, no neighbour whole-tile fill). Then
-  `shaders/vis_blur.wgsl` runs two separable normalized 9-tap Gaussian passes
-  (reserved0 horizontal/vertical; raw slot 6 → H slot 8 → V slot 7) and
-  composite samples slot 7 bilinearly via binding 5. Mask textures are 640×640
-  RGBA16F slots 6/7/8, fixed 80×80 dispatch grid. Executor bind layout has 6
-  entries in native `gpu_exec.c` and `web/host.js` (binding 5 sampled texture,
-  default 1×1). No memory layer, no outer-block neighbour rule, no ray-sampling
-  bands. Floor albedo pattern in `raster_tile_base` is baseline; personal light
-  subtle dark-gated radius 64/gain 0.28.
+- Vision is an exact finite-radius emitter visibility mask: `shaders/vis_raw.wgsl`
+  computes per open mask texel the analytic visible area fraction of a radius-22
+  emitter circle through 32px solid tiles (tile-DDA candidates, merged blocked
+  slope intervals, closed-form disc-area CDF). Solid wall texels use the clean
+  baseline tile-DDA wall-block rule (`solid_visibility`, no per-pixel wall
+  teeth, no neighbour whole-tile fill). Then `shaders/vis_blur.wgsl` runs two
+  separable normalized 9-tap Gaussian passes (reserved0 horizontal/vertical;
+  raw slot 6 → H slot 8 → V slot 7) and composite samples slot 7 bilinearly via
+  binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8, fixed 80×80 dispatch
+  grid. Executor bind layout has 6 entries in native `gpu_exec.c` and
+  `web/host.js` (binding 5 sampled texture, default 1×1). No memory layer, no
+  outer-block neighbour rule, no ray-sampling bands. Floor albedo pattern in
+  `raster_tile_base` is baseline; personal light subtle dark-gated radius
+  64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
