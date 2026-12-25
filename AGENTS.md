@@ -77,14 +77,13 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision is the clean restored per-pixel tile-DDA in `composite.wgsl`:
-  `visibility_at` traces 32px tiles from player to pixel; open pixels fade
-  behind first solid entry (`wall_depth=0`, `wall_fade=24`; walls are 32px thick
-  so thin walls block); solid pixels return 1 only when a 4-neighbor open tile
-  center passes `los_point` (whole outer wall block visible, interior hidden).
-  Do NOT add explored memory, polar/SDF tables, multi-ray bands, or silhouette
-  corner tracking — all of those caused regressions and were removed. Memory
-  storage fields in `Game`/`occ.G` are gone; keep `occ` purely occluder+emission.
+- Vision is the exact restored baseline per-pixel tile-DDA in
+  `composite.wgsl` (same as 5acff26): trace 32px tiles from player to pixel;
+  open pixels fade `behind = dist - first_entry - wall_depth` over `wall_fade`
+  (`wall_depth=32`, `wall_fade=12`). No solid-tile neighbor rule, memory,
+  polar/SDF tables, multi-ray bands, or silhouette tracking — those were all
+  reverted after regressions. Floor albedo pattern in `raster_tile_base` is
+  also baseline. Personal light subtle dark-gated radius 64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp

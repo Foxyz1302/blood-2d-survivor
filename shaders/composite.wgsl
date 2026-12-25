@@ -110,86 +110,43 @@ fn tile_solid(tx: i32, ty: i32) -> bool {
   return textureLoad(t2, c, 0).r > 0.5;
 }
 
-fn los_point(q: vec2f) -> bool {
-  let pp = vec2f(u.player_x, u.player_y);
-  let d = q - pp;
-  let dist = length(d);
-  if (dist < 2.0) { return true; }
-  let dir = d / dist;
-  var tx = i32(floor(pp.x / 32.0));
-  var ty = i32(floor(pp.y / 32.0));
-  if (tile_solid(tx, ty)) { return false; }
-  let stepx = select(-1, 1, dir.x > 0.0);
-  let stepy = select(-1, 1, dir.y > 0.0);
-  var tmaxx: f32 = 1e30;
-  var tmaxy: f32 = 1e30;
-  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
-  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
-  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
-  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
-  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
-  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
-  var t: f32 = 0.0;
-  var n: i32 = 0;
-  loop {
-    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-    if (t >= dist) { break; }
-    if (tile_solid(tx, ty)) { return false; }
-    n += 1;
-    if (n > 256) { break; }
-  }
-  return true;
-}
-
 fn visibility_at(p: vec2f) -> f32 {
   let pp = vec2f(u.player_x, u.player_y);
-  let tx = i32(floor(p.x / 32.0));
-  let ty = i32(floor(p.y / 32.0));
-  if (tile_solid(tx, ty)) {
-    for (var j = 0; j < 4; j++) {
-      let nx = tx + select(select(0, -1, (j & 1) == 0), 1, j == 1);
-      let ny = ty + select(select(0, -1, (j & 1) == 0), 1, j == 2);
-      if (!tile_solid(nx, ny)) {
-        let q = vec2f(f32(nx) * 32.0 + 16.0, f32(ny) * 32.0 + 16.0);
-        if (los_point(q)) { return 1.0; }
-      }
-    }
-    return 0.0;
-  }
   let d = p - pp;
   let dist = length(d);
   if (dist < 2.0) { return 1.0; }
   let dir = d / dist;
-  var itx = i32(floor(pp.x / 32.0));
-  var ity = i32(floor(pp.y / 32.0));
+  var tx = i32(floor(pp.x / 32.0));
+  var ty = i32(floor(pp.y / 32.0));
   var first_entry: f32 = -1.0;
-  if (tile_solid(itx, ity)) {
+  if (tile_solid(tx, ty)) {
     first_entry = 0.0;
   } else {
     let stepx = select(-1, 1, dir.x > 0.0);
     let stepy = select(-1, 1, dir.y > 0.0);
     var tmaxx: f32 = 1e30;
     var tmaxy: f32 = 1e30;
-    if (dir.x > 0.0) { tmaxx = (f32(itx + 1) * 32.0 - pp.x) / dir.x; }
-    else if (dir.x < 0.0) { tmaxx = (f32(itx) * 32.0 - pp.x) / dir.x; }
-    if (dir.y > 0.0) { tmaxy = (f32(ity + 1) * 32.0 - pp.y) / dir.y; }
-    else if (dir.y < 0.0) { tmaxy = (f32(ity) * 32.0 - pp.y) / dir.y; }
+    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
+    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
+    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
+    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
     let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
     let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
     var t: f32 = 0.0;
     var n: i32 = 0;
     loop {
-      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; itx += stepx; }
-      else { t = tmaxy; tmaxy += tdeltay; ity += stepy; }
+      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+      else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
       if (t >= dist) { break; }
-      if (tile_solid(itx, ity)) { first_entry = t; break; }
+      if (tile_solid(tx, ty)) { first_entry = t; break; }
       n += 1;
-      if (n > 256) { break; }
+      if (n > 128) { break; }
     }
   }
   if (first_entry < 0.0) { return 1.0; }
-  let behind = dist - first_entry - max(u.wall_depth, 0.0);
+  let wall_end = first_entry + max(u.wall_depth, 0.0);
+  if (dist <= wall_end) { return 1.0; }
+  let behind = dist - wall_end;
   return 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
 }
 

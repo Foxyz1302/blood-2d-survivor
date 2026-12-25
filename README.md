@@ -26,15 +26,12 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Vision**: restored clean per-pixel 32px tile-DDA visibility in
-  `shaders/composite.wgsl`: open pixels fade behind the first wall entry
-  (`wall_fade=24`, `wall_depth=0`, so thin walls block); solid pixels show the
-  whole outer wall block when an adjacent open tile has line of sight, while
-  interior wall layers stay hidden. No memory layer, polar/SDF tables, or
-  multi-ray bands.
-- **Lighting keepers**: finite-range sweep attenuation, dark-gated personal
-  light (radius 96, gain 0.55, invisible in lit rooms), analytic player-cell
-  absorption + denser emitter sampling, runtime dynamic sweep, fruit demo.
+- **Vision**: restored exact per-pixel 32px tile-DDA baseline (`wall_depth=32`,
+  `wall_fade=12`) — no thin-wall/outer-block rules, no memory layer,
+  polar/SDF tables, or multi-ray bands.
+- **Lighting keepers**: finite-range sweep attenuation, subtle dark-gated
+  personal light (radius 64, gain 0.28), analytic player-cell absorption +
+  denser emitter sampling, runtime dynamic sweep, fruit demo.
 - **Physics**: simple Box2D box/rect prototype for now; proper character
   controller deferred (rounded/segment/CCD experiment reverted).
 - **Frametime profiler**: web overlay (settings panel or `P`) with graph,
@@ -155,11 +152,11 @@ current working directory.
 - **Display pass** (`shaders/project.wgsl`): reconstructs averaged saved-bin
   radiance for the visible world-grid window into slot 4.
 - **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
-  per-pixel 32px tile-DDA visibility (open fade behind first wall; outer solid
-  wall block shown when adjacent open tile is visible), dark-gated personal
-  light (radius 96/gain 0.55), flashlight cone, emissive bloom from `occ`, and
-  player overlay. Sweep transports attenuated radiance (`light_atten`);
-  material uses analytic player-AABB/cell overlap + 8x8 emitter-cell samples.
+  restored per-pixel 32px tile-DDA visibility (wall depth 32 / fade 12),
+  subtle dark-gated personal light (radius 64/gain 0.28), flashlight cone,
+  emissive bloom from `occ`, and player overlay. Sweep transports attenuated
+  radiance (`light_atten`); material uses analytic player-AABB/cell overlap +
+  8x8 emitter-cell samples. Floor tile albedo is back to baseline.
 - **Dynamic updates** (`src/game_core.blood`): `DirtyRect` queue +
   `raster_tile`/`set_tile_live` (destructible tiles), `move_emissive` /
   `add_emissive` / `remove_emissive` (moving lamps/fruit lights) upload only
