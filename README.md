@@ -26,8 +26,8 @@ presets, and test lighting/visibility/player-absorption behaviour.
 - **Dynamic emissive demo**: glowing fruit lamps near spawn sway more as the
   player passes; `web_move_emissive` / `web_break_tile` debug exports expose
   moving lamps and destructible tile updates.
-- **Vision**: restored exact per-pixel 32px tile-DDA baseline (`wall_depth=32`,
-  `wall_fade=12`) — no thin-wall/outer-block rules, no memory layer,
+- **Vision**: per-pixel 32px tile-DDA with soft wall fade (`wall_depth=2`,
+  `wall_fade=30`, checkpoint 2026-12-26) — no thin-wall/outer-block rules, no memory layer,
   polar/SDF tables, or multi-ray bands.
 - **Lighting keepers**: finite-range sweep attenuation, subtle dark-gated
   personal light (radius 64, gain 0.28), analytic player-cell absorption +

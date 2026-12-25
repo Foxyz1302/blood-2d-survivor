@@ -80,7 +80,8 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 - Vision is the exact restored baseline per-pixel tile-DDA in
   `composite.wgsl` (same as 5acff26): trace 32px tiles from player to pixel;
   open pixels fade `behind = dist - first_entry - wall_depth` over `wall_fade`
-  (`wall_depth=32`, `wall_fade=12`). No solid-tile neighbor rule, memory,
+  (`wall_depth=2`, `wall_fade=30` — the 2026-12-26 checkpoint; see
+  docs/notes/2026-12-26-vision-checkpoint.md). No solid-tile neighbor rule, memory,
   polar/SDF tables, multi-ray bands, or silhouette tracking — those were all
   reverted after regressions. Floor albedo pattern in `raster_tile_base` is
   also baseline. Personal light subtle dark-gated radius 64/gain 0.28.
