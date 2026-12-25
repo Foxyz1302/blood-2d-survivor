@@ -49,7 +49,7 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
   160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
-  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/34; keep
+  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/30; keep
   wall_depth < tile width to avoid see-through walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
@@ -77,14 +77,14 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision (`composite.wgsl`) is per-pixel smooth average of point LOS DDAs
-  from 5 lateral origins across the player disc (vision_radius 22, wall_depth
-  2 / wall_fade 34): finite-size viewer, soft penumbra, slight see-around at
-  corners; walls use `los_wall` so solid pixels fade with depth instead of
-  whole-tile wall fill. No memory, profile/mask atlas, polar/SDF tables,
-  wall-block neighbour rule, or silhouette tracking — those were reverted
-  after regressions. Floor albedo pattern in `raster_tile_base` is baseline.
-  Personal light is subtle dark-gated radius 64/gain 0.28.
+- Vision (`composite.wgsl`) is the analytic finite-radius disc-emitter
+  penumbra over 32px tile occluders (vision_radius 16, vision_soft 2,
+  wall_depth 2 / wall_fade 30): continuous half-plane coverage, soft penumbra,
+  slight corner see-around, solid wall pixels fade with depth. No multi-origin
+  ray bands, memory, mask atlas, whole-tile wall fill, polar/SDF tables, or
+  silhouette tracking — those were reverted after regressions. Floor albedo
+  pattern in `raster_tile_base` is baseline. Personal light is subtle
+  dark-gated radius 64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp

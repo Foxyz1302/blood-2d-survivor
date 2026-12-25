@@ -1,8 +1,8 @@
 // composite.wgsl -- fullscreen composite (vertex + fragment).
 // Layout: t0 = albedo/scene (RGBA8), t1 = world display radiance
 // (RGBA16F, world-anchored, alpha = 1), t2 = occ/emissive (RGBA8),
-// u = 256-byte Params. Visibility is computed per pixel as the smooth average
-// of point LOS DDAs from 5 lateral origins across the player disc.
+// u = 256-byte Params. Visibility is computed per pixel with an analytic
+// finite-radius disc-emitter penumbra over 32 px tile occluders.
 // Composite = warm ambient + bilinear swept radiance with LOS base +
 // inline smooth emission bloom + additive cursor flashlight beam + direct
 // emissive discs gated by LOS.
@@ -111,100 +111,119 @@ fn tile_solid(tx: i32, ty: i32) -> bool {
   return textureLoad(t2, c, 0).r > 0.5;
 }
 
-fn los_open(o: vec2f, p: vec2f) -> f32 {
-  let d = o - p;
-  let dist = length(d);
-  if (dist < 0.001) { return 1.0; }
-  let dir = d / dist;
-  var tx = i32(floor(p.x / 32.0));
-  var ty = i32(floor(p.y / 32.0));
-  let stepx = select(-1, 1, dir.x > 0.0);
-  let stepy = select(-1, 1, dir.y > 0.0);
-  var tmaxx: f32 = 1e30;
-  var tmaxy: f32 = 1e30;
-  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - p.x) / dir.x; }
-  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - p.x) / dir.x; }
-  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - p.y) / dir.y; }
-  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - p.y) / dir.y; }
-  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
-  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
-  var t: f32 = 0.0;
-  var n: i32 = 0;
-  loop {
-    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-    if (t >= dist) { break; }
-    if (tile_solid(tx, ty)) { return 0.0; }
-    n += 1;
-    if (n > 256) { break; }
-  }
-  return 1.0;
+fn halfplane_frac(h: f32, r: f32) -> f32 {
+  let x = clamp(h / max(r, 0.0001), 0.0, 1.0);
+  return 0.5 + (asin(x) + x * sqrt(max(1.0 - x * x, 0.0))) / 3.14159265;
 }
 
-fn los_wall(o: vec2f, p: vec2f) -> f32 {
-  let d = o - p;
-  let dist = length(d);
-  if (dist < 0.001) { return 1.0; }
-  let dir = d / dist;
-  var tx = i32(floor(p.x / 32.0));
-  var ty = i32(floor(p.y / 32.0));
-  let stepx = select(-1, 1, dir.x > 0.0);
-  let stepy = select(-1, 1, dir.y > 0.0);
-  var tmaxx: f32 = 1e30;
-  var tmaxy: f32 = 1e30;
-  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - p.x) / dir.x; }
-  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - p.x) / dir.x; }
-  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - p.y) / dir.y; }
-  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - p.y) / dir.y; }
-  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
-  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
-  var t: f32 = 0.0;
-  var t_exit: f32 = dist;
-  var exited = false;
-  var n: i32 = 0;
-  loop {
-    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-    if (t >= dist) { break; }
-    if (!tile_solid(tx, ty)) { t_exit = t; exited = true; break; }
-    n += 1;
-    if (n > 256) { break; }
-  }
-  if (!exited) { return 1.0; }
-  loop {
-    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-    if (t >= dist) { break; }
-    if (tile_solid(tx, ty)) { return 0.0; }
-    n += 1;
-    if (n > 256) { break; }
-  }
-  return 1.0 - smooth01(max(t_exit - u.wall_depth, 0.0) / max(u.wall_fade, 1.0));
-}
-
-fn vis_sample(o: vec2f, p: vec2f, start_solid: bool) -> f32 {
-  if (start_solid) { return los_wall(o, p); }
-  return los_open(o, p);
+fn side_fully_blocked(l: f32, along: f32, dist2: f32, r2: f32) -> bool {
+  let l2 = l * l;
+  return dist2 * l2 >= r2 * (along * along + l2);
 }
 
 fn visibility_at(p: vec2f) -> f32 {
   let pp = vec2f(u.player_x, u.player_y);
-  let to_p = pp - p;
-  let dist = length(to_p);
+  let to_player = pp - p;
+  let dist = length(to_player);
   if (dist < 2.0) { return 1.0; }
-  let dir = to_p / dist;
-  let perp = vec2f(-dir.y, dir.x);
-  let start_solid = tile_solid(i32(floor(p.x / 32.0)), i32(floor(p.y / 32.0)));
-  let r = max(u.vision_radius, 0.5);
-  let v0 = vis_sample(pp, p, start_solid);
-  if (v0 >= 0.999) { return 1.0; }
-  let v1 = vis_sample(pp + perp * r, p, start_solid);
-  let v2 = vis_sample(pp - perp * r, p, start_solid);
-  if (v0 <= 0.001 && v1 <= 0.001 && v2 <= 0.001) { return 0.0; }
-  let v3 = vis_sample(pp + perp * (r * 0.5), p, start_solid);
-  let v4 = vis_sample(pp - perp * (r * 0.5), p, start_solid);
-  let avg = (v0 + v1 + v2 + v3 + v4) * 0.2;
-  return smooth01(avg);
+  let dir = to_player / dist;
+  var tx = i32(floor(p.x / 32.0));
+  var ty = i32(floor(p.y / 32.0));
+  let stepx = select(-1, 1, dir.x > 0.0);
+  let stepy = select(-1, 1, dir.y > 0.0);
+  var tmaxx: f32 = 1e30;
+  var tmaxy: f32 = 1e30;
+  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - p.x) / dir.x; }
+  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - p.x) / dir.x; }
+  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - p.y) / dir.y; }
+  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - p.y) / dir.y; }
+  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+  if (tile_solid(tx, ty)) {
+    var t_exit = dist;
+    var s: i32 = 0;
+    loop {
+      if (tmaxx < tmaxy) { t_exit = tmaxx; tmaxx += tdeltax; tx += stepx; }
+      else { t_exit = tmaxy; tmaxy += tdeltay; ty += stepy; }
+      if (t_exit >= dist) { t_exit = dist; break; }
+      if (!tile_solid(tx, ty)) { break; }
+      s += 1;
+      if (s > 128) { break; }
+    }
+    if (t_exit < dist) {
+      var occluded = false;
+      loop {
+        var t: f32 = 0.0;
+        if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+        else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+        if (t >= dist) { break; }
+        if (tile_solid(tx, ty)) { occluded = true; break; }
+        s += 1;
+        if (s > 128) { break; }
+      }
+      if (occluded) { return 0.0; }
+    }
+    return 1.0 - smooth01(max(t_exit - u.wall_depth, 0.0) / max(u.wall_fade, 0.0001));
+  }
+  var has = false;
+  var lmin: f32 = 0.0;
+  var amin: f32 = 1.0;
+  var lmax: f32 = 0.0;
+  var amax: f32 = 1.0;
+  var n: i32 = 0;
+  let r = max(u.vision_radius, 0.001);
+  let r2 = r * r;
+  let dist2 = dist * dist;
+  let max_tx = max(i32(u.scene_w) / 32 - 1, 0);
+  let max_ty = max(i32(u.scene_h) / 32 - 1, 0);
+  loop {
+    var t: f32 = 0.0;
+    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+    if (t >= dist) { break; }
+    n += 1;
+    if (n > 128) { break; }
+    if (!tile_solid(tx, ty)) { continue; }
+    for (var ny = -1; ny <= 1; ny++) {
+      for (var nx = -1; nx <= 1; nx++) {
+        let cx_tile = tx + nx;
+        let cy_tile = ty + ny;
+        if (cx_tile < 0 || cy_tile < 0 || cx_tile > max_tx || cy_tile > max_ty) { continue; }
+        if (!((nx == 0) && (ny == 0)) && !tile_solid(cx_tile, cy_tile)) { continue; }
+        let bx = f32(cx_tile) * 32.0;
+        let by = f32(cy_tile) * 32.0;
+        for (var ci = 0; ci < 4; ci++) {
+          let vx = bx + f32(ci & 1) * 32.0 - p.x;
+          let vy = by + f32((ci >> 1) & 1) * 32.0 - p.y;
+          let along = dir.x * vx + dir.y * vy;
+          if (along > 1e-3) {
+            let l = dir.x * vy - dir.y * vx;
+            if (!has) {
+              has = true;
+              lmin = l; amin = along;
+              lmax = l; amax = along;
+            } else {
+              if (l * amin < lmin * along) { lmin = l; amin = along; }
+              if (l * amax > lmax * along) { lmax = l; amax = along; }
+            }
+          }
+        }
+      }
+    }
+    if (lmin < 0.0 && lmax > 0.0 &&
+        side_fully_blocked(lmin, amin, dist2, r2) &&
+        side_fully_blocked(lmax, amax, dist2, r2)) {
+      return 0.0;
+    }
+  }
+  if (!has) { return 1.0; }
+  if (lmin > 0.0) { lmin = 0.0; amin = 1.0; }
+  if (lmax < 0.0) { lmax = 0.0; amax = 1.0; }
+  let h0 = dist * abs(lmin) / sqrt(amin * amin + lmin * lmin);
+  let h1 = dist * abs(lmax) / sqrt(amax * amax + lmax * lmax);
+  let f0 = halfplane_frac(h0, r);
+  let f1 = halfplane_frac(h1, r);
+  return clamp(u.vision_soft * (2.0 - f0 - f1), 0.0, 1.0);
 }
 
 fn flashlight_beam(p: vec2f, vis: f32) -> f32 {
