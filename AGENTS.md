@@ -82,11 +82,11 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   emitter circle through 32px solid tiles (tile-DDA candidates, merged blocked
   slope intervals, closed-form disc-area CDF). Solid wall texels use the clean
   baseline tile-DDA wall-block rule (`solid_visibility`, no per-pixel wall
-  teeth, no neighbour whole-tile fill). Then `shaders/vis_blur.wgsl` runs two
-  separable normalized 9-tap Gaussian passes (reserved0 horizontal/vertical;
-  raw slot 6 → H slot 8 → V slot 7) and composite samples slot 7 bilinearly via
-  binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8, fixed 80×80 dispatch
-  grid. Executor bind layout has 6 entries in native `gpu_exec.c` and
+  teeth, no neighbour whole-tile fill). The raw mask (slot 6) is sampled
+  bilinearly by composite via binding 5 without a post-blur pass; the analytic
+  area CDF already gives the smooth penumbra edge. Mask textures are 640×640
+  RGBA16F slots 6/7/8, fixed 80×80 dispatch grid (vis_blur shader remains
+  loaded but is not dispatched). Executor bind layout has 6 entries in native `gpu_exec.c` and
   `web/host.js` (binding 5 sampled texture, default 1×1). No memory layer, no
   outer-block neighbour rule, no ray-sampling bands. Floor albedo pattern in
   `raster_tile_base` is baseline; personal light subtle dark-gated radius
