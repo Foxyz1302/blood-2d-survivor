@@ -1,0 +1,189 @@
+namespace game
+
+pub const LIGHT_W: u32 = 1024
+pub const LIGHT_H: u32 = 448
+pub const BINS: u32 = 8
+pub const DIRS: u32 = 16
+
+pub struct Passes {
+    pub ctx: u64
+    pub frame: u64
+    pub shader_bytes: Vec<Vec<u8>>
+    pub linear_mode: bool
+}
+
+fn set_defaults(ctx: u64) needs { GpuExec } {
+    let _ = GpuExec.set_u32(ctx, 0u32, 0u32, SCENE_W.to_u32())
+    let _ = GpuExec.set_u32(ctx, 0u32, 4u32, SCENE_H.to_u32())
+    let _ = GpuExec.set_u32(ctx, 0u32, 8u32, LIGHT_W)
+    let _ = GpuExec.set_u32(ctx, 0u32, 12u32, LIGHT_H)
+    let _ = GpuExec.set_u32(ctx, 0u32, 16u32, BINS)
+    let _ = GpuExec.set_u32(ctx, 0u32, 20u32, DIRS)
+    let _ = GpuExec.set_f32(ctx, 0u32, 24u32, 0.16)
+    let _ = GpuExec.set_f32(ctx, 0u32, 28u32, 2.2)
+    let _ = GpuExec.set_f32(ctx, 0u32, 32u32, 0.0)
+    let _ = GpuExec.set_u32(ctx, 0u32, 36u32, 1u32)
+    let _ = GpuExec.set_f32(ctx, 0u32, 56u32, 26.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 60u32, 18.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 64u32, 0.5)
+    let _ = GpuExec.set_u32(ctx, 0u32, 68u32, 0u32)
+    let _ = GpuExec.set_u32(ctx, 0u32, 72u32, 0u32)
+    let _ = GpuExec.set_u32(ctx, 0u32, 76u32, 0u32)
+    let _ = GpuExec.set_f32(ctx, 0u32, 80u32, 2000.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 84u32, 900.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 88u32, 0.8192)
+    let _ = GpuExec.set_f32(ctx, 0u32, 92u32, 0.9659)
+    let _ = GpuExec.set_f32(ctx, 0u32, 96u32, 0.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 100u32, 0.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 104u32, 0.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 108u32, 3.2)
+    let _ = GpuExec.set_f32(ctx, 0u32, 112u32, 0.5)
+    let _ = GpuExec.set_f32(ctx, 0u32, 116u32, 0.85)
+    let _ = GpuExec.set_f32(ctx, 0u32, 120u32, 0.95)
+    let _ = GpuExec.set_f32(ctx, 0u32, 124u32, 1.00)
+    let _ = GpuExec.set_f32(ctx, 0u32, 128u32, 1.12)
+    let _ = GpuExec.set_f32(ctx, 0u32, 132u32, 18.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 136u32, 11.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 140u32, 0.0008)
+    let _ = GpuExec.set_f32(ctx, 0u32, 216u32, 0.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 220u32, 0.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 224u32, SCENE_W.to_f32())
+    let _ = GpuExec.set_f32(ctx, 0u32, 228u32, SCENE_H.to_f32())
+    let _ = GpuExec.set_f32(ctx, 0u32, 240u32, 34.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 244u32, 2.3)
+    let _ = GpuExec.set_f32(ctx, 0u32, 248u32, 32.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 252u32, 12.0)
+    let prev_frac: f32 = 0.0
+    let i: u32 = 0
+    while i < 8u32 {
+        let frac = (i + 1u32).to_f32() / DIRS.to_f32()
+        let p0 = 0.5 - 0.5 * std.f32.cos(std.f32.PI * prev_frac)
+        let p1 = 0.5 - 0.5 * std.f32.cos(std.f32.PI * frac)
+        let mid = 0.5 * (prev_frac + frac)
+        let slope = std.f32.tan(mid * std.f32.PI * 0.25)
+        let _ = GpuExec.set_f32(ctx, 0u32, 144u32 + i * 4u32, slope)
+        let _ = GpuExec.set_f32(ctx, 0u32, 176u32 + i * 4u32, p1 - p0)
+        prev_frac = frac
+        i += 1
+    }
+}
+
+pub fn Passes.setup(sdl_window: u64) -> Passes needs { GpuExec, std.sys.Fs } {
+    let ctx = GpuExec.create(sdl_window)
+    let cache: Vec<Vec<u8>> = []
+    let i: u32 = 0
+    while i < 4u32 {
+        cache.push([])
+        i += 1
+    }
+    let p = Passes { ctx: ctx, frame: 0u64, shader_bytes: cache, linear_mode: false }
+    reload(mut p)
+    let sweep_rows = BINS * (DIRS + 1u32) + BINS * LIGHT_H
+    let state_w = std.num.max(LIGHT_W, LIGHT_H)
+    let _ = GpuExec.texture(ctx, 0u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
+    let _ = GpuExec.texture(ctx, 1u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
+    let _ = GpuExec.texture(ctx, 2u32, state_w, sweep_rows, 1u32, 3u32)
+    let _ = GpuExec.texture(ctx, 3u32, state_w, sweep_rows, 1u32, 3u32)
+    let _ = GpuExec.texture(ctx, 4u32, LIGHT_W, LIGHT_H, 1u32, 3u32)
+    let _ = GpuExec.texture(ctx, 5u32, LIGHT_W, LIGHT_H, 1u32, 3u32)
+    let _ = GpuExec.buffer(ctx, 0u32, 256u32)
+    set_defaults(ctx)
+    let b0 = [2u32, 5u32, 1u32, 0u32, 3u32]
+    let b1 = [3u32, 5u32, 1u32, 0u32, 2u32]
+    let b2 = [2u32, 3u32, 1u32, 0u32, 4u32]
+    let b3 = [0u32, 4u32, 1u32, 0u32]
+    let b4 = [1u32, 1u32, 1u32, 0u32, 5u32]
+    let _ = GpuExec.bind(ctx, 0u32, b0, 5u32)
+    let _ = GpuExec.bind(ctx, 1u32, b1, 5u32)
+    let _ = GpuExec.bind(ctx, 2u32, b2, 5u32)
+    let _ = GpuExec.bind(ctx, 3u32, b3, 4u32)
+    let _ = GpuExec.bind(ctx, 4u32, b4, 5u32)
+    p
+}
+
+pub fn Passes.reload(mut p: Passes) -> u32 needs { GpuExec, std.sys.Fs } {
+    if p.ctx == 0u64 { return 0u32 }
+    let paths: [str; 4] = ["shaders/sweep.wgsl", "shaders/project.wgsl", "shaders/composite.wgsl", "shaders/material.wgsl"]
+    let cpaths: [std.ffi.CStr; 4] = [c"shaders/sweep.wgsl", c"shaders/project.wgsl", c"shaders/composite.wgsl", c"shaders/material.wgsl"]
+    let entries: [std.ffi.CStr; 4] = [c"cs", c"cs", c"fs", c"cs"]
+    let computes: [u32; 4] = [1u32, 1u32, 0u32, 1u32]
+    let n: u32 = 0
+    let i: u32 = 0
+    while i < 4u32 {
+        let bytes = try { std.sys.Fs.read(paths[i.to_u64()])? } catch { std.sys.IoError { .. } => [] }
+        if bytes != p.shader_bytes[i.to_u64()] {
+            if GpuExec.shader(p.ctx, i, cpaths[i.to_u64()]) == 0 &&
+               GpuExec.pipeline(p.ctx, i, computes[i.to_u64()], entries[i.to_u64()]) == 0 {
+                p.shader_bytes[i.to_u64()] = bytes
+                n += 1
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn Passes.frame(mut p: Passes, albedo: [u8], occ: [u8], upload: bool, px: f32, py: f32, fx: f32, fy: f32, mode: u32, time: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32, headless: bool) -> u8 needs { GpuExec } {
+    if p.ctx == 0u64 { return 1 }
+    p.frame += 1
+    let ctx = p.ctx
+    if upload {
+        let _ = GpuExec.upload_tex(ctx, 0u32, albedo, SCENE_RGBA.to_u32())
+        let _ = GpuExec.upload_tex(ctx, 1u32, occ, SCENE_RGBA.to_u32())
+        let _ = GpuExec.set_f32(ctx, 0u32, 216u32, 0.0)
+        let _ = GpuExec.set_f32(ctx, 0u32, 220u32, 0.0)
+        let _ = GpuExec.set_f32(ctx, 0u32, 224u32, SCENE_W.to_f32())
+        let _ = GpuExec.set_f32(ctx, 0u32, 228u32, SCENE_H.to_f32())
+        let _ = GpuExec.dispatch(ctx, 3u32, 4u32, (LIGHT_W + 7u32) / 8u32, (LIGHT_H + 7u32) / 8u32, 1u32)
+        let _ = GpuExec.set_u32(ctx, 0u32, 76u32, 0u32)
+        let step: u32 = 0
+        while step < LIGHT_W {
+            let _ = GpuExec.set_u32(ctx, 0u32, 208u32, step)
+            let _ = GpuExec.dispatch(ctx, 0u32, step & 1u32, (LIGHT_H + 63u32) / 64u32, DIRS + 1u32, BINS / 2u32)
+            step += 1
+        }
+        let _ = GpuExec.set_u32(ctx, 0u32, 76u32, 1u32)
+        let step2: u32 = 0
+        while step2 < LIGHT_H {
+            let _ = GpuExec.set_u32(ctx, 0u32, 208u32, step2)
+            let _ = GpuExec.dispatch(ctx, 0u32, step2 & 1u32, (LIGHT_W + 63u32) / 64u32, DIRS + 1u32, BINS / 2u32)
+            step2 += 1
+        }
+    }
+    let _ = GpuExec.set_u32(ctx, 0u32, 36u32, mode)
+    let _ = GpuExec.set_f32(ctx, 0u32, 32u32, time)
+    let _ = GpuExec.set_f32(ctx, 0u32, 40u32, px)
+    let _ = GpuExec.set_f32(ctx, 0u32, 44u32, py)
+    let _ = GpuExec.set_f32(ctx, 0u32, 48u32, fx)
+    let _ = GpuExec.set_f32(ctx, 0u32, 52u32, fy)
+    let _ = GpuExec.set_f32(ctx, 0u32, 216u32, view_x)
+    let _ = GpuExec.set_f32(ctx, 0u32, 220u32, view_y)
+    let _ = GpuExec.set_f32(ctx, 0u32, 224u32, view_w)
+    let _ = GpuExec.set_f32(ctx, 0u32, 228u32, view_h)
+    let _ = GpuExec.set_u32(ctx, 0u32, 232u32, out_w)
+    let _ = GpuExec.set_u32(ctx, 0u32, 236u32, out_h)
+    let _ = GpuExec.set_u32(ctx, 0u32, 212u32, p.frame.to_u32())
+    let _ = GpuExec.set_f32(ctx, 0u32, 248u32, 32.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 252u32, 12.0)
+    let cw = SCENE_W.to_f32() / LIGHT_W.to_f32()
+    let ch = SCENE_H.to_f32() / LIGHT_H.to_f32()
+    let ix0r = (view_x / cw).to_u32()
+    let iy0r = (view_y / ch).to_u32()
+    let ix0 = if ix0r > 1u32 { ix0r - 1u32 } else { 0u32 }
+    let iy0 = if iy0r > 1u32 { iy0r - 1u32 } else { 0u32 }
+    let ix1r = ((view_x + view_w) / cw).to_u32() + 1u32
+    let iy1r = ((view_y + view_h) / ch).to_u32() + 1u32
+    let ix1 = std.num.min(ix1r, LIGHT_W - 1u32)
+    let iy1 = std.num.min(iy1r, LIGHT_H - 1u32)
+    let win_w = ix1 - ix0 + 1u32
+    let win_h = iy1 - iy0 + 1u32
+    let _ = GpuExec.set_u32(ctx, 0u32, 68u32, ix0)
+    let _ = GpuExec.set_u32(ctx, 0u32, 72u32, iy0)
+    let _ = GpuExec.dispatch(ctx, 1u32, 2u32, (win_w + 7u32) / 8u32, (win_h + 7u32) / 8u32, 1u32)
+    let _ = GpuExec.draw(ctx, 2u32, 3u32, 0u32)
+    if headless {
+        return 0
+    }
+    let _ = GpuExec.present(ctx)
+    0
+}

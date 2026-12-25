@@ -1,0 +1,198 @@
+namespace game
+
+priv const JSON_CONFIG: str = """
+{
+  "room_count": 7,
+  "corridor_width": 3,
+  "lamp_density": 4,
+  "crate_density": 2,
+  "ball_count": 5,
+  "biome": 2,
+  "max_depth": 5,
+  "platform_chance": 60
+}
+"""
+
+@budget(max_heap_allocs: 0)
+priv fn budget_prng_step(s: u64) -> u64 {
+    prng_step(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_tile_at(tiles: [u8], tx: u64, ty: u64) -> u8 {
+    tile_at(tiles, tx, ty)
+}
+
+priv fn check_emissives_eq(a: [Emissive], b: [Emissive]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.x != y.x || x.y != y.y || x.r != y.r || x.cr != y.cr || x.cg != y.cg || x.cb != y.cb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn check_spawns_eq(a: [Spawn], b: [Spawn]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0
+    while i < a.len() {
+        if a[i].x != b[i].x || a[i].y != b[i].y || a[i].kind != b[i].kind {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "generate is deterministic for seed and config" (seed: u64) {
+    let cfg = GenConfig {}
+    let a = generate(seed, cfg)
+    let b = generate(seed, cfg)
+    assert a.tiles == b.tiles
+    assert check_emissives_eq(a.emissives.view_of(), b.emissives.view_of())
+    assert a.spawn_x == b.spawn_x && a.spawn_y == b.spawn_y
+    assert a.spawn_tx == b.spawn_tx && a.spawn_ty == b.spawn_ty
+    assert check_spawns_eq(a.crates.view_of(), b.crates.view_of())
+    assert check_spawns_eq(a.balls.view_of(), b.balls.view_of())
+}
+
+test "spawn is empty and world stays in bounds" (seed: u64) {
+    let cfg = GenConfig {}
+    let w = generate(seed, cfg)
+    assert w.tiles.len() == TILE_COUNT
+    assert w.spawn_tx < COLS && w.spawn_ty < ROWS
+    assert tile_at(w.tiles.view_of(), w.spawn_tx, w.spawn_ty) == TILE_EMPTY
+    assert w.spawn_x > 0.0 && w.spawn_x < COLS.to_f32() * TILE_PX.to_f32()
+    assert w.spawn_y > 0.0 && w.spawn_y < ROWS.to_f32() * TILE_PX.to_f32()
+    let empty: u64 = 0
+    let solid: u64 = 0
+    for t in w.tiles {
+        if t == TILE_EMPTY {
+            empty += 1
+        }
+        if t == TILE_SOLID {
+            solid += 1
+        }
+    }
+    assert empty > 20 && empty < TILE_COUNT
+    assert solid > 20 && solid < TILE_COUNT
+    assert empty + solid <= TILE_COUNT
+    assert w.emissives.len() > 0
+    for e in w.emissives {
+        assert e.x >= 0.0 && e.x <= COLS.to_f32() * TILE_PX.to_f32()
+        assert e.y >= 0.0 && e.y <= ROWS.to_f32() * TILE_PX.to_f32()
+        assert e.r > 0.0 && e.r < 128.0
+        assert e.cr >= 0.0 && e.cr <= 1.0 && e.cg >= 0.0 && e.cg <= 1.0 && e.cb >= 0.0 && e.cb <= 1.0
+    }
+    for c in w.crates {
+        let tx = (c.x / TILE_PX.to_f32()).to_u64()
+        let ty = (c.y / TILE_PX.to_f32()).to_u64()
+        assert tx < COLS && ty < ROWS
+        assert tile_at(w.tiles.view_of(), tx, ty) == TILE_EMPTY
+    }
+    for b in w.balls {
+        let tx = (b.x / TILE_PX.to_f32()).to_u64()
+        let ty = (b.y / TILE_PX.to_f32()).to_u64()
+        assert tx < COLS && ty < ROWS
+        assert tile_at(w.tiles.view_of(), tx, ty) == TILE_EMPTY
+    }
+}
+
+test "config knobs change the generated world" (seed: u64) {
+    let base = GenConfig {}
+    let dark = GenConfig { lamp_density: 0, crate_density: 0, ..base }
+    let no_crates = generate(seed, dark)
+    assert no_crates.emissives.len() == 0
+    assert no_crates.crates.len() == 0
+
+    let bright = GenConfig { lamp_density: 6, crate_density: 6, ..base }
+    let w = generate(seed, bright)
+    assert w.emissives.len() > no_crates.emissives.len()
+    assert w.crates.len() > no_crates.crates.len()
+
+    let few_rooms = generate(seed, GenConfig { room_count: 2, ..base })
+    let many_rooms = generate(seed, GenConfig { room_count: 8, ..base })
+    assert few_rooms.tiles != many_rooms.tiles
+
+    let narrow = generate(seed, GenConfig { corridor_width: 1, ..base })
+    let wide = generate(seed, GenConfig { corridor_width: 4, ..base })
+    assert narrow.tiles != wide.tiles
+
+    let shallow = generate(seed, GenConfig { max_depth: 1, platform_chance: 0, ..base })
+    let deep = generate(seed, GenConfig { max_depth: 6, platform_chance: 90, ..base })
+    assert shallow.tiles != deep.tiles
+
+    let biome_a = generate(seed, GenConfig { biome: 0, ..base })
+    let biome_b = generate(seed, GenConfig { biome: 2, ..base })
+    assert biome_a.tiles != biome_b.tiles
+    assert !check_emissives_eq(biome_a.emissives.view_of(), biome_b.emissives.view_of())
+}
+
+test "budgeted pure helpers do not allocate" (seed: u64) {
+    let s = budget_prng_step(seed)
+    assert s == prng_step(seed)
+    assert budget_prng_step(s) != s
+    let w = generate(seed, GenConfig {})
+    assert budget_tile_at(w.tiles.view_of(), w.spawn_tx, w.spawn_ty) == TILE_EMPTY
+    assert budget_tile_at(w.tiles.view_of(), 0, 0) == TILE_SOLID
+    assert budget_tile_at(w.tiles.view_of(), COLS, 0) == TILE_SOLID
+}
+
+test "config loads from MemFs and drives generation" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("gen_config.json", std.bytes.of_str(JSON_CONFIG))?
+        let cfg = load_config("gen_config.json")?
+        assert cfg.room_count == 7
+        assert cfg.corridor_width == 3
+        assert cfg.lamp_density == 4
+        assert cfg.crate_density == 2
+        assert cfg.ball_count == 5
+        assert cfg.biome == 2
+        assert cfg.max_depth == 5
+        assert cfg.platform_chance == 60
+        let w = generate(seed, cfg)
+        assert w.tiles.len() == TILE_COUNT
+        assert tile_at(w.tiles.view_of(), w.spawn_tx, w.spawn_ty) == TILE_EMPTY
+        assert w.emissives.len() > 0
+        let again = generate(seed, cfg)
+        assert w.tiles == again.tiles
+    }
+}
+
+test "SoA ECS recycles entity slots" (seed: u64) {
+    let ecs = Ecs.new()
+    let a = ecs.create_entity(16.0, 32.0, seed)
+    let b = ecs.create_entity(48.0, 64.0, seed + 1)
+    let c = ecs.create_entity(80.0, 96.0, seed + 2)
+    assert a == 0 && b == 1 && c == 2
+    assert ecs.pos_x.len() == 3 && ecs.count_alive() == 3
+    ecs.set_velocity(b, 10.0, -5.0)
+    ecs.destroy_entity(b)
+    assert !ecs.is_alive(b)
+    assert ecs.count_alive() == 2
+    let d = ecs.create_entity(100.0, 128.0, seed + 3)
+    assert d == b
+    assert ecs.is_alive(d)
+    assert ecs.pos_x[1] == 100.0 && ecs.vel_x[1] == 0.0
+    assert ecs.count_alive() == 3
+}
+
+test "WorldState wraps generated world" (seed: u64) {
+    let g = generate(seed, GenConfig {})
+    let ws = WorldState.from_generated(move g)
+    assert ws.player == 0
+    assert ws.ecs.is_alive(ws.player)
+    assert ws.ecs.pos_x[0] == ws.spawn_x
+    assert ws.ecs.pos_y[0] == ws.spawn_y
+    assert ws.tiles.len() == TILE_COUNT
+    assert ws.emissives.len() > 0
+}

@@ -1,0 +1,391 @@
+namespace game
+
+@derive(Copy, std.Json)
+pub struct GenConfig {
+    pub room_count: u64 = 6
+    pub corridor_width: u64 = 2
+    pub lamp_density: u64 = 3
+    pub crate_density: u64 = 3
+    pub ball_count: u64 = 3
+    pub biome: u32 = 0
+    pub max_depth: u64 = 4
+    pub platform_chance: u64 = 35
+}
+
+@derive(Copy)
+pub struct Rect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+pub struct Generated {
+    pub seed: u64
+    pub cfg: GenConfig
+    pub tiles: Vec<u8>
+    pub emissives: Vec<Emissive>
+    pub spawn_x: f32
+    pub spawn_y: f32
+    pub spawn_tx: u64
+    pub spawn_ty: u64
+    pub crates: Vec<Spawn>
+    pub balls: Vec<Spawn>
+}
+
+pub fn load_config(path: str) -> GenConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<GenConfig>(text)?
+}
+
+pub fn prng_step(state: u64) -> u64 {
+    let s = state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = (s ^ (s >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    let z2 = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z2 ^ (z2 >> 31)
+}
+
+pub fn rng_range(s: u64, lo: u64, hi: u64) -> (u64, u64) {
+    let next = prng_step(s)
+    (next, lo + (next % (hi - lo + 1)))
+}
+
+pub fn tile_at(tiles: [u8], tx: u64, ty: u64) -> u8 {
+    if tx >= COLS || ty >= ROWS {
+        TILE_SOLID
+    } else {
+        tiles[ty * COLS + tx]
+    }
+}
+
+pub fn set_tile(mut tiles: Vec<u8>, tx: u64, ty: u64, v: u8) {
+    if tx < COLS && ty < ROWS {
+        tiles[ty * COLS + tx] = v
+    }
+}
+
+pub fn tile_center_x(tx: u64) -> f32 {
+    (tx.to_f32() + 0.5) * TILE_PX.to_f32()
+}
+
+pub fn tile_center_y(ty: u64) -> f32 {
+    (ty.to_f32() + 0.5) * TILE_PX.to_f32()
+}
+
+pub fn carve(mut tiles: Vec<u8>, x: u64, y: u64, w: u64, h: u64, v: u8) {
+    let x0 = std.num.clamp(x, 1, COLS - 2)
+    let x1 = std.num.clamp(x + w, 1, COLS - 1)
+    let y0 = std.num.clamp(y, 1, ROWS - 2)
+    let y1 = std.num.clamp(y + h, 1, ROWS - 1)
+    let ty = y0
+    while ty < y1 {
+        let tx = x0
+        while tx < x1 {
+            tiles[ty * COLS + tx] = v
+            tx += 1
+        }
+        ty += 1
+    }
+}
+
+pub fn carve_h(mut tiles: Vec<u8>, ax: u64, bx: u64, cy: u64, w: u64) {
+    let x0 = std.num.min(ax, bx)
+    let x1 = std.num.max(ax, bx)
+    let y0 = std.num.clamp(cy, 1, ROWS - 2)
+    let y1 = std.num.clamp(cy + w, y0 + 1, ROWS - 1)
+    let tx = x0
+    while tx <= x1 {
+        let ty = y0
+        while ty < y1 {
+            tiles[ty * COLS + tx] = TILE_EMPTY
+            ty += 1
+        }
+        tx += 1
+    }
+}
+
+pub fn carve_v(mut tiles: Vec<u8>, ay: u64, by: u64, cx: u64, w: u64) {
+    let y0 = std.num.min(ay, by)
+    let y1 = std.num.max(ay, by)
+    let x0 = std.num.clamp(cx, 1, COLS - 2)
+    let x1 = std.num.clamp(cx + w, x0 + 1, COLS - 1)
+    let ty = y0
+    while ty <= y1 {
+        let tx = x0
+        while tx < x1 {
+            tiles[ty * COLS + tx] = TILE_EMPTY
+            tx += 1
+        }
+        ty += 1
+    }
+}
+
+pub fn lamp_color(idx: u64, biome: u32) -> (f32, f32, f32) {
+    let p = (idx + biome.to_u64()) % 6
+    if p == 0 { (1.0, 0.42, 0.14) }
+    else if p == 1 { (0.10, 0.86, 1.0) }
+    else if p == 2 { (1.0, 0.22, 0.68) }
+    else if p == 3 { (0.25, 1.0, 0.45) }
+    else if p == 4 { (0.65, 0.35, 1.0) }
+    else { (1.0, 0.82, 0.28) }
+}
+
+priv fn drop_to_floor(tiles: [u8], tx: u64, ty: u64) -> u64 {
+    let y = ty
+    while y + 1 < ROWS - 1 && tile_at(tiles, tx, y + 1) == TILE_EMPTY {
+        y += 1
+    }
+    y
+}
+
+pub fn generate(seed: u64, cfg: GenConfig) -> Generated {
+    let room_count = std.num.clamp(cfg.room_count, 1, 24)
+    let corridor_width = std.num.clamp(cfg.corridor_width, 1, 4)
+    let lamp_density = std.num.clamp(cfg.lamp_density, 0, 8)
+    let crate_density = std.num.clamp(cfg.crate_density, 0, 8)
+    let max_depth = std.num.clamp(cfg.max_depth, 1, 6)
+    let platform_chance = std.num.clamp(cfg.platform_chance, 0, 100)
+    let biome = cfg.biome % 4
+    let rng = prng_step(
+        seed
+        ^ cfg.biome.to_u64().wrapping_mul(0xD6E8FEB86659FD93)
+        ^ cfg.room_count.wrapping_mul(0x9E3779B93BD7C9A1)
+        ^ cfg.corridor_width.wrapping_mul(0xBF58476D1CE4E5B9)
+        ^ cfg.max_depth.wrapping_mul(0x94D049BB133111EB)
+    )
+    let tiles = Vec.filled<u8>(TILE_COUNT, TILE_SOLID)
+    let rooms: Vec<Rect> = []
+    let i = 0
+    while i < room_count {
+        let dr = rng_range(rng, 6, 14)
+        rng = dr.0
+        let rw = dr.1
+        let dh = rng_range(rng, 4, 7 + (max_depth / 2))
+        rng = dh.0
+        let rh = std.num.min(dh.1, ROWS - 3)
+        let dx = rng_range(rng, 1, COLS - rw - 2)
+        rng = dx.0
+        let ry_range = rng_range(rng, 1, ROWS - rh - 2)
+        rng = ry_range.0
+        let rx = dx.1
+        let ry = ry_range.1
+        rooms.push(Rect { x: rx, y: ry, w: rw, h: rh })
+        carve(mut tiles, rx, ry, rw, rh, TILE_EMPTY)
+        i += 1
+    }
+    let j = 1
+    while j < rooms.len() {
+        let a = rooms[j - 1]
+        let b = rooms[j]
+        let ax = a.x + a.w / 2
+        let ay = a.y + a.h / 2
+        let bx = b.x + b.w / 2
+        let by = b.y + b.h / 2
+        rng = prng_step(rng)
+        if (rng & 1) == 0 {
+            carve_h(mut tiles, ax, bx, ay, corridor_width)
+            carve_v(mut tiles, ay, by, bx, corridor_width)
+        } else {
+            carve_v(mut tiles, ay, by, ax, corridor_width)
+            carve_h(mut tiles, ax, bx, by, corridor_width)
+        }
+        j += 1
+    }
+    if rooms.len() >= 4 {
+        let de = rng_range(rng, 0, rooms.len() - 1)
+        rng = de.0
+        let a = rooms[de.1]
+        let db = rng_range(rng, 0, rooms.len() - 1)
+        rng = db.0
+        let b = rooms[db.1]
+        carve_h(mut tiles, a.x + a.w / 2, b.x + b.w / 2, a.y + a.h / 2, corridor_width)
+    }
+    let pockets = 2 + (max_depth / 3)
+    let pocket = 0
+    while pocket < pockets {
+        let dpx = rng_range(rng, 2, COLS - 3)
+        rng = dpx.0
+        let cx = dpx.1
+        let dpy = rng_range(rng, 2, ROWS - 3)
+        rng = dpy.0
+        let cy = dpy.1
+        let drad = rng_range(rng, 1, 2)
+        rng = drad.0
+        let rad = drad.1
+        let ty = cy - rad
+        while ty <= cy + rad {
+            let tx = cx - rad
+            while tx <= cx + rad {
+                let dx = if tx > cx { tx - cx } else { cx - tx }
+                let dy = if ty > cy { ty - cy } else { cy - ty }
+                if dx * dx + dy * dy <= rad * rad + 1 {
+                    set_tile(mut tiles, tx, ty, TILE_EMPTY)
+                }
+                tx += 1
+            }
+            ty += 1
+        }
+        pocket += 1
+    }
+    let pi = 0
+    while pi < rooms.len() {
+        let r = rooms[pi]
+        let d = rng_range(rng, 0, 99)
+        rng = d.0
+        if d.1 < platform_chance && r.w >= 4 && r.h >= 4 {
+            let dp = rng_range(rng, 1, r.w - 2)
+            rng = dp.0
+            let px = r.x + dp.1
+            let max_q = if r.h >= 4u64 { r.h - 3u64 } else { 1u64 }
+            let dq = rng_range(rng, 1, max_q)
+            rng = dq.0
+            let py = r.y + dq.1
+            let plen = std.num.min(3, r.x + r.w - 1 - px)
+            let q = 0
+            while q < plen {
+                set_tile(mut tiles, px + q, py, TILE_PLATFORM)
+                q += 1
+            }
+        }
+        if r.w >= 5 && r.h >= 4 {
+            rng = prng_step(rng)
+            if (rng & 3) == 0 {
+                let dpil = rng_range(rng, r.x + 1, r.x + r.w - 2)
+                rng = dpil.0
+                let px = dpil.1
+                let py = r.y + r.h - 2
+                set_tile(mut tiles, px, py, TILE_SOLID)
+                set_tile(mut tiles, px, py + 1, TILE_SOLID)
+            }
+        }
+        pi += 1
+    }
+    let emissives: Vec<Emissive> = []
+    let lamp_idx = 0
+    let li = 0
+    while li < rooms.len() {
+        let r = rooms[li]
+        let count = if lamp_density == 0u64 { 0u64 } else { lamp_density + r.w / 12u64 }
+        let q = 0
+        while q < count {
+            let dt = rng_range(rng, r.x, r.x + r.w - 1)
+            rng = dt.0
+            let tx = dt.1
+            rng = prng_step(rng)
+            let ceiling = (rng & 1) == 0
+            let c = lamp_color(lamp_idx, biome)
+            let drad = rng_range(rng, 26, 74)
+            rng = drad.0
+            let radius = drad.1.to_f32()
+            if ceiling {
+                set_tile(mut tiles, tx, r.y, TILE_NEON)
+                emissives.push(Emissive {
+                    x: tile_center_x(tx),
+                    y: tile_center_y(r.y),
+                    r: radius,
+                    cr: c.0,
+                    cg: c.1,
+                    cb: c.2
+                })
+            } else {
+                let ty = r.y + r.h - 1
+                set_tile(mut tiles, tx, ty, TILE_CRYSTAL)
+                emissives.push(Emissive {
+                    x: tile_center_x(tx),
+                    y: tile_center_y(ty),
+                    r: radius * 0.7,
+                    cr: c.0,
+                    cg: c.1,
+                    cb: c.2
+                })
+            }
+            lamp_idx += 1
+            q += 1
+        }
+        li += 1
+    }
+    let crates: Vec<Spawn> = []
+    let balls: Vec<Spawn> = []
+    let ci = 0
+    while ci < rooms.len() {
+        let r = rooms[ci]
+        let ncrates = crate_density * (1 + r.w / 6)
+        let cq = 0
+        while cq < ncrates {
+            let dt = rng_range(rng, r.x, r.x + r.w - 1)
+            rng = dt.0
+            let tx = dt.1
+            let dy = rng_range(rng, r.y, r.y + r.h - 1)
+            rng = dy.0
+            let ty = drop_to_floor(tiles.view_of(), tx, dy.1)
+            if tile_at(tiles.view_of(), tx, ty) == TILE_EMPTY
+                && ty + 1 < ROWS
+                && tile_at(tiles.view_of(), tx, ty + 1) != TILE_EMPTY
+            {
+                crates.push(Spawn {
+                    x: tile_center_x(tx),
+                    y: tile_center_y(ty) - 2.0,
+                    kind: 0
+                })
+            }
+            cq += 1
+        }
+        ci += 1
+    }
+    let bq = 0
+    while bq < cfg.ball_count {
+        let dr = rng_range(rng, 0, rooms.len() - 1)
+        rng = dr.0
+        let r = rooms[dr.1]
+        let dt = rng_range(rng, r.x, r.x + r.w - 1)
+        rng = dt.0
+        let tx = dt.1
+        let dy = rng_range(rng, r.y, r.y + r.h - 1)
+        rng = dy.0
+        let ty = drop_to_floor(tiles.view_of(), tx, dy.1)
+        if tile_at(tiles.view_of(), tx, ty) == TILE_EMPTY {
+            let by = if ty > 0 && tile_at(tiles.view_of(), tx, ty - 1) == TILE_EMPTY {
+                ty - 1
+            } else {
+                ty
+            }
+            balls.push(Spawn {
+                x: tile_center_x(tx),
+                y: tile_center_y(by) - 4.0,
+                kind: 1
+            })
+        }
+        bq += 1
+    }
+    let spawn_room = rooms[0]
+    let best_area = spawn_room.w * spawn_room.h
+    let ri = 1
+    while ri < rooms.len() {
+        let r = rooms[ri]
+        let area = r.w * r.h
+        if area > best_area {
+            spawn_room = r
+            best_area = area
+        }
+        ri += 1
+    }
+    let spawn_tx = spawn_room.x + spawn_room.w / 2
+    let spawn_ty = spawn_room.y + spawn_room.h / 2
+    set_tile(mut tiles, spawn_tx, spawn_ty, TILE_EMPTY)
+    if spawn_ty > 1u64 {
+        set_tile(mut tiles, spawn_tx, spawn_ty - 1u64, TILE_EMPTY)
+        set_tile(mut tiles, spawn_tx, spawn_ty - 2u64, TILE_EMPTY)
+    }
+    Generated {
+        seed,
+        cfg,
+        tiles,
+        emissives,
+        spawn_x: tile_center_x(spawn_tx),
+        spawn_y: tile_center_y(spawn_ty),
+        spawn_tx,
+        spawn_ty,
+        crates,
+        balls
+    }
+}

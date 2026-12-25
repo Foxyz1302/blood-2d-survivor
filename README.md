@@ -1,0 +1,154 @@
+# Blood 2D Survivor — Proof of Concept
+
+Working-name proof of concept for a 2D survivor-like built in the
+Blood language (v0.0.22), with Box2D 3.2 physics, procedural
+rooms, a baked world-space radiance-sweeping lightmap, and a browser/WebGPU
+target compiled to WebAssembly.
+
+The current build is a runnable sandbox: explore a 128×56-tile procedural
+world (22 rooms), run/jump/double-jump, aim a flashlight, toggle light
+presets, and test lighting/visibility/player-absorption behaviour.
+
+## What is in this POC
+
+- **Blood 0.0.22 game core** (`src/`): fixed 60 Hz loop, SoA/ECS state,
+  deterministic seeded worldgen, Box2D 3.2 direct bindings, procedural
+  rasterised scene (albedo + occluder/emissive maps).
+- **World-anchored radiance lightmap** (`shaders/`): an area-averaged
+  material grid is baked once per world/preset, then swept over the whole
+  scene into saved directional bins. Static, fixed-world cells remove
+  camera-motion flicker and keep off-screen lamps contributing to visible
+  geometry.
+- **Per-frame display/visibility pass** (`shaders/project.wgsl`,
+  `shaders/composite.wgsl`): reconstructs visible radiance, applies 50%
+  player absorption from a compact lamp table, and computes per-pixel
+  tile-DDA line of sight in the composite (smooth vision edges at any
+  resolution).
+- **Flashlight + player light**: mouse/touch aim mapped through the camera,
+  cone beam, subtle personal aura, no player self-emission in the light
+  field.
+- **Double jump** with variable jump height.
+- **Native Linux target** (`gpu_exec.c`, SDL3 + wgpu-native) and **web/WASM
+  target** (`web/`: plain-JS WebGPU host + Box2D WASM; no browser framework).
+
+## Run the web POC
+
+Requirements: a WebGPU-capable browser (desktop Chrome/Edge, or Chrome on
+Android with WebGPU) and a secure context (`http://localhost` or HTTPS).
+The repo includes a prebuilt `web/game.wasm` so no compiler is needed just
+to run it.
+
+```sh
+python3 web/serve.py          # no-cache static server on 0.0.0.0:8081
+# open http://localhost:8081/?v=4
+```
+
+`serve.py` sets `Cache-Control: no-store`; the `?v=4` query is the module
+cache-buster for `index.html`/`app.js`/`host.js`.
+
+On a phone connected via SSH local port forwarding (Termius Local rule:
+phone local 8081 → PC 127.0.0.1:8081), open `http://localhost:8081/?v=4`.
+
+Controls:
+
+| Action | Touch | Keyboard / mouse |
+|---|---|---|
+| Move left / right | hold ◀ / ▶ | ← / → or A / D |
+| Jump (hold higher; one air jump) | hold JUMP | hold Space / W / ↑ |
+| Aim flashlight | touch/drag on scene | move mouse |
+| Cycle flashlight (Off/Full/Half/Strobe) | 🔦 | V |
+| Reseed world | ⟳ Reseed | R |
+| Quality / 30 FPS cap | ⚙ panel | — |
+
+URL parameter `?seed=<u64>` selects the initial world seed (default `42`).
+
+Presets in `web/app.js`:
+
+| Preset | Canvas backing max | Light map (world cells) | Dirs |
+|---|---|---|---|
+| Minimal | 360 px wide / ≤72.7k px | 128×56 | 8 |
+| Low | 480 px wide / ≤129.6k px | 256×112 | 8 |
+| Medium | 640 px wide / ≤230.4k px | 256×112 | 8 |
+| High | 960 px wide / ≤518.4k px | 256×112 | 16 |
+| Ultra | 1280 px wide / ≤921.6k px | 512×224 | 16 |
+
+The light map is baked once on load, reseed, or when the preset's light
+grid/dirs changes; steady-state frames only run the view-window display
+pass and the composite.
+
+## Build from source
+
+### Web / WASM
+
+Requirements: Blood 0.0.22, clang with a `wasm32` target, `wasm-ld`, Node.js
+for the tests.
+
+```sh
+cd web
+./build.sh
+node tools/test_wasm_logic.mjs
+node tools/test_host_mock.mjs
+node tools/test_app_mock.mjs
+```
+
+`build.sh` copies shared modules (`gpu_exec`, `ecs`, `worldgen`, `box2d`)
+from `../src` into `web/src`, then compiles `game_web` to `game.wasm`.
+`web/shaders/*.wgsl` are symlinks to the shared root `shaders/`.
+
+### Native Linux
+
+Requirements: Blood 0.0.22, SDL3, Box2D 3.2, wgpu-native 29 headers
+(`include/webgpu/`) and `libwgpu_native.so` in `lib/` (not committed), plus
+the Nix/Clang toolchain expected by the local Blood setup.
+
+```sh
+blood check
+blood test                       # 9 tests
+blood build --release -o v2
+./v2 --jumptest
+./v2 --headless 120 out.ppm      # write a headless frame
+./v2 --bench 20                  # CPU submit timing (headless GPU)
+```
+
+The native binary expects `gen_config.json` and `shaders/*.wgsl` in the
+current working directory.
+
+## Architecture notes
+
+- **Scene**: 128×56 tiles, 32 px/tile → 4096×1792 px; 22 generated rooms;
+  lamps are 8 px emissive discs in the occluder/emissive RGBA texture.
+- **Material bake** (`shaders/material.wgsl`): one texel per light-map cell;
+  area-averages emission over a 4×4 sample grid and stores cell-size-scaled
+  density (RGB) + transmission (A). Cell sizes divide 32 px so tile
+  solidity is exact from one sample.
+- **Sweep bake** (`shaders/sweep.wgsl`): 8 bins × 8/16 dirs, run in two
+  orientation passes (`bin_set=0` horizontal bins, `bin_set=1` vertical
+  bins) over the full world grid; saved bin averages ping-pong between
+  slots 2/3 by step parity.
+- **Per-frame display** (`shaders/project.wgsl`): reads saved bins for the
+  visible world-grid window into slot 4, applies player absorption by
+  testing lamps in the border row of `occ` (pixel 0 G = count; two pixels
+  per lamp pack 12-bit x/y and 8-bit RGB), and outputs radiance + grid
+  visibility.
+- **Composite** (`shaders/composite.wgsl`): bilinear world-radiance sample,
+  per-pixel 32 px tile-DDA `visibility_at`, personal light, flashlight cone,
+  emissive bloom and player overlay.
+- **Executor** (`gpu_exec.c`, `web/host.js`): fixed 5-binding layout
+  (3 sampled textures, 256-byte uniform, rgba16float storage); uniform
+  offsets 68/72/76 hold `cell_x0`/`cell_y0`/`bin_set` (u32), offset 64 is
+  player transmission (0.5).
+- Historical design notes from the initial build/audit are kept verbatim
+  in `docs/notes/`.
+
+## Repo layout
+
+```
+src/            Blood native game, passes, worldgen, Box2D bindings, tests
+shaders/        Shared WGSL: sweep, material, project (display), composite
+web/            Browser POC: app.js, host.js, WebGPU executor host, WASM
+web/src/        web-only Blood API/game/passes + synced shared modules
+web/third_party/box2d  Box2D 3.2 source (MIT) for the WASM build
+tools/          Box2D binding generator + API dump + headless GPU test C
+docs/notes/     Archived initial contract/perf/uniform notes
+include/        Vendored WebGPU headers for the native executor
+```

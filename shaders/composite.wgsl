@@ -1,0 +1,254 @@
+// composite.wgsl -- fullscreen composite (vertex + fragment).
+// Layout: t0 = albedo/scene (RGBA8), t1 = world display radiance+vis
+// (RGBA16F, world-anchored), t2 = occ/emissive (RGBA8), u = 256-byte Params.
+// Composite = warm ambient + bilinear swept radiance with LOS base +
+// inline smooth emission bloom + additive cursor flashlight beam + direct
+// emissive discs gated by LOS.
+
+struct Params {
+  scene_w: u32,
+  scene_h: u32,
+  light_w: u32,
+  light_h: u32,
+  bins: u32,
+  dirs_per_bin: u32,
+  filter_strength: f32,
+  emission_scale: f32,
+  time: f32,
+  flash_mode: u32,
+  player_x: f32,
+  player_y: f32,
+  facing_x: f32,
+  facing_y: f32,
+  flash_offset: f32,
+  flash_radius: f32,
+  player_gain: f32,
+  cell_x0: u32,
+  cell_y0: u32,
+  bin_set: u32,
+  beam_range: f32,
+  beam_fade: f32,
+  cone_inner: f32,
+  cone_outer: f32,
+  ambient_r: f32,
+  ambient_g: f32,
+  ambient_b: f32,
+  radiance_gain: f32,
+  emit_near_gain: f32,
+  beam_gain: f32,
+  beam_r: f32,
+  beam_g: f32,
+  beam_b: f32,
+  bloom_radius: f32,
+  bloom_sigma: f32,
+  beam_atten: f32,
+  slope0: f32,
+  slope1: f32,
+  slope2: f32,
+  slope3: f32,
+  slope4: f32,
+  slope5: f32,
+  slope6: f32,
+  slope7: f32,
+  weight0: f32,
+  weight1: f32,
+  weight2: f32,
+  weight3: f32,
+  weight4: f32,
+  weight5: f32,
+  weight6: f32,
+  weight7: f32,
+  step: u32,
+  frame: u32,
+  view_x: f32,
+  view_y: f32,
+  view_w: f32,
+  view_h: f32,
+  out_w: u32,
+  out_h: u32,
+  los_soft: f32,
+  core_gain: f32,
+  wall_depth: f32,
+  wall_fade: f32
+};
+
+@group(0) @binding(0) var t0: texture_2d<f32>;
+@group(0) @binding(1) var t1: texture_2d<f32>;
+@group(0) @binding(2) var t2: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> u: Params;
+
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[vi], 0.0, 1.0);
+}
+
+fn flash_scale(mode: u32, time: f32) -> f32 {
+  if (mode == 0u) { return 0.0; }
+  if (mode == 2u) { return 0.5; }
+  if (mode == 3u) { return select(0.12, 1.0, fract(time * 9.0) < 0.5); }
+  return 1.0;
+}
+
+fn smooth01(t: f32) -> f32 {
+  let x = clamp(t, 0.0, 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
+fn occ_at(p: vec2f) -> vec4f {
+  let maxc = vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1);
+  let c = clamp(vec2i(i32(floor(p.x)), i32(floor(p.y))), vec2i(0, 0), maxc);
+  return textureLoad(t2, c, 0);
+}
+
+fn tile_solid(tx: i32, ty: i32) -> bool {
+  let maxx = max(i32(u.scene_w) / 32 - 1, 0);
+  let maxy = max(i32(u.scene_h) / 32 - 1, 0);
+  let cx = clamp(tx, 0, maxx);
+  let cy = clamp(ty, 0, maxy);
+  let c = vec2i(cx * 32 + 16, cy * 32 + 16);
+  return textureLoad(t2, c, 0).r > 0.5;
+}
+
+fn visibility_at(p: vec2f) -> f32 {
+  let pp = vec2f(u.player_x, u.player_y);
+  let d = p - pp;
+  let dist = length(d);
+  if (dist < 2.0) { return 1.0; }
+  let dir = d / dist;
+  var tx = i32(floor(pp.x / 32.0));
+  var ty = i32(floor(pp.y / 32.0));
+  var first_entry: f32 = -1.0;
+  if (tile_solid(tx, ty)) {
+    first_entry = 0.0;
+  } else {
+    let stepx = select(-1, 1, dir.x > 0.0);
+    let stepy = select(-1, 1, dir.y > 0.0);
+    var tmaxx: f32 = 1e30;
+    var tmaxy: f32 = 1e30;
+    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
+    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
+    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
+    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
+    let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+    let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+    var t: f32 = 0.0;
+    var n: i32 = 0;
+    loop {
+      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+      else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+      if (t >= dist) { break; }
+      if (tile_solid(tx, ty)) { first_entry = t; break; }
+      n += 1;
+      if (n > 128) { break; }
+    }
+  }
+  if (first_entry < 0.0) { return 1.0; }
+  let wall_end = first_entry + max(u.wall_depth, 0.0);
+  if (dist <= wall_end) { return 1.0; }
+  let behind = dist - wall_end;
+  return 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
+}
+
+fn flashlight_beam(p: vec2f, vis: f32) -> f32 {
+  if (u.flash_mode == 0u) { return 0.0; }
+  let d = p - vec2f(u.player_x, u.player_y);
+  let dist = length(d);
+  let range = smooth01((u.beam_range - dist) / max(u.beam_fade, 0.0001));
+  if (range <= 0.0) { return 0.0; }
+  let dotv = select(dot(d / dist, vec2f(u.facing_x, u.facing_y)), 1.0, dist < 1.0);
+  let cone = smooth01((dotv - u.cone_inner) / max(u.cone_outer - u.cone_inner, 0.0001));
+  if (cone <= 0.0) { return 0.0; }
+  return flash_scale(u.flash_mode, u.time) * cone * range * vis
+         / (1.0 + dist * u.beam_atten);
+}
+
+fn sample_radiance(uv: vec2f) -> vec4f {
+  let dims = vec2f(f32(u.light_w), f32(u.light_h));
+  let f = clamp(uv, vec2f(0.0), vec2f(1.0)) * dims - vec2f(0.5);
+  let fl = floor(f);
+  let lo = vec2i(i32(fl.x), i32(fl.y));
+  let fr = f - fl;
+  let mx = vec2i(i32(u.light_w) - 1, i32(u.light_h) - 1);
+  let c00 = clamp(lo, vec2i(0, 0), mx);
+  let c10 = clamp(lo + vec2i(1, 0), vec2i(0, 0), mx);
+  let c01 = clamp(lo + vec2i(0, 1), vec2i(0, 0), mx);
+  let c11 = clamp(lo + vec2i(1, 1), vec2i(0, 0), mx);
+  let v00 = textureLoad(t1, c00, 0);
+  let v10 = textureLoad(t1, c10, 0);
+  let v01 = textureLoad(t1, c01, 0);
+  let v11 = textureLoad(t1, c11, 0);
+  let a = mix(v00, v10, fr.x);
+  let b = mix(v01, v11, fr.x);
+  return mix(a, b, fr.y);
+}
+
+fn bloom_emission(p: vec2f) -> vec3f {
+  let sigma = max(u.bloom_sigma, 1.0);
+  let spacing = max(u.bloom_radius, 1.0);
+  let offw = exp(-(spacing * spacing) / (2.0 * sigma * sigma));
+  let maxc = vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1);
+  var sum = vec3f(0.0);
+  var wsum: f32 = 0.0;
+  for (var j = -1; j <= 1; j++) {
+    for (var i = -1; i <= 1; i++) {
+      let wgt = select(offw, 1.0, i == 0 && j == 0)
+              * select(offw, 1.0, i == 0) * select(offw, 1.0, j == 0);
+      let q = p + vec2f(f32(i), f32(j)) * spacing;
+      let c = clamp(vec2i(i32(floor(q.x)), i32(floor(q.y))), vec2i(0, 0), maxc);
+      let o = textureLoad(t2, c, 0);
+      let em = select(vec3f(0.0), o.gba, o.r < 0.5);
+      sum += em * wgt;
+      wsum += wgt;
+    }
+  }
+  return (sum / max(wsum, 0.000001)) * u.emission_scale;
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let outdims = vec2f(f32(max(u.out_w, 1u)), f32(max(u.out_h, 1u)));
+  let sp = vec2f(u.view_x, u.view_y) + pos.xy * vec2f(u.view_w, u.view_h) / outdims;
+  let scene_dims = vec2f(f32(u.scene_w), f32(u.scene_h));
+  let pi = clamp(vec2i(i32(floor(sp.x)), i32(floor(sp.y))),
+                 vec2i(0, 0), vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1));
+  let uv = sp / scene_dims;
+  let rad = sample_radiance(uv);
+  let vis = visibility_at(sp);
+  let pp = vec2f(u.player_x, u.player_y);
+  if (vis <= 0.001) {
+    var col = vec3f(0.0);
+    if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
+      let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
+      let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
+      col = base * 0.20;
+    }
+    return vec4f(col, 1.0);
+  }
+  let alb = textureLoad(t0, pi, 0).rgb;
+  let here = occ_at(sp);
+  let facing = vec2f(u.facing_x, u.facing_y);
+  let fc = pp + facing * u.flash_offset;
+  let fscale = flash_scale(u.flash_mode, u.time);
+  let beam = flashlight_beam(sp, vis);
+  let emit_near = bloom_emission(sp) * vis;
+  let pdist = length(sp - pp);
+  let personal = smooth01((80.0 - pdist) / 70.0) * vis;
+  let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
+  var col = alb * (ambient + rad.rgb * vis * u.radiance_gain
+                   + vec3f(0.26, 0.30, 0.38) * personal * 0.9
+                   + emit_near * u.emit_near_gain
+                   + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain);
+  var em = select(vec3f(0.0), here.gba, here.r < 0.5);
+  let dfc = length(sp - fc);
+  if (dfc < u.flash_radius) {
+    em += vec3f(u.beam_r, u.beam_g, u.beam_b) * (1.0 - dfc / max(u.flash_radius, 0.001)) * fscale;
+  }
+  col += em * vis * u.core_gain;
+  if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
+    let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
+    let recv = 0.20 + rad.rgb * vis * u.radiance_gain
+             + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain * 0.7;
+    let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
+    col = base * clamp(recv, vec3f(0.20), vec3f(1.8));
+  }
+  return vec4f(col, 1.0);
+}
