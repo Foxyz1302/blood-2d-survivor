@@ -49,7 +49,7 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
   160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
-  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/30; keep
+  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/34; keep
   wall_depth < tile width to avoid see-through walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
@@ -77,18 +77,18 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision is the exact restored baseline per-pixel tile-DDA in
-  `composite.wgsl` (same as 5acff26): trace 32px tiles from player to pixel;
-  open pixels fade `behind = dist - first_entry - wall_depth` over `wall_fade`
-  (`wall_depth=32`, `wall_fade=12`). No solid-tile neighbor rule, memory,
-  polar/SDF tables, multi-ray bands, or silhouette tracking — those were all
-  reverted after regressions. Floor albedo pattern in `raster_tile_base` is
-  also baseline. Personal light subtle dark-gated radius 64/gain 0.28.
+- Vision (`composite.wgsl`) is per-pixel smooth average of point LOS DDAs
+  from 5 lateral origins across the player disc (vision_radius 22, wall_depth
+  2 / wall_fade 34): finite-size viewer, soft penumbra, slight see-around at
+  corners; walls use `los_wall` so solid pixels fade with depth instead of
+  whole-tile wall fill. No memory, profile/mask atlas, polar/SDF tables,
+  wall-block neighbour rule, or silhouette tracking — those were reverted
+  after regressions. Floor albedo pattern in `raster_tile_base` is baseline.
+  Personal light is subtle dark-gated radius 64/gain 0.28.
 - `material.wgsl` uses analytic AABB/cell overlap for player absorption and
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
-  luminance approaches 0.18); radius 96/gain 0.55 reveals dark-room floor while
-  staying invisible in lit rooms.
+  luminance approaches 0.18); subtle radius 64/gain 0.28.
 - `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
 - Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
