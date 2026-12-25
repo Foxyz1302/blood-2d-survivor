@@ -19,41 +19,89 @@ node tools/test_app_mock.mjs
 `box2d`) into `web/src`; the rest of `web/src` is web-only. `game.wasm` is
 committed so the POC can be served without a compiler.
 
+Checks that need no GPU: `node --check app.js`, `node --check host.js`, and
+the three Node tests above (the mock tests drive the committed `game.wasm`
+against mock WebGPU/DOM layers).
+
 ## Serve
 
 ```sh
 python3 serve.py        # 0.0.0.0:8081, Cache-Control: no-store
-# open http://localhost:8081/?v=4
+# open http://localhost:8081/?v=5
 ```
 
 Serve over `http://localhost` or HTTPS (WebGPU secure-context requirement).
-When JS changes, bump the `?v=` cache-buster in `index.html` and the
-`host.js` import in `app.js`; `serve.py` sends no-store headers.
+`serve.py` sends `no-store` headers. When JS changes, bump the `?v=` module
+cache-buster in `index.html` (`app.js?v=5`) and the `host.js` import in
+`app.js` (`host.js?v=5`) so phone/browser caches drop the old bundle.
 
 ## Files
 
-- `app.js` — boot, input, HUD/panel, presets, Auto tuning, 30 FPS cap.
+- `app.js` — boot, input, HUD/panel, presets, Auto tuning, 30 FPS cap,
+  optional feature-detected debug hooks on `window.__bloodWeb`.
 - `host.js` — WebGPU implementation of the generic GpuExec imports
   (`ge_*`), uniform arena, batched `ge_sweep`.
-- `shaders/` — symlinks to `../../shaders/*.wgsl` (shared with native).
+- `shaders/` — symlinks to `../../shaders/*.wgsl` (shared with native):
+  `material`, `sweep`, `project` (display), `composite`.
 - `src/web_api.blood` — exported `web_init` / `web_configure` / `web_step` /
-  `web_frame` / `web_info`.
+  `web_frame` / `web_info`; optional debug exports `web_move_emissive` and
+  `web_break_tile` when built in.
 - `src/web_game.blood` — web copy of the game setup/step/raster.
-- `src/web_passes.blood` — web pass setup/configure/frame (bake + display).
+- `src/web_passes.blood` — web pass setup/configure/frame; runs runtime
+  material + sweep + display passes and the composite draw.
 - `c/` + `third_party/box2d/` — minimal WASM shims and Box2D 3.2 source (MIT).
 
-## Current presets (in `app.js`)
+## Runtime lighting
 
-| Preset | Render width max | Light map (world) | Dirs | Max pixels |
+There is no static baked world map. Every frame runs the full lighting chain
+on the dynamic world:
+
+1. **Material** (`material.wgsl`) — one texel per light-grid cell,
+   area-averaging albedo/emissive and transmission over the world textures.
+2. **Sweep** (`sweep.wgsl`) — horizontal bins (`bin_set=0`, `light_w` steps)
+   then vertical bins (`bin_set=1`, `light_h` steps) across the whole grid.
+3. **Display** (`project.wgsl`) — visible grid window, player absorption from
+   the lamp table in `occ` row 0, outputs radiance + grid visibility.
+4. **Composite** (`composite.wgsl`) — bilinear radiance, per-pixel tile-DDA
+   visibility, flashlight, personal light, bloom and player overlay.
+
+`app.js` only chooses light-grid dimensions, direction count, blur, and
+output resolution; `web_configure` is called when dims or dirs change. Light
+grid cells must stay square and divide the 32 px tile size.
+
+Optional debug exports (feature-detected; may not exist in a given
+`game.wasm`): `web_move_emissive(handle, idx, x, y, cr, cg, cb)` and
+`web_break_tile(handle, tx, ty)`. They are reachable raw via
+`window.__bloodWeb.wasm` / `.raw`, or through the guarded
+`__bloodWeb.moveEmissive(...)` / `__bloodWeb.breakTile(...)` helpers
+(`__bloodWeb.debugExports` reports availability).
+
+## Presets (in `app.js`)
+
+| Preset | Render width max | Light grid (world cells) | Dirs | Max pixels |
 |---|---:|---|---:|---:|
 | minimal | 360 | 128×56 | 8 | 360*202 |
 | low | 480 | 256×112 | 8 | 480*270 |
-| medium | 640 | 256×112 | 8 | 640*360 |
+| medium | 640 | 256×112 | 16 | 640*360 |
 | high | 960 | 256×112 | 16 | 960*540 |
 | ultra | 1280 | 512×224 | 16 | 1280*720 |
 
-Touch Auto starts at Low; desktop Auto starts at Medium. Light map is baked
-once per world/preset; steady-state frames run only the view-window display
-pass and composite.
+Auto steps along minimal → low → medium → high → ultra. Touch Auto starts at
+Low; desktop Auto starts at Medium. The HUD reports the active grid as
+`light 256×112·d16`. Settings (quality + 30 FPS cap) persist in
+`localStorage`.
 
-See the repository root `README.md` for controls and architecture.
+## Controls
+
+| Action | Touch | Keyboard / mouse |
+|---|---|---|
+| Move left / right | hold ◀ / ▶ | ← / → or A / D |
+| Jump (hold higher; one air jump) | hold JUMP | hold Space / W / ↑ |
+| Aim flashlight | touch/drag on scene | move mouse |
+| Cycle flashlight (Off/Full/Half/Strobe) | 🔦 | V |
+| Reseed world | ⟳ Reseed | R |
+| Quality / 30 FPS cap | ⚙ panel | — |
+
+URL parameter `?seed=<u64>` selects the initial world seed (default `42`).
+The ⚙ panel shows render size, active light grid/dirs, lighting status,
+flashlight mode, seed, and a Reseed button.
