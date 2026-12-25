@@ -215,6 +215,7 @@ typedef struct GeCtx {
 
     WGPUBuffer arena;
     uint8_t *uniform_cpu;
+    uint8_t default_uniform_shadow[GE_UNIFORM_SIZE];
     uint32_t uniform_stride;
     uint32_t uniform_slots;
     uint32_t uniform_count;
@@ -376,6 +377,13 @@ static int flush_pending(GeCtx *c) {
     return 0;
 }
 
+static void store_u32_le(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
 static int snapshot_uniform(GeCtx *c, uint32_t buf_slot, uint32_t *out_offset) {
     if (c->uniform_count >= c->uniform_slots) {
         if (flush_pending(c) != 0) return -1;
@@ -384,7 +392,9 @@ static int snapshot_uniform(GeCtx *c, uint32_t buf_slot, uint32_t *out_offset) {
     uint32_t idx = c->uniform_count++;
     uint8_t *dst = c->uniform_cpu + (size_t)idx * (size_t)c->uniform_stride;
     memset(dst, 0, c->uniform_stride);
-    if (buf_slot != GE_UNIFORM_NONE && buf_slot < GE_MAX_BUFFERS) {
+    if (buf_slot == GE_UNIFORM_NONE) {
+        memcpy(dst, c->default_uniform_shadow, GE_UNIFORM_SIZE);
+    } else if (buf_slot < GE_MAX_BUFFERS) {
         GeBuffer *b = &c->buffers[buf_slot];
         if (b->valid && b->shadow) {
             uint32_t n = b->size < GE_UNIFORM_SIZE ? b->size : GE_UNIFORM_SIZE;
@@ -1016,6 +1026,53 @@ int ge_upload_tex(uint64_t ctx, uint32_t slot, const uint8_t *rgba, uint32_t len
     return 0;
 }
 
+int ge_upload_tex_rect(uint64_t ctx, uint32_t slot, uint32_t x, uint32_t y,
+                       uint32_t w, uint32_t h, const uint8_t *rgba,
+                       uint32_t row_bytes) {
+    GeCtx *c = get_ctx(ctx);
+    if (!c) { diag("invalid context", NULL); return -1; }
+    if (slot >= GE_MAX_TEXTURES || !c->textures[slot].valid) {
+        diag("upload_tex_rect: invalid texture slot", NULL);
+        return -1;
+    }
+    GeTexture *t = &c->textures[slot];
+    if (!rgba) { diag("upload_tex_rect: null data", NULL); return -1; }
+    if (w == 0 || h == 0) { diag("upload_tex_rect: zero extent", NULL); return -1; }
+    if ((uint64_t)x + (uint64_t)w > (uint64_t)t->w ||
+        (uint64_t)y + (uint64_t)h > (uint64_t)t->h) {
+        diag("upload_tex_rect: rect out of bounds", NULL);
+        return -1;
+    }
+    if (!(t->usage & GE_USAGE_COPY_DST)) {
+        diag("upload_tex_rect: texture lacks COPY_DST usage", NULL);
+        return -1;
+    }
+    if (t->fmt != GE_FMT_RGBA8_UNORM && t->fmt != GE_FMT_RGBA16_FLOAT) {
+        diag("upload_tex_rect: unsupported texture format", NULL);
+        return -1;
+    }
+    uint32_t bpp = t->fmt == GE_FMT_RGBA16_FLOAT ? 8u : 4u;
+    if ((uint64_t)row_bytes < (uint64_t)w * (uint64_t)bpp) {
+        diag("upload_tex_rect: row_bytes too small", NULL);
+        return -1;
+    }
+    if (flush_pending(c) != 0) return -1;
+
+    WGPUTexelCopyTextureInfo dest = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dest.texture = t->tex;
+    dest.mipLevel = 0;
+    dest.origin = (WGPUOrigin3D){x, y, 0};
+    dest.aspect = WGPUTextureAspect_All;
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.offset = 0;
+    layout.bytesPerRow = row_bytes;
+    layout.rowsPerImage = h;
+    WGPUExtent3D ext = {w, h, 1};
+    wgpuQueueWriteTexture(c->queue, &dest, rgba,
+                          (size_t)row_bytes * (size_t)h, &layout, &ext);
+    return 0;
+}
+
 int ge_upload_buf(uint64_t ctx, uint32_t slot, const uint8_t *data, uint32_t len) {
     GeCtx *c = get_ctx(ctx);
     if (!c) { diag("invalid context", NULL); return -1; }
@@ -1124,10 +1181,8 @@ int ge_bind(uint64_t ctx, uint32_t slot, const uint32_t *res, uint32_t count) {
 
 /* ------------------------------------------------------------ dispatch */
 
-int ge_dispatch(uint64_t ctx, uint32_t pipe, uint32_t bind,
-                uint32_t x, uint32_t y, uint32_t z) {
-    GeCtx *c = get_ctx(ctx);
-    if (!c) { diag("invalid context", NULL); return -1; }
+static int enqueue_compute_dispatch(GeCtx *c, uint32_t pipe, uint32_t bind,
+                                    uint32_t x, uint32_t y, uint32_t z) {
     if (pipe >= GE_MAX_PIPES || !c->pipes[pipe].valid || !c->pipes[pipe].is_compute) {
         diag("dispatch: invalid compute pipeline slot", NULL);
         return -1;
@@ -1153,6 +1208,50 @@ int ge_dispatch(uint64_t ctx, uint32_t pipe, uint32_t bind,
     op->y = y;
     op->z = z;
     op->dyn_offset = dyn;
+    return 0;
+}
+
+int ge_dispatch(uint64_t ctx, uint32_t pipe, uint32_t bind,
+                uint32_t x, uint32_t y, uint32_t z) {
+    GeCtx *c = get_ctx(ctx);
+    if (!c) { diag("invalid context", NULL); return -1; }
+    return enqueue_compute_dispatch(c, pipe, bind, x, y, z);
+}
+
+int ge_sweep(uint64_t ctx, uint32_t pipe, uint32_t bind_even, uint32_t bind_odd,
+             uint32_t steps, uint32_t gx, uint32_t gy, uint32_t gz,
+             uint32_t step_offset) {
+    GeCtx *c = get_ctx(ctx);
+    if (!c) { diag("invalid context", NULL); return -1; }
+    if (pipe >= GE_MAX_PIPES || !c->pipes[pipe].valid || !c->pipes[pipe].is_compute) {
+        diag("sweep: invalid compute pipeline slot", NULL);
+        return -1;
+    }
+    if (bind_even >= GE_MAX_BINDS || !c->binds[bind_even].valid ||
+        bind_odd >= GE_MAX_BINDS || !c->binds[bind_odd].valid) {
+        diag("sweep: invalid bind slot", NULL);
+        return -1;
+    }
+    if ((uint64_t)step_offset + 4u > (uint64_t)GE_UNIFORM_SIZE) {
+        diag("sweep: step offset out of range", NULL);
+        return -1;
+    }
+    if (gx == 0 || gy == 0 || gz == 0) return 0;
+    for (uint32_t s = 0; s < steps; s++) {
+        uint32_t bslot = (s & 1u) ? bind_odd : bind_even;
+        uint32_t uslot = c->binds[bslot].uniform_slot;
+        if (uslot == GE_UNIFORM_NONE) {
+            store_u32_le(c->default_uniform_shadow + step_offset, s);
+        } else {
+            if (uslot >= GE_MAX_BUFFERS || !c->buffers[uslot].valid ||
+                !c->buffers[uslot].shadow) {
+                diag("sweep: uniform buffer slot is not valid", NULL);
+                return -1;
+            }
+            store_u32_le(c->buffers[uslot].shadow + step_offset, s);
+        }
+        if (enqueue_compute_dispatch(c, pipe, bslot, gx, gy, gz) != 0) return -1;
+    }
     return 0;
 }
 

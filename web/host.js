@@ -58,6 +58,7 @@ export class GpuExecHost {
     this.computePass = null;
     this.lastPipeline = null;
     this.arenaHead = 0;
+    this.retiredArenas = [];
     this.lastCanvasTexture = null;
     this.lastDraw = null;
 
@@ -177,21 +178,31 @@ export class GpuExecHost {
   _growArena() {
     const { device } = this;
     const old = this.arena;
-    const slots = old.slots * 2;
+    if (old && this.arenaHead > 0) {
+      // Earlier recorded passes reference the old arena via old bind groups;
+      // upload their snapshots before swapping to the larger buffer.
+      device.queue.writeBuffer(old.buffer, 0, this.arenaShadow, 0, this.arenaHead * UNIFORM_SIZE);
+    }
+    const slots = old ? old.slots * 2 : ARENA_SLOTS;
     const bytes = slots * UNIFORM_SIZE;
     const buffer = device.createBuffer({
       label: "ge-uniform-arena",
       size: bytes,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    const shadow = new Uint8Array(bytes);
+    if (old) {
+      shadow.set(this.arenaShadow.subarray(0, this.arenaHead * UNIFORM_SIZE));
+      this.retiredArenas.push(old.buffer);
+    }
     this.arena = { buffer, bytes, slots };
-    this.arenaShadow = new Uint8Array(bytes);
-    // Existing bind groups reference the old buffer; rebuild them.
+    this.arenaShadow = shadow;
+    // Existing bind groups reference the old buffer; rebuild them for the
+    // new arena. Already recorded dispatches keep their old bind group refs.
     for (const [slot, entry] of this.binds) {
       entry.group = this._makeBindGroup(entry.spec);
       this.binds.set(slot, entry);
     }
-    if (old) old.buffer.destroy();
   }
 
   _snapshotUniform(bufferSlot) {
@@ -207,6 +218,23 @@ export class GpuExecHost {
   _flushArena() {
     if (!this.arena || this.arenaHead === 0) return;
     this.device.queue.writeBuffer(this.arena.buffer, 0, this.arenaShadow, 0, this.arenaHead * UNIFORM_SIZE);
+  }
+
+  _submitEncoder() {
+    if (!this.encoder) return;
+    if (this.computePass) {
+      this.computePass.end();
+      this.computePass = null;
+    }
+    if (this.arenaHead > 0) this._flushArena();
+    this.device.queue.submit([this.encoder.finish()]);
+    this.encoder = null;
+    this.lastPipeline = null;
+    this.arenaHead = 0;
+    if (this.retiredArenas.length > 0) {
+      for (const buffer of this.retiredArenas) buffer.destroy();
+      this.retiredArenas.length = 0;
+    }
   }
 
   _mem() {
@@ -313,6 +341,38 @@ export class GpuExecHost {
         );
         return 0;
       },
+      ge_upload_tex_rect: (_ctx, slot, x, y, w, h, ptr, rowBytes) => {
+        const res = host.textures.get(slot >>> 0);
+        if (!res) return -1;
+        const xx = x >>> 0;
+        const yy = y >>> 0;
+        const ww = w >>> 0;
+        const hh = h >>> 0;
+        const rb = rowBytes >>> 0;
+        if (ww === 0 || hh === 0) return -1;
+        if (xx + ww > res.w || yy + hh > res.h) return -1;
+        if ((res.usage & 16) === 0) return -1;
+        const fmt = res.fmt >>> 0;
+        if (fmt !== 0 && fmt !== 1) return -1;
+        const bpp = fmt === 1 ? 8 : 4;
+        if (rb < ww * bpp) return -1;
+        const ptr32 = ptr >>> 0;
+        if (ptr32 === 0) return -1;
+        let u8;
+        try {
+          u8 = new Uint8Array(host._mem(), ptr32, rb * hh);
+        } catch {
+          return -1;
+        }
+        host._submitEncoder();
+        host.device.queue.writeTexture(
+          { texture: res.texture, origin: { x: xx, y: yy } },
+          u8,
+          { offset: 0, bytesPerRow: rb, rowsPerImage: hh },
+          { width: ww, height: hh, depthOrArrayLayers: 1 },
+        );
+        return 0;
+      },
       ge_upload_buf: (_ctx, slot, ptr, len) => {
         const res = host.buffers.get(slot >>> 0);
         if (!res) return -1;
@@ -368,9 +428,28 @@ export class GpuExecHost {
       // Equivalent to `steps` x (set_u32(step_offset, step) + ge_dispatch(pipe,
       // step & 1 ? bindOdd : bindEven, gx, gy, gz)) but crosses wasm->JS once.
       ge_sweep: (_ctx, pipeSlot, bindEven, bindOdd, steps, gx, gy, gz, stepOffset) => {
-        const pipe = host.pipelines.get(pipeSlot >>> 0);
-        if (!pipe) return -1;
+        const pslot = pipeSlot >>> 0;
+        const pipe = host.pipelines.get(pslot);
+        if (!pipe || !IS_COMPUTE[pslot]) return -1;
+        const be = bindEven >>> 0;
+        const bo = bindOdd >>> 0;
+        if (!host.binds.get(be) || !host.binds.get(bo)) return -1;
+        const stepOff = stepOffset >>> 0;
+        if (stepOff + 4 > UNIFORM_SIZE) return -1;
+        const sx = gx >>> 0;
+        const sy = gy >>> 0;
+        const sz = gz >>> 0;
+        if (sx === 0 || sy === 0 || sz === 0) return 0;
         const n = steps >>> 0;
+        if (n === 0) return 0;
+        host._ensureArena();
+        const need = host.arenaHead + n;
+        while (host.arena.slots < need) host._growArena();
+        const even = host.binds.get(be);
+        const odd = host.binds.get(bo);
+        if (!even || !odd) return -1;
+        const evenBuf = host.buffers.get(even.spec[3]) ?? host.defaults.uniform;
+        const oddBuf = host.buffers.get(odd.spec[3]) ?? host.defaults.uniform;
         if (!host.encoder) {
           host.encoder = host.device.createCommandEncoder({ label: "ge-frame" });
           host.computePass = null;
@@ -381,19 +460,10 @@ export class GpuExecHost {
           host.lastPipeline = null;
         }
         const pass = host.computePass;
-        pass.setPipeline(pipe);
-        host.lastPipeline = pipe;
-        host._ensureArena();
-        while (host.arena.slots < n + 32) host._growArena();
-        const even = host.binds.get(bindEven >>> 0);
-        const odd = host.binds.get(bindOdd >>> 0);
-        if (!even || !odd) return -1;
-        const evenBuf = host.buffers.get(even.spec[3]) ?? host.defaults.uniform;
-        const oddBuf = host.buffers.get(odd.spec[3]) ?? host.defaults.uniform;
-        const sx = gx >>> 0;
-        const sy = gy >>> 0;
-        const sz = gz >>> 0;
-        const stepOff = stepOffset >>> 0;
+        if (host.lastPipeline !== pipe) {
+          pass.setPipeline(pipe);
+          host.lastPipeline = pipe;
+        }
         const shadow = host.arenaShadow;
         for (let s = 0; s < n; s++) {
           const isOdd = (s & 1) === 1;
@@ -439,11 +509,7 @@ export class GpuExecHost {
         pass.draw(3, 1, 0, 0);
         pass.end();
 
-        host._flushArena();
-        host.device.queue.submit([host.encoder.finish()]);
-        host.encoder = null;
-        host.computePass = null;
-        host.arenaHead = 0;
+        host._submitEncoder();
         host.stats.frames++;
         host.stats.draws++;
         return 0;
@@ -452,16 +518,7 @@ export class GpuExecHost {
       ge_present: () => {
         // Composite already submitted in ge_draw. Defensive flush if a frame
         // ended without a draw.
-        if (host.encoder) {
-          if (host.computePass) {
-            host.computePass.end();
-            host.computePass = null;
-          }
-          if (host.arenaHead > 0) host._flushArena();
-          host.device.queue.submit([host.encoder.finish()]);
-          host.encoder = null;
-          host.arenaHead = 0;
-        }
+        host._submitEncoder();
         return 0;
       },
     };
