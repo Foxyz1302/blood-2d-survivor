@@ -1,0 +1,87 @@
+namespace game
+
+/// Left-stick deadzone (SDL axes are -32768..32767, normalized to -1..1).
+pub const PAD_DEADZONE: f32 = 0.2
+
+/// SDL3 gamepad button indices (SDL_gamepad.h, SDL_GAMEPAD_BUTTON_*).
+pub const PAD_BUTTON_SOUTH: u32 = 0
+pub const PAD_BUTTON_EAST: u32 = 1
+pub const PAD_BUTTON_WEST: u32 = 2
+pub const PAD_BUTTON_NORTH: u32 = 3
+pub const PAD_BUTTON_BACK: u32 = 4
+pub const PAD_BUTTON_GUIDE: u32 = 5
+pub const PAD_BUTTON_START: u32 = 6
+pub const PAD_BUTTON_LEFT_STICK: u32 = 7
+pub const PAD_BUTTON_RIGHT_STICK: u32 = 8
+pub const PAD_BUTTON_LEFT_SHOULDER: u32 = 9
+pub const PAD_BUTTON_RIGHT_SHOULDER: u32 = 10
+pub const PAD_BUTTON_DPAD_UP: u32 = 11
+pub const PAD_BUTTON_DPAD_DOWN: u32 = 12
+pub const PAD_BUTTON_DPAD_LEFT: u32 = 13
+pub const PAD_BUTTON_DPAD_RIGHT: u32 = 14
+
+/// SDL3 gamepad axis indices (SDL_gamepad.h, SDL_GAMEPAD_AXIS_*).
+pub const PAD_AXIS_LEFTX: i32 = 0
+pub const PAD_AXIS_LEFTY: i32 = 1
+pub const PAD_AXIS_RIGHTX: i32 = 2
+pub const PAD_AXIS_RIGHTY: i32 = 3
+pub const PAD_AXIS_LEFT_TRIGGER: i32 = 4
+pub const PAD_AXIS_RIGHT_TRIGGER: i32 = 5
+
+/// Number of SDL_GAMEPAD_BUTTON_* values (SDL_GAMEPAD_BUTTON_COUNT).
+pub const PAD_BUTTON_COUNT: u32 = 26
+
+/// SDL3 gamepad API. Handles are SDL_Gamepad* / SDL_JoystickID values.
+pub extern service SdlPad {
+    fn get_gamepads(@ptr mut count: [i32]) -> u64 = "SDL_GetGamepads"
+    fn open_gamepad(instance_id: u32) -> u64 = "SDL_OpenGamepad"
+    fn get_gamepad_axis(gamepad: u64, axis: i32) -> i16 = "SDL_GetGamepadAxis"
+    fn get_gamepad_button(gamepad: u64, button: i32) -> u8 = "SDL_GetGamepadButton"
+    fn close_gamepad(gamepad: u64) = "SDL_CloseGamepad"
+    fn free(mem: u64) = "SDL_free"
+}
+
+/// Map a left stick and a gamepad button bitmask (bit i = SDL_GAMEPAD_BUTTON_* i)
+/// to the game's IN_* bitmask.
+///
+/// Stick X beyond PAD_DEADZONE gives IN_LEFT/IN_RIGHT; stick Y pushed up
+/// (negative SDL axis) beyond PAD_DEADZONE gives IN_JUMP. Buttons: SOUTH (A)
+/// and DPAD_UP jump, WEST (X) toggles vision, START restarts, DPAD_LEFT/RIGHT
+/// move. D-pad and stick combine with OR.
+pub fn pad_axis_to_input(axis_x: f32, axis_y: f32, buttons: u64) -> u32 {
+    let out: u32 = 0u32
+    if axis_x < -PAD_DEADZONE || (buttons & (1u64 << PAD_BUTTON_DPAD_LEFT)) != 0u64 {
+        out = out | IN_LEFT
+    }
+    if axis_x > PAD_DEADZONE || (buttons & (1u64 << PAD_BUTTON_DPAD_RIGHT)) != 0u64 {
+        out = out | IN_RIGHT
+    }
+    if axis_y < -PAD_DEADZONE
+        || (buttons & (1u64 << PAD_BUTTON_SOUTH)) != 0u64
+        || (buttons & (1u64 << PAD_BUTTON_DPAD_UP)) != 0u64
+    {
+        out = out | IN_JUMP
+    }
+    if (buttons & (1u64 << PAD_BUTTON_WEST)) != 0u64 {
+        out = out | IN_VISION
+    }
+    if (buttons & (1u64 << PAD_BUTTON_START)) != 0u64 {
+        out = out | IN_RESTART
+    }
+    out
+}
+
+/// Poll an opened SDL_Gamepad handle and map its left stick and buttons to IN_* bits.
+pub fn pad_read(handle: u64) -> u32 needs { SdlPad } {
+    let ax = SdlPad.get_gamepad_axis(handle, PAD_AXIS_LEFTX).to_f32() / 32767.0
+    let ay = SdlPad.get_gamepad_axis(handle, PAD_AXIS_LEFTY).to_f32() / 32767.0
+    let buttons: u64 = 0u64
+    let b: u32 = 0u32
+    while b < PAD_BUTTON_COUNT {
+        if SdlPad.get_gamepad_button(handle, b.to_i32()) != 0u8 {
+            buttons = buttons | (1u64 << b)
+        }
+        b += 1u32
+    }
+    pad_axis_to_input(ax, ay, buttons)
+}

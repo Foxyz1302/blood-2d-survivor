@@ -12,6 +12,9 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 - Native: `$BLOOD check`, `$BLOOD test` (9 tests), `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`.
+- Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
+  render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
+  60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs.
 - Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,game_core,passes_core}.blood`
   into `web/src`, then builds `game.wasm`).
 - Web tests: `cd web && node tools/test_wasm_logic.mjs`,
@@ -26,6 +29,15 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   rebuild it after `web/src` or shared Blood changes.
 
 ## Structure
+- `src/audio.blood`: native SDL3 procedural audio (`SdlAudio`, S16LE mono
+  44.1 kHz, 16-voice pure-Blood tone/noise mixer); `main` calls `Sdl.init(48)`
+  (video+audio), `audio_open`, `audio_pump` (~735 frames/render), and closes on
+  window exit. `src/input_map.blood`: SDL3 `SdlPad` gamepad polling mapped to
+  `IN_*` bits. `src/char_controller.blood`: `ground_probe` (used by core),
+  `CharState`/`char_update` (coyote, buffer, variable jump) + tests.
+  `src/fan_light.blood`: pure-Blood DDA `fan_cast` + additive `fan_shine` from
+  b2d Cavern, tested and available as a reference/fallback; not wired into the
+  GPU sweep pipeline.
 - `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
   `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`,
@@ -49,8 +61,9 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
   160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
-  rect, 232/236 = out dims, 248/252 = wall depth/fade (defaults 2/30; keep
-  wall_depth < tile width to avoid see-through walls).
+  rect, 232/236 = out dims, 248/252 = wall depth/fade (32.0/12.0 in
+  `src/passes_core.blood`; keep wall_depth <= tile width to avoid see-through
+  walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
   via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.

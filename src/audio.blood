@@ -1,0 +1,200 @@
+namespace game
+
+pub const AUDIO_RATE: u32 = 44100u32
+pub const AUDIO_CHANNELS: i32 = 1
+pub const AUDIO_S16LE: u16 = 0x8010u16
+pub const AUDIO_VOICES: u64 = 16u64
+pub const AUDIO_ATTACK: f32 = 0.004
+pub const AUDIO_SEED: u64 = 0xD1B54A32D192ED03
+pub const AUDIO_CHUNK_FRAMES: u64 = 1024u64
+pub const AUDIO_DEFAULT_DEVICE: u32 = 0xFFFFFFFFu32
+
+@repr(C)
+@derive(Copy)
+pub struct SdlAudioSpec {
+    pub format: u16
+    priv pad: u16
+    pub channels: i32
+    pub freq: i32
+}
+
+pub extern service SdlAudio {
+    fn open_audio_device_stream(devid: u32, mut spec: SdlAudioSpec, callback: u64, userdata: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn put_audio_stream_data(stream: u64, @ptr buf: [u8], len: i32) -> u8 = "SDL_PutAudioStreamData"
+    fn destroy_audio_stream(stream: u64) = "SDL_DestroyAudioStream"
+    fn resume_audio_stream_device(stream: u64) -> u8 = "SDL_ResumeAudioStreamDevice"
+    fn get_audio_device_format(devid: u32, mut spec: SdlAudioSpec, @ptr mut sample_frames: [i32]) -> u8 = "SDL_GetAudioDeviceFormat"
+}
+
+@derive(Copy)
+pub struct Voice {
+    pub active: bool
+    pub noise: bool
+    pub age: f32
+    pub dur: f32
+    pub freq: f32
+    pub amp: f32
+    pub phase: f32
+    pub state: u64
+}
+
+pub struct Audio {
+    pub stream: u64
+    pub voices: [Voice; 16]
+    pub next_voice: u64
+    pub rng: u64
+    pub frames: u64
+}
+
+priv fn audio_prng_step(s: u64) -> u64 {
+    let z = (s.wrapping_add(0x9E3779B97F4A7C15)).wrapping_mul(0xBF58476D1CE4E5B9)
+    let z2 = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z2 ^ (z2 >> 31)
+}
+
+priv fn zero_voice() -> Voice {
+    Voice {
+        active: false,
+        noise: false,
+        age: 0.0,
+        dur: 0.0,
+        freq: 0.0,
+        amp: 0.0,
+        phase: 0.0,
+        state: 0u64
+    }
+}
+
+pub fn audio_new() -> Audio {
+    let z = zero_voice()
+    Audio {
+        stream: 0u64,
+        voices: [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z],
+        next_voice: 0u64,
+        rng: AUDIO_SEED,
+        frames: 0u64
+    }
+}
+
+pub fn audio_open() -> Audio needs { SdlAudio } {
+    let spec = SdlAudioSpec {
+        format: AUDIO_S16LE,
+        pad: 0u16,
+        channels: AUDIO_CHANNELS,
+        freq: AUDIO_RATE.to_i32()
+    }
+    let stream = SdlAudio.open_audio_device_stream(AUDIO_DEFAULT_DEVICE, mut spec, 0u64, 0u64)
+    let a = audio_new()
+    a.stream = stream
+    if stream != 0u64 {
+        let _ = SdlAudio.resume_audio_stream_device(stream)
+    }
+    a
+}
+
+pub fn audio_close(mut a: Audio) needs { SdlAudio } {
+    if a.stream != 0u64 {
+        SdlAudio.destroy_audio_stream(a.stream)
+        a.stream = 0u64
+    }
+}
+
+priv fn audio_spawn(mut a: Audio, noise: bool, freq: f32, dur: f32, amp: f32) {
+    let slot = a.next_voice
+    a.next_voice = (slot + 1u64) % AUDIO_VOICES
+    let seed = a.rng
+    a.rng = audio_prng_step(seed)
+    if dur <= 0.0 || amp <= 0.0 {
+        a.voices[slot] = zero_voice()
+        return
+    }
+    let f = std.f32.clamp(freq, 0.0, 12000.0)
+    let d = std.f32.clamp(dur, 0.0, 4.0)
+    let g = std.f32.clamp(amp, 0.0, 1.0)
+    a.voices[slot] = Voice {
+        active: true,
+        noise: noise,
+        age: 0.0,
+        dur: d,
+        freq: f,
+        amp: g,
+        phase: 0.0,
+        state: seed
+    }
+}
+
+pub fn audio_tone(mut a: Audio, freq: f32, dur: f32, amp: f32) {
+    audio_spawn(mut a, false, freq, dur, amp)
+}
+
+pub fn audio_noise(mut a: Audio, dur: f32, amp: f32) {
+    audio_spawn(mut a, true, 0.0, dur, amp)
+}
+
+priv fn audio_env(age: f32, dur: f32) -> f32 {
+    if dur <= 0.0 || age >= dur {
+        return 0.0
+    }
+    let at = if AUDIO_ATTACK < dur * 0.25 { AUDIO_ATTACK } else { dur * 0.25 }
+    if age < at {
+        return age / at
+    }
+    let u = (age - at) / (dur - at)
+    let rem = 1.0 - u
+    rem * rem
+}
+
+pub fn audio_mix_sample(mut a: Audio) -> f32 {
+    let dt = 1.0 / AUDIO_RATE.to_f32()
+    let mix: f32 = 0.0
+    let i: u64 = 0u64
+    while i < AUDIO_VOICES {
+        let v = a.voices[i]
+        if v.active {
+            if v.age >= v.dur {
+                v.active = false
+            } else {
+                let env = audio_env(v.age, v.dur)
+                let s: f32 = 0.0
+                if v.noise {
+                    let next = audio_prng_step(v.state)
+                    v.state = next
+                    s = ((next >> 40).to_u32().to_f32() / 8388608.0) - 1.0
+                } else {
+                    s = std.f32.sin(v.phase)
+                    let ph = v.phase + std.f32.TAU * v.freq * dt
+                    if ph >= std.f32.TAU {
+                        ph -= std.f32.TAU
+                    }
+                    v.phase = ph
+                }
+                mix += s * env * v.amp
+                v.age += dt
+            }
+            a.voices[i] = v
+        }
+        i += 1u64
+    }
+    a.frames += 1u64
+    std.f32.clamp(mix, -1.0, 1.0)
+}
+
+pub fn audio_pump(mut a: Audio, frames: u64) -> Vec<u8> needs { SdlAudio } {
+    let b = std.bytes.Bytes.with_capacity(frames * 2u64)
+    let i: u64 = 0u64
+    while i < frames {
+        let s = audio_mix_sample(mut a)
+        let iv = std.f32.to_i32_sat(s * 32767.0)
+        b.push_u16_le(iv.to_u32().to_u16())
+        i += 1u64
+    }
+    let data = std.bytes.Bytes.into_vec(move b)
+    if a.stream != 0u64 {
+        let _ = SdlAudio.put_audio_stream_data(a.stream, data.view_of(), data.len().to_i32())
+    }
+    data
+}
+
+pub fn audio_pump_chunk(mut a: Audio) -> Vec<u8> needs { SdlAudio } {
+    audio_pump(mut a, AUDIO_CHUNK_FRAMES)
+}

@@ -1,0 +1,117 @@
+namespace game
+
+const FAN_TEST_CELL: u32 = 32u32
+const FAN_TEST_W: u32 = 12u32
+const FAN_TEST_H: u32 = 12u32
+const FAN_TEST_PW: u32 = FAN_TEST_W * FAN_TEST_CELL
+const FAN_TEST_PH: u32 = FAN_TEST_H * FAN_TEST_CELL
+
+@budget(max_heap_allocs: 0)
+priv fn budget_fan_cast(occ: [u8], w: u32, h: u32, cell: u32, x: f32, y: f32, dx: f32, dy: f32, max_r: f32) -> f32 {
+    fan_cast(occ, w, h, cell, x, y, dx, dy, max_r)
+}
+
+priv fn fan_occ_empty() -> Vec<u8> {
+    Vec.filled<u8>(FAN_TEST_W.to_u64() * FAN_TEST_H.to_u64() * 4u64, 0u8)
+}
+
+priv fn fan_occ_wall(mut occ: Vec<u8>, cx: u32, cy0: u32, cy1: u32) {
+    let cy = cy0
+    while cy <= cy1 {
+        let idx = (cy.to_u64() * FAN_TEST_W.to_u64() + cx.to_u64()) * 4u64
+        occ[idx] = 255u8
+        cy += 1
+    }
+}
+
+priv fn fan_px(buf: [u8], w: u32, x: u32, y: u32) -> (u64, u64, u64, u64) {
+    let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    (buf[idx].to_u64(), buf[idx + 1u64].to_u64(), buf[idx + 2u64].to_u64(), buf[idx + 3u64].to_u64())
+}
+
+priv fn fan_buf_blank() -> Vec<u8> {
+    Vec.filled<u8>(FAN_TEST_PW.to_u64() * FAN_TEST_PH.to_u64() * 4u64, 0u8)
+}
+
+priv fn fan_sum_rgb(buf: [u8]) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < buf.len() {
+        if i % 4u64 != 3u64 {
+            total += buf[i].to_u64()
+        }
+        i += 1
+    }
+    total
+}
+
+test "open ray returns max_r" {
+    let occ = fan_occ_empty()
+    let v = occ.view_of()
+    let r: f32 = 100.0
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 1.0, 0.0, r) == r
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, -1.0, 0.0, r) == r
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 0.0, 1.0, r) == r
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 0.0, -1.0, r) == r
+    let (s, c) = std.f32.sin_cos(0.7)
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, c, s, r) == r
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, -c, -s, r) == r
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 0.0, 0.0, r) == r
+}
+
+test "wall hit stops at the DDA boundary plus face entry" {
+    let occ = fan_occ_empty()
+    fan_occ_wall(mut occ, 5u32, 0u32, FAN_TEST_H - 1u32)
+    let v = occ.view_of()
+    let far = fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 80.0, 208.0, 1.0, 0.0, 300.0)
+    let expected = (160.0 - 80.0) + FAN_TEST_CELL.to_f32() * FAN_ENTER
+    assert std.f32.abs(far - expected) < 0.05
+    assert far > 160.0 - 80.0 && far < 160.0 - 80.0 + FAN_TEST_CELL.to_f32()
+    let back = fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 240.0, 208.0, -1.0, 0.0, 300.0)
+    let expected_back = (240.0 - 192.0) + FAN_TEST_CELL.to_f32() * FAN_ENTER
+    assert std.f32.abs(back - expected_back) < 0.05
+    assert fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 80.0, 208.0, 1.0, 0.0, 60.0) == 60.0
+}
+
+test "fan brightens center and casts shadow behind an occluder" {
+    let occ = fan_occ_empty()
+    fan_occ_wall(mut occ, 5u32, 4u32, 8u32)
+    let buf = fan_buf_blank()
+    fan_shine(mut buf, FAN_TEST_PW, FAN_TEST_PH, occ.view_of(), FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 80.0, 208.0, 260.0, 1.0, 1.0, 1.0, 180u32)
+    let (cr, cg, cb, ca) = fan_px(buf.view_of(), FAN_TEST_PW, 80u32, 208u32)
+    assert cr > 200 && cg > 200 && cb > 200 && ca == 255u64
+    let (fr, fg, fb, _) = fan_px(buf.view_of(), FAN_TEST_PW, 172u32, 208u32)
+    assert fr > 0 && fg > 0 && fb > 0
+    let (sr, sg, sb, _) = fan_px(buf.view_of(), FAN_TEST_PW, 260u32, 208u32)
+    assert sr == 0 && sg == 0 && sb == 0
+    let (or, og, ob, _) = fan_px(buf.view_of(), FAN_TEST_PW, 200u32, 32u32)
+    assert or > 0 && og > 0 && ob > 0
+    assert fan_sum_rgb(buf.view_of()) > 0
+}
+
+test "color channels add and saturate" {
+    let occ = fan_occ_empty()
+    let buf = fan_buf_blank()
+    fan_shine(mut buf, FAN_TEST_PW, FAN_TEST_PH, occ.view_of(), FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 160.0, 0.6, 0.0, 0.0, 90u32)
+    fan_shine(mut buf, FAN_TEST_PW, FAN_TEST_PH, occ.view_of(), FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 160.0, 0.0, 0.6, 0.2, 90u32)
+    let (r, g, b, _) = fan_px(buf.view_of(), FAN_TEST_PW, 192u32, 192u32)
+    assert r > 100 && g > 100 && b > 20 && b < r
+    fan_shine(mut buf, FAN_TEST_PW, FAN_TEST_PH, occ.view_of(), FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 160.0, 1.0, 0.0, 0.0, 90u32)
+    fan_shine(mut buf, FAN_TEST_PW, FAN_TEST_PH, occ.view_of(), FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 192.0, 192.0, 160.0, 1.0, 0.0, 0.0, 90u32)
+    let (rr, _, _, _) = fan_px(buf.view_of(), FAN_TEST_PW, 192u32, 192u32)
+    assert rr == 255u64
+}
+
+test "fan light is deterministic and budget helpers do not allocate" {
+    let occ = fan_occ_empty()
+    fan_occ_wall(mut occ, 6u32, 2u32, 9u32)
+    let v = occ.view_of()
+    let far = fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 96.0, 176.0, 1.0, 0.25, 220.0)
+    assert budget_fan_cast(v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 96.0, 176.0, 1.0, 0.25, 220.0) == far
+    let a = fan_buf_blank()
+    let b = fan_buf_blank()
+    fan_shine(mut a, FAN_TEST_PW, FAN_TEST_PH, v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 96.0, 176.0, 220.0, 1.0, 0.7, 0.3, 120u32)
+    fan_shine(mut b, FAN_TEST_PW, FAN_TEST_PH, v, FAN_TEST_W, FAN_TEST_H, FAN_TEST_CELL, 96.0, 176.0, 220.0, 1.0, 0.7, 0.3, 120u32)
+    assert a == b
+    assert fan_sum_rgb(a.view_of()) == 10969847u64
+}

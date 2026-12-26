@@ -104,7 +104,14 @@ priv fn apply_native_quality(mut g: Game, win: u64, idx: u32) needs { GpuExec, S
     std.sys.Stdio.eprintln("quality: ${preset_label(idx)} ${lw}x${lh} d${dirs}")
 }
 
-priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+priv fn close_input_audio(mut a: Audio, pad: u64) needs { SdlAudio, SdlPad } {
+    if pad != 0u64 { SdlPad.close_gamepad(pad) }
+    if a.stream != 0u64 { audio_close(mut a) }
+}
+
+priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+    let audio = audio_open()
+    let pad = SdlPad.open_gamepad(0u32)
     let ev = Vec.filled<u64>(16, 0)
     let mx = Vec.filled<f32>(1, 0.0)
     let my = Vec.filled<f32>(1, 0.0)
@@ -122,12 +129,15 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, 
     loop {
         while Sdl.poll_event(mut ev.slice_mut(0, 16)) != 0 {
             let event = ev[0] & 0xffffffff
-            if event == 0x100 { return 0 }
+            if event == 0x100 { close_input_audio(mut audio, pad); return 0 }
             if event == 0x300 || event == 0x301 {
                 let scan = (ev[3] & 0xffffffff).to_u32()
                 let down = event == 0x300
-                if scan == 41 && down { return 0 }
+                if scan == 41 && down { close_input_audio(mut audio, pad); return 0 }
                 if down {
+                    if scan == 44u32 { audio_tone(mut audio, 330.0, 0.08, 0.22) }
+                    else if scan == 25u32 { audio_tone(mut audio, 660.0, 0.05, 0.14) }
+                    else if scan == 21u32 { audio_noise(mut audio, 0.09, 0.18) }
                     if scan >= 30u32 && scan <= 34u32 {
                         let idx = scan - 30u32
                         if idx != quality {
@@ -153,9 +163,11 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, 
         let now = Sdl.ticks_ns()
         acc += now - last
         last = now
+        let pad_input = if pad != 0u64 { pad_read(pad) } else { 0u32 }
+        let frame_input = held | pad_input
         let steps: u64 = 0
         while acc >= 16666667u64 && steps < 5u64 {
-            step(mut g, held, DT)
+            step(mut g, frame_input, DT)
             acc -= 16666667u64
             steps += 1
         }
@@ -184,21 +196,20 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, 
         }
         g.dirty = false
         g.dirty_rects.clear()
+        let _ = audio_pump(mut audio, 735u64)
         if steps == 0 { Sdl.delay(1) }
     }
 }
 
-priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
-    let i: u64 = 0
-    while i < frames {
-        let input: u32 = 0
-        if i >= 10 && i <= 90 { input = input | IN_RIGHT }
-        if i == 30 || i == 70 { input = input | IN_JUMP }
-        if i == 5 && !dark { input = input | IN_VISION }
-        step(mut g, input, DT)
-        if dark { g.flash_mode = 0u32 }
-        i += 1
-    }
+priv fn scripted_input(i: u64, dark: bool) -> u32 {
+    let input: u32 = 0
+    if i >= 10 && i <= 90 { input = input | IN_RIGHT }
+    if i == 30 || i == 70 { input = input | IN_JUMP }
+    if i == 5 && !dark { input = input | IN_VISION }
+    input
+}
+
+priv fn render_readback(mut g: Game) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Stdio } {
     let fx = std.f32.cos(g.facing)
     let fy = std.f32.sin(g.facing)
     let (vx, vy_cam, vw, vh) = camera_view(g.px, g.py, SCENE_W.to_u32(), SCENE_H.to_u32())
@@ -209,17 +220,122 @@ priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs
         std.sys.Stdio.eprintln("v2: readback failed")
         return 1
     }
+    0
+}
+
+priv fn write_ppm(out: str, rgba: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let ppm: Vec<u8> = Vec.with_capacity(SCENE_PIXELS * 3u64 + 32u64)
     for b in std.bytes.of_str("P6\n${SCENE_W} ${SCENE_H}\n255\n") { ppm.push(b) }
     let p: u64 = 0
     while p < SCENE_PIXELS {
-        ppm.push(g.albedo[p * 4u64])
-        ppm.push(g.albedo[p * 4u64 + 1u64])
-        ppm.push(g.albedo[p * 4u64 + 2u64])
+        ppm.push(rgba[p * 4u64])
+        ppm.push(rgba[p * 4u64 + 1u64])
+        ppm.push(rgba[p * 4u64 + 2u64])
         p += 1
     }
-    try { std.sys.Fs.write(out, ppm)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("v2: cannot write PPM"); return 1 } }
+    try { std.sys.Fs.write(out, ppm)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("v2: cannot write PPM: ${out}"); return 1 } }
+    0
+}
+
+priv fn write_frame(out: str, move rgba: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if out.ends_with(".png") {
+        let png = try {
+            image.png_encode(image.Image { w: SCENE_W.to_u32(), h: SCENE_H.to_u32(), pixels: move rgba })?
+        } catch {
+            image.Error.Malformed => {
+                std.sys.Stdio.eprintln("v2: png_encode failed for ${out}")
+                return 1
+            },
+            image.Error.Unsupported => {
+                std.sys.Stdio.eprintln("v2: png_encode failed for ${out}")
+                return 1
+            },
+            image.Error.PixelLimit { .. } => {
+                std.sys.Stdio.eprintln("v2: png_encode failed for ${out}")
+                return 1
+            }
+        }
+        try { std.sys.Fs.write(out, png)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("v2: cannot write PNG: ${out}"); return 1 } }
+        return 0
+    }
+    write_ppm(out, rgba.view_of())
+}
+
+priv fn pad3(i: u64) -> str {
+    let s = std.text.show(i)
+    if s.len() >= 3u64 { return s }
+    let zeros: str = if s.len() == 1u64 { "00" } else { "0" }
+    "${zeros}${s}"
+}
+
+priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < frames {
+        step(mut g, scripted_input(i, dark), DT)
+        if dark { g.flash_mode = 0u32 }
+        i += 1
+    }
+    if render_readback(mut g) != 0 { return 1 }
+    let rc = write_ppm(out, g.albedo.view_of())
+    if rc != 0 { return rc }
     std.sys.Stdio.eprintln("tick=${g.tick} seed=${g.seed} player=(${g.px},${g.py}) grounded=${g.grounded} lamps=${g.emissives.len()} reloads=${g.reloads} flash=${g.flash_mode}")
+    0
+}
+
+priv fn run_env_shot(mut g: Game, spec: str) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+    let parts = spec.split(":")
+    if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
+        std.sys.Stdio.eprintln("v2: B2D_SHOT expects FRAME:path.png")
+        return 1
+    }
+    let frame = try { std.num.parse_u64(parts[0])? } catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("v2: bad B2D_SHOT frame: ${parts[0]}"); return 1 },
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("v2: bad B2D_SHOT frame: ${parts[0]}"); return 1 }
+    }
+    let i: u64 = 0
+    while i < frame {
+        step(mut g, scripted_input(i, false), DT)
+        i += 1
+    }
+    if render_readback(mut g) != 0 { return 1 }
+    let rc = write_frame(parts[1], g.albedo.clone())
+    if rc != 0 { return rc }
+    std.sys.Stdio.eprintln("shot: frame=${frame} out=${parts[1]} tick=${g.tick} seed=${g.seed} player=(${g.px},${g.py}) grounded=${g.grounded} lamps=${g.emissives.len()} reloads=${g.reloads} flash=${g.flash_mode}")
+    0
+}
+
+priv fn run_env_film(mut g: Game, spec: str, every_raw: Option<str>) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+    let parts = spec.split(":")
+    if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
+        std.sys.Stdio.eprintln("v2: B2D_FILM expects FRAMES:prefix")
+        return 1
+    }
+    let frames = try { std.num.parse_u64(parts[0])? } catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("v2: bad B2D_FILM frames: ${parts[0]}"); return 1 },
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("v2: bad B2D_FILM frames: ${parts[0]}"); return 1 }
+    }
+    let every: u64 = 60u64
+    if every_raw is .Some(v) {
+        let n = try { std.num.parse_u64(v)? } catch {
+            std.Malformed { .. } => 60u64,
+            std.Overflow { .. } => 60u64
+        }
+        every = if n == 0u64 { 1u64 } else { n }
+    }
+    let prefix = parts[1]
+    let i: u64 = 0
+    while i < frames {
+        if i % every == 0u64 {
+            if render_readback(mut g) != 0 { return 1 }
+            let out = "${prefix}_${pad3(i)}.png"
+            let rc = write_frame(out, g.albedo.clone())
+            if rc != 0 { return rc }
+            std.sys.Stdio.eprintln("film: frame=${i} out=${out} tick=${g.tick} player=(${g.px},${g.py})")
+        }
+        step(mut g, scripted_input(i, false), DT)
+        i += 1
+    }
+    std.sys.Stdio.eprintln("film: done frames=${frames} every=${every} prefix=${prefix}")
     0
 }
 
@@ -257,9 +373,19 @@ priv fn run_bench(mut g: Game, frames: u64) -> u8 needs { GpuExec, GpuSweep, Gpu
 }
 
 pub fn main() -> u8 {
-    provide { Sdl, GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Host } {
+    provide { Sdl, SdlAudio, SdlPad, GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Host } {
         let args = std.os.args()
         let seed: u64 = if args.len() > 0 { try { std.num.parse_u64(args[0])? } catch { std.Malformed { .. } => 42u64, std.Overflow { .. } => 42u64 } } else { 42u64 }
+        let shot = std.sys.Env.var("B2D_SHOT")
+        if shot is .Some(spec) {
+            let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }
+            return run_env_shot(mut g, spec)
+        }
+        let film = std.sys.Env.var("B2D_FILM")
+        if film is .Some(spec) {
+            let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }
+            return run_env_film(mut g, spec, std.sys.Env.var("B2D_EVERY"))
+        }
         if args.len() >= 1 && args[0] == "--jumptest" {
             let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }
             return run_jump_test(mut g)
@@ -285,7 +411,7 @@ pub fn main() -> u8 {
             return run_headless(mut g, frames, "v2-frame.ppm", false)
         }
         if args.len() > 0 && args[0] == "--headless" { return usage() }
-        if Sdl.init(32u32) == 0u8 { return 1 }
+        if Sdl.init(48u32) == 0u8 { return 1 }
         defer { Sdl.quit() }
         let win = Sdl.create_window(c"Blood RC v2", 2560, 1080, 1u64)
         if win == 0u64 { return 1 }

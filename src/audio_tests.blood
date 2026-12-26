@@ -1,0 +1,185 @@
+namespace game
+
+priv fn sample_seq(mut a: Audio, n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(audio_mix_sample(mut a))
+        i += 1u64
+    }
+    v
+}
+
+priv fn seq_eq(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_mix(mut a: Audio) -> f32 {
+    audio_mix_sample(mut a)
+}
+
+test "SdlAudioSpec matches C ABI" {
+    assert std.mem.size_of<SdlAudioSpec>() == 12u64
+    assert std.mem.size_of<Voice>() == 32u64
+}
+
+test "silence when no voices" {
+    let a = audio_new()
+    let s = sample_seq(mut a, 128u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        assert s[i] == 0.0
+        i += 1u64
+    }
+    assert a.frames == 128u64
+}
+
+test "tone sample sequence is deterministic" {
+    let a = audio_new()
+    audio_tone(mut a, 440.0, 0.05, 0.7)
+    let s1 = sample_seq(mut a, 64u64)
+    let b = audio_new()
+    audio_tone(mut b, 440.0, 0.05, 0.7)
+    let s2 = sample_seq(mut b, 64u64)
+    assert seq_eq(s1, s2)
+    assert s1[1] != 0.0
+    assert s1[32] != s1[33]
+}
+
+test "noise sample sequence is deterministic for same seed" {
+    let a = audio_new()
+    audio_noise(mut a, 0.05, 0.5)
+    let s1 = sample_seq(mut a, 64u64)
+    let b = audio_new()
+    audio_noise(mut b, 0.05, 0.5)
+    let s2 = sample_seq(mut b, 64u64)
+    assert seq_eq(s1, s2)
+    assert s1[1] != s1[2]
+}
+
+test "mixed tone and noise are deterministic together" {
+    let a = audio_new()
+    audio_tone(mut a, 220.0, 0.08, 0.6)
+    audio_noise(mut a, 0.04, 0.3)
+    let s1 = sample_seq(mut a, 96u64)
+    let b = audio_new()
+    audio_tone(mut b, 220.0, 0.08, 0.6)
+    audio_noise(mut b, 0.04, 0.3)
+    let s2 = sample_seq(mut b, 96u64)
+    assert seq_eq(s1, s2)
+}
+
+test "envelope decays to zero" {
+    let a = audio_new()
+    audio_tone(mut a, 330.0, 0.01, 1.0)
+    let s = sample_seq(mut a, 600u64)
+    let peak_early: f32 = 0.0
+    let peak_late: f32 = 0.0
+    let i: u64 = 0u64
+    while i < 450u64 {
+        let mag = std.f32.abs(s[i])
+        if mag > peak_early {
+            peak_early = mag
+        }
+        if i >= 300u64 && mag > peak_late {
+            peak_late = mag
+        }
+        i += 1u64
+    }
+    assert peak_early > 0.2
+    assert peak_late > 0.0
+    assert peak_late < peak_early
+    while i < s.len() {
+        assert s[i] == 0.0
+        i += 1u64
+    }
+}
+
+test "sixteen voices stay finite and bounded" {
+    let a = audio_new()
+    let k: u64 = 0u64
+    while k < AUDIO_VOICES {
+        if k % 2u64 == 0u64 {
+            audio_tone(mut a, 110.0 + k.to_f32() * 37.0, 0.2, 1.0)
+        } else {
+            audio_noise(mut a, 0.2, 1.0)
+        }
+        k += 1u64
+    }
+    let s = sample_seq(mut a, 256u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        assert std.f32.is_finite(s[i])
+        assert std.f32.abs(s[i]) <= 1.0
+        i += 1u64
+    }
+    assert i == 256u64
+}
+
+test "audio_mix_sample does not allocate" {
+    let a = audio_new()
+    audio_tone(mut a, 440.0, 0.05, 0.5)
+    audio_noise(mut a, 0.05, 0.25)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let s = budget_mix(mut a)
+        assert std.f32.is_finite(s)
+        i += 1u64
+    }
+    assert a.frames == 32u64
+}
+
+test "audio_pump emits S16LE mono frames" {
+    provide { SdlAudio } {
+        let a = audio_new()
+        let silent = audio_pump(mut a, 16u64)
+        assert silent.len() == 32u64
+        let i: u64 = 0u64
+        while i < silent.len() {
+            assert silent[i] == 0u8
+            i += 1u64
+        }
+        let b = audio_new()
+        audio_tone(mut b, 440.0, 0.05, 0.7)
+        let p1 = audio_pump(mut b, 32u64)
+        let c = audio_new()
+        audio_tone(mut c, 440.0, 0.05, 0.7)
+        let p2 = audio_pump(mut c, 32u64)
+        assert p1.len() == 64u64
+        assert bytes_eq(p1, p2)
+        let nonzero = false
+        i = 0u64
+        while i < p1.len() {
+            if p1[i] != 0u8 {
+                nonzero = true
+            }
+            i += 1u64
+        }
+        assert nonzero
+    }
+}
