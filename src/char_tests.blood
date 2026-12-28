@@ -1,0 +1,196 @@
+namespace game
+
+test "pad axis deadzone and button mapping" {
+    assert pad_axis_to_input(0.0, 0.0, 0u64) == 0u32
+    assert pad_axis_to_input(0.19, 0.0, 0u64) == 0u32
+    assert pad_axis_to_input(-0.19, 0.0, 0u64) == 0u32
+    assert pad_axis_to_input(0.21, 0.0, 0u64) == IN_RIGHT
+    assert pad_axis_to_input(-0.21, 0.0, 0u64) == IN_LEFT
+    assert pad_axis_to_input(0.0, -0.21, 0u64) == IN_JUMP
+    assert pad_axis_to_input(0.0, 0.21, 0u64) == 0u32
+    assert pad_axis_to_input(0.0, 0.0, 1u64 << PAD_BUTTON_SOUTH) == IN_JUMP
+    assert pad_axis_to_input(0.0, 0.0, 1u64 << PAD_BUTTON_WEST) == IN_VISION
+    assert pad_axis_to_input(0.0, 0.0, 1u64 << PAD_BUTTON_START) == IN_RESTART
+    assert pad_axis_to_input(0.0, 0.0, 1u64 << PAD_BUTTON_DPAD_LEFT) == IN_LEFT
+    assert pad_axis_to_input(0.0, 0.0, 1u64 << PAD_BUTTON_DPAD_RIGHT) == IN_RIGHT
+    assert pad_axis_to_input(0.0, 0.0, 1u64 << PAD_BUTTON_DPAD_UP) == IN_JUMP
+    let both = pad_axis_to_input(-0.9, 0.0, (1u64 << PAD_BUTTON_SOUTH) | (1u64 << PAD_BUTTON_WEST))
+    assert both == (IN_LEFT | IN_JUMP | IN_VISION)
+}
+
+test "coyote jump after leaving ledge" {
+    let st = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
+    let (_, imp0) = char_update(mut st, 0u32, true, false)
+    assert !imp0
+    assert st.grounded
+    assert st.coyote == COYOTE_TICKS
+    let i: u32 = 0
+    while i < COYOTE_TICKS - 1u32 {
+        let (_, imp) = char_update(mut st, 0u32, false, false)
+        assert !imp
+        i += 1
+    }
+    assert st.coyote == 1u32
+    let (eff, imp) = char_update(mut st, IN_JUMP, false, false)
+    assert imp
+    assert !st.grounded
+    assert st.coyote == 0u32
+    assert st.jump_buf == 0u32
+    assert st.jump_hold == JUMP_HOLD_TICKS
+    assert (eff & IN_JUMP) != 0u32
+    let (_, imp2) = char_update(mut st, 0u32, false, false)
+    assert !imp2
+    let (_, imp3) = char_update(mut st, IN_JUMP, false, false)
+    assert !imp3
+}
+
+test "buffered jump before landing" {
+    let st = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
+    let i: u32 = 0
+    while i < 3u32 {
+        let (_, imp) = char_update(mut st, 0u32, false, false)
+        assert !imp
+        i += 1
+    }
+    let (eff_press, imp_press) = char_update(mut st, IN_JUMP, false, false)
+    assert !imp_press
+    assert st.jump_buf == JUMP_BUFFER_TICKS - 1u32
+    assert st.jump_hold == 1u32
+    assert (eff_press & IN_JUMP) == 0u32
+    let (_, imp_rel) = char_update(mut st, 0u32, false, false)
+    assert !imp_rel
+    assert st.jump_hold == 0u32
+    let j: u32 = 0
+    while j < 3u32 {
+        let (_, imp) = char_update(mut st, 0u32, false, false)
+        assert !imp
+        j += 1
+    }
+    let (_, imp_land) = char_update(mut st, 0u32, true, false)
+    assert imp_land
+    assert st.jump_buf == 0u32
+    assert !st.grounded
+    assert st.jump_hold == JUMP_HOLD_TICKS
+}
+
+test "jump buffer expires before landing" {
+    let st = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
+    let (_, imp) = char_update(mut st, IN_JUMP, false, false)
+    assert !imp
+    let i: u32 = 0
+    while i < JUMP_BUFFER_TICKS {
+        let (_, imp2) = char_update(mut st, 0u32, false, false)
+        assert !imp2
+        i += 1
+    }
+    assert st.jump_buf == 0u32
+    let (_, imp_land) = char_update(mut st, 0u32, true, false)
+    assert !imp_land
+}
+
+test "variable jump release cuts hold window" {
+    let st = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
+    let (eff0, imp0) = char_update(mut st, IN_JUMP, true, true)
+    assert imp0
+    assert (eff0 & IN_JUMP) != 0u32
+    assert st.jump_hold == JUMP_HOLD_TICKS
+    let (eff1, imp1) = char_update(mut st, IN_JUMP, false, false)
+    assert !imp1
+    assert (eff1 & IN_JUMP) != 0u32
+    assert st.jump_hold == JUMP_HOLD_TICKS - 1u32
+    let (eff2, imp2) = char_update(mut st, 0u32, false, false)
+    assert !imp2
+    assert (eff2 & IN_JUMP) == 0u32
+    assert st.jump_hold == 0u32
+    let (_, imp3) = char_update(mut st, IN_JUMP, false, false)
+    assert !imp3
+}
+
+test "holding jump does not auto-jump on landing" {
+    let st = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
+    let (_, imp0) = char_update(mut st, IN_JUMP, true, true)
+    assert imp0
+    let i: u32 = 0
+    while i < 20u32 {
+        let (_, imp) = char_update(mut st, IN_JUMP, false, false)
+        assert !imp
+        i += 1
+    }
+    assert st.jump_hold == 1u32
+    let (_, imp_land) = char_update(mut st, IN_JUMP, true, false)
+    assert !imp_land
+    let (_, imp_rel) = char_update(mut st, 0u32, true, false)
+    assert !imp_rel
+    let (_, imp2) = char_update(mut st, IN_JUMP, true, false)
+    assert imp2
+}
+
+priv fn probe_grid() -> Vec<u8> {
+    let t = Vec.filled<u8>(16, TILE_EMPTY)
+    t[2u64 * 4u64 + 3u64] = TILE_SOLID
+    t[3u64 * 4u64 + 1u64] = TILE_SOLID
+    t[3u64 * 4u64 + 2u64] = TILE_PLATFORM
+    t[3u64 * 4u64 + 3u64] = TILE_SOLID
+    t
+}
+
+test "ground_probe solid platform empty and wall-side" {
+    let tiles = probe_grid()
+    let view = tiles.view_of()
+    assert ground_probe(view, 4u64, 4u64, 48.0, 96.0, 32.0)
+    assert ground_probe(view, 4u64, 4u64, 48.0, 95.0, 32.0)
+    assert ground_probe(view, 4u64, 4u64, 48.0, 94.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 48.0, 93.0, 32.0)
+    assert ground_probe(view, 4u64, 4u64, 48.0, 100.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 48.0, 102.0, 32.0)
+
+    assert ground_probe(view, 4u64, 4u64, 80.0, 120.0, 32.0)
+    assert ground_probe(view, 4u64, 4u64, 80.0, 118.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 80.0, 117.0, 32.0)
+    assert ground_probe(view, 4u64, 4u64, 80.0, 124.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 80.0, 126.0, 32.0)
+
+    assert !ground_probe(view, 4u64, 4u64, 16.0, 96.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 16.0, 120.0, 32.0)
+
+    assert !ground_probe(view, 4u64, 4u64, 112.0, 96.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 112.0, 110.0, 32.0)
+    assert ground_probe(view, 4u64, 4u64, 112.0, 64.0, 32.0)
+
+    assert !ground_probe(view, 4u64, 4u64, -1.0, 96.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 128.0, 96.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 48.0, -1.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 48.0, 128.0, 32.0)
+    assert !ground_probe(view, 4u64, 4u64, 48.0, 96.0, 0.0)
+}
+
+priv fn simulate_char(seed: u64) -> (u32, u32, u32, u32) {
+    let st = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
+    let rng = seed
+    let impulses: u32 = 0u32
+    let eff_sum: u32 = 0u32
+    let i: u32 = 0
+    while i < 180u32 {
+        rng = prng_step(rng)
+        let input = (rng & 0xffu64).to_u32()
+        let ground = (rng & 0x100u64) != 0u64
+        let grounded_now = (rng & 0x200u64) != 0u64
+        let (eff, imp) = char_update(mut st, input, ground, grounded_now)
+        eff_sum += eff
+        if imp {
+            impulses += 1u32
+        }
+        i += 1
+    }
+    (impulses, eff_sum, st.coyote, st.jump_hold)
+}
+
+test "char_update is deterministic for a seed" (seed: u64) {
+    let (i1, e1, c1, h1) = simulate_char(seed)
+    let (i2, e2, c2, h2) = simulate_char(seed)
+    assert i1 == i2
+    assert e1 == e2
+    assert c1 == c2
+    assert h1 == h2
+    assert i1 > 0u32
+}

@@ -1,0 +1,126 @@
+namespace game
+
+const FAN_ENTER: f32 = 0.7083333
+const FAN_TAU: f32 = 6.2831853
+const FAN_EPS: f32 = 0.00001
+
+@budget(max_heap_allocs: 0)
+priv fn fan_solid(occ: [u8], w: u32, h: u32, cell: u32, x: f32, y: f32) -> bool {
+    let t = cell.to_f32()
+    if x < 0.0 || y < 0.0 || x >= w.to_f32() * t || y >= h.to_f32() * t {
+        return true
+    }
+    let cx = (x / t).to_u64()
+    let cy = (y / t).to_u64()
+    let idx = (cy * w.to_u64() + cx) * 4u64
+    if idx + 4u64 > occ.len() {
+        return true
+    }
+    occ[idx] != 0u8
+}
+
+/// Grid DDA returning the first solid distance in scene px, entering the wall slightly so its face lights.
+@budget(max_heap_allocs: 0)
+pub fn fan_cast(occ: [u8], w: u32, h: u32, cell: u32, x: f32, y: f32, dx: f32, dy: f32, max_r: f32) -> f32 {
+    if max_r <= 0.0 || w == 0u32 || h == 0u32 || cell == 0u32 {
+        return 0.0
+    }
+    let t = cell.to_f32()
+    let i: f32 = std.f32.floor(x / t)
+    let j: f32 = std.f32.floor(y / t)
+    let sx: f32 = if dx > 0.0 { 1.0 } else { -1.0 }
+    let sy: f32 = if dy > 0.0 { 1.0 } else { -1.0 }
+    let ax = t / std.f32.max(std.f32.abs(dx), FAN_EPS)
+    let ay = t / std.f32.max(std.f32.abs(dy), FAN_EPS)
+    let nx = (if dx > 0.0 { (i + 1.0) * t - x } else { x - i * t }) / t * ax
+    let ny = (if dy > 0.0 { (j + 1.0) * t - y } else { y - j * t }) / t * ay
+    while true {
+        let far = std.f32.min(nx, ny)
+        if far >= max_r {
+            return max_r
+        }
+        if nx < ny {
+            i += sx
+            nx += ax
+        } else {
+            j += sy
+            ny += ay
+        }
+        if fan_solid(occ, w, h, cell, i * t + 1.0, j * t + 1.0) {
+            return std.f32.min(max_r, far + t * FAN_ENTER)
+        }
+    }
+    max_r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fan_tri(mut buf: Vec<u8>, w: u32, h: u32, lx: f32, ly: f32, ax: f32, ay: f32, bx: f32, by: f32, inv_r: f32, cr: f32, cg: f32, cb: f32) {
+    let area = (ax - lx) * (by - ly) - (ay - ly) * (bx - lx)
+    if std.f32.abs(area) < 0.00001 {
+        return
+    }
+    let s = if area > 0.0 { 1.0 } else { -1.0 }
+    let bx0 = std.num.max(std.f32.floor(std.f32.min(std.f32.min(lx, ax), bx)).to_i64(), 0i64)
+    let by0 = std.num.max(std.f32.floor(std.f32.min(std.f32.min(ly, ay), by)).to_i64(), 0i64)
+    let bx1 = std.num.min(std.f32.ceil(std.f32.max(std.f32.max(lx, ax), bx)).to_i64(), w.to_i64() - 1i64)
+    let by1 = std.num.min(std.f32.ceil(std.f32.max(std.f32.max(ly, ay), by)).to_i64(), h.to_i64() - 1i64)
+    let py = by0
+    while py <= by1 {
+        let pcy = py.to_f32() + 0.5
+        let px = bx0
+        while px <= bx1 {
+            let pcx = px.to_f32() + 0.5
+            let e0 = ((ax - lx) * (pcy - ly) - (ay - ly) * (pcx - lx)) * s
+            if e0 >= 0.0 {
+                let e1 = ((bx - ax) * (pcy - ay) - (by - ay) * (pcx - ax)) * s
+                if e1 >= 0.0 {
+                    let e2 = ((lx - bx) * (pcy - by) - (ly - by) * (pcx - bx)) * s
+                    if e2 > 0.0 {
+                        let att = std.f32.max(0.0, 1.0 - std.f32.hypot(pcx - lx, pcy - ly) * inv_r)
+                        let k = att * att
+                        if k > 0.0 {
+                            let idx = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+                            if idx + 4u64 <= buf.len() {
+                                buf[idx] = std.num.min(255u64, buf[idx].to_u64() + (cr * k * 255.0).to_u64()).to_u8()
+                                buf[idx + 1u64] = std.num.min(255u64, buf[idx + 1u64].to_u64() + (cg * k * 255.0).to_u64()).to_u8()
+                                buf[idx + 2u64] = std.num.min(255u64, buf[idx + 2u64].to_u64() + (cb * k * 255.0).to_u64()).to_u8()
+                                buf[idx + 3u64] = 255u8
+                            }
+                        }
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Additive triangle fan rasterized into an RGBA8 buffer with quadratic radial falloff
+/// matching Cavern's glow image (k = max(0, 1 - d / r)^2). `cr`/`cg`/`cb` are 0..1.
+@budget(max_heap_allocs: 0)
+pub fn fan_shine(mut buf: Vec<u8>, w: u32, h: u32, occ: [u8], ow: u32, oh: u32, ocell: u32, x: f32, y: f32, r: f32, cr: f32, cg: f32, cb: f32, rays: u32) {
+    if w == 0u32 || h == 0u32 || r <= 0.0 || rays < 3u32 || ow == 0u32 || oh == 0u32 || ocell == 0u32 {
+        return
+    }
+    let inv_r = 1.0 / r
+    let red = std.num.clamp(cr, 0.0, 1.0)
+    let green = std.num.clamp(cg, 0.0, 1.0)
+    let blue = std.num.clamp(cb, 0.0, 1.0)
+    let turn = FAN_TAU / rays.to_f32()
+    let (ls, lc) = std.f32.sin_cos(0.0001)
+    let lfar = fan_cast(occ, ow, oh, ocell, x, y, lc, ls, r)
+    let lx = x + lc * lfar
+    let ly = y + ls * lfar
+    let i: u32 = 1
+    while i <= rays {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * turn + 0.0001)
+        let far = fan_cast(occ, ow, oh, ocell, x, y, c, s, r)
+        let nx = x + c * far
+        let ny = y + s * far
+        fan_tri(mut buf, w, h, x, y, lx, ly, nx, ny, inv_r, red, green, blue)
+        lx = nx
+        ly = ny
+        i += 1
+    }
+}

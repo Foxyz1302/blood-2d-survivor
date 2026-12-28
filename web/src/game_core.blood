@@ -53,9 +53,7 @@ pub struct Game {
     pub vy: f32,
     pub facing: f32,
     pub flash_mode: u32,
-    pub grounded: bool,
-    pub jump_buf: u32,
-    pub jump_hold: u32,
+    pub char: CharState,
     pub air_jumps: u32,
     pub albedo: Vec<u8>,
     pub occ: Vec<u8>,
@@ -110,9 +108,7 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         vy: 0.0,
         facing: 0.0,
         flash_mode: 1u32,
-        grounded: false,
-        jump_buf: 0u32,
-        jump_hold: 0u32,
+        char: CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 },
         air_jumps: 0u32,
         albedo: Vec.filled<u8>(SCENE_RGBA, 0u8),
         occ: Vec.filled<u8>(SCENE_RGBA, 0u8),
@@ -232,9 +228,7 @@ pub fn regenerate(mut g: Game) needs { Box2d } {
     g.prev_py = g.py
     g.vx = 0.0
     g.vy = 0.0
-    g.grounded = false
-    g.jump_buf = 0u32
-    g.jump_hold = 0u32
+    g.char = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
     g.air_jumps = 0u32
     build_physics(mut g)
     setup_fruits(mut g)
@@ -293,35 +287,29 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
     if (input & IN_VISION) != 0u32 && (g.prev_input & IN_VISION) == 0u32 {
         g.flash_mode = (g.flash_mode + 1u32) % 4u32
     }
-    if (input & IN_JUMP) != 0u32 && (g.prev_input & IN_JUMP) == 0u32 {
-        g.jump_buf = 8u32
-    }
     if (input & IN_RESTART) != 0u32 && (g.prev_input & IN_RESTART) == 0u32 {
         g.seed = prng_step(g.seed)
         regenerate(mut g)
+    }
+    let jump_pressed = (input & IN_JUMP) != 0u32 && (g.prev_input & IN_JUMP) == 0u32
+    let (eff, jump_now) = char_update(mut g.char, input, probe_ground(g), g.char.grounded)
+    let do_jump: bool = jump_now
+    if !do_jump && jump_pressed && g.air_jumps > 0u32 {
+        g.air_jumps -= 1u32
+        g.char.jump_buf = 0u32
+        g.char.jump_hold = JUMP_HOLD_TICKS
+        g.char.grounded = false
+        g.char.coyote = 0u32
+        do_jump = true
     }
     if g.player_ok {
         let dir: f32 = if (input & IN_RIGHT) != 0u32 { 1.0 } else if (input & IN_LEFT) != 0u32 { -1.0 } else { 0.0 }
         let cur_vel = Box2d.b2Body_GetLinearVelocity(g.player_body)
         let vy = cur_vel.y
-        let ground_jump = g.jump_buf > 0u32 && g.grounded
-        let air_jump = g.jump_buf > 0u32 && !g.grounded && g.air_jumps > 0u32
-        if ground_jump || air_jump {
-            if air_jump { g.air_jumps -= 1u32 }
+        if do_jump {
             vy = JUMP_MIN
-            g.jump_buf = 0u32
-            g.jump_hold = 12u32
-            g.grounded = false
-        } else {
-            if g.jump_hold > 0u32 {
-                if (input & IN_JUMP) != 0u32 && vy > 0.0 && vy < JUMP_MAX {
-                    vy = std.num.min(vy + JUMP_BOOST, JUMP_MAX)
-                    g.jump_hold -= 1u32
-                } else {
-                    g.jump_hold = 0u32
-                }
-            }
-            if g.jump_buf > 0u32 { g.jump_buf -= 1u32 }
+        } else if g.char.jump_hold > 0u32 && (eff & IN_JUMP) != 0u32 && vy > 0.0 && vy < JUMP_MAX {
+            vy = std.num.min(vy + JUMP_BOOST, JUMP_MAX)
         }
         Box2d.b2Body_SetLinearVelocity(g.player_body, b2Vec2 { x: dir * RUN_V, y: vy })
         Box2d.b2World_Step(g.world_id, dt, 4)
@@ -331,35 +319,17 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
         g.py = to_py(tr2.p.y)
         g.vx = to_px(vel2.x)
         g.vy = -to_px(vel2.y)
-        g.grounded = vel2.y.abs() < 0.7 && probe_ground(g)
-        if g.grounded { g.air_jumps = 1u32 }
+        g.char.grounded = vel2.y.abs() < 0.7 && probe_ground(g)
+        if g.char.grounded { g.air_jumps = 1u32 }
         let _ = g.ecs.set_velocity(0u32, g.vx, g.vy)
     }
     animate_fruits(mut g)
     g.prev_input = input
 }
 
-priv fn support_at(g: Game, x: f32) -> bool {
-    if x < 0.0 || x >= SCENE_W.to_f32() { return false }
-    let feet = g.py + 17.0
-    let fy = feet + 2.0
-    if fy < 0.0 || fy >= SCENE_H.to_f32() { return false }
-    let tx = (x / 32.0).to_u64()
-    let ty = (fy / 32.0).to_u64()
-    if tx >= COLS || ty >= ROWS { return false }
-    let t = g.tiles[ty * COLS + tx]
-    let top = if t == TILE_PLATFORM {
-        ty.to_f32() * 32.0 + 24.0
-    } else if t == TILE_SOLID {
-        ty.to_f32() * 32.0
-    } else {
-        return false
-    }
-    feet >= top - 2.0 && feet <= top + 5.0
-}
-
 priv fn probe_ground(g: Game) -> bool {
-    support_at(g, g.px - 6.0) || support_at(g, g.px + 6.0) || support_at(g, g.px)
+    let feet = g.py + 17.0
+    ground_probe(g.tiles.view_of(), COLS, ROWS, g.px, feet, 32.0)
 }
 
 pub fn camera_view(ipx: f32, ipy: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
