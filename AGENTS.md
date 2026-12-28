@@ -16,13 +16,13 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test` (33 tests), `$BLOOD build --release -o v2`.
+- Native: `$BLOOD check`, `$BLOOD test` (40 tests), `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
   60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs.
-- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,game_core,passes_core}.blood`
+- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,char_controller,game_core,passes_core}.blood`
   into `web/src`, then builds `game.wasm`).
 - Web tests: `cd web && node tools/test_wasm_logic.mjs`,
   `node tools/test_host_mock.mjs`, `node tools/test_app_mock.mjs`.
@@ -82,10 +82,13 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   events yet) with greedy solid rectangles/platform boxes and a 22x34 box
   player; `Game.char` (`CharState`) handles grounded/coyote/buffer/hold plus
   one `air_jumps` charge. `build_physics` destroys and recreates the whole
-  world on regeneration and on every `set_tile_live` collision-class change —
-  it must become incremental before ragdoll bodies/joints can survive tile
-  breaks. Native and wasm use identical Box2D 3.2 headers; struct layouts are
-  validated by `tools/gen_box2d.py`.
+  world on regeneration and on `set_tile_live` collision-class changes (~95
+  static bodies, 132 µs); tile edits currently have no gameplay caller (only
+  `__bloodWeb.breakTile` debug hook), so incrementality is not a prerequisite
+  for ragdolls. If gameplay tile destruction arrives, bind `b2DestroyBody`,
+  track rect→body IDs, and destroy/recreate only intersecting static rects
+  (`b2Body_GetNext` does not exist in Box2D 3.2). Native and wasm use identical
+  Box2D 3.2 headers; struct layouts are validated by `tools/gen_box2d.py`.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
   (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite
