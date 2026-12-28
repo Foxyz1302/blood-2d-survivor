@@ -7,8 +7,9 @@ description: Make, change, test and speed up this Blood 0.0.25 2D survivor POC (
 
 A 2D survivor-like POC in Blood 0.0.25: procedural 128x56-tile rooms, Box2D 3.2
 physics, and a per-frame radiance sweep (material -> sweep -> display -> vision
-mask -> composite). Native uses SDL3 + wgpu-native; web compiles the same shared
-core to wasm32 and drives it from plain JS (`web/host.js`). This is not b2d:
+mask -> composite). Native uses SDL3 + wgpu-native 29 C ABI (`lib/libwgpu_native.so` is bgpu-native
+v0.1.4, pixel-identical); web compiles the same shared core to wasm32 and
+drives it from plain JS (`web/host.js`). This is not b2d:
 do not use `b2d.Host`, `b2d.open`, `g.dt()` or any other b2d names. Language docs:
 https://blood-lang.org.
 

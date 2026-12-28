@@ -4,9 +4,12 @@
 Browser/WebGPU + native Linux proof of concept for a 2D survivor-like built in
 Blood 0.0.25 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
 runtime world-anchored radiance sweep (material → sweep → display → composite
-every frame). Native uses SDL3 + wgpu-native (Linux; Win32 HWND surface and
-`windows: Link` prepared, Windows build unverified); web compiles the same
-shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
+every frame). Native uses SDL3 + `gpu_exec.c` against the wgpu-native 29 C ABI;
+`lib/libwgpu_native.so` is **bgpu-native v0.1.4** (pure-Blood wgpu built with
+Blood 0.0.25, pixel-identical to wgpu-native on our shaders), with the Windows
+`wgpu_native.dll` + `.dll.lib` staged in `lib/` (Win32 HWND surface and
+`windows: Link` prepared; Windows build itself unverified). Web compiles the
+same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 
 ## Commands
 - Blood compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.25/blood`
@@ -121,6 +124,12 @@ shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
   luminance approaches 0.18); subtle radius 64/gain 0.28.
+- `lib/libwgpu_native.so` / `wgpu_native.dll` are gitignored drop-in binaries
+  from `Joseluk/bgpu` release `bgpu-native-v0.1.4` (MIT, built with Blood
+  0.0.25, wgpu-native v29.0.1.1 ABI, byte-identical WebGPU headers). Restore
+  from `https://github.com/Joseluk/bgpu/releases/download/bgpu-native-v0.1.4/bgpu-native-{linux,windows}-x86_64.zip`
+  and verify with `SHA256SUMS`; wgpu-native 29.0.1.1 is an equivalent fallback.
+  `web/host.js` stays synchronous JS WebGPU (bgpu's web HAL needs JSPI).
 - `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
 - Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
