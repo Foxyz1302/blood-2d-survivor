@@ -3,8 +3,8 @@
 // (RGBA16F, world-anchored, alpha = 1), t2 = occ/emissive (RGBA8),
 // u = 256-byte Params, binding 5 = blurred visibility mask (slot 7).
 // Composite = warm ambient + bilinear swept radiance with mask visibility base +
-// inline smooth emission bloom + additive cursor flashlight beam + direct
-// emissive discs gated by visibility.
+// inline smooth emission bloom + direct emissive discs gated by visibility.
+// The flashlight cone is emitted into the shadowed sweep in material.wgsl.
 
 struct Params {
   scene_w: u32,
@@ -131,19 +131,6 @@ fn mask_visibility(uv: vec2f) -> f32 {
   return clamp(mix(a, b, fr.y), 0.0, 1.0);
 }
 
-fn flashlight_beam(p: vec2f, vis: f32) -> f32 {
-  if (u.flash_mode == 0u) { return 0.0; }
-  let d = p - vec2f(u.player_x, u.player_y);
-  let dist = length(d);
-  let range = smooth01((u.beam_range - dist) / max(u.beam_fade, 0.0001));
-  if (range <= 0.0) { return 0.0; }
-  let dotv = select(dot(d / dist, vec2f(u.facing_x, u.facing_y)), 1.0, dist < 1.0);
-  let cone = smooth01((dotv - u.cone_inner) / max(u.cone_outer - u.cone_inner, 0.0001));
-  if (cone <= 0.0) { return 0.0; }
-  return flash_scale(u.flash_mode, u.time) * cone * range * vis
-         / (1.0 + dist * u.beam_atten);
-}
-
 fn sample_radiance(uv: vec2f) -> vec4f {
   let dims = vec2f(f32(u.light_w), f32(u.light_h));
   let f = clamp(uv, vec2f(0.0), vec2f(1.0)) * dims - vec2f(0.5);
@@ -210,7 +197,6 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let facing = vec2f(u.facing_x, u.facing_y);
   let fc = pp + facing * u.flash_offset;
   let fscale = flash_scale(u.flash_mode, u.time);
-  let beam = flashlight_beam(sp, vis);
   let emit_near = bloom_emission(sp) * vis;
   let pdist = length(sp - pp);
   let lum = dot(rad.rgb * vis * u.radiance_gain, vec3f(0.2126, 0.7152, 0.0722));
@@ -220,8 +206,7 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
   var col = alb * (ambient + rad.rgb * vis * u.radiance_gain
                    + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain
-                   + emit_near * u.emit_near_gain
-                   + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain);
+                   + emit_near * u.emit_near_gain);
   var em = select(vec3f(0.0), here.gba, here.r < 0.5);
   let dfc = length(sp - fc);
   if (dfc < u.flash_radius) {
@@ -231,7 +216,7 @@ fn bloom_emission(p: vec2f) -> vec3f {
   if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
     let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
     let recv = 0.20 + rad.rgb * vis * u.radiance_gain
-             + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * u.beam_gain * 0.7;
+             + vec3f(u.beam_r, u.beam_g, u.beam_b) * fscale * u.beam_gain * 0.7;
     let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
     col = base * clamp(recv, vec3f(0.20), vec3f(1.8));
   }

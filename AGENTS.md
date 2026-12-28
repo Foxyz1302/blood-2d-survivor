@@ -21,7 +21,9 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   `./v2 --bench 20`, `./v2 --jumptest`.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
-  60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs.
+  60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs. Headless
+  capture renders `B2D_SETTLE` (default 4) static passes before readback so
+  temporal bounce feedback converges.
 - Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,char_controller,game_core,passes_core}.blood`
   into `web/src`, then builds `game.wasm`).
 - Web tests: `cd web && node tools/test_wasm_logic.mjs`,
@@ -127,6 +129,15 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
   luminance approaches 0.18); subtle radius 64/gain 0.28.
+- Bounce and flashlight live in `material.wgsl` (bind `b4` has 6 entries:
+  t0=occ, t1=albedo, binding5=previous display radiance slot 4). Solid cells
+  re-emit `albedo × 4-neighbour exterior irradiance × BOUNCE_GAIN / emission_scale`
+  (uniform 172, 0.6 max) using the previous frame's display texture; converges
+  in ~4 frames with no extra dispatch or texture. Open cells emit the
+  DDA-occluded directional flashlight cone (uniform 176 = `BEAM_PENUMBRA` soft
+  fade past the first solid tile) scaled by `1/(radiance_gain*emission_scale*2.2)`
+  to cancel sweep line-source accumulation; `composite.wgsl` keeps only the
+  bulb flare and player-body tint, no analytic cone overlay.
 - `lib/libwgpu_native.so` / `wgpu_native.dll` are gitignored drop-in binaries
   from `Joseluk/bgpu` release `bgpu-native-v0.1.4` (MIT, built with Blood
   0.0.25, wgpu-native v29.0.1.1 ABI, byte-identical WebGPU headers). Restore

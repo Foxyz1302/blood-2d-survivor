@@ -2,6 +2,9 @@
 // One texel per light cell: RGB = area-averaged emission density scaled by
 // cell size (resolution independent transport), A = transmission (1 open,
 // 0 solid, player_gain inside the player AABB).
+// t0 = occ/emissive, t1 = albedo, t3 = previous frame's display radiance.
+// Solid cells carry albedo-weighted temporal bounce re-emission; open cells
+// carry lamp emission plus the DDA-occluded directional flashlight beam.
 struct Params {
   scene_w: u32,
   scene_h: u32,
@@ -46,8 +49,8 @@ struct Params {
   personal_radius: f32,
   reserved0: f32,
   reserved1: f32,
-  reserved2: f32,
-  reserved3: f32,
+  bounce_gain: f32,
+  beam_penumbra: f32,
   reserved4: f32,
   reserved5: f32,
   reserved6: f32,
@@ -70,8 +73,71 @@ struct Params {
 };
 
 @group(0) @binding(0) var t0: texture_2d<f32>;
+@group(0) @binding(1) var t1: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> u: Params;
 @group(0) @binding(4) var outImg: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var t3: texture_2d<f32>;
+
+fn smooth01(t: f32) -> f32 {
+  let x = clamp(t, 0.0, 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
+fn flash_scale(mode: u32, time: f32) -> f32 {
+  if (mode == 0u) { return 0.0; }
+  if (mode == 2u) { return 0.5; }
+  if (mode == 3u) { return select(0.12, 1.0, fract(time * 9.0) < 0.5); }
+  return 1.0;
+}
+
+fn tile_solid(tx: i32, ty: i32) -> bool {
+  let cols = i32(u.scene_w) / 32;
+  let rows = i32(u.scene_h) / 32;
+  if (tx < 0 || ty < 0 || tx >= cols || ty >= rows) { return true; }
+  let p = vec2i(tx * 32 + 16, ty * 32 + 16);
+  return textureLoad(t0, p, 0).r > 0.5;
+}
+
+// Amanatides-Woo DDA from the flashlight origin to a cell center on the 32 px
+// tile grid. Soft penumbra = distance-based fade past the first solid tile
+// (Starbound-style partial obstacle attenuation, no separate blur pass).
+fn beam_visibility(origin: vec2f, dstp: vec2f) -> f32 {
+  let d = dstp - origin;
+  let dist = length(d);
+  if (dist < 1.0) { return 1.0; }
+  let dir = d / dist;
+  var tx = i32(floor(origin.x / 32.0));
+  var ty = i32(floor(origin.y / 32.0));
+  if (tile_solid(tx, ty)) { return 0.0; }
+  let stepx = select(-1, 1, dir.x >= 0.0);
+  let stepy = select(-1, 1, dir.y >= 0.0);
+  let ax = max(abs(dir.x), 1e-6);
+  let ay = max(abs(dir.y), 1e-6);
+  let nextx = f32(tx + select(0, 1, stepx > 0)) * 32.0;
+  let nexty = f32(ty + select(0, 1, stepy > 0)) * 32.0;
+  var tmaxx = abs((nextx - origin.x) / dir.x);
+  var tmaxy = abs((nexty - origin.y) / dir.y);
+  let tdeltax = 32.0 / ax;
+  let tdeltay = 32.0 / ay;
+  for (var i = 0; i < 144; i++) {
+    var t = 0.0;
+    if (tmaxx < tmaxy) {
+      t = tmaxx;
+      tmaxx += tdeltax;
+      tx += stepx;
+    } else {
+      t = tmaxy;
+      tmaxy += tdeltay;
+      ty += stepy;
+    }
+    if (t >= dist) { break; }
+    if (tile_solid(tx, ty)) {
+      let pen = max(u.beam_penumbra, 1.0);
+      return 1.0 - smooth01((dist - t) / pen);
+    }
+  }
+  return 1.0;
+}
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) id: vec3u) {
@@ -81,6 +147,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let lh = max(i32(u.light_h), 1);
   if (lx >= lw || ly >= lh) { return; }
   let maxc = vec2i(max(i32(u.scene_w) - 1, 0), max(i32(u.scene_h) - 1, 0));
+  let maxlc = vec2i(lw - 1, lh - 1);
   let cw = f32(u.scene_w) / f32(lw);
   let ch = f32(u.scene_h) / f32(lh);
   let x0 = f32(lx) * cw;
@@ -88,7 +155,23 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let center = clamp(vec2i(i32(floor(x0 + cw * 0.5)), i32(floor(y0 + ch * 0.5))), vec2i(0), maxc);
   let solid = textureLoad(t0, center, 0).r > 0.5;
   if (solid) {
-    textureStore(outImg, vec2i(lx, ly), vec4f(0.0, 0.0, 0.0, 0.0));
+    let alb = textureLoad(t1, center, 0).rgb;
+    let gain = clamp(u.bounce_gain, 0.0, 0.6);
+    if (gain <= 0.0) {
+      textureStore(outImg, vec2i(lx, ly), vec4f(0.0, 0.0, 0.0, 0.0));
+      return;
+    }
+    var ext = vec3f(0.0);
+    var dirs = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+    for (var k = 0; k < 4; k++) {
+      let np = clamp(vec2i(lx, ly) + dirs[k], vec2i(0), maxlc);
+      let nc = clamp(vec2i(i32(floor((f32(np.x) + 0.5) * cw)), i32(floor((f32(np.y) + 0.5) * ch))), vec2i(0), maxc);
+      let open = select(0.0, 1.0, textureLoad(t0, nc, 0).r < 0.5);
+      ext += textureLoad(t3, np, 0).rgb * open;
+    }
+    let escale = max(u.emission_scale, 0.001);
+    let bounce_em = alb * ext * (0.8 * gain / escale);
+    textureStore(outImg, vec2i(lx, ly), vec4f(bounce_em, 0.0));
     return;
   }
   var coarse = vec3f(0.0);
@@ -117,6 +200,26 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   }
   let cell_scale = 0.5 * (cw + ch) / 8.0 * 1.5;
   var em = density * cell_scale;
+  let fscale = flash_scale(u.flash_mode, u.time);
+  if (fscale > 0.0) {
+    let pp = vec2f(u.player_x, u.player_y);
+    let cp = vec2f(x0 + cw * 0.5, y0 + ch * 0.5);
+    let d = cp - pp;
+    let dist = length(d);
+    let range = smooth01((u.beam_range - dist) / max(u.beam_fade, 0.0001));
+    if (range > 0.0) {
+      let dotv = select(dot(d / dist, vec2f(u.facing_x, u.facing_y)), 1.0, dist < 1.0);
+      let cone = smooth01((dotv - u.cone_inner) / max(u.cone_outer - u.cone_inner, 0.0001));
+      if (cone > 0.0) {
+        let vis = beam_visibility(pp, cp);
+        if (vis > 0.0) {
+          let beam = fscale * cone * range * vis / (1.0 + dist * u.beam_atten);
+          let norm = max(u.radiance_gain * u.emission_scale * 2.2, 0.001);
+          em += vec3f(u.beam_r, u.beam_g, u.beam_b) * (beam * u.beam_gain / norm);
+        }
+      }
+    }
+  }
   let gain = clamp(u.player_gain, 0.0, 1.0);
   let ox = max(0.0, min(x0 + cw, u.player_x + 11.0) - max(x0, u.player_x - 11.0));
   let oy = max(0.0, min(y0 + ch, u.player_y + 17.0) - max(y0, u.player_y - 17.0));

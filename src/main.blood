@@ -212,13 +212,29 @@ priv fn scripted_input(i: u64, dark: bool) -> u32 {
     input
 }
 
-priv fn render_readback(mut g: Game) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Stdio } {
+priv fn render_readback(mut g: Game) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Stdio, std.sys.Env } {
     let fx = std.f32.cos(g.facing)
     let fy = std.f32.sin(g.facing)
     let (vx, vy_cam, vw, vh) = camera_view(g.px, g.py, SCENE_W.to_u32(), SCENE_H.to_u32())
-    let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), g.px, g.py, fx, fy, g.flash_mode, g.time, vx, vy_cam, vw, vh, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
-    g.dirty = false
-    g.dirty_rects.clear()
+    let settle_raw = std.sys.Env.var("B2D_SETTLE")
+    let settle: u64 = 4u64
+    if settle_raw is .Some(v) {
+        let n = try { std.num.parse_u64(v)? } catch {
+            std.Malformed { .. } => 4u64,
+            std.Overflow { .. } => 4u64
+        }
+        settle = if n == 0u64 { 1u64 } else { n }
+    }
+    let k: u64 = 0u64
+    while k < settle {
+        let up: bool = g.dirty && k == 0u64
+        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, up, g.dirty_rects.view_of(), g.px, g.py, fx, fy, g.flash_mode, g.time, vx, vy_cam, vw, vh, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
+        if k == 0u32 {
+            g.dirty = false
+            g.dirty_rects.clear()
+        }
+        k += 1
+    }
     if GpuExec.readback(g.passes.ctx, mut g.albedo.slice_mut(0, SCENE_RGBA)) != 0 {
         std.sys.Stdio.eprintln("v2: readback failed")
         return 1
@@ -271,7 +287,7 @@ priv fn pad3(i: u64) -> str {
     "${zeros}${s}"
 }
 
-priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let i: u64 = 0
     while i < frames {
         step(mut g, scripted_input(i, dark), DT)
@@ -285,7 +301,7 @@ priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs
     0
 }
 
-priv fn run_env_shot(mut g: Game, spec: str) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+priv fn run_env_shot(mut g: Game, spec: str) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let parts = spec.split(":")
     if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
         std.sys.Stdio.eprintln("v2: B2D_SHOT expects FRAME:path.png")
@@ -307,7 +323,7 @@ priv fn run_env_shot(mut g: Game, spec: str) -> u8 needs { GpuExec, GpuSweep, Gp
     0
 }
 
-priv fn run_env_film(mut g: Game, spec: str, every_raw: Option<str>) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio } {
+priv fn run_env_film(mut g: Game, spec: str, every_raw: Option<str>) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let parts = spec.split(":")
     if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
         std.sys.Stdio.eprintln("v2: B2D_FILM expects FRAMES:prefix")
