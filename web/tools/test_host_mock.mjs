@@ -125,21 +125,23 @@ function analyzeLastFrame(label, p) {
   expect(sub.length === 1, label + ": one submit");
   const ops = sub[0];
   const dispatches = ops.filter((o) => o.op === "dispatch");
-  const expectedDispatches = 1 + p.lightW + p.lightH + 1 + 1 + 1 + 1 + 1 + 1;
+  const hChunks = Math.ceil(p.lightW / 4);
+  const vChunks = Math.ceil(p.lightH / 4);
+  const expectedDispatches = 1 + hChunks + vChunks + 1 + 1 + 1 + 1 + 1 + 1;
   expect(dispatches.length === expectedDispatches, `${label}: dispatch count ${dispatches.length} != ${expectedDispatches}`);
   const mat = dispatches[0];
   expect(mat.x === Math.ceil(p.lightW / 8) && mat.y === Math.ceil(p.lightH / 8) && mat.z === 1, `${label}: material grid ${mat.x},${mat.y},${mat.z}`);
-  const hx = Math.ceil(p.lightH / 64);
-  for (let s = 0; s < p.lightW; s++) {
+  const hx = Math.ceil(p.lightH / 11);
+  for (let s = 0; s < hChunks; s++) {
     const d = dispatches[1 + s];
     expect(d.x === hx && d.y === p.dirs + 1 && d.z === 4, `${label}: horizontal sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
-  const vx = Math.ceil(p.lightW / 64);
-  for (let s = 0; s < p.lightH; s++) {
-    const d = dispatches[1 + p.lightW + s];
+  const vx = Math.ceil(p.lightW / 11);
+  for (let s = 0; s < vChunks; s++) {
+    const d = dispatches[1 + hChunks + s];
     expect(d.x === vx && d.y === p.dirs + 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
-  const displayIdx = 1 + p.lightW + p.lightH;
+  const displayIdx = 1 + hChunks + vChunks;
   for (let k = 1; k <= 5; k++) {
     const vd = dispatches[displayIdx + k];
     expect(vd.x === 80 && vd.y === 80 && vd.z === 1, `${label}: vis mask grid ${k} = ${vd.x},${vd.y},${vd.z}`);
@@ -166,13 +168,13 @@ function analyzeLastFrame(label, p) {
   expect(dv.getUint32(12, true) === p.lightH, label + ": light_h snapshot 0");
   expect(dv.getUint32(20, true) === p.dirs, label + ": dirs snapshot 0");
   expect(dv.getFloat32(40, true) > 0, label + ": material snapshot player_x");
-  for (let s = 0; s < p.lightW; s++) {
+  for (let s = 0; s < hChunks; s++) {
     const base = (1 + s) * 256;
     expect(dv.getUint32(base + 208, true) === s, `${label}: horizontal snapshot ${s} step`);
     expect(dv.getUint32(base + 76, true) === 0, `${label}: horizontal bin_set 0`);
   }
-  for (let s = 0; s < p.lightH; s++) {
-    const base = (1 + p.lightW + s) * 256;
+  for (let s = 0; s < vChunks; s++) {
+    const base = (1 + hChunks + s) * 256;
     expect(dv.getUint32(base + 208, true) === s, `${label}: vertical snapshot ${s} step`);
     expect(dv.getUint32(base + 76, true) === 1, `${label}: vertical bin_set 1`);
   }
