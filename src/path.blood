@@ -1,0 +1,1106 @@
+namespace game
+
+// A step costs 10, and 14 from corner to corner. So all numbers are whole, and the next cell to look at comes from a ring of short lists, which
+// is quicker than a sorted list.
+
+const SIDE_COST: u32 = 10
+const CORNER_COST: u32 = 14
+/// More than any step can cost.
+const RING_SIZE: u32 = 4096
+const NO_CELL: u32 = 0xFFFFFFFF
+const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// The cells to look at, by what they cost so far. A 4096-bit occupancy map lets `take` jump straight to the next non-empty bucket
+/// and lets `start` clear only the buckets that were touched.
+struct Queue {
+    heads: Vec<u32>
+    bits: [u64; 64]
+    /// Each entry packs `(cell << 32) | next`.
+    all: Vec<u64>
+    now: u32
+    many: u64
+}
+fn Queue.new() -> Queue { Queue { heads: Vec.filled<u32>(RING_SIZE.to_u64(), NO_CELL), bits: [0; 64], all: [], now: 0, many: 0 } }
+fn Queue.start(mut q: Queue, at: u32) {
+    if q.many > 0 {
+        for w in 0..64u64 {
+            let m = q.bits[w]
+            if m == 0 { continue }
+            q.bits[w] = 0
+            let base = w << 6
+            while m != 0 {
+                q.heads[base + m.trailing_zeros()] = NO_CELL
+                m &= m - 1
+            }
+        }
+    }
+    q.all.clear()
+    q.many = 0
+    q.now = at
+}
+@inline
+fn Queue.put(mut q: Queue, cost: u32, cell: u32) {
+    let k = (cost & (RING_SIZE - 1)).to_u64()
+    let prev = q.heads[k]
+    q.all.push((cell.to_u64() << 32) | prev.to_u64())
+    q.heads[k] = (q.all.len() - 1).to_u32()
+    if prev == NO_CELL { q.bits[k >> 6] |= 1u64 << (k & 63) }
+    q.many += 1
+}
+/// The next cell. The last one of a list comes first, because it is mostly the nearest to the goal.
+@inline
+fn Queue.take(mut q: Queue) -> u32 {
+    if q.many == 0 { return NO_CELL }
+    let k = (q.now & (RING_SIZE - 1)).to_u64()
+    let head = q.heads[k]
+    if head == NO_CELL {
+        let w = k >> 6
+        let m = q.bits[w] >> (k & 63)
+        if m != 0 {
+            let step = m.trailing_zeros()
+            q.now += step.to_u32()
+            k += step
+        } else {
+            let step = 64 - (k & 63)
+            w = (w + 1) & 63
+            while q.bits[w] == 0 {
+                w = (w + 1) & 63
+                step += 64
+            }
+            let tz = q.bits[w].trailing_zeros()
+            q.now += (step + tz).to_u32()
+            k = (w << 6) | tz
+        }
+        head = q.heads[k]
+    }
+    let entry = q.all[head.to_u64()]
+    let next = (entry & 0xFFFFFFFF).to_u32()
+    q.heads[k] = next
+    if next == NO_CELL { q.bits[k >> 6] &= ~(1u64 << (k & 63)) }
+    q.many -= 1
+    (entry >> 32).to_u32()
+}
+
+/// A small 4-ary min-heap of `(priority, payload)` for jump-point search, where jumps can span more than `RING_SIZE`.
+/// `priority` packs `(f << 20) | h` so equal `f` values break ties toward smaller `h` (closest to the goal).
+struct Heap { keys: Vec<u64>, vals: Vec<u32> }
+fn Heap.new() -> Heap { Heap { keys: [], vals: [] } }
+fn Heap.clear(mut h: Heap) {
+    h.keys.clear()
+    h.vals.clear()
+}
+@inline
+fn Heap.put(mut h: Heap, f: u32, dist: u32, payload: u32) {
+    let k = (f.to_u64() << 20) | (dist & 0xFFFFF).to_u64()
+    let i = h.keys.len()
+    h.keys.push(k)
+    h.vals.push(payload)
+    while i > 0 {
+        let up = (i - 1) >> 2
+        let pk = h.keys[up]
+        if pk <= k { break }
+        h.keys[i] = pk
+        h.vals[i] = h.vals[up]
+        i = up
+    }
+    h.keys[i] = k
+    h.vals[i] = payload
+}
+@inline
+fn Heap.take(mut h: Heap) -> (u32, u32) {
+    let n = h.keys.len()
+    if n == 0 { return (NO_CELL, NO_CELL) }
+    let top_f = (h.keys[0] >> 20).to_u32()
+    let top_v = h.vals[0]
+    let m = n - 1
+    let last_k = h.keys[m]
+    let last_v = h.vals[m]
+    h.keys.truncate(m)
+    h.vals.truncate(m)
+    if m > 0 {
+        let i: u64 = 0
+        loop {
+            let c = (i << 2) + 1
+            if c >= m { break }
+            let best = c
+            let best_k = h.keys[c]
+            let end = std.num.min(c + 4, m)
+            let j = c + 1
+            while j < end {
+                let k = h.keys[j]
+                if k < best_k { best_k = k; best = j }
+                j += 1
+            }
+            if last_k <= best_k { break }
+            h.keys[i] = best_k
+            h.vals[i] = h.vals[best]
+            i = best
+        }
+        h.keys[i] = last_k
+        h.vals[i] = last_v
+    }
+    (top_f, top_v)
+}
+
+/// Pack a search run and cost into one `u64`: open cells store `(run << 32) | (0xFFFFFFFF - cost)`,
+/// closed cells store `(run + 1) << 32`. Then `mark >= new_mark` rejects both closed cells and equal-or-better open ones in one comparison.
+@inline
+fn open_mark(run: u32, cost: u32) -> u64 { (run.to_u64() << 32) | (0xFFFFFFFF - cost).to_u64() }
+@inline
+fn closed_mark(run: u32) -> u64 { (run + 1).to_u64() << 32 }
+@inline
+fn mark_cost(mark: u64) -> u32 { 0xFFFFFFFF - (mark & 0xFFFFFFFF).to_u32() }
+
+/// A flat grid with walls, for finding ways. Cells can also be slow: mud, or a place with danger.
+pub struct Paths {
+    /// How many cells there are.
+    w: u32
+    h: u32
+    /// The first cell. It is less than 0 for a map without an end.
+    left: i32
+    top: i32
+    /// Go from corner to corner too. A figure never cuts the corner of a wall.
+    across: bool
+    /// How much room a figure needs on each side of its middle, in cells: from 0 to 0.45. Straight ways keep so far away from walls.
+    room: f32
+    // One more cell on each side, which is always a wall.
+    priv costs: Vec<u8>
+    /// Row-major and column-major walkability bitboards (1 = free, 0 = wall) for fast jump scans and component finding.
+    priv row_words: u64
+    priv col_words: u64
+    priv row_bits: Vec<u64>
+    priv col_bits: Vec<u64>
+    /// How many cells have a cost above 1. When 0 and `across` is true, jump-point search runs.
+    priv slow: u64
+    priv marks: Vec<u64>
+    priv ways: Vec<u32>
+    priv run: u32
+    priv queue: Queue
+    priv heap: Heap
+    priv parts: Vec<u32>
+    priv parts_new: bool
+    priv last_cost: u32
+}
+/// A grid without walls. It has at most 8192 by 8192 cells.
+pub fn Paths.new(w: u32, h: u32) -> Paths {
+    let (w, h) = (std.num.min(std.num.max(w, 1), 8192), std.num.min(std.num.max(h, 1), 8192))
+    let (ww, hh) = ((w + 2).to_u64(), (h + 2).to_u64())
+    let n = ww * hh
+    let costs = Vec.filled<u8>(n, 0)
+    let row_words = (ww + 63) >> 6
+    let col_words = (hh + 63) >> 6
+    let row_bits = Vec.filled<u64>(hh * row_words, 0)
+    let col_bits = Vec.filled<u64>(ww * col_words, 0)
+    for y in 1..h.to_u64() + 1 {
+        let base = y * ww
+        for x in 1..w.to_u64() + 1 { costs[base + x] = 1 }
+        // Set bits [1..w+1) in row `y`.
+        let rb = y * row_words
+        let x: u64 = 1
+        let end = w.to_u64() + 1
+        while x < end {
+            let wi = x >> 6
+            let lo = x & 63
+            let hi = std.num.min((wi + 1) << 6, end) - (wi << 6)
+            let count = hi - lo
+            let mask = if count == 64 { 0xFFFFFFFFFFFFFFFFu64 } else { ((1u64 << count) - 1) << lo }
+            row_bits[rb + wi] = mask
+            x = (wi + 1) << 6
+        }
+    }
+    // Set bits [1..h+1) in every column x in 1..w+1.
+    let col_template = Vec.filled<u64>(col_words, 0)
+    let y: u64 = 1
+    let y_end = h.to_u64() + 1
+    while y < y_end {
+        let wi = y >> 6
+        let lo = y & 63
+        let hi = std.num.min((wi + 1) << 6, y_end) - (wi << 6)
+        let count = hi - lo
+        col_template[wi] = if count == 64 { 0xFFFFFFFFFFFFFFFFu64 } else { ((1u64 << count) - 1) << lo }
+        y = (wi + 1) << 6
+    }
+    for x in 1..w.to_u64() + 1 {
+        let cb = x * col_words
+        for k in 0..col_words { col_bits[cb + k] = col_template[k] }
+    }
+    Paths {
+        w, h, left: 0, top: 0, across: true, room: 0.3, costs: move costs, row_words, col_words, row_bits: move row_bits, col_bits: move col_bits, slow: 0
+        marks: Vec.filled<u64>(n, 0), ways: Vec.filled<u32>(n, 0), run: 0, queue: Queue.new(), heap: Heap.new(), parts: [], parts_new: true, last_cost: NO_CELL
+    }
+}
+/// A grid from the walls of a map.
+@inline
+fn Paths.at(p: Paths, x: i32, y: i32) -> u32 {
+    let (cx, cy) = (x.to_i64() - p.left.to_i64(), y.to_i64() - p.top.to_i64())
+    if cx < 0 || cy < 0 || cx >= p.w.to_i64() || cy >= p.h.to_i64() { return 0 }
+    ((cy + 1) * (p.w + 2).to_i64() + cx + 1).to_u32()
+}
+@inline
+fn Paths.cell(p: Paths, i: u32) -> (i32, i32) { ((i % (p.w + 2)).to_i32() - 1 + p.left, (i / (p.w + 2)).to_i32() - 1 + p.top) }
+/// What it costs to go over a cell: 0 is a wall, 1 is usual, and 5 is five times as slow.
+pub fn Paths.set(mut p: Paths, x: i32, y: i32, cost: u8) {
+    let (cx, cy) = (x.to_i64() - p.left.to_i64(), y.to_i64() - p.top.to_i64())
+    if cx < 0 || cy < 0 || cx >= p.w.to_i64() || cy >= p.h.to_i64() { return }
+    let (rx, ry) = ((cx + 1).to_u64(), (cy + 1).to_u64())
+    let i = ry * (p.w + 2).to_u64() + rx
+    let old = p.costs[i]
+    if old == cost { return }
+    if old > 1 { p.slow -= 1 }
+    if cost > 1 { p.slow += 1 }
+    if (old == 0) != (cost == 0) {
+        p.parts_new = true
+        let ri = ry * p.row_words + (rx >> 6)
+        let rbit = 1u64 << (rx & 63)
+        let ci = rx * p.col_words + (ry >> 6)
+        let cbit = 1u64 << (ry & 63)
+        if cost == 0 {
+            p.row_bits[ri] &= ~rbit
+            p.col_bits[ci] &= ~cbit
+        } else {
+            p.row_bits[ri] |= rbit
+            p.col_bits[ci] |= cbit
+        }
+    }
+    p.costs[i] = cost
+}
+/// What it costs to go over a cell. 0 is a wall, also outside of the grid.
+@inline
+pub fn Paths.cost(p: Paths, x: i32, y: i32) -> u8 { p.costs[p.at(x, y).to_u64()] }
+
+@inline
+fn uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r {
+        let up = parent[parent[r.to_u64()].to_u64()]
+        parent[r.to_u64()] = up
+        r = up
+    }
+    r
+}
+/// Give each cell the number of the part of the grid in which it lies, using scanline runs on the row bitboard.
+/// From one part, nobody comes to another one.
+fn Paths.find_parts(mut p: Paths) {
+    if !p.parts_new { return }
+    p.parts_new = false
+    let n = p.costs.len()
+    if p.parts.len() != n { p.parts = Vec.filled<u32>(n, 0) }
+    let wide = (p.w + 2).to_u64()
+    let hh = (p.h + 2).to_u64()
+    let rw = p.row_words
+    // Each horizontal run of walkable cells: (row, x0, x1).
+    let run_y: Vec<u32> = Vec.with_capacity(hh * 4)
+    let run_x0: Vec<u32> = Vec.with_capacity(hh * 4)
+    let run_x1: Vec<u32> = Vec.with_capacity(hh * 4)
+    let parent: Vec<u32> = Vec.with_capacity(hh * 4)
+    let prev_start: u64 = 0
+    let prev_end: u64 = 0
+    for y in 1..hh - 1 {
+        let cur_start = parent.len()
+        let rb = y * rw
+        let wi: u64 = 0
+        let in_run = false
+        let x0: u64 = 0
+        let pi = prev_start
+        while wi < rw {
+            let word = p.row_bits[rb + wi]
+            let base = wi << 6
+            if !in_run {
+                if word == 0 { wi += 1; continue }
+                if word == 0xFFFFFFFFFFFFFFFF { x0 = base; in_run = true; wi += 1; continue }
+            } else {
+                if word == 0xFFFFFFFFFFFFFFFF { wi += 1; continue }
+            }
+            let pos: u64 = 0
+            while pos < 64 {
+                if !in_run {
+                    let rem = word >> pos
+                    if rem == 0 { break }
+                    pos += rem.trailing_zeros()
+                    x0 = base + pos
+                    in_run = true
+                }
+                let rem = (~word) >> pos
+                if rem == 0 { break }
+                pos += rem.trailing_zeros()
+                let x1 = base + pos
+                in_run = false
+                let id = parent.len().to_u32()
+                parent.push(id)
+                run_y.push(y.to_u32())
+                run_x0.push(x0.to_u32())
+                run_x1.push(x1.to_u32())
+                let x0_u = x0.to_u32()
+                let x1_u = x1.to_u32()
+                while pi < prev_end && run_x1[pi] <= x0_u { pi += 1 }
+                while pi < prev_end && run_x0[pi] < x1_u {
+                    let ra = uf_find(mut parent, id)
+                    let rb_id = uf_find(mut parent, pi.to_u32())
+                    if ra != rb_id {
+                        if ra < rb_id { parent[rb_id.to_u64()] = ra } else { parent[ra.to_u64()] = rb_id }
+                    }
+                    if run_x1[pi] <= x1_u { pi += 1 } else { break }
+                }
+            }
+            wi += 1
+        }
+        prev_start = cur_start
+        prev_end = parent.len()
+    }
+    // Flatten component roots into compact part IDs 1..K.
+    let part: u32 = 0
+    for i in 0..parent.len() {
+        let r = parent[i].to_u64()
+        if r == i {
+            part += 1
+            parent[i] = part
+        } else {
+            parent[i] = parent[r]
+        }
+    }
+    // Fill `p.parts` sequentially row by row, zeroing wall gaps in the same pass.
+    let ri: u64 = 0
+    let total = parent.len()
+    for y in 1..hh - 1 {
+        let base = y * wide
+        let x: u64 = 1
+        let y_u = y.to_u32()
+        while ri < total && run_y[ri] == y_u {
+            let x0 = run_x0[ri].to_u64()
+            let x1 = run_x1[ri].to_u64()
+            let id = parent[ri]
+            while x < x0 { p.parts[base + x] = 0; x += 1 }
+            while x < x1 { p.parts[base + x] = id; x += 1 }
+            ri += 1
+        }
+        while x < wide - 1 { p.parts[base + x] = 0; x += 1 }
+    }
+}
+/// Whether there is any way between two cells. It costs almost nothing.
+pub fn Paths.joined(mut p: Paths, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let (a, b) = (p.at(x0, y0).to_u64(), p.at(x1, y1).to_u64())
+    if a == 0 || b == 0 || p.costs[a] == 0 || p.costs[b] == 0 { return false }
+    p.find_parts()
+    p.parts[a] == p.parts[b]
+}
+
+/// The best way from one cell to another: the cells where the figure turns, from the start to the goal. It is straight where nothing is between.
+/// It is empty when there is no way.
+pub fn Paths.find(mut p: Paths, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    let _ = p.find_to(mut out, x0, y0, x1, y1)
+    out
+}
+/// The same into a list that the game has, for many ways in each frame. Returns whether there is a way.
+pub fn Paths.find_to(mut p: Paths, mut out: Vec<(i32, i32)>, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    out.clear()
+    if !p.joined(x0, y0, x1, y1) { return false }
+    let (start, goal) = (p.at(x0, y0), p.at(x1, y1))
+    if start == goal { out.push((x0, y0)); return true }
+    if !p.search(start, goal) { return false }
+    // Back from the goal to the start. Jump-point search links jump points directly, so fill in any straight segment between them.
+    let i = goal
+    let prev = p.cell(i)
+    out.push(prev)
+    while i != start {
+        i = p.ways[i.to_u64()]
+        let next = p.cell(i)
+        let (dx, dy) = (next.0 - prev.0, next.1 - prev.1)
+        let sx: i32 = if dx > 0 { 1 } else if dx < 0 { -1 } else { 0 }
+        let sy: i32 = if dy > 0 { 1 } else if dy < 0 { -1 } else { 0 }
+        let (cx, cy) = (prev.0, prev.1)
+        while cx != next.0 || cy != next.1 {
+            cx += sx
+            cy += sy
+            out.push((cx, cy))
+        }
+        prev = next
+    }
+    out.reverse()
+    if p.slow == 0 {
+        straighten(mut out, { (a: (i32, i32), b: (i32, i32)) -> bool => true }, { (a: (i32, i32), b: (i32, i32)) -> bool => p.sees(a.0, a.1, b.0, b.1) })
+    } else {
+        straighten(mut out, { (a: (i32, i32), b: (i32, i32)) -> bool => p.cost(a.0, a.1) == p.cost(b.0, b.1) }, { (a: (i32, i32), b: (i32, i32)) -> bool => p.sees(a.0, a.1, b.0, b.1) })
+    }
+    true
+}
+/// The nearest free cell that a figure can reach from here, when the goal is a wall or on an island.
+pub fn Paths.nearest(mut p: Paths, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<(i32, i32)> {
+    let a = p.at(x0, y0).to_u64()
+    if a == 0 || p.costs[a] == 0 { return .None }
+    p.find_parts()
+    let part = p.parts[a]
+    let (gx, gy) = (std.num.min(std.num.max(x1, p.left), p.left + p.w.to_i32() - 1), std.num.min(std.num.max(y1, p.top), p.top + p.h.to_i32() - 1))
+    // Rings around the goal, from small to large. A larger ring can still have a cell that is nearer than a corner of this one.
+    let best: Option<(i32, i32)> = .None
+    let least_far: i64 = 0x7FFFFFFFFFFFFFFF
+    for r in 0..std.num.max(p.w, p.h).to_i32() + 1 {
+        if best is .Some(_) && r.to_i64() * r.to_i64() > least_far { break }
+        for k in -r..r + 1 {
+            for (x, y) in [(gx + k, gy - r), (gx + k, gy + r), (gx - r, gy + k), (gx + r, gy + k)] {
+                let i = p.at(x, y).to_u64()
+                if i == 0 || p.parts[i] != part { continue }
+                let (dx, dy) = ((x - gx).to_i64(), (y - gy).to_i64())
+                if dx * dx + dy * dy < least_far { least_far = dx * dx + dy * dy; best = .Some((x, y)) }
+            }
+        }
+    }
+    best
+}
+
+/// A number for a new search.
+fn Paths.next_run(mut p: Paths) -> u32 {
+    if p.run >= 0xFFFFFFF0 {
+        p.run = 0
+        for i in 0..p.marks.len() { p.marks[i] = 0 }
+    }
+    p.run += 2
+    p.run
+}
+/// Look from the start until the goal is found. The ways point back to the start.
+fn Paths.search(mut p: Paths, start: u32, goal: u32) -> bool {
+    if p.across && p.slow == 0 { return p.search_jps(start, goal) }
+    let run = p.next_run()
+    let wide = p.w + 2
+    let (gx, gy) = ((goal % wide).to_i32(), (goal / wide).to_i32())
+    let across = p.across
+    let first = guess((start % wide).to_i32() - gx, (start / wide).to_i32() - gy, across)
+    p.queue.start(first)
+    p.marks[start.to_u64()] = open_mark(run, 0)
+    p.ways[start.to_u64()] = start
+    p.queue.put(first, start)
+    let closed = closed_mark(run)
+    loop {
+        let c = p.queue.take()
+        if c == NO_CELL { return false }
+        let m = p.marks[c.to_u64()]
+        // It was here before with a better way.
+        if (m >> 32).to_u32() != run { continue }
+        let base = mark_cost(m)
+        p.marks[c.to_u64()] = closed
+        if c == goal { p.last_cost = base; return true }
+        let (cx, cy) = ((c % wide).to_i32() - gx, (c / wide).to_i32() - gy)
+        let (n0, n1, n2, n3) = (c - 1, c + 1, c - wide, c + wide)
+        let (c0, c1, c2, c3) = (p.costs[n0.to_u64()].to_u32(), p.costs[n1.to_u64()].to_u32(), p.costs[n2.to_u64()].to_u32(), p.costs[n3.to_u64()].to_u32())
+        if c0 != 0 { p.reach(n0, c, base + c0 * SIDE_COST, run, cx - 1, cy, across) }
+        if c1 != 0 { p.reach(n1, c, base + c1 * SIDE_COST, run, cx + 1, cy, across) }
+        if c2 != 0 { p.reach(n2, c, base + c2 * SIDE_COST, run, cx, cy - 1, across) }
+        if c3 != 0 { p.reach(n3, c, base + c3 * SIDE_COST, run, cx, cy + 1, across) }
+        if !across { continue }
+        if c0 != 0 && c2 != 0 {
+            let n = n2 - 1
+            let cost = p.costs[n.to_u64()].to_u32()
+            if cost != 0 { p.reach(n, c, base + cost * CORNER_COST, run, cx - 1, cy - 1, true) }
+        }
+        if c1 != 0 && c2 != 0 {
+            let n = n2 + 1
+            let cost = p.costs[n.to_u64()].to_u32()
+            if cost != 0 { p.reach(n, c, base + cost * CORNER_COST, run, cx + 1, cy - 1, true) }
+        }
+        if c0 != 0 && c3 != 0 {
+            let n = n3 - 1
+            let cost = p.costs[n.to_u64()].to_u32()
+            if cost != 0 { p.reach(n, c, base + cost * CORNER_COST, run, cx - 1, cy + 1, true) }
+        }
+        if c1 != 0 && c3 != 0 {
+            let n = n3 + 1
+            let cost = p.costs[n.to_u64()].to_u32()
+            if cost != 0 { p.reach(n, c, base + cost * CORNER_COST, run, cx + 1, cy + 1, true) }
+        }
+    }
+}
+@inline
+fn Paths.reach(mut p: Paths, n: u32, from: u32, cost: u32, run: u32, dx: i32, dy: i32, across: bool) {
+    let nm = open_mark(run, cost)
+    if p.marks[n.to_u64()] >= nm { return }
+    p.marks[n.to_u64()] = nm
+    p.ways[n.to_u64()] = from
+    p.queue.put(cost + guess(dx, dy, across), n)
+}
+
+// Jump-point search for uniform 8-directional grids without corner cutting.
+// Uses the row and column bitboards to scan 64 cells per instruction.
+
+const DIR_R: u32 = 0
+const DIR_L: u32 = 1
+const DIR_D: u32 = 2
+const DIR_U: u32 = 3
+const DIR_DR: u32 = 4
+const DIR_DL: u32 = 5
+const DIR_UR: u32 = 6
+const DIR_UL: u32 = 7
+const DIR_ALL: u32 = 8
+
+@inline
+fn jps_code(x: u32, y: u32, dir: u32) -> u32 { (dir << 28) | (y << 14) | x }
+
+@inline
+fn Paths.is_free_bit(p: Paths, x: u64, y: u64) -> bool { (p.row_bits[y * p.row_words + (x >> 6)] >> (x & 63)) & 1 != 0 }
+
+/// Scan right (`+1, 0`) from `(x0, y)` up to the first jump point or goal. Returns its `x`, or 0 if blocked.
+@inline
+fn Paths.jump_right(p: Paths, x0: u64, y: u64, gx: u64, gy: u64) -> u64 {
+    let rw = p.row_words
+    let rb = y * rw
+    let ub = rb - rw
+    let db = rb + rw
+    let x = x0 + 1
+    let wi = x >> 6
+    let bit = x & 63
+    let prev_u = if bit == 0 { p.row_bits[ub + wi - 1] >> 63 } else { 0 }
+    let prev_d = if bit == 0 { p.row_bits[db + wi - 1] >> 63 } else { 0 }
+    loop {
+        let cur = p.row_bits[rb + wi]
+        let up = p.row_bits[ub + wi]
+        let dn = p.row_bits[db + wi]
+        let forced = (~((up << 1) | prev_u) & up) | (~((dn << 1) | prev_d) & dn)
+        let stop = (~cur) | forced
+        if y == gy && (gx >> 6) == wi { stop |= 1u64 << (gx & 63) }
+        stop &= 0xFFFFFFFFFFFFFFFFu64 << bit
+        if stop != 0 {
+            let hit = stop.trailing_zeros()
+            return if (cur >> hit) & 1 == 0 { 0 } else { (wi << 6) | hit }
+        }
+        prev_u = up >> 63
+        prev_d = dn >> 63
+        wi += 1
+        bit = 0
+    }
+}
+/// Scan left (`-1, 0`) from `(x0, y)` up to the first jump point or goal. Returns its `x`, or 0 if blocked.
+@inline
+fn Paths.jump_left(p: Paths, x0: u64, y: u64, gx: u64, gy: u64) -> u64 {
+    let rw = p.row_words
+    let rb = y * rw
+    let ub = rb - rw
+    let db = rb + rw
+    let x = x0 - 1
+    let wi = x >> 6
+    let bit = x & 63
+    let next_u = if bit == 63 && wi + 1 < rw { p.row_bits[ub + wi + 1] & 1 } else { 0 }
+    let next_d = if bit == 63 && wi + 1 < rw { p.row_bits[db + wi + 1] & 1 } else { 0 }
+    loop {
+        let cur = p.row_bits[rb + wi]
+        let up = p.row_bits[ub + wi]
+        let dn = p.row_bits[db + wi]
+        let forced = (~((up >> 1) | (next_u << 63)) & up) | (~((dn >> 1) | (next_d << 63)) & dn)
+        let stop = (~cur) | forced
+        if y == gy && (gx >> 6) == wi { stop |= 1u64 << (gx & 63) }
+        stop &= 0xFFFFFFFFFFFFFFFFu64 >> (63 - bit)
+        if stop != 0 {
+            let hit = 63 - stop.leading_zeros()
+            return if (cur >> hit) & 1 == 0 { 0 } else { (wi << 6) | hit }
+        }
+        next_u = up & 1
+        next_d = dn & 1
+        if wi == 0 { return 0 }
+        wi -= 1
+        bit = 63
+    }
+}
+/// Scan down (`0, +1`) from `(x, y0)` using the column bitboard. Returns its `y`, or 0 if blocked.
+@inline
+fn Paths.jump_down(p: Paths, x: u64, y0: u64, gx: u64, gy: u64) -> u64 {
+    let cw = p.col_words
+    let cb = x * cw
+    let lb = cb - cw
+    let rb = cb + cw
+    let y = y0 + 1
+    let wi = y >> 6
+    let bit = y & 63
+    let prev_l = if bit == 0 { p.col_bits[lb + wi - 1] >> 63 } else { 0 }
+    let prev_r = if bit == 0 { p.col_bits[rb + wi - 1] >> 63 } else { 0 }
+    loop {
+        let cur = p.col_bits[cb + wi]
+        let lf = p.col_bits[lb + wi]
+        let rt = p.col_bits[rb + wi]
+        let forced = (~((lf << 1) | prev_l) & lf) | (~((rt << 1) | prev_r) & rt)
+        let stop = (~cur) | forced
+        if x == gx && (gy >> 6) == wi { stop |= 1u64 << (gy & 63) }
+        stop &= 0xFFFFFFFFFFFFFFFFu64 << bit
+        if stop != 0 {
+            let hit = stop.trailing_zeros()
+            return if (cur >> hit) & 1 == 0 { 0 } else { (wi << 6) | hit }
+        }
+        prev_l = lf >> 63
+        prev_r = rt >> 63
+        wi += 1
+        bit = 0
+    }
+}
+/// Scan up (`0, -1`) from `(x, y0)` using the column bitboard. Returns its `y`, or 0 if blocked.
+@inline
+fn Paths.jump_up(p: Paths, x: u64, y0: u64, gx: u64, gy: u64) -> u64 {
+    let cw = p.col_words
+    let cb = x * cw
+    let lb = cb - cw
+    let rb = cb + cw
+    let y = y0 - 1
+    let wi = y >> 6
+    let bit = y & 63
+    let next_l = if bit == 63 && wi + 1 < cw { p.col_bits[lb + wi + 1] & 1 } else { 0 }
+    let next_r = if bit == 63 && wi + 1 < cw { p.col_bits[rb + wi + 1] & 1 } else { 0 }
+    loop {
+        let cur = p.col_bits[cb + wi]
+        let lf = p.col_bits[lb + wi]
+        let rt = p.col_bits[rb + wi]
+        let forced = (~((lf >> 1) | (next_l << 63)) & lf) | (~((rt >> 1) | (next_r << 63)) & rt)
+        let stop = (~cur) | forced
+        if x == gx && (gy >> 6) == wi { stop |= 1u64 << (gy & 63) }
+        stop &= 0xFFFFFFFFFFFFFFFFu64 >> (63 - bit)
+        if stop != 0 {
+            let hit = 63 - stop.leading_zeros()
+            return if (cur >> hit) & 1 == 0 { 0 } else { (wi << 6) | hit }
+        }
+        next_l = lf & 1
+        next_r = rt & 1
+        if wi == 0 { return 0 }
+        wi -= 1
+        bit = 63
+    }
+}
+@inline
+fn Paths.jps_push(mut p: Paths, nx: u64, ny: u64, dir: u32, from: u32, cost: u32, run: u32, gx: i32, gy: i32, wide: u64) {
+    let idx = ny * wide + nx
+    let nm = open_mark(run, cost)
+    if p.marks[idx] >= nm { return }
+    p.marks[idx] = nm
+    p.ways[idx] = from
+    let h = guess(nx.to_i32() - gx, ny.to_i32() - gy, true)
+    let f = cost + h
+    let code = jps_code(nx.to_u32(), ny.to_u32(), dir)
+    if f - p.queue.now < RING_SIZE { p.queue.put(f, code) } else { p.heap.put(f, h, code) }
+}
+@inline
+fn Paths.jps_take(mut p: Paths) -> (u32, u32) {
+    if p.heap.keys.len() == 0 {
+        let code = p.queue.take()
+        return (p.queue.now, code)
+    }
+    if p.queue.many == 0 { return p.heap.take() }
+    let hf = (p.heap.keys[0] >> 20).to_u32()
+    // Peek next non-empty bucket in `p.queue` by advancing `p.queue.now` if current bucket is empty.
+    let k = (p.queue.now & (RING_SIZE - 1)).to_u64()
+    if p.queue.heads[k] == NO_CELL {
+        let w = k >> 6
+        let m = p.queue.bits[w] >> (k & 63)
+        if m != 0 {
+            p.queue.now += m.trailing_zeros().to_u32()
+        } else {
+            let step = 64 - (k & 63)
+            w = (w + 1) & 63
+            while p.queue.bits[w] == 0 { w = (w + 1) & 63; step += 64 }
+            p.queue.now += (step + p.queue.bits[w].trailing_zeros()).to_u32()
+        }
+    }
+    if p.queue.now <= hf {
+        let code = p.queue.take()
+        (p.queue.now, code)
+    } else {
+        p.heap.take()
+    }
+}
+/// Scan diagonally from `(x0, y0)`. While `f == cur_f`, the diagonal moves straight toward the goal at the minimum `f` value,
+/// so intermediate jump points can be closed and their cardinal jumps pushed immediately without re-scanning or touching the queue.
+/// Returns `true` if the goal was reached immediately.
+@inline
+fn Paths.jps_diag(mut p: Paths, x0: u64, y0: u64, dx: i32, dy: i32, dir: u32, from: u32, base: u32, cur_f: u32, run: u32, closed: u64, gx: u64, gy: u64, wide: u64) -> bool {
+    let (x, y) = (x0, y0)
+    let cost = base
+    let parent = from
+    let (gxi, gyi) = (gx.to_i32(), gy.to_i32())
+    let hdir = if dx > 0 { DIR_R } else { DIR_L }
+    let vdir = if dy > 0 { DIR_D } else { DIR_U }
+    loop {
+        let nx = (x.to_i32() + dx).to_u64()
+        let ny = (y.to_i32() + dy).to_u64()
+        if !p.is_free_bit(nx, y) || !p.is_free_bit(x, ny) || !p.is_free_bit(nx, ny) { return false }
+        x = nx
+        y = ny
+        cost += CORNER_COST
+        if x == gx && y == gy {
+            let idx = y * wide + x
+            let nm = open_mark(run, cost)
+            if p.marks[idx] < nm {
+                p.marks[idx] = nm
+                p.ways[idx] = parent
+                if cost <= cur_f {
+                    p.marks[idx] = closed
+                    p.last_cost = cost
+                    return true
+                }
+                let code = jps_code(x.to_u32(), y.to_u32(), dir)
+                if cost - p.queue.now < RING_SIZE { p.queue.put(cost, code) } else { p.heap.put(cost, 0, code) }
+            }
+            return false
+        }
+        let hx = if dx > 0 { p.jump_right(x, y, gx, gy) } else { p.jump_left(x, y, gx, gy) }
+        let h_xy = guess(x.to_i32() - gxi, y.to_i32() - gyi, true)
+        if cost + h_xy == cur_f {
+            let vy = if dy > 0 { p.jump_down(x, y, gx, gy) } else { p.jump_up(x, y, gx, gy) }
+            if hx != 0 || vy != 0 {
+                let idx = y * wide + x
+                let nm = open_mark(run, cost)
+                if p.marks[idx] >= nm { return false }
+                p.marks[idx] = closed
+                p.ways[idx] = parent
+                let c_here = idx.to_u32()
+                if hx != 0 {
+                    let hd = (if hx > x { hx - x } else { x - hx }).to_u32()
+                    p.jps_push(hx, y, hdir, c_here, cost + hd * SIDE_COST, run, gxi, gyi, wide)
+                }
+                if vy != 0 {
+                    let vd = (if vy > y { vy - y } else { y - vy }).to_u32()
+                    p.jps_push(x, vy, vdir, c_here, cost + vd * SIDE_COST, run, gxi, gyi, wide)
+                }
+                parent = c_here
+            }
+            continue
+        }
+        if hx != 0 {
+            p.jps_push(x, y, dir, parent, cost, run, gxi, gyi, wide)
+            return false
+        }
+        let vy = if dy > 0 { p.jump_down(x, y, gx, gy) } else { p.jump_up(x, y, gx, gy) }
+        if vy != 0 {
+            p.jps_push(x, y, dir, parent, cost, run, gxi, gyi, wide)
+            return false
+        }
+    }
+}
+fn Paths.search_jps(mut p: Paths, start: u32, goal: u32) -> bool {
+    let run = p.next_run()
+    let wide = (p.w + 2).to_u64()
+    let (sx, sy) = ((start.to_u64() % wide), (start.to_u64() / wide))
+    let (gx, gy) = ((goal.to_u64() % wide), (goal.to_u64() / wide))
+    let (gxi, gyi) = (gx.to_i32(), gy.to_i32())
+    let h0 = guess(sx.to_i32() - gxi, sy.to_i32() - gyi, true)
+    p.queue.start(h0)
+    p.heap.clear()
+    p.marks[start.to_u64()] = open_mark(run, 0)
+    p.ways[start.to_u64()] = start
+    p.queue.put(h0, jps_code(sx.to_u32(), sy.to_u32(), DIR_ALL))
+    let closed = closed_mark(run)
+    loop {
+        let (cur_f, code) = p.jps_take()
+        if code == NO_CELL { return false }
+        let (x, y, dir) = ((code & 0x3FFF).to_u64(), ((code >> 14) & 0x3FFF).to_u64(), code >> 28)
+        let c = (y * wide + x).to_u32()
+        let m = p.marks[c.to_u64()]
+        if (m >> 32).to_u32() != run { continue }
+        let base = mark_cost(m)
+        p.marks[c.to_u64()] = closed
+        if c == goal { p.last_cost = base; return true }
+        match dir {
+            0 => {
+                let jx = p.jump_right(x, y, gx, gy)
+                if jx != 0 { p.jps_push(jx, y, DIR_R, c, base + (jx - x).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if !p.is_free_bit(x - 1, y - 1) && p.is_free_bit(x, y - 1) {
+                    let jy = p.jump_up(x, y, gx, gy)
+                    if jy != 0 { p.jps_push(x, jy, DIR_U, c, base + (y - jy).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, 1, -1, DIR_UR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+                if !p.is_free_bit(x - 1, y + 1) && p.is_free_bit(x, y + 1) {
+                    let jy = p.jump_down(x, y, gx, gy)
+                    if jy != 0 { p.jps_push(x, jy, DIR_D, c, base + (jy - y).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, 1, 1, DIR_DR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+            }
+            1 => {
+                let jx = p.jump_left(x, y, gx, gy)
+                if jx != 0 { p.jps_push(jx, y, DIR_L, c, base + (x - jx).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if !p.is_free_bit(x + 1, y - 1) && p.is_free_bit(x, y - 1) {
+                    let jy = p.jump_up(x, y, gx, gy)
+                    if jy != 0 { p.jps_push(x, jy, DIR_U, c, base + (y - jy).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, -1, -1, DIR_UL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+                if !p.is_free_bit(x + 1, y + 1) && p.is_free_bit(x, y + 1) {
+                    let jy = p.jump_down(x, y, gx, gy)
+                    if jy != 0 { p.jps_push(x, jy, DIR_D, c, base + (jy - y).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, -1, 1, DIR_DL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+            }
+            2 => {
+                let jy = p.jump_down(x, y, gx, gy)
+                if jy != 0 { p.jps_push(x, jy, DIR_D, c, base + (jy - y).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if !p.is_free_bit(x - 1, y - 1) && p.is_free_bit(x - 1, y) {
+                    let jx = p.jump_left(x, y, gx, gy)
+                    if jx != 0 { p.jps_push(jx, y, DIR_L, c, base + (x - jx).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, -1, 1, DIR_DL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+                if !p.is_free_bit(x + 1, y - 1) && p.is_free_bit(x + 1, y) {
+                    let jx = p.jump_right(x, y, gx, gy)
+                    if jx != 0 { p.jps_push(jx, y, DIR_R, c, base + (jx - x).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, 1, 1, DIR_DR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+            }
+            3 => {
+                let jy = p.jump_up(x, y, gx, gy)
+                if jy != 0 { p.jps_push(x, jy, DIR_U, c, base + (y - jy).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if !p.is_free_bit(x - 1, y + 1) && p.is_free_bit(x - 1, y) {
+                    let jx = p.jump_left(x, y, gx, gy)
+                    if jx != 0 { p.jps_push(jx, y, DIR_L, c, base + (x - jx).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, -1, -1, DIR_UL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+                if !p.is_free_bit(x + 1, y + 1) && p.is_free_bit(x + 1, y) {
+                    let jx = p.jump_right(x, y, gx, gy)
+                    if jx != 0 { p.jps_push(jx, y, DIR_R, c, base + (jx - x).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                    if p.jps_diag(x, y, 1, -1, DIR_UR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                }
+            }
+            4 => {
+                let jx = p.jump_right(x, y, gx, gy)
+                if jx != 0 { p.jps_push(jx, y, DIR_R, c, base + (jx - x).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let jy = p.jump_down(x, y, gx, gy)
+                if jy != 0 { p.jps_push(x, jy, DIR_D, c, base + (jy - y).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if p.jps_diag(x, y, 1, 1, DIR_DR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+            }
+            5 => {
+                let jx = p.jump_left(x, y, gx, gy)
+                if jx != 0 { p.jps_push(jx, y, DIR_L, c, base + (x - jx).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let jy = p.jump_down(x, y, gx, gy)
+                if jy != 0 { p.jps_push(x, jy, DIR_D, c, base + (jy - y).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if p.jps_diag(x, y, -1, 1, DIR_DL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+            }
+            6 => {
+                let jx = p.jump_right(x, y, gx, gy)
+                if jx != 0 { p.jps_push(jx, y, DIR_R, c, base + (jx - x).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let jy = p.jump_up(x, y, gx, gy)
+                if jy != 0 { p.jps_push(x, jy, DIR_U, c, base + (y - jy).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if p.jps_diag(x, y, 1, -1, DIR_UR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+            }
+            7 => {
+                let jx = p.jump_left(x, y, gx, gy)
+                if jx != 0 { p.jps_push(jx, y, DIR_L, c, base + (x - jx).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let jy = p.jump_up(x, y, gx, gy)
+                if jy != 0 { p.jps_push(x, jy, DIR_U, c, base + (y - jy).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if p.jps_diag(x, y, -1, -1, DIR_UL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+            }
+            _ => {
+                let jr = p.jump_right(x, y, gx, gy)
+                if jr != 0 { p.jps_push(jr, y, DIR_R, c, base + (jr - x).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let jl = p.jump_left(x, y, gx, gy)
+                if jl != 0 { p.jps_push(jl, y, DIR_L, c, base + (x - jl).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let jd = p.jump_down(x, y, gx, gy)
+                if jd != 0 { p.jps_push(x, jd, DIR_D, c, base + (jd - y).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                let ju = p.jump_up(x, y, gx, gy)
+                if ju != 0 { p.jps_push(x, ju, DIR_U, c, base + (y - ju).to_u32() * SIDE_COST, run, gxi, gyi, wide) }
+                if p.jps_diag(x, y, 1, 1, DIR_DR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                if p.jps_diag(x, y, -1, 1, DIR_DL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                if p.jps_diag(x, y, 1, -1, DIR_UR, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+                if p.jps_diag(x, y, -1, -1, DIR_UL, c, base, cur_f, run, closed, gx, gy, wide) { return true }
+            }
+        }
+    }
+}
+/// The least that a way of this size can cost.
+@inline
+fn guess(dx: i32, dy: i32, across: bool) -> u32 {
+    let (a, b) = ((if dx < 0 { 0 - dx } else { dx }).to_u32(), (if dy < 0 { 0 - dy } else { dy }).to_u32())
+    if !across { return (a + b) * SIDE_COST }
+    if a > b { a * SIDE_COST + b * (CORNER_COST - SIDE_COST) } else { b * SIDE_COST + a * (CORNER_COST - SIDE_COST) }
+}
+
+/// Take out the places between which the figure can go straight. `alike` tells whether two places are on the same kind of ground: a way over a road
+/// must not go back into the mud beside it.
+fn straighten<T: Copy>(mut way: Vec<T>, alike: |T, T| -> bool, sees: |T, T| -> bool) {
+    if way.len() < 3 { return }
+    let last = way.len() - 1
+    // The places before `n` stay. The last of them is where the figure turned.
+    let n: u64 = 1
+    let i: u64 = 0
+    // All places from `i` to `end` are alike.
+    let end: u64 = 0
+    while i < last {
+        if end <= i {
+            end = i + 1
+            if alike(way[n - 1], way[end]) { while end < last && alike(way[n - 1], way[end + 1]) { end += 1 } }
+        }
+        // Look twice as far each time, and then go back by halves.
+        let good = i + 1
+        let far: u64 = 2
+        while good < end {
+            let there = std.num.min(i + far, end)
+            if sees(way[n - 1], way[there]) { good = there; far *= 2; continue }
+            while there - good > 1 {
+                let half = (good + there) / 2
+                if sees(way[n - 1], way[half]) { good = half } else { there = half }
+            }
+            break
+        }
+        way.swap(n, good)
+        n += 1
+        i = good
+    }
+    way.truncate(n)
+}
+/// Ask for each cell that a figure touches on its way between the middles of two cells. It stops at the first `false`.
+@inline
+fn over_way(x0: i32, y0: i32, x1: i32, y1: i32, room: f32, free: |i32, i32| -> bool) -> bool {
+    let (dx, dy) = ((x1 - x0).to_f32(), (y1 - y0).to_f32())
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    let (sx, sy) = (if x1 > x0 { 1i32 } else { -1 }, if y1 > y0 { 1i32 } else { -1 })
+    let r = if long == 0.0 { 0.0 } else { std.f32.min(std.f32.max(room, 0.01), 0.45) / long }
+    let (wide, high) = (std.f32.abs(dx), std.f32.abs(dy))
+    // The left side of the figure, and then its right side. Nothing fits between them.
+    for side in [-1.0f32, 1.0] {
+        let (ax, ay) = (0.5 - dy * r * side, 0.5 + dx * r * side)
+        let (x, y) = (x0, y0)
+        // How far it is to the next border on each side.
+        let (tx, ty) = ((if sx > 0 { 1.0 - ax } else { ax }) * high, (if sy > 0 { 1.0 - ay } else { ay }) * wide)
+        loop {
+            if !free(x, y) { return false }
+            if x == x1 && y == y1 { break }
+            if y == y1 || (x != x1 && tx < ty) { x += sx; tx += high } else { y += sy; ty += wide }
+        }
+    }
+    true
+}
+/// Whether a figure can go straight from the middle of one cell to the middle of another, over cells that cost the same.
+pub fn Paths.sees(p: Paths, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let a = p.at(x0, y0)
+    let b = p.at(x1, y1)
+    if a == 0 || b == 0 { return false }
+    let cost = p.costs[a.to_u64()]
+    if cost == 0 || p.costs[b.to_u64()] != cost { return false }
+    // Both endpoints are inside the grid, so every cell on the segment is in bounds too.
+    let wide = (p.w + 2).to_i64()
+    let start = a.to_i64()
+    over_way(0, 0, x1 - x0, y1 - y0, p.room, { (x: i32, y: i32) -> bool => p.costs[(start + y.to_i64() * wide + x.to_i64()).to_u64()] == cost })
+}
+
+/// The way to one goal from everywhere. Make it one time, and any number of figures can follow it: each one only looks at its own cell.
+pub struct Flow {
+    priv w: u32
+    priv left: i32
+    priv top: i32
+    priv h: u32
+    /// For each cell: the cost to the goal, and the direction of the next cell. `NO_CELL` is no way.
+    priv costs: Vec<u32>
+    priv ways: Vec<u8>
+    // The next field, while it is made.
+    priv next: Vec<u32>
+    priv next_ways: Vec<u8>
+    priv queue: Queue
+    priv works: bool
+}
+/// A field without a goal.
+pub fn Flow.new() -> Flow { Flow { w: 0, h: 0, left: 0, top: 0, costs: [], ways: [], next: [], next_ways: [], queue: Queue.new(), works: false } }
+/// Find the ways to these goals from everywhere, at once. Each figure goes to the goal that is nearest to it.
+pub fn Flow.aim(mut f: Flow, p: Paths, goals: [(i32, i32)]) {
+    f.begin(p, goals)
+    let _ = f.work(p, NOWHERE)
+}
+/// Begin to find the ways, and do the rest with `work` in the next frames. Until it is done, all figures still follow the old ways.
+pub fn Flow.begin(mut f: Flow, p: Paths, goals: [(i32, i32)]) {
+    let n = p.costs.len()
+    if f.next.len() != n {
+        f.next = Vec.filled<u32>(n, NO_CELL)
+        f.next_ways = Vec.filled<u8>(n, 8)
+    } else { for i in 0..n { f.next[i] = NO_CELL } }
+    f.queue.start(0)
+    for (x, y) in goals {
+        let i = p.at(x, y)
+        if i == 0 || f.next[i.to_u64()] == 0 { continue }
+        f.next[i.to_u64()] = 0
+        f.next_ways[i.to_u64()] = 8
+        f.queue.put(0, i)
+    }
+    f.works = true
+}
+/// Look at so many cells more. Returns whether the field is complete.
+pub fn Flow.work(mut f: Flow, p: Paths, cells: u64) -> bool {
+    if !f.works { return true }
+    // Somebody made the grid larger or smaller.
+    if f.next.len() != p.costs.len() { f.works = false; return true }
+    let wide = p.w + 2
+    let across = p.across
+    let uniform = p.slow == 0
+    let left = cells
+    while left > 0 {
+        let c = f.queue.take()
+        if c == NO_CELL {
+            f.works = false
+            std.mem.swap(mut f.costs, mut f.next)
+            std.mem.swap(mut f.ways, mut f.next_ways)
+            f.w = p.w
+            f.h = p.h
+            f.left = p.left
+            f.top = p.top
+            return true
+        }
+        let base = f.next[c.to_u64()]
+        // An older entry with a longer way.
+        if base != f.queue.now { continue }
+        left -= 1
+        // To leave this cell costs nothing: to come to it does. So the step from a neighbour costs what this cell costs.
+        let own: u32 = if uniform { 1 } else {
+            let v = p.costs[c.to_u64()].to_u32()
+            if v == 0 { 1 } else { v }
+        }
+        let side_c = base + own * SIDE_COST
+        let (n0, n1, n2, n3) = (c - 1, c + 1, c - wide, c + wide)
+        let (f0, f1, f2, f3) = (p.costs[n0.to_u64()] != 0, p.costs[n1.to_u64()] != 0, p.costs[n2.to_u64()] != 0, p.costs[n3.to_u64()] != 0)
+        // The way back is the other direction: 0 right, 1 left, 2 down, 3 up.
+        if f0 && side_c < f.next[n0.to_u64()] { f.next[n0.to_u64()] = side_c; f.next_ways[n0.to_u64()] = 0; f.queue.put(side_c, n0) }
+        if f1 && side_c < f.next[n1.to_u64()] { f.next[n1.to_u64()] = side_c; f.next_ways[n1.to_u64()] = 1; f.queue.put(side_c, n1) }
+        if f2 && side_c < f.next[n2.to_u64()] { f.next[n2.to_u64()] = side_c; f.next_ways[n2.to_u64()] = 2; f.queue.put(side_c, n2) }
+        if f3 && side_c < f.next[n3.to_u64()] { f.next[n3.to_u64()] = side_c; f.next_ways[n3.to_u64()] = 3; f.queue.put(side_c, n3) }
+        if !across { continue }
+        let corner_c = base + own * CORNER_COST
+        if f0 && f2 {
+            let i = n2 - 1
+            if p.costs[i.to_u64()] != 0 && corner_c < f.next[i.to_u64()] { f.next[i.to_u64()] = corner_c; f.next_ways[i.to_u64()] = 4; f.queue.put(corner_c, i) }
+        }
+        if f1 && f2 {
+            let i = n2 + 1
+            if p.costs[i.to_u64()] != 0 && corner_c < f.next[i.to_u64()] { f.next[i.to_u64()] = corner_c; f.next_ways[i.to_u64()] = 5; f.queue.put(corner_c, i) }
+        }
+        if f0 && f3 {
+            let i = n3 - 1
+            if p.costs[i.to_u64()] != 0 && corner_c < f.next[i.to_u64()] { f.next[i.to_u64()] = corner_c; f.next_ways[i.to_u64()] = 6; f.queue.put(corner_c, i) }
+        }
+        if f1 && f3 {
+            let i = n3 + 1
+            if p.costs[i.to_u64()] != 0 && corner_c < f.next[i.to_u64()] { f.next[i.to_u64()] = corner_c; f.next_ways[i.to_u64()] = 7; f.queue.put(corner_c, i) }
+        }
+    }
+    false
+}
+@inline
+fn Flow.at(f: Flow, x: i32, y: i32) -> u64 {
+    let (cx, cy) = (x.to_i64() - f.left.to_i64(), y.to_i64() - f.top.to_i64())
+    if cx < 0 || cy < 0 || cx >= f.w.to_i64() || cy >= f.h.to_i64() { return 0 }
+    ((cy + 1) * (f.w + 2).to_i64() + cx + 1).to_u64()
+}
+const WAY_X: [f32; 9] = [1.0, -1.0, 0.0, 0.0, 0.70710677, -0.70710677, 0.70710677, -0.70710677, 0.0]
+const WAY_Y: [f32; 9] = [0.0, 0.0, 1.0, -1.0, 0.70710677, 0.70710677, -0.70710677, -0.70710677, 0.0]
+const STEP_X: [f32; 9] = [1.5, -0.5, 0.5, 0.5, 1.5, -0.5, 1.5, -0.5, 0.5]
+const STEP_Y: [f32; 9] = [0.5, 0.5, 1.5, -0.5, 1.5, 1.5, -0.5, -0.5, 0.5]
+/// Where a figure in this cell goes: a direction with the length 1. It is (0, 0) at the goal, and where there is no way.
+@inline
+pub fn Flow.way(f: Flow, x: i32, y: i32) -> (f32, f32) {
+    let i = f.at(x, y)
+    if i == 0 || f.costs[i] == NO_CELL { return (0.0, 0.0) }
+    let k = f.ways[i].to_u64()
+    (WAY_X[k], WAY_Y[k])
+}
+/// Where a figure at this point goes, in cells: a direction with the length 1. It goes to the middle of the next cell, so it does not stay behind at
+/// a corner.
+@inline
+pub fn Flow.steer(f: Flow, x: f32, y: f32) -> (f32, f32) {
+    if !(std.f32.abs(x) < 1.0e8 && std.f32.abs(y) < 1.0e8) { return (0.0, 0.0) }
+    let (cx, cy) = (std.f32.floor(x), std.f32.floor(y))
+    let i = f.at(cx.to_i32(), cy.to_i32())
+    if i == 0 || f.costs[i] == NO_CELL { return (0.0, 0.0) }
+    let k = f.ways[i].to_u64()
+    let (dx, dy) = (cx + STEP_X[k] - x, cy + STEP_Y[k] - y)
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    if long < 0.001 { (0.0, 0.0) } else { (dx / long, dy / long) }
+}
+/// How far it is to the goal, in cells. It is less than 0 where there is no way.
+@inline
+pub fn Flow.far(f: Flow, x: i32, y: i32) -> f32 {
+    let i = f.at(x, y)
+    if i == 0 || f.costs[i] == NO_CELL { -1.0 } else { f.costs[i].to_f32() * 0.1 }
+}

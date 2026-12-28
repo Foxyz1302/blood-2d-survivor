@@ -1,0 +1,150 @@
+// Tests.
+
+/// A grid from a drawing: `#` is a wall, `~` is mud.
+fn drawn(rows: [str]) -> game.Paths {
+    let p = game.Paths.new(rows[0].len().to_u32(), rows.len().to_u32())
+    for y in 0..rows.len() { for x in 0..rows[y].len() {
+        let c = rows[y].byte(x)
+        p.set(x.to_i32(), y.to_i32(), if c == '#' { 0 } else if c == '~' { 5 } else { 1 })
+    } }
+    p
+}
+/// The cheapest way by looking at all cells again and again: slow, but simple enough to trust.
+fn slow_cost(p: game.Paths, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+    let n = p.costs.len()
+    let far = Vec.filled<u32>(n, game.NO_CELL)
+    far[p.at(x0, y0).to_u64()] = 0
+    let wide = (p.w + 2).to_i64()
+    let again = true
+    while again {
+        again = false
+        for i in 0..n {
+            if far[i] == game.NO_CELL { continue }
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                let to = (i.to_i64() + dy * wide + dx).to_u64()
+                if p.costs[to] == 0 { continue }
+                let corner = dx != 0 && dy != 0
+                if corner && (!p.across || p.costs[(i.to_i64() + dx).to_u64()] == 0 || p.costs[(i.to_i64() + dy * wide).to_u64()] == 0) { continue }
+                let cost = far[i] + p.costs[to].to_u32() * (if corner { game.CORNER_COST } else { game.SIDE_COST })
+                if cost < far[to] { far[to] = cost; again = true }
+            }
+        }
+    }
+    far[p.at(x1, y1).to_u64()]
+}
+
+test "a way goes around walls and is straight between" {
+    let p = drawn(["..........", "..######..", ".......#..", ".......#..", ".......#..", ".........."])
+    let w = p.find(0, 4, 9, 4)
+    assert w[0] == (0, 4) && w[w.len() - 1] == (9, 4) && w.len() <= 4
+    for i in 1..w.len() { assert p.sees(w[i - 1].0, w[i - 1].1, w[i].0, w[i].1) }
+    assert p.find(0, 0, 0, 0).len() == 1
+    let open = game.Paths.new(512, 512)
+    assert open.find(3, 4, 500, 317).len() == 2
+}
+test "a way does not cut corners, and a figure with a width keeps away" {
+    let p = drawn(["...", ".#.", "..."])
+    assert !p.sees(0, 0, 2, 2) && !p.sees(0, 1, 1, 0) && p.sees(0, 0, 2, 0) && p.sees(2, 0, 2, 2)
+    let q = drawn(["....", "#...", "...."])
+    q.room = 0.01
+    assert q.sees(0, 0, 3, 1)
+    q.room = 0.45
+    assert !q.sees(0, 0, 3, 1) && q.sees(0, 0, 3, 0)
+}
+test "mud is slow, and the way stays on the road" {
+    let p = drawn(["......", ".~~~~.", ".~~~~.", ".~~~~."])
+    let w = p.find(0, 3, 5, 3)
+    for (x, y) in w { assert p.cost(x, y) == 1 }
+    let q = drawn([".....", "~~~~~", "~~~~~"])
+    // The start and the goal are in the mud, and the road is above.
+    let w = q.find(0, 1, 4, 1)
+    let up = false
+    for (x, y) in w { if y == 0 { up = true } }
+    assert up
+}
+test "no way, bad places and nobody home" {
+    let p = drawn(["..#..", "..#..", "..#.."])
+    assert p.find(0, 0, 4, 0).len() == 0 && !p.joined(0, 0, 4, 0) && p.joined(0, 0, 1, 2)
+    assert p.find(-1, 0, 1, 1).len() == 0 && p.find(0, 0, 2147483647, -2147483648).len() == 0 && p.find(2, 0, 0, 0).len() == 0
+    assert p.nearest(0, 0, 4, 1) == Option<(i32, i32)>.Some((1, 1)) && p.nearest(2, 0, 0, 0) is .None && p.nearest(0, 0, 1000000, 2) == Option<(i32, i32)>.Some((1, 2))
+    p.set(2, 1, 1)
+    assert p.joined(0, 0, 4, 0) && p.find(0, 0, 4, 0).len() >= 3
+    p.across = false
+    for (x, y) in p.find(0, 0, 4, 0) { assert p.cost(x, y) != 0 }
+    let tiny = game.Paths.new(0, 0)
+    assert tiny.w == 1 && tiny.find(0, 0, 0, 0).len() == 1
+}
+test "ways are as cheap as the slow and simple search finds them" {
+    let seed: u32 = 7
+    for turn in 0..60u32 {
+        let p = game.Paths.new(17, 13)
+        p.across = turn % 3 != 0
+        for y in 0..13i32 { for x in 0..17i32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let r = (seed >> 16) % 100
+            p.set(x, y, if r < 28 { 0 } else if r < 40 { 7 } else if r < 45 { 255 } else { 1 })
+        } }
+        p.set(0, 0, 1)
+        p.set(16, 12, 1)
+        let good = slow_cost(p, 0, 0, 16, 12)
+        assert p.joined(0, 0, 16, 12) == (good != game.NO_CELL)
+        let f = game.Flow.new()
+        f.aim(p, [(0, 0)])
+        if good == game.NO_CELL { assert f.far(16, 12) < 0.0; continue }
+        assert p.search(p.at(0, 0), p.at(16, 12))
+        assert p.last_cost == good
+        // The field counts the other way round: the same way back, with the cells that it goes into.
+        assert f.far(16, 12) == slow_cost(p, 16, 12, 0, 0).to_f32() * 0.1
+    }
+}
+test "jump-point search matches slow search on uniform grids" {
+    let seed: u32 = 42
+    for turn in 0..160u32 {
+        let (w, h) = if turn < 120 { (23u32, 19u32) } else { (71u32, 71u32) }
+        let p = game.Paths.new(w, h)
+        let wall_pct = 15 + (turn % 30)
+        for y in 0..h.to_i32() { for x in 0..w.to_i32() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            if (seed >> 16) % 100 < wall_pct { p.set(x, y, 0) }
+        } }
+        // Start and goal at varied spots, including past the 64-cell bitboard word boundary.
+        let (sx, sy) = (if turn % 2 == 0 { 0i32 } else { w.to_i32() - 1 }, if turn % 3 == 0 { 0i32 } else { h.to_i32() - 1 })
+        let (gx, gy) = (w.to_i32() - 1 - sx, h.to_i32() - 1 - sy)
+        p.set(sx, sy, 1)
+        p.set(gx, gy, 1)
+        let f = game.Flow.new()
+        f.aim(p, [(gx, gy)])
+        let expected = f.far(sx, sy)
+        assert p.joined(sx, sy, gx, gy) == (expected >= 0.0)
+        if expected < 0.0 { continue }
+        assert p.search(p.at(sx, sy), p.at(gx, gy))
+        assert p.last_cost.to_f32() * 0.1 == expected
+        let way = p.find(sx, sy, gx, gy)
+        assert way.len() >= 2 && way[0] == (sx, sy) && way[way.len() - 1] == (gx, gy)
+        for i in 1..way.len() { assert p.sees(way[i - 1].0, way[i - 1].1, way[i].0, way[i].1) }
+        if turn < 80 { assert p.last_cost == slow_cost(p, sx, sy, gx, gy) }
+    }
+}
+test "many figures follow a field to the nearest goal" {
+    let p = drawn(["..........", "..######..", ".......#..", ".......#..", ".......#..", ".........."])
+    let f = game.Flow.new()
+    assert f.way(0, 0) == (0.0, 0.0) && f.steer(1.5, 1.5) == (0.0, 0.0) && f.far(0, 0) < 0.0
+    f.aim(p, [(9, 4), (0, 0), (77, 77)])
+    for y in 0..6i32 { for x in 0..10i32 {
+        if p.cost(x, y) == 0 { continue }
+        let (px, py) = (x.to_f32() + 0.9, y.to_f32() + 0.1)
+        for _ in 0..400u32 { let (dx, dy) = f.steer(px, py); px += dx * 0.1; py += dy * 0.1 }
+        let there = (std.f32.floor(px).to_i32(), std.f32.floor(py).to_i32())
+        assert there == (9, 4) || there == (0, 0)
+    } }
+    assert f.steer(1.0e30, 0.0) == (0.0, 0.0)
+    // In small parts, and the old ways stay until it is done.
+    f.begin(p, [(5, 3)])
+    assert f.far(0, 0) == 0.0
+    let turns: u32 = 0
+    while !f.work(p, 7) { turns += 1 }
+    assert turns > 3 && f.far(0, 0) > 0.0 && f.far(5, 3) == 0.0
+    let none: [(i32, i32)] = []
+    f.aim(p, none)
+    assert f.far(0, 0) < 0.0
+}

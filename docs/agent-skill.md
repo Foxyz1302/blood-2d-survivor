@@ -1,7 +1,7 @@
 # Agent skill note — `skills/blood2d/SKILL.md`
 
 `skills/blood2d/SKILL.md` follows the shape and tone of `b2d`'s
-`skills/b2d/SKILL.md` (MIT, `github.com/bjarneo/b2d` v0.6): short plain-language
+`skills/b2d/SKILL.md` (MIT, `github.com/bjarneo/b2d` v0.12.0): short plain-language
 sections, a small code-shaped rules section, a capture/test recipe, a speed
 section, and a "look up names, do not guess" pointer. Borrowed specifically:
 

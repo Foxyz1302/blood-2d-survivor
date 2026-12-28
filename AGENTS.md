@@ -2,14 +2,18 @@
 
 ## Overview
 Browser/WebGPU + native Linux proof of concept for a 2D survivor-like built in
-Blood 0.0.22 with Box2D 3.2, procedural 128×56-tile rooms, and a runtime
-world-anchored radiance sweep (material → sweep → display → composite every
-frame). Native uses SDL3 + wgpu-native; web compiles the same shared core to
-wasm32 and drives it from plain JS WebGPU (`web/host.js`).
+Blood 0.0.25 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
+runtime world-anchored radiance sweep (material → sweep → display → composite
+every frame). Native uses SDL3 + wgpu-native (Linux; Win32 HWND surface and
+`windows: Link` prepared, Windows build unverified); web compiles the same
+shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 
 ## Commands
-- Blood compiler: `BLOOD=<path-to-blood-0.0.22/bin/blood>` (or `blood` on PATH).
-- Native: `$BLOOD check`, `$BLOOD test` (9 tests), `$BLOOD build --release -o v2`.
+- Blood compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.25/blood`
+  (or `blood` on PATH); store on HDD:
+  `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
+  `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
+- Native: `$BLOOD check`, `$BLOOD test` (33 tests), `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
@@ -30,14 +34,18 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 
 ## Structure
 - `src/audio.blood`: native SDL3 procedural audio (`SdlAudio`, S16LE mono
-  44.1 kHz, 16-voice pure-Blood tone/noise mixer); `main` calls `Sdl.init(48)`
-  (video+audio), `audio_open`, `audio_pump` (~735 frames/render), and closes on
-  window exit. `src/input_map.blood`: SDL3 `SdlPad` gamepad polling mapped to
-  `IN_*` bits. `src/char_controller.blood`: `ground_probe` (used by core),
-  `CharState`/`char_update` (coyote, buffer, variable jump) + tests.
+  44.1 kHz, 16-voice pure-Blood tone/noise/PolyBLEP pulse mixer using
+  `pkg/audio`'s `audio.poly_blep`); `main` calls `Sdl.init(8240)` (video+audio+
+  gamepad), `audio_open`, wall-time-paced `audio_pump(a, audio_frames_for_ns(dt))`,
+  and closes on window exit. `src/input_map.blood`: SDL3 `SdlPad` gamepad
+  polling mapped to `IN_*` bits. `src/char_controller.blood`: `ground_probe`,
+  `CharState`/`char_update` (coyote, buffer, variable jump) driving `Game.char`
+  in `game_core.step`, plus `JUMP_HOLD_TICKS=14` tuning and tests.
   `src/fan_light.blood`: pure-Blood DDA `fan_cast` + additive `fan_shine` from
   b2d Cavern, tested and available as a reference/fallback; not wired into the
-  GPU sweep pipeline.
+  GPU sweep pipeline. `src/path.blood` + `src/path_tests.blood`: pure-Blood
+  2D `Paths` (JPS/bucket queue) + `Flow` (multi-goal flow field) ported from
+  b2d v0.12.0 with 7 tests; tested utility module, not wired into gameplay.
 - `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
   `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`,
@@ -67,10 +75,14 @@ wasm32 and drives it from plain JS WebGPU (`web/host.js`).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
   via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.
-- Physics is the prototype Box2D greedy solid rectangles/platform boxes with a
-  22x34 box player (sharp box, no CCD override); the rounded/segment/CCD
-  experiment was reverted due corner snagging — proper character controller is
-  deferred. Keep build_physics simple until that lands.
+- Physics is Box2D 3.2 C (`src/box2d.blood`, 18 raw bindings, no joints/CCD/
+  events yet) with greedy solid rectangles/platform boxes and a 22x34 box
+  player; `Game.char` (`CharState`) handles grounded/coyote/buffer/hold plus
+  one `air_jumps` charge. `build_physics` destroys and recreates the whole
+  world on regeneration and on every `set_tile_live` collision-class change —
+  it must become incremental before ragdoll bodies/joints can survive tile
+  breaks. Native and wasm use identical Box2D 3.2 headers; struct layouts are
+  validated by `tools/gen_box2d.py`.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
   (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite

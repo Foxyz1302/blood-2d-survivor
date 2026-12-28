@@ -1,11 +1,11 @@
 ---
 name: blood2d
-description: Make, change, test and speed up this Blood 0.0.22 2D survivor POC (native SDL3/wgpu-native + WebGPU/wasm32). Use when working on src/*.blood, shaders/*.wgsl, web/*, or when asking about Game, Passes, Box2D, lighting, presets or headless capture in this project.
+description: Make, change, test and speed up this Blood 0.0.25 2D survivor POC (native SDL3/wgpu-native + WebGPU/wasm32). Use when working on src/*.blood, shaders/*.wgsl, web/*, or when asking about Game, Passes, Box2D, lighting, presets or headless capture in this project.
 ---
 
 # blood2d
 
-A 2D survivor-like POC in Blood 0.0.22: procedural 128x56-tile rooms, Box2D 3.2
+A 2D survivor-like POC in Blood 0.0.25: procedural 128x56-tile rooms, Box2D 3.2
 physics, and a per-frame radiance sweep (material -> sweep -> display -> vision
 mask -> composite). Native uses SDL3 + wgpu-native; web compiles the same shared
 core to wasm32 and drives it from plain JS (`web/host.js`). This is not b2d:
@@ -14,7 +14,9 @@ https://blood-lang.org.
 
 ## Commands
 
-Blood 0.0.22 compiler: `BLOOD=/nix/store/g1zmjy64bkxw4x0d1iggxzrgzqqj14cp-blood-0.0.22/bin/blood`
+Blood 0.0.25 compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.25/blood`
+with `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache` and
+`BLOOD_CACHE_MAX_GB=64`.
 
 ```sh
 $BLOOD check
@@ -114,11 +116,13 @@ without the compiler; rebuild it after `web/src` or shared Blood changes.
   Mask textures 640x640 RGBA16F slots 6/7/8, fixed 80x80 dispatch (5 mask
   dispatches). No emitter cone mask, no memory, no outer-block neighbour rule.
   Floor albedo pattern is baseline; personal light is dark-gated near lamps.
-- Box2D prototype: greedy merged solid rectangles + platform boxes and a 22x34
-  sharp box player, no CCD override. The rounded/segment/CCD experiment was
-  reverted due corner snagging; proper character controller deferred. Keep
-  `build_physics` simple. `set_tile_live` rebuilds Box2D when collision class
-  (solid/platform) changes.
+- Box2D 3.2 C (`src/box2d.blood`, 18 raw bindings, no joints/CCD/events yet):
+  greedy merged solid rectangles + platform boxes and a 22x34 sharp box player.
+  `Game.char` (`CharState` + `char_update`) drives grounded/coyote/buffer/hold
+  plus one `air_jumps` charge; `JUMP_HOLD_TICKS=14` preserves held-jump apex.
+  `build_physics` destroys and recreates the entire world on regeneration and
+  on `set_tile_live` collision-class changes — make it incremental before
+  ragdoll bodies/joints can survive tile breaks.
 
 ## Dynamic uploads and speed
 
@@ -152,18 +156,21 @@ without the compiler; rebuild it after `web/src` or shared Blood changes.
 ## b2d uptake modules (native)
 
 - `src/audio.blood`: `SdlAudio` service + `Audio` (S16LE mono 44.1 kHz,
-  16 voices). `main` inits SDL video+audio (`48`), calls `audio_open`,
-  `audio_tone`/`audio_noise` on events and `audio_pump(mut a, 735)` per rendered
-  frame; silent if no device. See `src/audio_tests.blood` for deterministic
-  sample behavior.
+  16 voices, `audio_pulse` uses `pkg/audio`'s `audio.poly_blep`). `main` inits
+  SDL video+audio+gamepad (`8240`), calls `audio_open`,
+  `audio_tone`/`audio_pulse`/`audio_noise` on events and paces
+  `audio_pump(mut a, audio_frames_for_ns(dt))` from SDL ticks; silent if no
+  device. See `src/audio_tests.blood` for deterministic sample behavior.
 - `src/input_map.blood`: `SdlPad` service + `pad_read(handle)` returning `IN_*`
   bits; first gamepad opened with `SdlPad.open_gamepad(0)` and OR-ed with
   keyboard `held` each frame.
 - `src/char_controller.blood`: `ground_probe` is the shared core's strict
-  top-surface check; `CharState` + `char_update` provide coyote/buffer/variable
-  jump state machine separately (8 tests).
+  top-surface check; `CharState` + `char_update` (coyote/buffer/variable jump)
+  now drive `Game.char` in `game_core.step` with `air_jumps` layered on top.
 - `src/fan_light.blood`: pure-Blood Cavern-style DDA `fan_cast` + additive
   `fan_shine`, tested; not wired into the GPU sweep pipeline yet.
+- `src/path.blood` + `src/path_tests.blood`: pure-Blood 2D `Paths` + `Flow`
+  from b2d v0.12.0 (7 tests); tested utility module, no gameplay wiring yet.
 
 ## Look up exact names
 
