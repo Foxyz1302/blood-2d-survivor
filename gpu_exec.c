@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define GE_MAGIC 0x47454D4147494331ULL /* "GEMAGIC1" */
 #define GE_MAX_SHADERS 32u
@@ -129,13 +128,13 @@ static int wait_done(WGPUInstance instance, WGPUFuture future, volatile int *don
             if (*done) return 1;
             if (ws == WGPUWaitStatus_Error) {
                 wgpuInstanceProcessEvents(instance);
-                usleep(10000);
+                SDL_Delay(10);
                 if (*done) return 1;
             }
         } else {
             wgpuInstanceProcessEvents(instance);
             if (*done) return 1;
-            usleep(10000);
+            SDL_Delay(10);
             if (*done) return 1;
         }
     }
@@ -418,11 +417,13 @@ static WGPUSurface create_surface_from_sdl(GeCtx *c, uint64_t sdl_window) {
     sd.label = sv("ge SDL surface");
     WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
     WGPUSurfaceSourceXlibWindow x11 = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
+    WGPUSurfaceSourceWindowsHWND win = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
 
     void *wl_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
     void *wl_surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL);
     void *x_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
     Sint64 x_window = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+    void *hwnd = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
 
     if (wl_display && wl_surface) {
         wl.display = wl_display;
@@ -435,8 +436,12 @@ static WGPUSurface create_surface_from_sdl(GeCtx *c, uint64_t sdl_window) {
         sd.nextInChain = &x11.chain;
         fprintf(stderr, "ge: surface from X11 display=%p window=%llu\n",
                 x_display, (unsigned long long)x_window);
+    } else if (hwnd) {
+        win.hwnd = hwnd;
+        sd.nextInChain = &win.chain;
+        fprintf(stderr, "ge: surface from Win32 hwnd=%p\n", hwnd);
     } else {
-        diag("no Wayland/X11 native window handles", NULL);
+        diag("no Wayland/X11/Win32 native window handles", NULL);
         return NULL;
     }
     WGPUSurface s = wgpuInstanceCreateSurface(c->instance, &sd);
@@ -1513,7 +1518,7 @@ int ge_readback(uint64_t ctx, uint8_t *out_rgba) {
         if (mapRes.done) break;
         (void)(wgpuDevicePoll(c->device, WGPU_TRUE, NULL) & 0xFFu);
         if (mapRes.done) break;
-        usleep(100);
+        SDL_Delay(1);
     }
     if (!mapRes.done) { diag("readback: map timed out", NULL); return -1; }
     if (mapRes.status != (int)WGPUMapAsyncStatus_Success) {
