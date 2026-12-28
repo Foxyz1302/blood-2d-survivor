@@ -30,6 +30,7 @@ pub extern service SdlAudio {
 pub struct Voice {
     pub active: bool
     pub noise: bool
+    pub pulse: bool
     pub age: f32
     pub dur: f32
     pub freq: f32
@@ -56,6 +57,7 @@ priv fn zero_voice() -> Voice {
     Voice {
         active: false,
         noise: false,
+        pulse: false,
         age: 0.0,
         dur: 0.0,
         freq: 0.0,
@@ -99,7 +101,7 @@ pub fn audio_close(mut a: Audio) needs { SdlAudio } {
     }
 }
 
-priv fn audio_spawn(mut a: Audio, noise: bool, freq: f32, dur: f32, amp: f32) {
+priv fn audio_spawn(mut a: Audio, noise: bool, pulse: bool, freq: f32, dur: f32, amp: f32) {
     let slot = a.next_voice
     a.next_voice = (slot + 1u64) % AUDIO_VOICES
     let seed = a.rng
@@ -114,6 +116,7 @@ priv fn audio_spawn(mut a: Audio, noise: bool, freq: f32, dur: f32, amp: f32) {
     a.voices[slot] = Voice {
         active: true,
         noise: noise,
+        pulse: pulse,
         age: 0.0,
         dur: d,
         freq: f,
@@ -124,11 +127,15 @@ priv fn audio_spawn(mut a: Audio, noise: bool, freq: f32, dur: f32, amp: f32) {
 }
 
 pub fn audio_tone(mut a: Audio, freq: f32, dur: f32, amp: f32) {
-    audio_spawn(mut a, false, freq, dur, amp)
+    audio_spawn(mut a, false, false, freq, dur, amp)
+}
+
+pub fn audio_pulse(mut a: Audio, freq: f32, dur: f32, amp: f32) {
+    audio_spawn(mut a, false, true, freq, dur, amp)
 }
 
 pub fn audio_noise(mut a: Audio, dur: f32, amp: f32) {
-    audio_spawn(mut a, true, 0.0, dur, amp)
+    audio_spawn(mut a, true, false, 0.0, dur, amp)
 }
 
 priv fn audio_env(age: f32, dur: f32) -> f32 {
@@ -161,7 +168,16 @@ pub fn audio_mix_sample(mut a: Audio) -> f32 {
                     v.state = next
                     s = ((next >> 40).to_u32().to_f32() / 8388608.0) - 1.0
                 } else {
-                    s = std.f32.sin(v.phase)
+                    let t = v.phase / std.f32.TAU
+                    let step = v.freq / AUDIO_RATE.to_f32()
+                    if v.pulse {
+                        let width = 0.35
+                        let naive = if t < width { 1.0 } else { -1.0 }
+                        let t2 = if t < width { t - width + 1.0 } else { t - width }
+                        s = naive + audio.poly_blep(t, step) - audio.poly_blep(t2, step)
+                    } else {
+                        s = std.f32.sin(v.phase)
+                    }
                     let ph = v.phase + std.f32.TAU * v.freq * dt
                     if ph >= std.f32.TAU {
                         ph -= std.f32.TAU
