@@ -3,8 +3,8 @@
 // (RGBA16F, world-anchored, alpha = 1), t2 = occ/emissive (RGBA8),
 // u = 256-byte Params, binding 5 = blurred visibility mask (slot 7).
 // Composite = warm ambient + bilinear swept radiance with mask visibility base +
-// inline smooth emission bloom + direct emissive discs gated by visibility.
-// The flashlight cone is emitted into the shadowed sweep in material.wgsl.
+// inline smooth emission bloom + direct emissive discs gated by visibility +
+// analytic direct flashlight (mask B channel, one bounded scalar, no sweep).
 
 struct Params {
   scene_w: u32,
@@ -50,9 +50,9 @@ struct Params {
   personal_radius: f32,
   reserved0: f32,
   reserved1: f32,
-  reserved2: f32,
-  reserved3: f32,
-  reserved4: f32,
+  bounce_gain: f32,
+  beam_penumbra: f32,
+  direct_beam_gain: f32,
   reserved5: f32,
   reserved6: f32,
   reserved7: f32,
@@ -110,7 +110,7 @@ fn mask_dims() -> vec2i {
   return vec2i(max(i32(round(od.x * sc)), 1), max(i32(round(od.y * sc)), 1));
 }
 
-fn mask_visibility(uv: vec2f) -> f32 {
+fn mask_sample(uv: vec2f) -> vec3f {
   let md = mask_dims();
   let mdf = vec2f(f32(md.x), f32(md.y));
   let f = clamp(uv, vec2f(0.0), vec2f(1.0)) * mdf - vec2f(0.5);
@@ -122,13 +122,15 @@ fn mask_visibility(uv: vec2f) -> f32 {
   let c10 = clamp(lo + vec2i(1, 0), vec2i(0, 0), mx);
   let c01 = clamp(lo + vec2i(0, 1), vec2i(0, 0), mx);
   let c11 = clamp(lo + vec2i(1, 1), vec2i(0, 0), mx);
-  let v00 = textureLoad(t3, c00, 0).r;
-  let v10 = textureLoad(t3, c10, 0).r;
-  let v01 = textureLoad(t3, c01, 0).r;
-  let v11 = textureLoad(t3, c11, 0).r;
+  let v00 = textureLoad(t3, c00, 0);
+  let v10 = textureLoad(t3, c10, 0);
+  let v01 = textureLoad(t3, c01, 0);
+  let v11 = textureLoad(t3, c11, 0);
   let a = mix(v00, v10, fr.x);
   let b = mix(v01, v11, fr.x);
-  return clamp(mix(a, b, fr.y), 0.0, 1.0);
+  let r = clamp(mix(a.r, b.r, fr.y), 0.0, 1.0);
+  let bl = max(mix(a.b, b.b, fr.y), 0.0);
+  return vec3f(r, 0.0, bl);
 }
 
 fn sample_radiance(uv: vec2f) -> vec4f {
@@ -181,7 +183,9 @@ fn bloom_emission(p: vec2f) -> vec3f {
                  vec2i(0, 0), vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1));
   let uv = sp / scene_dims;
   let rad = sample_radiance(uv);
-  let vis = mask_visibility(pos.xy / outdims);
+  let mv = mask_sample(pos.xy / outdims);
+  let vis = mv.x;
+  let beam = mv.z;
   let pp = vec2f(u.player_x, u.player_y);
   if (vis <= 0.001) {
     var col = vec3f(0.0);
@@ -206,7 +210,8 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
   var col = alb * (ambient + rad.rgb * vis * u.radiance_gain
                    + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain
-                   + emit_near * u.emit_near_gain);
+                   + emit_near * u.emit_near_gain
+                   + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * vis * u.direct_beam_gain);
   var em = select(vec3f(0.0), here.gba, here.r < 0.5);
   let dfc = length(sp - fc);
   if (dfc < u.flash_radius) {

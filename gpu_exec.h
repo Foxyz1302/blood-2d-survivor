@@ -197,6 +197,9 @@ int      ge_sweep(uint64_t ctx, uint32_t pipe, uint32_t bind_even, uint32_t bind
 int      ge_draw(uint64_t ctx, uint32_t pipe, uint32_t bind, uint32_t target_tex);
 int      ge_readback(uint64_t ctx, uint8_t *out_rgba);
 int      ge_present(uint64_t ctx);
+/* Optional GPU timestamp query (requires WGPUFeatureName_TimestampQuery).
+ * Returns 1 when a fresh non-stalling readback is available, 0 otherwise. */
+int      ge_gpu_time_ns(uint64_t ctx, uint64_t *out_times); /* [compute_ns, draw_ns] */
 
 #ifdef __cplusplus
 }

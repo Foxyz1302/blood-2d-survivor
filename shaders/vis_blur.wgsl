@@ -47,9 +47,9 @@ struct Params {
   personal_radius: f32,
   reserved0: f32,
   reserved1: f32,
-  reserved2: f32,
-  reserved3: f32,
-  reserved4: f32,
+  bounce_gain: f32,
+  beam_penumbra: f32,
+  direct_beam_gain: f32,
   reserved5: f32,
   reserved6: f32,
   reserved7: f32,
@@ -91,6 +91,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   if (x >= md.x || y >= md.y) { return; }
   let here = vec2i(x, y);
   let horiz = u.reserved0 > 0.5;
+  let beam = textureLoad(t0, here, 0).b;
   let mx = md - vec2i(1, 1);
   if (u.reserved1 > 0.5) {
     var m: f32 = 0.0;
@@ -98,7 +99,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
       let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
       m = max(m, textureLoad(t0, q, 0).r);
     }
-    textureStore(outImg, here, vec4f(m, 1.0, 0.0, 1.0));
+    textureStore(outImg, here, vec4f(m, 1.0, beam, 1.0));
     return;
   }
   var sum: f32 = 0.0;
@@ -106,5 +107,5 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
     sum += KW[k + 8] * textureLoad(t0, q, 0).r;
   }
-  textureStore(outImg, here, vec4f(clamp(sum, 0.0, 1.0), 1.0, 0.0, 1.0));
+  textureStore(outImg, here, vec4f(clamp(sum, 0.0, 1.0), 1.0, beam, 1.0));
 }

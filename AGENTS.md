@@ -129,15 +129,26 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
   attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
   luminance approaches 0.18); subtle radius 64/gain 0.28.
-- Bounce and flashlight live in `material.wgsl` (bind `b4` has 6 entries:
-  t0=occ, t1=albedo, binding5=previous display radiance slot 4). Solid cells
-  re-emit `albedo × 4-neighbour exterior irradiance × BOUNCE_GAIN / emission_scale`
+- Bounce lives in `material.wgsl` (bind `b4` has 6 entries: t0=occ, t1=albedo,
+  binding5=previous display radiance slot 4). Solid cells re-emit
+  `albedo × 4-neighbour exterior irradiance × BOUNCE_GAIN / emission_scale`
   (uniform 172, 0.6 max) using the previous frame's display texture; converges
-  in ~4 frames with no extra dispatch or texture. Open cells emit the
-  DDA-occluded directional flashlight cone (uniform 176 = `BEAM_PENUMBRA` soft
-  fade past the first solid tile) scaled by `1/(radiance_gain*emission_scale*2.2)`
-  to cancel sweep line-source accumulation; `composite.wgsl` keeps only the
-  bulb flare and player-body tint, no analytic cone overlay.
+  in ~4 frames with no extra dispatch or texture. Open cells carry lamps only:
+  **never inject a flashlight cone into per-cell isotropic emission** — the
+  sweep integrates emission over beam area and all directions, so brightness
+  grows with visible beam length and clips white. Instead the flashlight is
+  analytic direct light computed in `vis_raw.wgsl` B using the player→pixel
+  32 px tile-DDA's `first_entry` (`beam = flash_scale × cone × range × shadow /
+  (1 + dist × beam_atten)`, bounded by one scalar, `BEAM_PENUMBRA=14` at 176),
+  passed unchanged through `vis_blur.wgsl`, and added once in `composite.wgsl`
+  as `alb × beam_rgb × B × vis × DIRECT_BEAM_GAIN` (uniform 180). Keeps bulb
+  flare and player-body tint; no double counting with swept radiance.
+- Native `gpu_exec.c` optionally requests `WGPUFeatureName_TimestampQuery`
+  (4-query set: compute pass start/end, draw pass start/end) and exposes
+  `ge_gpu_time_ns(ctx, [compute_ns, draw_ns])` — a non-stalling async readback
+  returning 1 when a sample is ready. `--bench` prints compute/draw p50/max;
+  `P` in the window prints the latest sample. Web has no equivalent (unused
+  extern is stripped from wasm).
 - `lib/libwgpu_native.so` / `wgpu_native.dll` are gitignored drop-in binaries
   from `Joseluk/bgpu` release `bgpu-native-v0.1.4` (MIT, built with Blood
   0.0.25, wgpu-native v29.0.1.1 ABI, byte-identical WebGPU headers). Restore

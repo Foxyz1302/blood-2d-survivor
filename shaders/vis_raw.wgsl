@@ -1,5 +1,6 @@
-// vis_raw.wgsl -- clean baseline tile-DDA visibility mask (same geometry/fade as
-// clean baseline composite), written to slot 6; vis_blur widens/smooths the edge.
+// vis_raw.wgsl -- tile-DDA visibility mask (slot 6) plus analytic direct
+// flashlight irradiance in B. R = viewer visibility, G = 1, B = one-scalar
+// bounded spotlight (cone x range x DDA shadow x attenuation), no sweep emission.
 
 struct Params {
   scene_w: u32,
@@ -45,9 +46,9 @@ struct Params {
   personal_radius: f32,
   reserved0: f32,
   reserved1: f32,
-  reserved2: f32,
-  reserved3: f32,
-  reserved4: f32,
+  bounce_gain: f32,
+  beam_penumbra: f32,
+  direct_beam_gain: f32,
   reserved5: f32,
   reserved6: f32,
   reserved7: f32,
@@ -93,11 +94,23 @@ fn smooth01(t: f32) -> f32 {
   return x * x * (3.0 - 2.0 * x);
 }
 
-fn visibility_at(p: vec2f) -> f32 {
+struct VisHit {
+  vis: f32,
+  first_entry: f32
+}
+
+fn flash_scale(mode: u32, time: f32) -> f32 {
+  if (mode == 0u) { return 0.0; }
+  if (mode == 2u) { return 0.5; }
+  if (mode == 3u) { return select(0.12, 1.0, fract(time * 9.0) < 0.5); }
+  return 1.0;
+}
+
+fn visibility_at(p: vec2f) -> VisHit {
   let pp = vec2f(u.player_x, u.player_y);
   let d = p - pp;
   let dist = length(d);
-  if (dist < 2.0) { return 1.0; }
+  if (dist < 2.0) { return VisHit(1.0, -1.0); }
   let dir = d / dist;
   var tx = i32(floor(pp.x / 32.0));
   var ty = i32(floor(pp.y / 32.0));
@@ -126,11 +139,33 @@ fn visibility_at(p: vec2f) -> f32 {
       if (n > 128) { break; }
     }
   }
-  if (first_entry < 0.0) { return 1.0; }
-  let wall_end = first_entry + max(u.wall_depth, 0.0);
-  if (dist <= wall_end) { return 1.0; }
-  let behind = dist - wall_end;
-  return 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
+  var vis = 1.0;
+  if (first_entry >= 0.0) {
+    let wall_end = first_entry + max(u.wall_depth, 0.0);
+    if (dist > wall_end) {
+      let behind = dist - wall_end;
+      vis = 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
+    }
+  }
+  return VisHit(vis, first_entry);
+}
+
+fn beam_irradiance(p: vec2f, dist: f32, first_entry: f32) -> f32 {
+  if (u.flash_mode == 0u || dist >= u.beam_range) { return 0.0; }
+  let fscale = flash_scale(u.flash_mode, u.time);
+  if (fscale <= 0.0) { return 0.0; }
+  let pp = vec2f(u.player_x, u.player_y);
+  let d = p - pp;
+  let dotv = select(dot(d / max(dist, 0.0001), vec2f(u.facing_x, u.facing_y)), 1.0, dist < 1.0);
+  let cone = smooth01((dotv - u.cone_inner) / max(u.cone_outer - u.cone_inner, 0.0001));
+  if (cone <= 0.0) { return 0.0; }
+  let range = smooth01((u.beam_range - dist) / max(u.beam_fade, 0.0001));
+  if (range <= 0.0) { return 0.0; }
+  var shadow = 1.0;
+  if (first_entry >= 0.0) {
+    shadow = 1.0 - smooth01((dist - first_entry - 12.0) / max(u.beam_penumbra, 1.0));
+  }
+  return fscale * cone * range * shadow / (1.0 + dist * u.beam_atten);
 }
 
 @compute @workgroup_size(8, 8)
@@ -139,6 +174,8 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   if (i32(id.x) >= md.x || i32(id.y) >= md.y) { return; }
   let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(f32(md.x), f32(md.y));
   let sp = vec2f(u.view_x, u.view_y) + uv * vec2f(u.view_w, u.view_h);
-  let vis = visibility_at(sp);
-  textureStore(outImg, vec2i(i32(id.x), i32(id.y)), vec4f(vis, 1.0, 0.0, 1.0));
+  let hit = visibility_at(sp);
+  let dist = length(sp - vec2f(u.player_x, u.player_y));
+  let beam = beam_irradiance(sp, dist, hit.first_entry);
+  textureStore(outImg, vec2i(i32(id.x), i32(id.y)), vec4f(hit.vis, 1.0, beam, 1.0));
 }

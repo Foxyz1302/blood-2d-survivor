@@ -118,6 +118,7 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
     let wbuf = Vec.filled<i32>(1, 0)
     let hbuf = Vec.filled<i32>(1, 0)
     let frame_samples = Vec.filled<u64>(FRAME_STATS_WINDOW, 0u64)
+    let GPU_TIMES = Vec.filled<u64>(2, 0u64)
     let held: u32 = 0
     let last = Sdl.ticks_ns()
     let audio_last = last
@@ -153,6 +154,14 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
                         apply_native_quality(mut g, win, quality)
                     } else if scan == 19u32 {
                         print_frame_stats(frame_samples, frame_count, frame_total)
+                        if GpuExec.gpu_time_ns(g.passes.ctx, mut GPU_TIMES.slice_mut(0, 2)) == 1 {
+                            let r2: f64 = 100.0
+                            let c_ms = GPU_TIMES[0].to_f64() / 1000000.0
+                            let d_ms = GPU_TIMES[1].to_f64() / 1000000.0
+                            std.sys.Stdio.eprintln("gpu-time: compute=${std.f64.round(c_ms * r2) / r2} ms draw=${std.f64.round(d_ms * r2) / r2} ms")
+                        } else {
+                            std.sys.Stdio.eprintln("gpu-time: unavailable (timestamp query unsupported)")
+                        }
                     } else if scan == 11u32 || scan == 56u32 {
                         print_hotkeys()
                     }
@@ -189,6 +198,7 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
         let fy = std.f32.sin(g.facing)
         let ft0 = Sdl.ticks_ns()
         let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, false)
+        let _ = GpuExec.gpu_time_ns(g.passes.ctx, mut GPU_TIMES.slice_mut(0, 2))
         let ft_ns = Sdl.ticks_ns() - ft0
         let slot = frame_total % FRAME_STATS_WINDOW
         frame_samples[slot] = ft_ns
@@ -377,17 +387,50 @@ priv fn run_jump_test(mut g: Game) -> u8 needs { Box2d, std.sys.Stdio } {
     0
 }
 
-priv fn run_bench(mut g: Game, frames: u64) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Stdio } {
+priv fn run_bench(mut g: Game, frames: u64) -> u8 needs { Sdl, GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Stdio } {
     let t0 = std.perf.now_ns()
+    let gts = Vec.filled<u64>(2, 0u64)
+    let compute_samples = Vec.filled<u64>(frames, 0u64)
+    let draw_samples = Vec.filled<u64>(frames, 0u64)
+    let nsamples: u64 = 0
     let i: u64 = 0
     while i < frames {
         let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), g.px, g.py, 1.0, 0.0, g.flash_mode, g.time, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
+        if GpuExec.gpu_time_ns(g.passes.ctx, mut gts.slice_mut(0, 2)) == 1 {
+            compute_samples[nsamples] = gts[0]
+            draw_samples[nsamples] = gts[1]
+            nsamples += 1
+        }
         g.dirty = false
         g.dirty_rects.clear()
         i += 1
     }
     let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0 / frames.to_f64()
     std.sys.Stdio.eprintln("bench: ${dt} ms/frame (${frames} frames)")
+    let drain: u64 = 0
+    while nsamples == 0u64 && drain < 100u64 {
+        Sdl.delay(1u32)
+        if GpuExec.gpu_time_ns(g.passes.ctx, mut gts.slice_mut(0, 2)) == 1 {
+            compute_samples[0] = gts[0]
+            draw_samples[0] = gts[1]
+            nsamples = 1
+        }
+        drain += 1
+    }
+    if nsamples > 0u64 {
+        let cs = compute_samples.slice_mut(0, nsamples)
+        let ds = draw_samples.slice_mut(0, nsamples)
+        cs.sort()
+        ds.sort()
+        let r2: f64 = 100.0
+        let cp50 = compute_samples[nsamples / 2u64].to_f64() / 1000000.0
+        let dp50 = draw_samples[nsamples / 2u64].to_f64() / 1000000.0
+        let cmax = compute_samples[nsamples - 1u64].to_f64() / 1000000.0
+        let dmax = draw_samples[nsamples - 1u64].to_f64() / 1000000.0
+        std.sys.Stdio.eprintln("gpu-time: compute p50=${std.f64.round(cp50 * r2) / r2} max=${std.f64.round(cmax * r2) / r2} ms | draw p50=${std.f64.round(dp50 * r2) / r2} max=${std.f64.round(dmax * r2) / r2} ms (${nsamples} samples)")
+    } else {
+        std.sys.Stdio.eprintln("gpu-time: unavailable (timestamp query unsupported)")
+    }
     0
 }
 

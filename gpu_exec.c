@@ -102,6 +102,34 @@ static void on_pop_error_scope(WGPUPopErrorScopeStatus status, WGPUErrorType typ
     r->done = 1;
 }
 
+typedef struct {
+    volatile int done;
+    int have;
+    uint64_t compute_ns;
+    uint64_t draw_ns;
+} GeTsResult;
+
+static void on_ts_map(WGPUMapAsyncStatus status, WGPUStringView message,
+                      void *u1, void *u2) {
+    GeTsResult *r = (GeTsResult *)u1;
+    WGPUBuffer rb = (WGPUBuffer)u2;
+    if (status == WGPUMapAsyncStatus_Success && rb) {
+        const uint64_t *q = (const uint64_t *)wgpuBufferGetMappedRange(rb, 0, 32);
+        if (q) {
+            r->compute_ns = q[1] > q[0] ? q[1] - q[0] : 0;
+            r->draw_ns = q[3] > q[2] ? q[3] - q[2] : 0;
+            r->have = 1;
+            wgpuBufferUnmap(rb);
+        }
+    } else {
+        char buf[256];
+        copy_msg(buf, sizeof(buf), message);
+        diag("timestamp readback failed", buf);
+    }
+    if (rb) wgpuBufferRelease(rb);
+    r->done = 1;
+}
+
 static void on_device_lost(WGPUDevice const *device, WGPUDeviceLostReason reason,
                            WGPUStringView message, void *u1, void *u2) {
     (void)device; (void)u1; (void)u2;
@@ -234,6 +262,11 @@ typedef struct GeCtx {
 
     WGPUBuffer readback_buf;
     uint64_t readback_cap;
+
+    WGPUQuerySet ts_query_set;
+    WGPUBuffer ts_resolve;
+    int ts_map_pending;
+    GeTsResult ts_res;
 } GeCtx;
 
 static GeCtx *get_ctx(uint64_t handle) {
@@ -333,6 +366,13 @@ static int encode_pending_compute(GeCtx *c, WGPUCommandEncoder enc) {
     if (c->pending_count == 0) return 0;
     WGPUComputePassDescriptor pd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
     pd.label = sv("ge compute pass");
+    WGPUPassTimestampWrites ctw = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    if (c->ts_query_set) {
+        ctw.querySet = c->ts_query_set;
+        ctw.beginningOfPassWriteIndex = 0u;
+        ctw.endOfPassWriteIndex = 1u;
+        pd.timestampWrites = &ctw;
+    }
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
     if (!pass) { diag("begin compute pass failed", NULL); return -1; }
     WGPUComputePipeline last_pipe = NULL;
@@ -592,6 +632,8 @@ static void destroy_ctx(GeCtx *c) {
     if (c->default_storage_tex) wgpuTextureRelease(c->default_storage_tex);
     if (c->off_view) wgpuTextureViewRelease(c->off_view);
     if (c->off_tex) wgpuTextureRelease(c->off_tex);
+    if (c->ts_resolve) wgpuBufferRelease(c->ts_resolve);
+    if (c->ts_query_set) wgpuQuerySetDestroy(c->ts_query_set);
     if (c->readback_buf) wgpuBufferRelease(c->readback_buf);
     if (c->arena) wgpuBufferRelease(c->arena);
     free(c->uniform_cpu);
@@ -714,8 +756,13 @@ uint64_t ge_create(uint64_t sdl_window) {
 
     AsyncResult devRes;
     memset(&devRes, 0, sizeof(devRes));
+    WGPUFeatureName ts_features[1] = { WGPUFeatureName_TimestampQuery };
     WGPUDeviceDescriptor devDesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     devDesc.label = sv("ge device");
+    if (wgpuAdapterHasFeature(c->adapter, WGPUFeatureName_TimestampQuery)) {
+        devDesc.requiredFeatures = ts_features;
+        devDesc.requiredFeatureCount = 1u;
+    }
     devDesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
     devDesc.deviceLostCallbackInfo.callback = on_device_lost;
     devDesc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
@@ -790,11 +837,26 @@ uint64_t ge_create(uint64_t sdl_window) {
     c->default_storage_view = wgpuTextureCreateView(c->default_storage_tex, NULL);
     if (!c->default_sample_view || !c->default_storage_view) goto fail;
 
+    if (wgpuDeviceHasFeature(c->device, WGPUFeatureName_TimestampQuery)) {
+        WGPUQuerySetDescriptor qsd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+        qsd.label = sv("ge timestamps");
+        qsd.type = WGPUQueryType_Timestamp;
+        qsd.count = 4u;
+        c->ts_query_set = wgpuDeviceCreateQuerySet(c->device, &qsd);
+        if (c->ts_query_set) {
+            c->ts_resolve = make_buffer(c, 4u * sizeof(uint64_t),
+                                        WGPUBufferUsage_QueryResolve |
+                                        WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
+                                        "ge timestamp resolve");
+        }
+    }
+
     c->magic = GE_MAGIC;
-    fprintf(stderr, "ge: created (%s, present=%s, uniform stride=%u)\n",
+    fprintf(stderr, "ge: created (%s, present=%s, uniform stride=%u, timestamps=%s)\n",
             c->surface ? "surface" : "headless",
             c->surface ? (c->present_mode == WGPUPresentMode_Mailbox ? "Mailbox" : "Fifo") : "none",
-            c->uniform_stride);
+            c->uniform_stride,
+            c->ts_query_set && c->ts_resolve ? "on" : "off");
     return (uint64_t)(uintptr_t)c;
 
 fail:
@@ -1379,6 +1441,13 @@ int ge_draw(uint64_t ctx, uint32_t pipe, uint32_t bind, uint32_t target_tex) {
     attach.clearValue = (WGPUColor){0.0, 0.0, 0.0, 0.0};
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.label = sv("ge draw pass");
+    WGPUPassTimestampWrites rtw = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    if (c->ts_query_set) {
+        rtw.querySet = c->ts_query_set;
+        rtw.beginningOfPassWriteIndex = 2u;
+        rtw.endOfPassWriteIndex = 3u;
+        rpd.timestampWrites = &rtw;
+    }
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &attach;
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
@@ -1395,10 +1464,22 @@ int ge_draw(uint64_t ctx, uint32_t pipe, uint32_t bind, uint32_t target_tex) {
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
+    WGPUBuffer ts_rb = NULL;
+    if (c->ts_query_set && c->ts_resolve && !c->ts_map_pending) {
+        ts_rb = make_buffer(c, 4u * sizeof(uint64_t),
+                            WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst,
+                            "ge timestamp readback");
+        if (ts_rb) {
+            wgpuCommandEncoderResolveQuerySet(enc, c->ts_query_set, 0u, 4u, c->ts_resolve, 0u);
+            wgpuCommandEncoderCopyBufferToBuffer(enc, c->ts_resolve, 0u, ts_rb, 0u, 4u * sizeof(uint64_t));
+        }
+    }
+
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     if (!cmd) {
         diag("draw: finish command encoder failed", NULL);
+        if (ts_rb) wgpuBufferRelease(ts_rb);
         if (temp_view) wgpuTextureViewRelease(temp_view);
         if (is_surface && target_handle) wgpuTextureRelease(target_handle);
         return -1;
@@ -1407,6 +1488,17 @@ int ge_draw(uint64_t ctx, uint32_t pipe, uint32_t bind, uint32_t target_tex) {
     wgpuQueueSubmit(c->queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     c->uniform_count = 0;
+    if (ts_rb) {
+        c->ts_map_pending = 1;
+        c->ts_res.done = 0;
+        c->ts_res.have = 0;
+        WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        cb.mode = WGPUCallbackMode_AllowProcessEvents;
+        cb.callback = on_ts_map;
+        cb.userdata1 = &c->ts_res;
+        cb.userdata2 = ts_rb;
+        wgpuBufferMapAsync(ts_rb, WGPUMapMode_Read, 0u, 4u * sizeof(uint64_t), cb);
+    }
 
     if (temp_view) wgpuTextureViewRelease(temp_view);
     if (is_surface) {
@@ -1549,6 +1641,26 @@ int ge_present(uint64_t ctx) {
     if (ps != WGPUStatus_Success) {
         c->surface_needs_reconfig = 1;
         return -1;
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------- gpu timing */
+
+int ge_gpu_time_ns(uint64_t ctx, uint64_t *out_times) {
+    GeCtx *c = get_ctx(ctx);
+    if (!c) { diag("invalid context", NULL); return -1; }
+    wgpuInstanceProcessEvents(c->instance);
+    if (c->ts_map_pending) (void)(wgpuDevicePoll(c->device, WGPU_FALSE, NULL) & 0xFFu);
+    if (c->ts_map_pending && c->ts_res.done) {
+        c->ts_map_pending = 0;
+        if (out_times && c->ts_res.have) {
+            out_times[0] = c->ts_res.compute_ns;
+            out_times[1] = c->ts_res.draw_ns;
+            c->ts_res.have = 0;
+            return 1;
+        }
+        c->ts_res.have = 0;
     }
     return 0;
 }
