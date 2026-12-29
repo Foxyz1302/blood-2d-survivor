@@ -110,22 +110,25 @@ fn visibility_at(p: vec2f) -> VisHit {
   let pp = vec2f(u.player_x, u.player_y);
   let d = p - pp;
   let dist = length(d);
-  if (dist < 2.0) { return VisHit(1.0, -1.0); }
+  let radius = 14.0;
+  if (dist < radius) { return VisHit(1.0, -1.0); }
   let dir = d / dist;
-  var tx = i32(floor(pp.x / 32.0));
-  var ty = i32(floor(pp.y / 32.0));
+  let origin = pp + dir * radius;
+  let remain = dist - radius;
+  var tx = i32(floor(origin.x / 32.0));
+  var ty = i32(floor(origin.y / 32.0));
   var first_entry: f32 = -1.0;
   if (tile_solid(tx, ty)) {
-    first_entry = 0.0;
+    first_entry = radius;
   } else {
     let stepx = select(-1, 1, dir.x > 0.0);
     let stepy = select(-1, 1, dir.y > 0.0);
     var tmaxx: f32 = 1e30;
     var tmaxy: f32 = 1e30;
-    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - pp.x) / dir.x; }
-    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - pp.x) / dir.x; }
-    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - pp.y) / dir.y; }
-    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - pp.y) / dir.y; }
+    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - origin.x) / dir.x; }
+    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - origin.x) / dir.x; }
+    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - origin.y) / dir.y; }
+    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - origin.y) / dir.y; }
     let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
     let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
     var t: f32 = 0.0;
@@ -133,8 +136,8 @@ fn visibility_at(p: vec2f) -> VisHit {
     loop {
       if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
       else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-      if (t >= dist) { break; }
-      if (tile_solid(tx, ty)) { first_entry = t; break; }
+      if (t >= remain) { break; }
+      if (tile_solid(tx, ty)) { first_entry = t + radius; break; }
       n += 1;
       if (n > 128) { break; }
     }
