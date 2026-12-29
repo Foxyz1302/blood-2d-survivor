@@ -49,6 +49,8 @@ pub struct Game {
     pub py: f32,
     pub prev_px: f32,
     pub prev_py: f32,
+    pub cam_x: f32,
+    pub cam_y: f32,
     pub vx: f32,
     pub vy: f32,
     pub facing: f32,
@@ -112,6 +114,8 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         py: gen.spawn_y,
         prev_px: gen.spawn_x,
         prev_py: gen.spawn_y,
+        cam_x: gen.spawn_x,
+        cam_y: gen.spawn_y,
         vx: 0.0,
         vy: 0.0,
         facing: 0.0,
@@ -355,6 +359,8 @@ pub fn regenerate(mut g: Game) needs { Box2d, GpuExec } {
     g.py = gen.spawn_y
     g.prev_px = g.px
     g.prev_py = g.py
+    g.cam_x = g.px
+    g.cam_y = g.py
     g.vx = 0.0
     g.vy = 0.0
     g.char = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
@@ -631,7 +637,7 @@ priv fn probe_ground(g: Game) -> bool {
     ground_probe(g.tiles.view_of(), COLS, ROWS, g.px, feet, 32.0)
 }
 
-pub fn camera_view(ipx: f32, ipy: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
+pub fn camera_view_at(cx: f32, cy: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
     let vw0: f32 = 1280.0
     let sw = SCENE_W.to_f32()
     let sh = SCENE_H.to_f32()
@@ -640,9 +646,22 @@ pub fn camera_view(ipx: f32, ipy: f32, out_w: u32, out_h: u32) -> (f32, f32, f32
     let vh_raw = vw0 * oh.to_f32() / ow.to_f32()
     let vh = std.num.min(vh_raw, std.num.min(sh, 1088.0))
     let vw = vw0 * vh / vh_raw
-    let vx = std.num.clamp(ipx - vw * 0.5, 0.0, sw - vw)
-    let vy = std.num.clamp(ipy - vh * 0.5, 0.0, sh - vh)
+    let vx = std.num.clamp(cx - vw * 0.5, 0.0, sw - vw)
+    let vy = std.num.clamp(cy - vh * 0.5, 0.0, sh - vh)
     (vx, vy, vw, vh)
+}
+
+pub fn camera_view(ipx: f32, ipy: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
+    camera_view_at(ipx, ipy, out_w, out_h)
+}
+
+pub fn camera_smooth(mut g: Game, tx: f32, ty: f32, dt: f32) {
+    let d = std.num.clamp(dt, 0.0, 0.1)
+    if d <= 0.0 { return }
+    let kx = 1.0 - std.f32.exp(-15.0 * d)
+    let ky = 1.0 - std.f32.exp(-10.0 * d)
+    g.cam_x += (tx - g.cam_x) * kx
+    g.cam_y += (ty - g.cam_y) * ky
 }
 
 pub fn update_facing(mut g: Game, aim_x: f32, aim_y: f32, has_aim: bool, ipx: f32, ipy: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32) {
@@ -785,6 +804,7 @@ priv fn draw_prop_clipped(mut g: Game, p: Prop, rx0: u64, ry0: u64, rx1: u64, ry
                 g.albedo[idx + 1u64] = to_byte(sm.2)
                 g.albedo[idx + 2u64] = to_byte(sm.3)
                 g.albedo[idx + 3u64] = 255u8
+                g.occ[idx] = 255u8
             }
             x += 1
         }
@@ -835,6 +855,7 @@ priv fn clear_rect_base(mut g: Game, r: DirtyRect) {
                 g.albedo[idx + 1u64] = to_byte(rgb.1)
                 g.albedo[idx + 2u64] = to_byte(rgb.2)
                 g.albedo[idx + 3u64] = 255u8
+                g.occ[idx] = if t == TILE_SOLID { 255u8 } else { 0u8 }
             }
             x += 1
         }

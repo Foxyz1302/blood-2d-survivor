@@ -132,7 +132,9 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   props (`draw_prop_clipped`/`prop_sample`, light wooden crate, dark steel
   heavy crate, striped orange ball; rotates with body angle), and queues
   `dirty_rects`. `raster_world` repaints all props; `raster_tile` repaints
-  overlapping props. Default `gen_config.json` uses `lamp_density:0` so only
+  overlapping props. Camera follows the player through `camera_smooth`
+  (exponential smoothing `cam_x`/`cam_y`, ~15/s horizontal, ~10/s vertical)
+  instead of locked 1:1 follow; `camera_view_at` clamps to scene bounds. Default `gen_config.json` uses `lamp_density:0` so only
   fruit lamps + flashlight light the viewed room.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `ceil(light_w / 4)` chunks) -> sweep vertical
