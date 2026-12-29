@@ -142,9 +142,12 @@ function analyzeLastFrame(label, p) {
     expect(d.x === vx && d.y === 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
   const displayIdx = 1 + hChunks + vChunks;
+  const msc = Math.min(1, 1280 / Math.max(outW, outH));
+  const mgx = Math.ceil(Math.max(Math.round(outW * msc), 1) / 8);
+  const mgy = Math.ceil(Math.max(Math.round(outH * msc), 1) / 8);
   for (let k = 1; k <= 5; k++) {
     const vd = dispatches[displayIdx + k];
-    expect(vd.x === 80 && vd.y === 80 && vd.z === 1, `${label}: vis mask grid ${k} = ${vd.x},${vd.y},${vd.z}`);
+    expect(vd.x === mgx && vd.y === mgy && vd.z === 1, `${label}: vis mask grid ${k} = ${vd.x},${vd.y},${vd.z}`);
   }
   const draws = ops.filter((o) => o.op === "draw");
   expect(draws.length === 1 && draws[0].vertices === 3, label + ": one fullscreen triangle draw");
@@ -234,9 +237,9 @@ let cur = texByLabel();
 expect(cur["ge-tex-2"].size[0] === 256 && cur["ge-tex-2"].size[1] === 8 * 9 + 8 * 112, "low sweep tex dims " + cur["ge-tex-2"].size);
 expect(cur["ge-tex-4"].size[0] === 256 && cur["ge-tex-4"].size[1] === 112, "low display dims");
 expect(cur["ge-tex-5"].size[0] === 256 && cur["ge-tex-5"].size[1] === 112, "low material dims");
-expect(cur["ge-tex-6"].size[0] === 640 && cur["ge-tex-6"].size[1] === 640, "raw mask dims");
-expect(cur["ge-tex-7"].size[0] === 640 && cur["ge-tex-7"].size[1] === 640, "blur mask dims");
-expect(cur["ge-tex-8"].size[0] === 640 && cur["ge-tex-8"].size[1] === 640, "blur temp dims");
+expect(cur["ge-tex-6"].size[0] === 1280 && cur["ge-tex-6"].size[1] === 1280, "raw mask dims");
+expect(cur["ge-tex-7"].size[0] === 1280 && cur["ge-tex-7"].size[1] === 1280, "blur mask dims");
+expect(cur["ge-tex-8"].size[0] === 1280 && cur["ge-tex-8"].size[1] === 1280, "blur temp dims");
 expect(cur["ge-tex-4"].format === "rgba16float" && cur["ge-tex-4"].usage === (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING), "light tex fmt/usage");
 analyzeLastFrame("low", { lightW: 256, lightH: 112, dirs: 8 });
 const fullWrites = () => device.writeTextures.filter((w) => w.size.width === 4096 && w.size.height === 1792).length;

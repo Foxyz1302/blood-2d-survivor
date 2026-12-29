@@ -73,7 +73,7 @@ struct Params {
 @group(0) @binding(3) var<uniform> u: Params;
 @group(0) @binding(4) var outImg: texture_storage_2d<rgba16float, write>;
 
-const MASK_MAX: f32 = 640.0;
+const MASK_MAX: f32 = 1280.0;
 
 fn mask_dims() -> vec2i {
   let od = vec2f(f32(max(u.out_w, 1u)), f32(max(u.out_h, 1u)));

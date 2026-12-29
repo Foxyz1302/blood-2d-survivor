@@ -74,7 +74,7 @@ struct Params {
 @group(0) @binding(3) var<uniform> u: Params;
 @group(0) @binding(4) var outImg: texture_storage_2d<rgba16float, write>;
 
-const MASK_MAX: f32 = 640.0;
+const MASK_MAX: f32 = 1280.0;
 const KW = array<f32, 17>(0.01396019, 0.02230832, 0.03348875, 0.04722671, 0.06256523, 0.07786368, 0.09103187, 0.09997895, 0.10315262, 0.09997895, 0.09103187, 0.07786368, 0.06256523, 0.04722671, 0.03348875, 0.02230832, 0.01396019);
 
 fn mask_dims() -> vec2i {

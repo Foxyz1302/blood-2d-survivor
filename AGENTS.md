@@ -123,7 +123,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   `shaders/vis_blur.wgsl` runs ±2 mask px max-dilation (reserved1>0.5; ≈12.8
   scene px H then V; raw slot 6 → 8 → 7), followed by ±1-tap normalized separable
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
-  via binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8, fixed 80×80
+  via binding 5. Mask textures are 1280×1280 RGBA16F slots 6/7/8, computed `(mw+7)/8 × (mh+7)/8`
   dispatch grid (5 mask dispatches). Visibility is purely multiplicative.
   Executor bind layout has 6 entries in native `gpu_exec.c` and `web/host.js`
   (binding 5 sampled texture, default 1×1). No exact emitter cone mask, no
