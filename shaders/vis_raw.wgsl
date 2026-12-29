@@ -82,12 +82,56 @@ fn mask_dims() -> vec2i {
   return vec2i(max(i32(round(od.x * sc)), 1), max(i32(round(od.y * sc)), 1));
 }
 
-fn tile_solid(tx: i32, ty: i32) -> bool {
+fn scene_max() -> vec2i {
+  return vec2i(max(i32(u.scene_w) - 1, 0), max(i32(u.scene_h) - 1, 0));
+}
+
+fn solid_tex(x: i32, y: i32) -> bool {
+  let c = clamp(vec2i(x, y), vec2i(0, 0), scene_max());
+  return textureLoad(t0, c, 0).r > 0.5;
+}
+
+fn solid_at(p: vec2f) -> bool {
+  return solid_tex(i32(floor(p.x)), i32(floor(p.y)));
+}
+
+fn wall_tile(tx: i32, ty: i32) -> bool {
   let maxx = max(i32(u.scene_w) / 32 - 1, 0);
   let maxy = max(i32(u.scene_h) / 32 - 1, 0);
   let cx = clamp(tx, 0, maxx);
   let cy = clamp(ty, 0, maxy);
-  return textureLoad(t0, vec2i(cx * 32 + 16, cy * 32 + 16), 0).r > 0.5;
+  let x0 = cx * 32;
+  let y0 = cy * 32;
+  if !solid_tex(x0 + 16, y0 + 16) { return false; }
+  if !solid_tex(x0 + 2, y0 + 2) { return false; }
+  if !solid_tex(x0 + 29, y0 + 2) { return false; }
+  if !solid_tex(x0 + 2, y0 + 29) { return false; }
+  if !solid_tex(x0 + 29, y0 + 29) { return false; }
+  return true;
+}
+
+fn march_solid(origin: vec2f, dir: vec2f, t0: f32, t1: f32) -> f32 {
+  if (t1 < t0) { return -1.0; }
+  let span = t1 - t0;
+  let n = max(i32(ceil(span / 5.0)), 1);
+  var prev = t0;
+  var first = true;
+  for (var k = 0; k <= n; k++) {
+    let s = min(t0 + f32(k) * span / f32(n), t1);
+    if (solid_at(origin + dir * s)) {
+      if first { return s; }
+      var lo = prev;
+      var hi = s;
+      for (var r = 0; r < 3; r++) {
+        let mid = 0.5 * (lo + hi);
+        if (solid_at(origin + dir * mid)) { hi = mid; } else { lo = mid; }
+      }
+      return hi;
+    }
+    prev = s;
+    first = false;
+  }
+  return -1.0;
 }
 
 fn smooth01(t: f32) -> f32 {
@@ -119,29 +163,35 @@ fn visibility_at(p: vec2f) -> VisHit {
   var tx = i32(floor(origin.x / 32.0));
   var ty = i32(floor(origin.y / 32.0));
   var first_entry: f32 = -1.0;
-  if (tile_solid(tx, ty)) {
-    first_entry = radius;
-  } else {
-    let stepx = select(-1, 1, dir.x > 0.0);
-    let stepy = select(-1, 1, dir.y > 0.0);
-    var tmaxx: f32 = 1e30;
-    var tmaxy: f32 = 1e30;
-    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - origin.x) / dir.x; }
-    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - origin.x) / dir.x; }
-    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - origin.y) / dir.y; }
-    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - origin.y) / dir.y; }
-    let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
-    let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
-    var t: f32 = 0.0;
-    var n: i32 = 0;
-    loop {
-      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
-      else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
-      if (t >= remain) { break; }
-      if (tile_solid(tx, ty)) { first_entry = t + radius; break; }
-      n += 1;
-      if (n > 128) { break; }
+  let stepx = select(-1, 1, dir.x > 0.0);
+  let stepy = select(-1, 1, dir.y > 0.0);
+  var tmaxx: f32 = 1e30;
+  var tmaxy: f32 = 1e30;
+  if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - origin.x) / dir.x; }
+  else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - origin.x) / dir.x; }
+  if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - origin.y) / dir.y; }
+  else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - origin.y) / dir.y; }
+  let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+  let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+  var t: f32 = 0.0;
+  var n: i32 = 0;
+  loop {
+    let t_exit = min(tmaxx, tmaxy);
+    let seg_end = min(t_exit, remain);
+    if (wall_tile(tx, ty)) {
+      first_entry = t + radius;
+      break;
     }
+    let hit = march_solid(origin, dir, t, seg_end);
+    if (hit >= 0.0) {
+      first_entry = hit + radius;
+      break;
+    }
+    if (t_exit >= remain) { break; }
+    if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+    else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+    n += 1;
+    if (n > 128) { break; }
   }
   var vis = 1.0;
   if (first_entry >= 0.0) {

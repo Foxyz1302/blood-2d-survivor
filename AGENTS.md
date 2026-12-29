@@ -109,13 +109,13 @@ target was dropped for now (preserved in git history before this commit).
   prerequisite; if gameplay destruction arrives bind `b2DestroyBody`, track
   rect→body IDs and rebuild only intersecting statics. Native/wasm share the
   headers; `tools/gen_box2d.py` validates all required structs/functions.
-- Dynamic prop visuals are painted into `albedo` only (never `occ`, so props
-  do not block light/visibility): `sync_props` reads body transforms each
-  step, clears old/new bounds with `clear_rect_base`, redraws all intersecting
-  props (`draw_prop_clipped`/`prop_sample`, light wooden crate, dark steel
-  heavy crate, striped orange ball; rotates with body angle), and queues
-  `dirty_rects`. `raster_world` repaints all props; `raster_tile` repaints
-  overlapping props. Camera follows the player through `camera_smooth`
+- Dynamic props are painted into `albedo` and `occ.r` (solid for light and
+  visibility): `sync_props` reads body transforms each step, clears old/new
+  bounds with `clear_rect_base` (restores tile base occ.r), redraws all
+  intersecting props (`draw_prop_clipped`/`prop_sample`, light wooden crate,
+  dark steel heavy crate, striped orange ball; rotates with body angle), and
+  queues `dirty_rects`. `raster_world` repaints all props; `raster_tile`
+  repaints overlapping props. Camera follows the player through `camera_smooth`
   (exponential smoothing `cam_x`/`cam_y`, ~15/s horizontal, ~10/s vertical)
   instead of locked 1:1 follow; `camera_view_at` clamps to scene bounds. Default `gen_config.json` uses `lamp_density:0` so only
   fruit lamps + flashlight light the viewed room.
@@ -133,8 +133,8 @@ target was dropped for now (preserved in git history before this commit).
   host identically.
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
   `128×56`, `256×112`, `512×224` (native presets; grid of 512×224
-  = 8 px cells). Cell size must divide 32 so material solidity from one occ
-  sample is exact.
+  = 8 px cells). Cell size must divide 32 so aligned wall cells stay exactly
+  solid/open; props use 3x3 sub-cell coverage for partial cells.
 - Sweep saved-bin parity: one dispatch has a single `outImg`, so all 4 steps of
   a chunk write saved averages to the same slot. Even chunk (`step / 4` even)
   writes slots 3 (state) and 3 (saved), odd chunk writes slot 2; `project.wgsl`
@@ -146,7 +146,11 @@ target was dropped for now (preserved in git history before this commit).
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
 - Vision is a blurred visibility mask built from per-pixel 32px tile-DDA
-  (`shaders/vis_raw.wgsl`, `WALL_DEPTH=8`/`WALL_FADE=20`, ~1.2 block penetration from a radius-14 circular origin).
+  (`shaders/vis_raw.wgsl`, `WALL_DEPTH=8`/`WALL_FADE=20`, ~1.2 block penetration from a radius-14 circular origin). Wall tiles are identified by
+  center + 4 tile-corner occ samples (so a prop covering a tile center is not a
+  wall); open tiles ray-march occ at ≤5 px steps within each tile face with
+  3-step bisection refinement for props. `material.wgsl` reuses the same
+  tile/prop ray test for its facet `flash_at`.
   `shaders/vis_blur.wgsl` runs ±2 mask px max-dilation (reserved1>0.5; ≈12.8
   scene px H then V; raw slot 6 → 8 → 7), followed by ±1-tap normalized separable
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
@@ -157,9 +161,11 @@ target was dropped for now (preserved in git history before this commit).
   memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
   subtle dark-gated radius 64/gain 0.28.
-- `material.wgsl` uses 2×2 subcell sampling of the rotated capsule SDF
-  (uniform 184/188) for player absorption plus 4x4 precheck + 8x8 emission
-  taps on emitter cells; sweep applies finite-range attenuation in `incoming()`.
+- `material.wgsl` computes 3×3 occ coverage per cell (walls exact, props
+  partial): transmission `A = (1 - cov) × player_absorb`; open part carries
+  lamp emission (4x4 precheck + 8x8 taps) and covered part carries albedo
+  bounce weighted by `cov`; 2×2 capsule SDF sampling (uniform 184/188) for
+  player absorption; sweep applies finite-range attenuation in `incoming()`.
   Personal light is dark-gated (fades out as lamp luminance approaches 0.18);
   subtle radius 64/gain 0.28. `composite.wgsl` draws the player as a rotated
   capsule SDF (radius 12, half-segment 5) with a rim band, in both the
