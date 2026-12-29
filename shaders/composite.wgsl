@@ -237,9 +237,9 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let uv = sp / scene_dims;
   let here = occ_at(sp);
   let rad4 = sample_radiance(uv);
-  // Solid faces do not receive their own bounce emission; they are lit by
-  // radiance arriving from adjacent open cells plus the analytic direct cone.
-  let rad = select(rad4.rgb, sample_indirect(uv), here.r >= 0.5);
+  // Bilinear swept radiance for all cells (smooth wall corners). Solid faces
+  // keep their own bounce emission here; direct cone adds on top.
+  let rad = rad4.rgb;
   let mv = mask_sample(pos.xy / outdims);
   let vis = mv.x;
   let beam = mv.z;
