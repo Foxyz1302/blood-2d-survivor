@@ -1,15 +1,15 @@
 # AGENTS.md — Blood 2D Survivor POC
 
 ## Overview
-Browser/WebGPU + native Linux proof of concept for a 2D survivor-like built in
+Native Linux proof of concept for a 2D survivor-like built in
 Blood 0.0.26 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
 runtime world-anchored radiance sweep (material → sweep → display → composite
 every frame). Native uses SDL3 + `gpu_exec.c` against the wgpu-native 29 C ABI;
 `lib/libwgpu_native.so` is **bgpu-native v0.1.4** (pure-Blood wgpu built with
 Blood 0.0.25, pixel-identical to wgpu-native on our shaders), with the Windows
 `wgpu_native.dll` + `.dll.lib` staged in `lib/` (Win32 HWND surface and
-`windows: Link` prepared; Windows build itself unverified). Web compiles the
-same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
+`windows: Link` prepared; Windows build itself unverified). The web/WASM
+target was dropped for now (preserved in git history before this commit).
 
 ## Commands
 - Blood compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.26/blood`
@@ -29,18 +29,11 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   temporal bounce feedback converges. `B2D_FLING=FRAME` fires a scripted
   impulse (-700 px/s x, +120 px/s y, +8.5 rad/s spin) at that frame in
   `B2D_SHOT`/`B2D_FILM` for knockdown/tilt/recovery captures.
-- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,phys_controller,char_controller,game_core,passes_core}.blood`
-  into `web/src`, then builds `game.wasm`).
-- Web tests: `cd web && node tools/test_wasm_logic.mjs`,
-  `node tools/test_host_mock.mjs`, `node tools/test_app_mock.mjs`.
-- Serve web: `python3 web/serve.py` (port 8081, `Cache-Control: no-store`).
 
 ## Verification loop
 - Project follows the global rule: analyze/test only changes that touch
-  testable code; run both native check/test/build and the three web Node tests
-  when shared Blood or shader/web runtime code changes.
-- `web/game.wasm` is committed so the POC runs without the Blood compiler;
-  rebuild it after `web/src` or shared Blood changes.
+  testable code; run native check/test/build when Blood, shader or GPU host
+  code changes.
 
 ## Structure
 - `src/audio.blood`: native SDL3 procedural audio (`SdlAudio`, S16LE mono
@@ -58,7 +51,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   b2d v0.12.0 with 7 tests; tested utility module, not wired into gameplay.
 - `src/phys_controller.blood`: controller constants + pure helpers (`goal_force`,
   `upright_torque`, `hover_force`, `step_lift_force`, `impact_knockdown`,
-  `balance_*`, `control_forces`, `prop_sample`/`prop_bound`), shared with web.
+  `balance_*`, `control_forces`, `prop_sample`/`prop_bound`).
   `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
   `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`, glowing
@@ -69,17 +62,8 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (material/sweep/display/composite, full/region uploads).
   `src/main.blood` + `src/passes.blood`: thin native shell.
   `src/phys_harness.blood` + `src/phys_tests.blood`: native `--phystest`
-  arena and pure helper unit tests (not synced to web).
-- `shaders/`: shared WGSL used by both targets; `web/shaders/*.wgsl` are
-  relative symlinks to `../../shaders/`.
-- `web/src/web_game.blood`, `web_passes.blood`, `web_api.blood`: thin web
-  wrappers/exports (including `web_move_emissive`, `web_break_tile`).
-  Other `web/src/*.blood` files are copies synced by `web/build.sh`; edit the
-  originals in `src/`.
-- `web/app.js`: presets, controls, UI, Auto tuning; `web/host.js`: generic
-  WebGPU implementation of the GpuExec imports.
-- `web/serve.py`: no-cache server; bump `?v=` in `web/index.html` and the
-  `host.js` import in `web/app.js` when JS changes so stale phone caches drop.
+  arena and pure helper unit tests.
+- `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
 
 ## Gotchas
 - All four WGSL `Params` structs must stay byte-identical to the 256-byte
@@ -94,8 +78,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   `src/passes_core.blood`; keep wall_depth <= tile width to avoid see-through
   walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
-  H help; window title shows current preset/grid/dirs. Web profiler toggles
-  via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.
+  H help; window title shows current preset/grid/dirs.
 - Physics is Box2D 3.2 C (`src/box2d.blood`, 29 raw bindings: capsule,
   force/torque/mass/rotation, query cast; no joints/CCD/contact-events yet)
   with greedy solid rectangles/platform boxes. Filter categories: 1 tile,
@@ -122,7 +105,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   crates (light density 2.5, every 4th heavy 120, half 12 px) and balls
   (density 16, radius 10 px) are placed at their tile-floor rest height,
   skip near-spawn/overlapping props, and are dynamic bodies. Tile edits have
-  no gameplay caller (only `__bloodWeb.breakTile`), so incrementality is not a
+  no gameplay caller, so incrementality is not a
   prerequisite; if gameplay destruction arrives bind `b2DestroyBody`, track
   rect→body IDs and rebuild only intersecting statics. Native/wasm share the
   headers; `tools/gen_box2d.py` validates all required structs/functions.
@@ -149,7 +132,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   `ge_sweep` batches step uniform snapshots + ping-pong dispatches in C and JS
   host identically.
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
-  `128×56`, `256×112`, `512×224` (web + native presets; native grid of 512×224
+  `128×56`, `256×112`, `512×224` (native presets; grid of 512×224
   = 8 px cells). Cell size must divide 32 so material solidity from one occ
   sample is exact.
 - Sweep saved-bin parity: one dispatch has a single `outImg`, so all 4 steps of
@@ -169,7 +152,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
   via binding 5. Mask textures are 1280×1280 RGBA16F slots 6/7/8, computed `(mw+7)/8 × (mh+7)/8`
   dispatch grid (5 mask dispatches). Visibility is purely multiplicative.
-  Executor bind layout has 6 entries in native `gpu_exec.c` and `web/host.js`
+  Executor bind layout has 6 entries in native `gpu_exec.c`
   (binding 5 sampled texture, default 1×1). No exact emitter cone mask, no
   memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
@@ -199,14 +182,11 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (4-query set: compute pass start/end, draw pass start/end) and exposes
   `ge_gpu_time_ns(ctx, [compute_ns, draw_ns])` — a non-stalling async readback
   returning 1 when a sample is ready. `--bench` prints compute/draw p50/max;
-  `P` in the window prints the latest sample. Web has no equivalent (unused
-  extern is stripped from wasm).
+  `P` in the window prints the latest sample.
 - `lib/libwgpu_native.so` / `wgpu_native.dll` are gitignored drop-in binaries
   from `Joseluk/bgpu` release `bgpu-native-v0.1.4` (MIT, built with Blood
   0.0.25, wgpu-native v29.0.1.1 ABI, byte-identical WebGPU headers). Restore
   from `https://github.com/Joseluk/bgpu/releases/download/bgpu-native-v0.1.4/bgpu-native-{linux,windows}-x86_64.zip`
   and verify with `SHA256SUMS`; wgpu-native 29.0.1.1 is an equivalent fallback.
-  `web/host.js` stays synchronous JS WebGPU (bgpu's web HAL needs JSPI).
-- `web/third_party/box2d` is Box2D 3.2 source (MIT); keep its LICENSE.
-- Do not commit `.blood`/`web/.blood`, native `v2`, `tools/ge_test`,
+- Do not commit `.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.

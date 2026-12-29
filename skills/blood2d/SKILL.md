@@ -1,6 +1,6 @@
 ---
 name: blood2d
-description: Make, change, test and speed up this Blood 0.0.26 2D survivor POC (native SDL3/wgpu-native + WebGPU/wasm32). Use when working on src/*.blood, shaders/*.wgsl, web/*, or when asking about Game, Passes, Box2D, lighting, presets or headless capture in this project.
+description: Make, change, test and speed up this Blood 0.0.26 2D survivor POC (native SDL3/wgpu-native). Use when working on src/*.blood, shaders/*.wgsl, web/*, or when asking about Game, Passes, Box2D, lighting, presets or headless capture in this project.
 ---
 
 # blood2d
@@ -8,8 +8,7 @@ description: Make, change, test and speed up this Blood 0.0.26 2D survivor POC (
 A 2D survivor-like POC in Blood 0.0.26: procedural 128x56-tile rooms, Box2D 3.2
 physics, and a per-frame radiance sweep (material -> sweep -> display -> vision
 mask -> composite). Native uses SDL3 + wgpu-native 29 C ABI (`lib/libwgpu_native.so` is bgpu-native
-v0.1.4, pixel-identical); web compiles the same shared core to wasm32 and
-drives it from plain JS (`web/host.js`). This is not b2d:
+v0.1.4, pixel-identical). The web/WASM target is dropped for now. This is not b2d:
 do not use `b2d.Host`, `b2d.open`, `g.dt()` or any other b2d names. Language docs:
 https://blood-lang.org.
 
