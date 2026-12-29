@@ -161,7 +161,14 @@ target was dropped for now (preserved in git history before this commit).
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
 - Vision is a blurred visibility mask built from per-pixel 32px tile-DDA
-  (`shaders/vis_raw.wgsl`, `WALL_DEPTH=8`/`WALL_FADE=20`, ~1.2 block penetration from a radius-14 circular origin). Wall tiles are identified by
+  (`shaders/vis_raw.wgsl`, `WALL_DEPTH=8`/`WALL_FADE=20`, ~1.2 block penetration
+  from the radius-14 viewer disk). Viewer visibility R is finite-radius disk
+  peeking: the max of the center ray and two vis-only rays cast from origins
+  offset ±14 px perpendicular to the player→pixel direction (per-pixel
+  perpendicular extremes of the viewer disk, giving corner/ledge peeking), with
+  pixels <14 px from the player trivially visible. The center ray also supplies
+  the light entry used by the direct beam shadow, so flashlight shadowing stays
+  centered on the player. Wall tiles are identified by
   center + 4 tile-corner occ samples all > 0.95 (255 walls only, so large
   vision props are never mistaken for wall tiles); non-wall tile segments
   ray-march occ at ≤5 px steps with 3-step bisection refinement tracking both
