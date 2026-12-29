@@ -140,6 +140,21 @@ blood build --release -o v2
 The native binary expects `gen_config.json` and `shaders/*.wgsl` in the
 current working directory.
 
+## Live tuning and worldgen knobs
+
+- `tuning.json` is re-read each frame by the native build (and re-applied on
+  quality changes). `mask_aa_strength` (0..1, default 0.75) controls shadow-edge
+  anti-aliasing: distance-adaptive Gaussian on both visibility `R` and analytic
+  beam `B` in `vis_blur.wgsl`, plus a 4×4 B-spline mask upsample in
+  `composite.wgsl`. `0.0` restores the exact pre-AA mask chain.
+- `gen_config.json` `lamp_density` is a fractional `f32` (clamped 0..8):
+  `0.0` generates no lamps, `1.0` reproduces the original ~30 lamps across
+  22 rooms (27 generated + 3 fruit emissives), `0.3` ≈ 30% and `0.5` ≈ half
+  of that count. Counts per room use deterministic golden-ratio dither over
+  the room index so fractional values scale smoothly without perturbing the
+  RNG stream at integer values. `setup_fruits` always adds 3 glowing fruit
+  emissives near spawn regardless of `lamp_density`.
+
 ## Architecture notes
 
 - **Scene**: 128×56 tiles, 32 px/tile → 4096×1792 px; 22 generated rooms;
