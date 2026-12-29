@@ -335,11 +335,15 @@ export class GpuExecHost {
       ge_upload_tex: (_ctx, slot, ptr, len) => {
         const res = host.textures.get(slot >>> 0);
         if (!res) return -1;
+        if ((res.usage & 16) === 0) return -1;
+        const bpp = res.fmt === 1 ? 8 : 4;
+        if ((len >>> 0) !== res.w * res.h * bpp) return -1;
         const u8 = new Uint8Array(host._mem(), ptr >>> 0, len >>> 0);
+        host._submitEncoder();
         host.device.queue.writeTexture(
           { texture: res.texture },
           u8,
-          { offset: 0, bytesPerRow: res.w * 4, rowsPerImage: res.h },
+          { offset: 0, bytesPerRow: res.w * bpp, rowsPerImage: res.h },
           { width: res.w, height: res.h, depthOrArrayLayers: 1 },
         );
         return 0;
