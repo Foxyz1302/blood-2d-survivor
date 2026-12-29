@@ -1,0 +1,203 @@
+namespace game
+
+pub const PLAYER_DENSITY: f32 = 20.0
+pub const PLAYER_CAPSULE_R: f32 = 12.0
+pub const PLAYER_CAPSULE_HALF_SEG: f32 = 5.0
+pub const PLAYER_HALF_H: f32 = 17.0
+pub const MAX_ACCEL: f32 = 22.0
+pub const REVERSAL_BOOST: f32 = 1.6
+pub const AIR_CONTROL: f32 = 0.5
+pub const JUMP_IMPULSE_MAX: f32 = 22.0
+pub const KNOCKDOWN_DV: f32 = 7.0
+pub const KNOCKDOWN_LAND_DV: f32 = 14.0
+pub const KNOCKDOWN_TILT: f32 = 0.45
+pub const KNOCKDOWN_OMEGA: f32 = 12.0
+pub const KNOCKDOWN_TICKS: u32 = 18
+pub const RECOVERY_TICKS: u32 = 20
+pub const MAX_TILT: f32 = 0.70
+pub const MAX_OMEGA: f32 = 6.0
+pub const UPRIGHT_HERTZ: f32 = 4.0
+pub const UPRIGHT_ZETA: f32 = 0.90
+pub const UPRIGHT_MAX_ACCEL: f32 = 300.0
+
+pub const HOVER_ENABLED: bool = true
+pub const HOVER_HERTZ: f32 = 8.0
+pub const HOVER_ZETA: f32 = 1.0
+pub const HOVER_RIDE_PX: f32 = 8.0
+pub const HOVER_RAY_PX: f32 = 22.0
+pub const HOVER_MAX_LIFT_MULT: f32 = 4.0
+
+pub const STEP_CLIMB_VY: f32 = 2.5
+pub const STEP_ASSIST_ACCEL: f32 = 70.0
+
+pub const TILE_CAT: u64 = 1
+pub const PLAYER_CAT: u64 = 2
+pub const PROP_CAT: u64 = 4
+pub const QUERY_CAT: u64 = 8
+pub const QUERY_MASK_TILES: u64 = 1
+pub const QUERY_MASK_SUPPORT: u64 = 5
+
+@derive(Copy)
+pub struct BalanceState {
+    pub knockdown_ticks: u32
+    pub recover_ticks: u32
+    pub knockdowns: u32
+}
+
+@derive(Copy)
+pub struct ControlOut {
+    pub fx: f32
+    pub fy: f32
+    pub torque: f32
+    pub jump_impulse: f32
+    pub authority: f32
+}
+
+@derive(Copy)
+pub struct Prop {
+    pub body: b2BodyId
+    pub x: f32
+    pub y: f32
+    pub angle: f32
+    pub half_w: f32
+    pub half_h: f32
+    pub shape: u32
+    pub kind: u32
+}
+
+pub fn balance_new() -> BalanceState {
+    BalanceState { knockdown_ticks: 0u32, recover_ticks: 0u32, knockdowns: 0u32 }
+}
+
+pub fn impact_knockdown(dvx: f32, dvy: f32, angle: f32, omega: f32) -> bool {
+    if std.f32.abs(dvx) > KNOCKDOWN_DV { return true }
+    if std.f32.abs(dvy) > KNOCKDOWN_LAND_DV { return true }
+    if std.f32.abs(angle) > KNOCKDOWN_TILT { return true }
+    if std.f32.abs(omega) > KNOCKDOWN_OMEGA { return true }
+    false
+}
+
+pub fn balance_trigger(mut st: BalanceState, dvx: f32, dvy: f32, angle: f32, omega: f32) -> bool {
+    if !impact_knockdown(dvx, dvy, angle, omega) { return false }
+    if st.knockdown_ticks > 0u32 || st.recover_ticks > 0u32 { return false }
+    st.knockdown_ticks = KNOCKDOWN_TICKS
+    st.recover_ticks = RECOVERY_TICKS
+    st.knockdowns += 1u32
+    true
+}
+
+pub fn balance_authority(st: BalanceState) -> (f32, f32) {
+    if st.knockdown_ticks > 0u32 { return (0.0, 0.0) }
+    if st.recover_ticks > 0u32 {
+        let t = 1.0 - st.recover_ticks.to_f32() / RECOVERY_TICKS.to_f32()
+        return (t, t)
+    }
+    (1.0, 1.0)
+}
+
+pub fn balance_tick(mut st: BalanceState) {
+    if st.knockdown_ticks > 0u32 {
+        st.knockdown_ticks -= 1u32
+    } else if st.recover_ticks > 0u32 {
+        st.recover_ticks -= 1u32
+    }
+}
+
+pub fn clamp_force(desired: f32, f_max: f32) -> f32 {
+    if f_max <= 0.0 { return 0.0 }
+    std.num.clamp(desired, -f_max, f_max)
+}
+
+pub fn goal_force(goal_v: f32, cur_v: f32, mass: f32, dt: f32, f_max: f32, boost: f32) -> f32 {
+    if dt <= 0.0 || mass <= 0.0 || f_max <= 0.0 { return 0.0 }
+    let err = goal_v - cur_v
+    let mult = if goal_v * cur_v < 0.0 && goal_v != 0.0 { boost } else { 1.0 }
+    clamp_force(err * mass / dt * mult, f_max)
+}
+
+pub fn upright_torque(angle: f32, omega: f32, inertia: f32, hertz: f32, zeta: f32, max_accel: f32) -> f32 {
+    if inertia <= 0.0 { return 0.0 }
+    let w = 6.2831853 * hertz
+    let k = inertia * w * w
+    let c = 2.0 * zeta * inertia * w
+    let cap = inertia * max_accel
+    std.num.clamp(-k * angle - c * omega, -cap, cap)
+}
+
+pub fn hover_force(dist: f32, v_down: f32, ride_h: f32, ray_len: f32, hertz: f32, zeta: f32, mass: f32, gravity: f32, max_lift: f32) -> f32 {
+    if dist > ray_len || mass <= 0.0 { return 0.0 }
+    let d = std.num.max(dist, 0.0)
+    let w = 6.2831853 * hertz
+    let k = mass * w * w
+    let c = 2.0 * zeta * mass * w
+    let f = k * ((ride_h - d) / SCALE) + c * (v_down / SCALE) + mass * gravity
+    std.num.clamp(f, 0.0, max_lift)
+}
+
+pub fn step_lift_force(cur_vy: f32, mass: f32, dt: f32, goal_vy: f32, max_accel: f32) -> f32 {
+    if mass <= 0.0 || dt <= 0.0 || max_accel <= 0.0 { return 0.0 }
+    if cur_vy >= goal_vy { return 0.0 }
+    let desired = (goal_vy - cur_vy) * mass / dt
+    std.num.clamp(desired, 0.0, mass * max_accel)
+}
+
+pub fn clamp_tilt(angle: f32, limit: f32) -> f32 {
+    if std.f32.abs(angle) <= limit { return angle }
+    if angle > 0.0 { limit } else { -limit }
+}
+
+pub fn prop_bound(half_w: f32, half_h: f32, shape: u32) -> f32 {
+    if shape == 1u32 { half_w }
+    else { std.f32.sqrt(half_w * half_w + half_h * half_h) }
+}
+
+pub fn prop_sample(kind: u32, shape: u32, hw: f32, hh: f32, lx: f32, ly: f32) -> (bool, f32, f32, f32) {
+    if shape == 1u32 {
+        let r2 = lx * lx + ly * ly
+        if r2 > hw * hw { return (false, 0.0, 0.0, 0.0) }
+        let r = std.f32.sqrt(r2)
+        if r > hw - 2.2 { return (true, 0.24, 0.12, 0.05) }
+        if std.f32.abs(lx) < 2.2 || std.f32.abs(ly) < 2.2 { return (true, 0.98, 0.84, 0.50) }
+        return (true, 0.88, 0.54, 0.16)
+    }
+    let ax = std.f32.abs(lx)
+    let ay = std.f32.abs(ly)
+    if ax > hw || ay > hh { return (false, 0.0, 0.0, 0.0) }
+    if ax > hw - 2.0 || ay > hh - 2.0 {
+        if kind == 1u32 { return (true, 0.10, 0.12, 0.16) }
+        return (true, 0.27, 0.16, 0.08)
+    }
+    if kind == 1u32 {
+        if ax < 1.5 || ay < 1.5 { return (true, 0.22, 0.28, 0.36) }
+        if ax > hw - 5.5 && ay > hh - 5.5 { return (true, 0.55, 0.64, 0.74) }
+        return (true, 0.32, 0.40, 0.50)
+    }
+    if ax < 1.5 || ay < 1.5 { return (true, 0.45, 0.28, 0.13) }
+    return (true, 0.62, 0.40, 0.20)
+}
+
+pub fn control_forces(
+    dir: f32, run_v: f32, cur_vx: f32, cur_vy: f32,
+    mass: f32, inertia: f32, dt: f32, grounded: bool,
+    do_jump: bool, jump_boost: bool,
+    jump_min: f32, jump_max: f32, jump_boost_delta: f32,
+    angle: f32, omega: f32, authority: f32, upright_gain: f32
+) -> ControlOut {
+    let f_base = mass * MAX_ACCEL * authority
+    let f_max = if grounded { f_base } else { f_base * AIR_CONTROL }
+    let fx = goal_force(dir * run_v, cur_vx, mass, dt, f_max, REVERSAL_BOOST)
+    let ji: f32 = 0.0
+    if authority > 0.0 {
+        if do_jump && cur_vy < jump_min {
+            ji = mass * std.num.clamp(jump_min - cur_vy, 0.0, JUMP_IMPULSE_MAX)
+        } else if jump_boost && cur_vy > 0.0 && cur_vy < jump_max {
+            ji = mass * std.num.min(jump_boost_delta, jump_max - cur_vy)
+        }
+    }
+    let torque = upright_torque(angle, omega, inertia, UPRIGHT_HERTZ, UPRIGHT_ZETA, UPRIGHT_MAX_ACCEL) * upright_gain
+    ControlOut { fx: fx, fy: 0.0, torque: torque, jump_impulse: ji, authority: authority }
+}
+
+pub fn angle_from_rot(q: b2Rot) -> f32 {
+    std.f32.atan2(q.s, q.c)
+}

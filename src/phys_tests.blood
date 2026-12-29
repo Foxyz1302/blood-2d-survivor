@@ -1,0 +1,158 @@
+namespace game
+
+test "goal_force honors the force budget and reversal boost" {
+    let m = 5.5
+    let dt = 1.0 / 60.0
+    let f_max = m * MAX_ACCEL
+    assert clamp_force(1000.0, f_max) == f_max
+    assert clamp_force(-1000.0, f_max) == -f_max
+    assert clamp_force(3.0, 0.0) == 0.0
+    let start = goal_force(5.2, 0.0, m, dt, f_max, REVERSAL_BOOST)
+    assert start == f_max
+    assert goal_force(0.0, 12.0, m, dt, f_max, REVERSAL_BOOST) == -f_max
+    let small = goal_force(5.2, 5.0, m, dt, f_max, REVERSAL_BOOST)
+    assert small > 0.0
+    assert small < f_max
+    assert goal_force(5.2, 0.0, 0.0, dt, f_max, REVERSAL_BOOST) == 0.0
+    assert goal_force(5.2, 0.0, m, 0.0, f_max, REVERSAL_BOOST) == 0.0
+}
+
+test "upright_torque pulls toward upright and is capped" {
+    let inertia = 0.3
+    let cap = inertia * UPRIGHT_MAX_ACCEL
+    let t1 = upright_torque(0.3, 0.0, inertia, UPRIGHT_HERTZ, UPRIGHT_ZETA, UPRIGHT_MAX_ACCEL)
+    assert t1 < 0.0
+    assert t1 > -cap
+    let t2 = upright_torque(1.5, 0.0, inertia, UPRIGHT_HERTZ, UPRIGHT_ZETA, UPRIGHT_MAX_ACCEL)
+    assert t2 == -cap
+    let t3 = upright_torque(0.0, 5.0, inertia, UPRIGHT_HERTZ, UPRIGHT_ZETA, UPRIGHT_MAX_ACCEL)
+    assert t3 < 0.0
+    assert upright_torque(0.0, 0.0, 0.0, UPRIGHT_HERTZ, UPRIGHT_ZETA, UPRIGHT_MAX_ACCEL) == 0.0
+}
+
+test "impact knockdown skips walking walls and jump landings" {
+    assert !impact_knockdown(RUN_V, RUN_V, 0.0, 0.0)
+    assert !impact_knockdown(0.0, JUMP_MAX, 0.1, 3.0)
+    assert !impact_knockdown(KNOCKDOWN_DV - 0.1, 0.0, KNOCKDOWN_TILT - 0.01, KNOCKDOWN_OMEGA - 0.1)
+    assert impact_knockdown(KNOCKDOWN_DV + 0.1, 0.0, 0.0, 0.0)
+    assert impact_knockdown(0.0, KNOCKDOWN_LAND_DV + 0.1, 0.0, 0.0)
+    assert impact_knockdown(0.0, 0.0, KNOCKDOWN_TILT + 0.01, 0.0)
+    assert impact_knockdown(0.0, 0.0, 0.0, KNOCKDOWN_OMEGA + 0.1)
+}
+
+test "balance knockdown locks steering then ramps back" {
+    let st0 = balance_new()
+    let (a0, u0) = balance_authority(st0)
+    assert a0 == 1.0
+    assert u0 == 1.0
+    assert !balance_trigger(mut st0, 1.0, 0.0, 0.0, 0.0)
+    assert balance_trigger(mut st0, 12.0, 0.0, 0.0, 0.0)
+    assert st0.knockdowns == 1u32
+    assert st0.knockdown_ticks == KNOCKDOWN_TICKS
+    assert st0.recover_ticks == RECOVERY_TICKS
+    let (a1, u1) = balance_authority(st0)
+    assert a1 == 0.0
+    assert u1 == 0.0
+    assert !balance_trigger(mut st0, 100.0, 0.0, 0.0, 0.0)
+    let k: u32 = KNOCKDOWN_TICKS
+    while k > 0u32 {
+        balance_tick(mut st0)
+        k -= 1u32
+    }
+    assert st0.knockdown_ticks == 0u32
+    let (a2, u2) = balance_authority(st0)
+    assert a2 == 0.0
+    let r: u32 = 0u32
+    while r < RECOVERY_TICKS - 1u32 {
+        balance_tick(mut st0)
+        r += 1u32
+    }
+    let (a3, u3) = balance_authority(st0)
+    assert a3 > 0.0
+    assert a3 < 1.0
+    assert a3 == u3
+    balance_tick(mut st0)
+    let (a4, u4) = balance_authority(st0)
+    assert a4 == 1.0
+    assert u4 == 1.0
+}
+
+test "control_forces are bounded and jump impulse is mass-scaled" {
+    let m = 5.5
+    let dt = 1.0 / 60.0
+    let f_max = m * MAX_ACCEL
+    let st = balance_new()
+    let (auth, gain) = balance_authority(st)
+    let c = control_forces(1.0, 5.2, 0.0, 0.0, m, 0.3, dt, true, true, false, 8.0, 12.4, 0.37, 0.0, 0.0, auth, gain)
+    assert c.fx == f_max
+    assert c.jump_impulse > 0.0
+    assert c.jump_impulse <= m * JUMP_IMPULSE_MAX
+    let fall = control_forces(0.0, 5.2, 0.0, -9.5, m, 0.3, dt, false, true, false, 8.0, 12.4, 0.37, 0.0, 0.0, auth, gain)
+    assert fall.jump_impulse / m > 17.0
+    assert fall.jump_impulse / m <= JUMP_IMPULSE_MAX
+    let brake = control_forces(1.0, 5.2, 50.0, 0.0, m, 0.3, dt, true, false, false, 8.0, 12.4, 0.37, 0.0, 0.0, auth, gain)
+    assert brake.fx == -f_max
+    let reverse = control_forces(1.0, 5.2, -1.0, 0.0, m, 0.3, dt, true, false, false, 8.0, 12.4, 0.37, 0.0, 0.0, auth, gain)
+    assert reverse.fx == f_max
+    let air = control_forces(1.0, 5.2, 50.0, 0.0, m, 0.3, dt, false, false, false, 8.0, 12.4, 0.37, 0.0, 0.0, auth, gain)
+    assert air.fx == -f_max * AIR_CONTROL
+    let down = balance_new()
+    assert balance_trigger(mut down, 12.0, 0.0, 0.0, 0.0)
+    let (a0, u0) = balance_authority(down)
+    let c0 = control_forces(1.0, 5.2, 0.0, 0.0, m, 0.3, dt, true, true, false, 8.0, 12.4, 0.37, 0.1, 0.0, a0, u0)
+    assert c0.fx == 0.0
+    assert c0.torque == 0.0
+    assert c0.jump_impulse == 0.0
+}
+
+test "hover spring is bounded and disengages out of range" {
+    let m = 5.5
+    let cap = m * 30.0 * HOVER_MAX_LIFT_MULT
+    let f_low = hover_force(HOVER_RIDE_PX * 0.25, 1.0, HOVER_RIDE_PX, HOVER_RAY_PX, HOVER_HERTZ, HOVER_ZETA, m, 30.0, cap)
+    assert f_low > m * 30.0
+    assert f_low <= cap
+    let f_rest = hover_force(HOVER_RIDE_PX, 0.0, HOVER_RIDE_PX, HOVER_RAY_PX, HOVER_HERTZ, HOVER_ZETA, m, 30.0, cap)
+    assert std.f32.abs(f_rest - m * 30.0) < 0.001
+    let f_high = hover_force(HOVER_RAY_PX + 1.0, 0.0, HOVER_RIDE_PX, HOVER_RAY_PX, HOVER_HERTZ, HOVER_ZETA, m, 30.0, cap)
+    assert f_high == 0.0
+    let f_zero = hover_force(4.0, 0.0, HOVER_RIDE_PX, HOVER_RAY_PX, HOVER_HERTZ, HOVER_ZETA, 0.0, 30.0, cap)
+    assert f_zero == 0.0
+}
+
+test "step lift force is bounded and stops at goal speed" {
+    let m = 5.5
+    let dt = 1.0 / 60.0
+    let f = step_lift_force(0.0, m, dt, STEP_CLIMB_VY, STEP_ASSIST_ACCEL)
+    assert f > 0.0
+    assert f <= m * STEP_ASSIST_ACCEL + 0.001
+    assert step_lift_force(STEP_CLIMB_VY, m, dt, STEP_CLIMB_VY, STEP_ASSIST_ACCEL) == 0.0
+    assert step_lift_force(5.0, m, dt, STEP_CLIMB_VY, STEP_ASSIST_ACCEL) == 0.0
+}
+
+test "clamp_tilt preserves angle inside limit and saturates outside" {
+    assert clamp_tilt(0.2, MAX_TILT) == 0.2
+    assert clamp_tilt(MAX_TILT + 0.2, MAX_TILT) == MAX_TILT
+    assert clamp_tilt(-MAX_TILT - 0.2, MAX_TILT) == -MAX_TILT
+}
+
+test "prop_sample covers visible crates and balls" {
+    let (i0, r0, g0, b0) = prop_sample(0u32, 0u32, 12.0, 12.0, 0.0, 0.0)
+    assert i0
+    assert r0 > 0.3
+    assert g0 < r0
+    assert b0 < g0
+    let (o0, _, _, _) = prop_sample(0u32, 0u32, 12.0, 12.0, 13.0, 0.0)
+    assert !o0
+    let (bi, br, bg, bb) = prop_sample(0u32, 0u32, 10.0, 10.0, 0.0, 0.0)
+    assert bi
+    assert br < 0.7 && bg < 0.6 && bb < 0.5
+    let (hi, hr, hg, hb) = prop_sample(1u32, 0u32, 12.0, 12.0, 0.0, 0.0)
+    assert hi
+    assert hb > hr
+    let (ball_in, _, _, _) = prop_sample(2u32, 1u32, 10.0, 10.0, 3.0, 4.0)
+    assert ball_in
+    let (ball_out, _, _, _) = prop_sample(2u32, 1u32, 10.0, 10.0, 8.0, 8.0)
+    assert !ball_out
+    assert prop_bound(12.0, 12.0, 0u32) > 12.0
+    assert prop_bound(10.0, 10.0, 1u32) == 10.0
+}

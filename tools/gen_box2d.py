@@ -27,6 +27,9 @@ REQUIRED_STRUCTS = [
     "b2Circle",
     "b2Polygon",
     "b2Segment",
+    "b2Capsule",
+    "b2QueryFilter",
+    "b2RayResult",
 ]
 
 OPAQUE_STRUCTS = ["b2WorldId", "b2BodyId", "b2ShapeId"]
@@ -50,6 +53,17 @@ REQUIRED_FUNCTIONS = [
     "b2CreateSegmentShape",
     "b2MakeBox",
     "b2MakeRot",
+    "b2CreateCapsuleShape",
+    "b2Body_GetMass",
+    "b2Body_GetRotationalInertia",
+    "b2Body_ApplyForceToCenter",
+    "b2Body_ApplyTorque",
+    "b2Body_ApplyAngularImpulse",
+    "b2Body_GetRotation",
+    "b2Body_GetAngularVelocity",
+    "b2Body_SetAngularVelocity",
+    "b2DefaultQueryFilter",
+    "b2World_CastRayClosest",
 ]
 
 SCALARS = {

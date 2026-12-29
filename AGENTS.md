@@ -16,16 +16,20 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test` (40 tests), `$BLOOD build --release -o v2`.
+- Native: `$BLOOD check`, `$BLOOD test` (49 tests), `$BLOOD build --release -o v2`.
 - Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
-  `./v2 --bench 20`, `./v2 --jumptest`.
+  `./v2 --bench 20`, `./v2 --jumptest`, `./v2 --phystest` (deterministic
+  controller feel checks: push ratios, crate stand/walk-off, wall/landing
+  bounce, fling/recovery, hover step).
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
   60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs. Headless
   capture renders `B2D_SETTLE` (default 4) static passes before readback so
-  temporal bounce feedback converges.
-- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,char_controller,game_core,passes_core}.blood`
+  temporal bounce feedback converges. `B2D_FLING=FRAME` fires a scripted
+  impulse (-700 px/s x, +120 px/s y, +8.5 rad/s spin) at that frame in
+  `B2D_SHOT`/`B2D_FILM` for knockdown/tilt/recovery captures.
+- Web build: `cd web && ./build.sh` (syncs `../src/{gpu_exec,ecs,worldgen,box2d,phys_controller,char_controller,game_core,passes_core}.blood`
   into `web/src`, then builds `game.wasm`).
 - Web tests: `cd web && node tools/test_wasm_logic.mjs`,
   `node tools/test_host_mock.mjs`, `node tools/test_app_mock.mjs`.
@@ -52,12 +56,20 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   GPU sweep pipeline. `src/path.blood` + `src/path_tests.blood`: pure-Blood
   2D `Paths` (JPS/bucket queue) + `Flow` (multi-goal flow field) ported from
   b2d v0.12.0 with 7 tests; tested utility module, not wired into gameplay.
-- `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
+- `src/phys_controller.blood`: controller constants + pure helpers (`goal_force`,
+  `upright_torque`, `hover_force`, `step_lift_force`, `impact_knockdown`,
+  `balance_*`, `control_forces`, `prop_sample`/`prop_bound`), shared with web.
+  `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
-  `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`,
-  glowing fruit sway demo). `src/passes_core.blood`: shared `Passes` runtime
-  pipeline (material/sweep/display/composite, full/region uploads).
+  `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`, glowing
+  fruit sway demo), `create_player_body`/`drive_step`/`player_supported`,
+  hover/step-assist rays, dynamic prop bodies and albedo prop painting
+  (`sync_props`, `clear_rect_base`, `draw_props_in_rect`, `paint_all_props`).
+  `src/passes_core.blood`: shared `Passes` runtime pipeline
+  (material/sweep/display/composite, full/region uploads).
   `src/main.blood` + `src/passes.blood`: thin native shell.
+  `src/phys_harness.blood` + `src/phys_tests.blood`: native `--phystest`
+  arena and pure helper unit tests (not synced to web).
 - `shaders/`: shared WGSL used by both targets; `web/shaders/*.wgsl` are
   relative symlinks to `../../shaders/`.
 - `web/src/web_game.blood`, `web_passes.blood`, `web_api.blood`: thin web
@@ -74,24 +86,53 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
-  160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
-  rect, 232/236 = out dims, 248/252 = wall depth/fade (32.0/12.0 in
-  `src/passes_core.blood`; keep wall_depth <= tile width to avoid see-through
-  walls).
+  160 = personal_radius, 172 = bounce_gain, 176 = beam_penumbra,
+  180 = direct_beam_gain, 184/188 = player cos/sin (rotated capsule visual
+  and material absorption), 164/168 and 192..204 reserved, 208 = step,
+  216..228 = view rect, 232/236 = out dims, 248/252 = wall depth/fade
+  (32.0/12.0 in `src/passes_core.blood`; keep wall_depth <= tile width to
+  avoid see-through walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs. Web profiler toggles
   via settings panel or P; `__bloodWeb.getProfile()` exposes ring/stats.
-- Physics is Box2D 3.2 C (`src/box2d.blood`, 18 raw bindings, no joints/CCD/
-  events yet) with greedy solid rectangles/platform boxes and a 22x34 box
-  player; `Game.char` (`CharState`) handles grounded/coyote/buffer/hold plus
-  one `air_jumps` charge. `build_physics` destroys and recreates the whole
-  world on regeneration and on `set_tile_live` collision-class changes (~95
-  static bodies, 132 µs); tile edits currently have no gameplay caller (only
-  `__bloodWeb.breakTile` debug hook), so incrementality is not a prerequisite
-  for ragdolls. If gameplay tile destruction arrives, bind `b2DestroyBody`,
-  track rect→body IDs, and destroy/recreate only intersecting static rects
-  (`b2Body_GetNext` does not exist in Box2D 3.2). Native and wasm use identical
-  Box2D 3.2 headers; struct layouts are validated by `tools/gen_box2d.py`.
+- Physics is Box2D 3.2 C (`src/box2d.blood`, 29 raw bindings: capsule,
+  force/torque/mass/rotation, query cast; no joints/CCD/contact-events yet)
+  with greedy solid rectangles/platform boxes. Filter categories: 1 tile,
+  2 player, 4 prop, 8 query; support/hover rays mask 1|4=5, step-assist rays
+  mask 1 (tiles only). Player is a density-20 dynamic capsule (R=12 px,
+  half-segment=5 px, mass ~5.5 kg), friction/restitution 0, upright PD torque
+  (4 Hz, zeta 0.9, ±300 rad/s²) with angular damping 2.5, tilt clamp ±0.70 rad
+  and omega clamp ±6 rad/s. `drive_step` drives horizontal motion with a
+  capped goal-velocity force (`MAX_ACCEL=22 m/s² × mass`, 1.6× reversal boost,
+  air control 0.5), capped jump impulse (`mass × JUMP_IMPULSE_MAX=22 m/s`),
+  3-ray hover spring (`HOVER_ENABLED=true`, ride 8 px, ray 22 px, 8 Hz/zeta 1,
+  max lift 4× gravity; rays hit tiles+props) and tile-only step assist
+  (2.5 m/s upward goal velocity while pressing into a ≤1-tile riser).
+  Knockdown triggers on external dv (|dx|>7 m/s, |dy|>14 m/s), tilt >0.45 rad
+  or omega >12 rad/s, locks steering/upright/hover for 18 ticks then ramps
+  authority over 20 ticks; landing/jump/wall-walk impulses do not trigger.
+  Grounding is 3 down rays from player center against tiles+props (range
+  17+8+4 px, requires |vy|≤2.5 m/s and normal.y>0.45) OR the tile probe gated
+  by |vy|<120 px/s; `Game.char` (`CharState`, unchanged) still owns
+  coyote/buffer/variable jump, plus one `air_jumps` charge. All shapes set
+  restitution 0; tiles/crates friction 0.6, balls 0.5, player 0. `build_physics`
+  destroys and recreates the whole world on regeneration and on
+  `set_tile_live` collision-class changes, rebuilding crates/balls too; spawned
+  crates (light density 2.5, every 4th heavy 120, half 12 px) and balls
+  (density 16, radius 10 px) are placed at their tile-floor rest height,
+  skip near-spawn/overlapping props, and are dynamic bodies. Tile edits have
+  no gameplay caller (only `__bloodWeb.breakTile`), so incrementality is not a
+  prerequisite; if gameplay destruction arrives bind `b2DestroyBody`, track
+  rect→body IDs and rebuild only intersecting statics. Native/wasm share the
+  headers; `tools/gen_box2d.py` validates all required structs/functions.
+- Dynamic prop visuals are painted into `albedo` only (never `occ`, so props
+  do not block light/visibility): `sync_props` reads body transforms each
+  step, clears old/new bounds with `clear_rect_base`, redraws all intersecting
+  props (`draw_prop_clipped`/`prop_sample`, light wooden crate, dark steel
+  heavy crate, striped orange ball; rotates with body angle), and queues
+  `dirty_rects`. `raster_world` repaints all props; `raster_tile` repaints
+  overlapping props. Default `gen_config.json` uses `lamp_density:0` so only
+  fruit lamps + flashlight light the viewed room.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `ceil(light_w / 4)` chunks) -> sweep vertical
   bins (`bin_set=1`, `ceil(light_h / 4)` chunks) -> display pass (`pipe1 bind2`)
@@ -130,10 +171,13 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
   subtle dark-gated radius 64/gain 0.28.
-- `material.wgsl` uses analytic AABB/cell overlap for player absorption and
-  4x4 precheck + 8x8 emission taps on emitter cells; sweep applies finite-range
-  attenuation in `incoming()`. Personal light is dark-gated (fades out as lamp
-  luminance approaches 0.18); subtle radius 64/gain 0.28.
+- `material.wgsl` uses 2×2 subcell sampling of the rotated capsule SDF
+  (uniform 184/188) for player absorption plus 4x4 precheck + 8x8 emission
+  taps on emitter cells; sweep applies finite-range attenuation in `incoming()`.
+  Personal light is dark-gated (fades out as lamp luminance approaches 0.18);
+  subtle radius 64/gain 0.28. `composite.wgsl` draws the player as a rotated
+  capsule SDF (radius 12, half-segment 5) with a rim band, in both the
+  in-shadow and lit branches, so tilt and hover gap are visible.
 - Bounce lives in `material.wgsl` (bind `b4` has 6 entries: t0=occ, t1=albedo,
   binding5=previous display radiance slot 4). Solid cells re-emit
   `albedo × 4-neighbour exterior irradiance × BOUNCE_GAIN / emission_scale`

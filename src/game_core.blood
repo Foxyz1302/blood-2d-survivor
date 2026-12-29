@@ -55,6 +55,13 @@ pub struct Game {
     pub flash_mode: u32,
     pub char: CharState,
     pub air_jumps: u32,
+    pub balance: BalanceState,
+    pub tilt: f32,
+    pub omega: f32,
+    pub hover_enabled: bool,
+    pub props: Vec<Prop>,
+    pub crates: Vec<Spawn>,
+    pub balls: Vec<Spawn>,
     pub albedo: Vec<u8>,
     pub occ: Vec<u8>,
     pub dirty: bool,
@@ -111,6 +118,13 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         flash_mode: 1u32,
         char: CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 },
         air_jumps: 0u32,
+        balance: balance_new(),
+        tilt: 0.0,
+        omega: 0.0,
+        hover_enabled: HOVER_ENABLED,
+        props: [],
+        crates: gen.crates,
+        balls: gen.balls,
         albedo: Vec.filled<u8>(SCENE_RGBA, 0u8),
         occ: Vec.filled<u8>(SCENE_RGBA, 0u8),
         dirty: true,
@@ -142,6 +156,11 @@ pub fn build_physics(mut g: Game) needs { Box2d } {
     g.world_id = Box2d.b2CreateWorld(wd)
     g.world_ok = true
     let sd = Box2d.b2DefaultShapeDef()
+    sd.material.friction = 0.6
+    sd.material.restitution = 0.0
+    sd.filter.categoryBits = TILE_CAT
+    sd.filter.maskBits = 0xffffffffu64
+    g.props.clear()
     let visited = Vec.filled<u8>(TILE_COUNT, 0u8)
     let row: u64 = 0
     while row < ROWS {
@@ -207,23 +226,130 @@ pub fn build_physics(mut g: Game) needs { Box2d } {
         }
         row += 1
     }
+    g.player_body = create_player_body(move g.world_id, to_m(g.px), to_my(g.py))
+    g.player_ok = true
+    let ci: u64 = 0
+    while ci < g.crates.len() {
+        let c = g.crates[ci]
+        let dx = c.x - g.px
+        let dy = c.y - g.py
+        if dx * dx + dy * dy > 2304.0 {
+            let heavy = (ci % 4u64) == 0u64
+            let half = 12.0
+            let ry = prop_rest_y(g, c.x, c.y, half)
+            if !prop_overlaps(g, c.x, ry, half, half) {
+            let cbd = Box2d.b2DefaultBodyDef()
+            cbd.type = B2_DYNAMIC_BODY
+            cbd.position = b2Vec2 { x: to_m(c.x), y: to_my(ry) }
+            cbd.linearDamping = 0.2
+            cbd.angularDamping = 2.0
+            let csd = Box2d.b2DefaultShapeDef()
+            csd.density = if heavy { 120.0 } else { 2.5 }
+            csd.material.friction = 0.6
+            csd.material.restitution = 0.0
+            csd.filter.categoryBits = PROP_CAT
+            csd.filter.maskBits = 0xffffffffu64
+            let cbody = Box2d.b2CreateBody(g.world_id, cbd)
+            let cpoly = Box2d.b2MakeBox(to_m(half), to_m(half))
+            let _ = Box2d.b2CreatePolygonShape(cbody, csd, cpoly)
+            g.props.push(Prop {
+                body: cbody, x: c.x, y: ry, angle: 0.0,
+                half_w: half, half_h: half, shape: 0u32,
+                kind: if heavy { 1u32 } else { 0u32 }
+            })
+            }
+        }
+        ci += 1
+    }
+    let bi: u64 = 0
+    while bi < g.balls.len() {
+        let b = g.balls[bi]
+        let dx = b.x - g.px
+        let dy = b.y - g.py
+        if dx * dx + dy * dy > 2304.0 {
+            let rad = 10.0
+            let ry = prop_rest_y(g, b.x, b.y, rad)
+            if !prop_overlaps(g, b.x, ry, rad, rad) {
+            let bbd = Box2d.b2DefaultBodyDef()
+            bbd.type = B2_DYNAMIC_BODY
+            bbd.position = b2Vec2 { x: to_m(b.x), y: to_my(ry) }
+            bbd.linearDamping = 0.15
+            bbd.angularDamping = 0.8
+            let bsd = Box2d.b2DefaultShapeDef()
+            bsd.density = 16.0
+            bsd.material.friction = 0.5
+            bsd.material.restitution = 0.0
+            bsd.filter.categoryBits = PROP_CAT
+            bsd.filter.maskBits = 0xffffffffu64
+            let bbody = Box2d.b2CreateBody(g.world_id, bbd)
+            let bcirc = b2Circle { center: b2Vec2 { x: 0.0, y: 0.0 }, radius: to_m(rad) }
+            let _ = Box2d.b2CreateCircleShape(bbody, bsd, bcirc)
+            g.props.push(Prop {
+                body: bbody, x: b.x, y: ry, angle: 0.0,
+                half_w: rad, half_h: rad, shape: 1u32, kind: 2u32
+            })
+            }
+        }
+        bi += 1
+    }
+}
+
+priv fn prop_overlaps(g: Game, x: f32, y: f32, hw: f32, hh: f32) -> bool {
+    let i: u64 = 0
+    while i < g.props.len() {
+        let p = g.props[i]
+        if std.f32.abs(p.x - x) < p.half_w + hw - 1.0 && std.f32.abs(p.y - y) < p.half_h + hh - 1.0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn prop_rest_y(g: Game, x: f32, y: f32, half_h: f32) -> f32 {
+    let tx = (x / 32.0).to_u64()
+    if tx >= COLS { return y }
+    let ty = (y / 32.0).to_u64()
+    while ty < ROWS {
+        let t = g.tiles[ty * COLS + tx]
+        if t == TILE_SOLID || t == TILE_PLATFORM {
+            let top = if t == TILE_PLATFORM { ty.to_f32() * 32.0 + 24.0 } else { ty.to_f32() * 32.0 }
+            return top - half_h
+        }
+        ty += 1
+    }
+    y
+}
+
+pub fn create_player_body(move world: b2WorldId, x_m: f32, y_m: f32) -> b2BodyId needs { Box2d } {
     let dd = Box2d.b2DefaultShapeDef()
-    dd.density = 1.0
+    dd.density = PLAYER_DENSITY
     dd.material.friction = 0.0
+    dd.material.restitution = 0.0
+    dd.filter.categoryBits = PLAYER_CAT
+    dd.filter.maskBits = 0xffffffffu64
     let pbd = Box2d.b2DefaultBodyDef()
     pbd.type = B2_DYNAMIC_BODY
-    pbd.position = b2Vec2 { x: to_m(g.px), y: to_my(g.py) }
-    pbd.motionLocks.angularZ = true
-    g.player_body = Box2d.b2CreateBody(g.world_id, pbd)
-    g.player_ok = true
-    let ppoly = Box2d.b2MakeBox(to_m(11.0), to_m(17.0))
-    let _ = Box2d.b2CreatePolygonShape(g.player_body, dd, ppoly)
+    pbd.position = b2Vec2 { x: x_m, y: y_m }
+    pbd.linearDamping = 0.0
+    pbd.angularDamping = 2.5
+    pbd.enableSleep = false
+    let body = Box2d.b2CreateBody(world, pbd)
+    let cap = b2Capsule {
+        center1: b2Vec2 { x: 0.0, y: -to_m(PLAYER_CAPSULE_HALF_SEG) },
+        center2: b2Vec2 { x: 0.0, y: to_m(PLAYER_CAPSULE_HALF_SEG) },
+        radius: to_m(PLAYER_CAPSULE_R)
+    }
+    let _ = Box2d.b2CreateCapsuleShape(body, dd, cap)
+    body
 }
 
 pub fn regenerate(mut g: Game) needs { Box2d } {
     let gen = generate(g.seed, g.cfg)
     g.tiles = gen.tiles
     g.emissives = gen.emissives
+    g.crates = gen.crates
+    g.balls = gen.balls
     g.px = gen.spawn_x
     g.py = gen.spawn_y
     g.prev_px = g.px
@@ -232,6 +358,9 @@ pub fn regenerate(mut g: Game) needs { Box2d } {
     g.vy = 0.0
     g.char = CharState { grounded: false, coyote: 0u32, jump_buf: 0u32, jump_hold: 0u32 }
     g.air_jumps = 0u32
+    g.balance = balance_new()
+    g.tilt = 0.0
+    g.omega = 0.0
     build_physics(mut g)
     setup_fruits(mut g)
     raster_world(mut g)
@@ -294,7 +423,10 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
         regenerate(mut g)
     }
     let jump_pressed = (input & IN_JUMP) != 0u32 && (g.prev_input & IN_JUMP) == 0u32
-    let (eff, jump_now) = char_update(mut g.char, input, probe_ground(g), g.char.grounded)
+    let slow = std.f32.abs(g.vy) < 120.0
+    let tile_g = slow && probe_ground(g)
+    let phys_g = if g.player_ok { player_supported(g.world_id, g.player_body) } else { false }
+    let (eff, jump_now) = char_update(mut g.char, input, tile_g || phys_g, false)
     let do_jump: bool = jump_now
     if !do_jump && jump_pressed && g.air_jumps > 0u32 {
         g.air_jumps -= 1u32
@@ -306,31 +438,195 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
     }
     if g.player_ok {
         let dir: f32 = if (input & IN_RIGHT) != 0u32 { 1.0 } else if (input & IN_LEFT) != 0u32 { -1.0 } else { 0.0 }
-        let cur_vel = Box2d.b2Body_GetLinearVelocity(g.player_body)
-        let vy = cur_vel.y
-        if do_jump {
-            vy = JUMP_MIN
-        } else if g.char.jump_hold > 0u32 && (eff & IN_JUMP) != 0u32 && vy > 0.0 && vy < JUMP_MAX {
-            vy = std.num.min(vy + JUMP_BOOST, JUMP_MAX)
+        let drive = PlayerDrive {
+            world: g.world_id, body: g.player_body,
+            balance: g.balance, hover: g.hover_enabled
         }
-        Box2d.b2Body_SetLinearVelocity(g.player_body, b2Vec2 { x: dir * RUN_V, y: vy })
-        Box2d.b2World_Step(g.world_id, dt, 4)
-        let tr2 = Box2d.b2Body_GetTransform(g.player_body)
-        let vel2 = Box2d.b2Body_GetLinearVelocity(g.player_body)
-        g.px = to_px(tr2.p.x)
-        g.py = to_py(tr2.p.y)
-        g.vx = to_px(vel2.x)
-        g.vy = -to_px(vel2.y)
-        g.char.grounded = vel2.y.abs() < 0.7 && probe_ground(g)
+        let rb = drive_step(mut drive, dir, do_jump, (eff & IN_JUMP) != 0u32, dt)
+        g.balance = drive.balance
+        g.px = to_px(rb.x)
+        g.py = to_py(rb.y)
+        g.vx = to_px(rb.vx)
+        g.vy = -to_px(rb.vy)
+        g.tilt = rb.tilt
+        g.omega = rb.omega
+        g.char.grounded = rb.grounded || (std.f32.abs(g.vy) < 120.0 && probe_ground(g))
         if g.char.grounded { g.air_jumps = 1u32 }
         let _ = g.ecs.set_velocity(0u32, g.vx, g.vy)
+        sync_props(mut g)
     }
     animate_fruits(mut g)
     g.prev_input = input
 }
 
+@derive(Copy)
+pub struct PlayerDrive {
+    pub world: b2WorldId
+    pub body: b2BodyId
+    pub balance: BalanceState
+    pub hover: bool
+}
+
+@derive(Copy)
+pub struct DriveReadback {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub tilt: f32
+    pub omega: f32
+    pub fx: f32
+    pub authority: f32
+    pub grounded: bool
+}
+
+pub fn player_supported(world: b2WorldId, body: b2BodyId) -> bool needs { Box2d } {
+    let tr = Box2d.b2Body_GetTransform(body)
+    let vel = Box2d.b2Body_GetLinearVelocity(body)
+    if vel.y > 0.8 || vel.y < -2.5 { return false }
+    let filter = b2QueryFilter { categoryBits: QUERY_CAT, maskBits: QUERY_MASK_SUPPORT }
+    let len_px = PLAYER_HALF_H + HOVER_RIDE_PX + 4.0
+    let len_m = to_m(len_px)
+    let offs: [f32; 3] = [-6.0, 0.0, 6.0]
+    let i: u64 = 0
+    while i < 3u64 {
+        let origin = b2Vec2 { x: tr.p.x + to_m(offs[i]), y: tr.p.y }
+        let hit = Box2d.b2World_CastRayClosest(world, origin, b2Vec2 { x: 0.0, y: -len_m }, filter)
+        if hit.hit && hit.normal.y > 0.45 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn rot_local(rot: b2Rot, lx_m: f32, ly_m: f32) -> b2Vec2 {
+    b2Vec2 { x: rot.c * lx_m - rot.s * ly_m, y: rot.s * lx_m + rot.c * ly_m }
+}
+
+priv fn hover_ray_lift(world: b2WorldId, body: b2BodyId, rot: b2Rot, pos: b2Vec2, vel_y: f32, mass: f32) -> f32 needs { Box2d } {
+    let filter = b2QueryFilter { categoryBits: QUERY_CAT, maskBits: QUERY_MASK_SUPPORT }
+    let offs: [f32; 3] = [-6.0, 0.0, 6.0]
+    let ray_len = HOVER_RAY_PX + 1.5
+    let ray_m = to_m(ray_len)
+    let best: f32 = HOVER_RAY_PX + 1.0
+    let found = false
+    let i: u64 = 0
+    while i < 3u64 {
+        let ox = offs[i]
+        let h = PLAYER_CAPSULE_HALF_SEG + std.f32.sqrt(std.num.max(PLAYER_CAPSULE_R * PLAYER_CAPSULE_R - ox * ox, 0.0))
+        let local_y = -(h - 1.5)
+        let w = rot_local(rot, to_m(ox), to_m(local_y))
+        let origin = b2Vec2 { x: pos.x + w.x, y: pos.y + w.y }
+        let hit = Box2d.b2World_CastRayClosest(world, origin, b2Vec2 { x: 0.0, y: -ray_m }, filter)
+        if hit.hit && hit.normal.y > 0.35 {
+            let d = hit.fraction * ray_len - 1.5
+            let gap = std.num.max(d, 0.0)
+            if gap < best { best = gap }
+            found = true
+        }
+        i += 1
+    }
+    if !found { return 0.0 }
+    let v_down = -vel_y * SCALE
+    let cap = mass * 30.0 * HOVER_MAX_LIFT_MULT
+    hover_force(best, v_down, HOVER_RIDE_PX, HOVER_RAY_PX, HOVER_HERTZ, HOVER_ZETA, mass, 30.0, cap)
+}
+
+priv fn step_assist_force(world: b2WorldId, pos: b2Vec2, dir: f32, cur_vy: f32, mass: f32, dt: f32) -> f32 needs { Box2d } {
+    let filter = b2QueryFilter { categoryBits: QUERY_CAT, maskBits: QUERY_MASK_TILES }
+    let origin_l = b2Vec2 { x: pos.x, y: pos.y - to_m(PLAYER_HALF_H - 2.0) }
+    let wall = Box2d.b2World_CastRayClosest(world, origin_l, b2Vec2 { x: dir * to_m(PLAYER_CAPSULE_R + 4.0), y: 0.0 }, filter)
+    if !wall.hit { return 0.0 }
+    let origin_c = b2Vec2 { x: pos.x, y: pos.y + to_m(PLAYER_HALF_H + 2.0) }
+    let clear = Box2d.b2World_CastRayClosest(world, origin_c, b2Vec2 { x: dir * to_m(PLAYER_CAPSULE_R + 24.0), y: 0.0 }, filter)
+    if clear.hit { return 0.0 }
+    step_lift_force(cur_vy, mass, dt, STEP_CLIMB_VY, STEP_ASSIST_ACCEL)
+}
+
+pub fn drive_step(mut d: PlayerDrive, dir: f32, do_jump: bool, jump_boost: bool, dt: f32) -> DriveReadback needs { Box2d } {
+    let tr0 = Box2d.b2Body_GetTransform(d.body)
+    let rot0 = tr0.q
+    let vel0 = Box2d.b2Body_GetLinearVelocity(d.body)
+    let omega0 = Box2d.b2Body_GetAngularVelocity(d.body)
+    let mass = Box2d.b2Body_GetMass(d.body)
+    if mass < 0.001 { mass = 0.001 }
+    let inertia = Box2d.b2Body_GetRotationalInertia(d.body)
+    let angle0 = angle_from_rot(rot0)
+    let grounded = player_supported(d.world, d.body)
+    let (auth, gain) = balance_authority(d.balance)
+    let out = control_forces(
+        dir, RUN_V, vel0.x, vel0.y, mass, inertia, dt, grounded,
+        do_jump, jump_boost, JUMP_MIN, JUMP_MAX, JUMP_BOOST,
+        angle0, omega0, auth, gain
+    )
+    Box2d.b2Body_ApplyForceToCenter(d.body, b2Vec2 { x: out.fx, y: out.fy }, true)
+    if out.torque != 0.0 { Box2d.b2Body_ApplyTorque(d.body, out.torque, true) }
+    if out.jump_impulse > 0.0 {
+        Box2d.b2Body_ApplyLinearImpulseToCenter(d.body, b2Vec2 { x: 0.0, y: out.jump_impulse }, true)
+    }
+    let jump_dv = if out.jump_impulse > 0.0 { out.jump_impulse / mass } else { 0.0 }
+    let fx_total = out.fx
+    let fy_total = out.fy
+    if d.hover && auth > 0.0 {
+        if out.jump_impulse <= 0.0 {
+            let lift = hover_ray_lift(d.world, d.body, rot0, tr0.p, vel0.y, mass)
+            if lift > 0.0 {
+                Box2d.b2Body_ApplyForceToCenter(d.body, b2Vec2 { x: 0.0, y: lift }, true)
+                fy_total += lift
+            }
+        }
+        if dir != 0.0 {
+            let sf = step_assist_force(d.world, tr0.p, dir, vel0.y, mass, dt)
+            if sf > 0.0 {
+                Box2d.b2Body_ApplyForceToCenter(d.body, b2Vec2 { x: 0.0, y: sf }, true)
+                fy_total += sf
+            }
+        }
+    }
+    Box2d.b2World_Step(d.world, dt, 4)
+    let tr1 = Box2d.b2Body_GetTransform(d.body)
+    let vel1 = Box2d.b2Body_GetLinearVelocity(d.body)
+    let omega = Box2d.b2Body_GetAngularVelocity(d.body)
+    let tilt_raw = angle_from_rot(tr1.q)
+    let pos = tr1.p
+    let rot = tr1.q
+    let ct = clamp_tilt(tilt_raw, MAX_TILT)
+    if ct != tilt_raw {
+        rot = b2Rot { c: std.f32.cos(ct), s: std.f32.sin(ct) }
+        Box2d.b2Body_SetTransform(d.body, pos, rot)
+        omega = 0.0
+        Box2d.b2Body_SetAngularVelocity(d.body, 0.0)
+    }
+    if std.f32.abs(omega) > MAX_OMEGA {
+        omega = if omega > 0.0 { MAX_OMEGA } else { -MAX_OMEGA }
+        Box2d.b2Body_SetAngularVelocity(d.body, omega)
+    }
+    let tilt_out = angle_from_rot(rot)
+    let dvx_ext = (vel1.x - vel0.x) - (fx_total / mass) * dt
+    let dvy_ext = (vel1.y - vel0.y) + 30.0 * dt - (fy_total / mass) * dt - jump_dv
+    balance_tick(mut d.balance)
+    let _ = balance_trigger(mut d.balance, dvx_ext, dvy_ext, tilt_out, omega)
+    let grounded_out = player_supported(d.world, d.body)
+    DriveReadback {
+        x: pos.x, y: pos.y, vx: vel1.x, vy: vel1.y,
+        tilt: tilt_out, omega: omega, fx: out.fx,
+        authority: balance_authority(d.balance).0, grounded: grounded_out
+    }
+}
+
+pub fn impulse_player(mut g: Game, dvx_px: f32, dvy_px: f32, spin: f32) needs { Box2d } {
+    if !g.player_ok { return }
+    let m = Box2d.b2Body_GetMass(g.player_body)
+    let dvx = to_m(dvx_px)
+    let dvy = -to_m(dvy_px)
+    let imp = b2Vec2 { x: dvx * m, y: dvy * m }
+    let _ = Box2d.b2Body_ApplyLinearImpulseToCenter(g.player_body, imp, true)
+    let inertia = Box2d.b2Body_GetRotationalInertia(g.player_body)
+    let _ = Box2d.b2Body_ApplyAngularImpulse(g.player_body, spin * inertia, true)
+    let _ = balance_trigger(mut g.balance, dvx, dvy, g.tilt, spin)
+}
+
 priv fn probe_ground(g: Game) -> bool {
-    let feet = g.py + 17.0
+    let feet = g.py + PLAYER_HALF_H
     ground_probe(g.tiles.view_of(), COLS, ROWS, g.px, feet, 32.0)
 }
 
@@ -397,47 +693,52 @@ priv fn paint_emissive(mut g: Game, cx: f32, cy: f32, cr: f32, cg: f32, cb: f32,
     }
 }
 
+priv fn base_rgb(t: u8, tx: u64, ty: u64, lx: u64, ly: u64) -> (f32, f32, f32) {
+    let ar: f32 = 0.23
+    let ag: f32 = 0.25
+    let ab: f32 = 0.33
+    if t == TILE_SOLID {
+        let hv = (tx * 31u64 + ty * 17u64) % 7u64
+        let shade = 0.80 + 0.05 * hv.to_f32()
+        let mortar = if lx <= 1u64 || ly <= 1u64 || (ly % 16u64) <= 1u64 { 0.48 } else { 1.0 }
+        ar = 0.55 * shade * mortar
+        ag = 0.58 * shade * mortar
+        ab = 0.65 * shade * mortar
+    } else {
+        let checker = if ((tx + ty) % 2u64) == 0u64 { 1.0 } else { 0.86 }
+        ar = ar * checker
+        ag = ag * checker
+        ab = ab * checker
+        if t == TILE_NEON || t == TILE_CRYSTAL {
+            ar = 0.30
+            ag = 0.32
+            ab = 0.40
+        } else if t == TILE_PLATFORM {
+            if ly >= 24u64 {
+                let top = ly == 24u64 || ly == 25u64
+                ar = if top { 0.82 } else { 0.58 }
+                ag = if top { 0.64 } else { 0.42 }
+                ab = if top { 0.38 } else { 0.26 }
+            }
+        }
+    }
+    (ar, ag, ab)
+}
+
 priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
     let t = g.tiles[ty * COLS + tx]
-    let solid: bool = t == TILE_SOLID
+    let solid = t == TILE_SOLID
     let ly: u64 = 0
     while ly < 32u64 {
         let lx: u64 = 0
         while lx < 32u64 {
-            let ar: f32 = 0.23
-            let ag: f32 = 0.25
-            let ab: f32 = 0.33
-            if solid {
-                let hv = (tx * 31u64 + ty * 17u64) % 7u64
-                let shade = 0.80 + 0.05 * hv.to_f32()
-                let mortar = if lx <= 1u64 || ly <= 1u64 || (ly % 16u64) <= 1u64 { 0.48 } else { 1.0 }
-                ar = 0.55 * shade * mortar
-                ag = 0.58 * shade * mortar
-                ab = 0.65 * shade * mortar
-            } else {
-                let checker = if ((tx + ty) % 2u64) == 0u64 { 1.0 } else { 0.86 }
-                ar = ar * checker
-                ag = ag * checker
-                ab = ab * checker
-                if t == TILE_NEON || t == TILE_CRYSTAL {
-                    ar = 0.30
-                    ag = 0.32
-                    ab = 0.40
-                } else if t == TILE_PLATFORM {
-                    if ly >= 24u64 {
-                        let top = ly == 24u64 || ly == 25u64
-                        ar = if top { 0.82 } else { 0.58 }
-                        ag = if top { 0.64 } else { 0.42 }
-                        ab = if top { 0.38 } else { 0.26 }
-                    }
-                }
-            }
+            let rgb = base_rgb(t, tx, ty, lx, ly)
             let x = tx * 32u64 + lx
             let y = ty * 32u64 + ly
             let idx = (y * SCENE_W + x) * 4u64
-            g.albedo[idx] = to_byte(ar)
-            g.albedo[idx + 1u64] = to_byte(ag)
-            g.albedo[idx + 2u64] = to_byte(ab)
+            g.albedo[idx] = to_byte(rgb.0)
+            g.albedo[idx + 1u64] = to_byte(rgb.1)
+            g.albedo[idx + 2u64] = to_byte(rgb.2)
             g.albedo[idx + 3u64] = 255u8
             g.occ[idx] = if solid { 255u8 } else { 0u8 }
             g.occ[idx + 1u64] = 0u8
@@ -449,7 +750,144 @@ priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
     }
 }
 
-pub fn queue_dirty_rect(mut g: Game, x: u32, y: u32, w: u32, h: u32) {
+priv fn prop_box(p: Prop) -> (u64, u64, u64, u64) {
+    let rad = prop_bound(p.half_w, p.half_h, p.shape) + 1.0
+    let x0f = std.num.max(0.0, p.x - rad)
+    let y0f = std.num.max(0.0, p.y - rad)
+    let x1f = std.num.min(SCENE_W.to_f32(), p.x + rad + 1.0)
+    let y1f = std.num.min(SCENE_H.to_f32(), p.y + rad + 1.0)
+    if x1f <= x0f || y1f <= y0f { return (0u64, 0u64, 0u64, 0u64) }
+    (x0f.to_u64(), y0f.to_u64(), x1f.to_u64(), y1f.to_u64())
+}
+
+priv fn draw_prop_clipped(mut g: Game, p: Prop, rx0: u64, ry0: u64, rx1: u64, ry1: u64) {
+    let (bx0, by0, bx1, by1) = prop_box(p)
+    let x0 = std.num.max(bx0, rx0)
+    let y0 = std.num.max(by0, ry0)
+    let x1 = std.num.min(bx1, rx1)
+    let y1 = std.num.min(by1, ry1)
+    if x1 <= x0 || y1 <= y0 { return }
+    let c = std.f32.cos(p.angle)
+    let sn = std.f32.sin(p.angle)
+    let y = y0
+    while y < y1 {
+        let dy = y.to_f32() + 0.5 - p.y
+        let x = x0
+        while x < x1 {
+            let dx = x.to_f32() + 0.5 - p.x
+            let lx = dx * c - dy * sn
+            let ly = -dx * sn - dy * c
+            let sm = prop_sample(p.kind, p.shape, p.half_w, p.half_h, lx, ly)
+            if sm.0 {
+                let idx = (y * SCENE_W + x) * 4u64
+                g.albedo[idx] = to_byte(sm.1)
+                g.albedo[idx + 1u64] = to_byte(sm.2)
+                g.albedo[idx + 2u64] = to_byte(sm.3)
+                g.albedo[idx + 3u64] = 255u8
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn draw_props_in_rect(mut g: Game, r: DirtyRect) {
+    let rx0 = r.x.to_u64()
+    let ry0 = r.y.to_u64()
+    let rx1 = rx0 + r.w.to_u64()
+    let ry1 = ry0 + r.h.to_u64()
+    let i: u64 = 0
+    while i < g.props.len() {
+        let p = g.props[i]
+        let (bx0, by0, bx1, by1) = prop_box(p)
+        if bx1 > rx0 && bx0 < rx1 && by1 > ry0 && by0 < ry1 {
+            draw_prop_clipped(mut g, p, rx0, ry0, rx1, ry1)
+        }
+        i += 1
+    }
+}
+
+priv fn paint_all_props(mut g: Game) {
+    let i: u64 = 0
+    while i < g.props.len() {
+        draw_prop_clipped(mut g, g.props[i], 0u64, 0u64, SCENE_W, SCENE_H)
+        i += 1
+    }
+}
+
+priv fn clear_rect_base(mut g: Game, r: DirtyRect) {
+    let y = r.y
+    while y < r.y + r.h {
+        let yy = y.to_u64()
+        let ty = yy / 32u64
+        let ly = yy % 32u64
+        let x = r.x
+        while x < r.x + r.w {
+            let xx = x.to_u64()
+            let tx = xx / 32u64
+            let lx = xx % 32u64
+            if tx < COLS && ty < ROWS {
+                let t = g.tiles[ty * COLS + tx]
+                let rgb = base_rgb(t, tx, ty, lx, ly)
+                let idx = (yy * SCENE_W + xx) * 4u64
+                g.albedo[idx] = to_byte(rgb.0)
+                g.albedo[idx + 1u64] = to_byte(rgb.1)
+                g.albedo[idx + 2u64] = to_byte(rgb.2)
+                g.albedo[idx + 3u64] = 255u8
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn sync_props(mut g: Game) needs { Box2d } {
+    if g.props.len() == 0u64 { return }
+    let rects: Vec<DirtyRect> = []
+    let i: u64 = 0
+    while i < g.props.len() {
+        let p = g.props[i]
+        let tr = Box2d.b2Body_GetTransform(p.body)
+        let nx = to_px(tr.p.x)
+        let ny = to_py(tr.p.y)
+        let na = angle_from_rot(tr.q)
+        if std.f32.abs(nx - p.x) > 0.05 || std.f32.abs(ny - p.y) > 0.05 || std.f32.abs(na - p.angle) > 0.003 {
+            let rad = prop_bound(p.half_w, p.half_h, p.shape) + 2.0
+            add_prop_rect(mut rects, p.x, p.y, rad)
+            add_prop_rect(mut rects, nx, ny, rad)
+            let np = Prop {
+                body: p.body, x: nx, y: ny, angle: na,
+                half_w: p.half_w, half_h: p.half_h, shape: p.shape, kind: p.kind
+            }
+            g.props[i] = np
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < rects.len() {
+        let r = rects[j]
+        clear_rect_base(mut g, r)
+        draw_props_in_rect(mut g, r)
+        queue_dirty_rect(mut g, r.x, r.y, r.w, r.h)
+        j += 1
+    }
+}
+
+priv fn add_prop_rect(mut rects: Vec<DirtyRect>, cx: f32, cy: f32, rad: f32) {
+    let x0f = std.num.max(0.0, cx - rad)
+    let y0f = std.num.max(0.0, cy - rad)
+    let x1f = std.num.min(SCENE_W.to_f32(), cx + rad)
+    let y1f = std.num.min(SCENE_H.to_f32(), cy + rad)
+    if x1f <= x0f || y1f <= y0f { return }
+    let x0 = x0f.to_u64()
+    let y0 = y0f.to_u64()
+    let x1 = std.num.min(x1f.to_u64() + 1u64, SCENE_W)
+    let y1 = std.num.min(y1f.to_u64() + 1u64, SCENE_H)
+    if x1 <= x0 || y1 <= y0 { return }
+    rects_push(mut rects, 32u64, x0.to_u32(), y0.to_u32(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
+}
+
+priv fn rects_push(mut rects: Vec<DirtyRect>, max_rects: u64, x: u32, y: u32, w: u32, h: u32) {
     if w == 0u32 || h == 0u32 { return }
     let x0_64 = std.num.min(x.to_u64(), SCENE_W)
     let y0_64 = std.num.min(y.to_u64(), SCENE_H)
@@ -460,48 +898,52 @@ pub fn queue_dirty_rect(mut g: Game, x: u32, y: u32, w: u32, h: u32) {
     let y0: u32 = y0_64.to_u32()
     let x1 = x1_64.to_u32()
     let y1 = y1_64.to_u32()
-    if g.dirty_rects.len() >= MAX_DIRTY_RECTS {
+    if rects.len() >= max_rects {
         let bx0 = x0
         let by0 = y0
         let bx1 = x1
         let by1 = y1
         let i: u64 = 0
-        while i < g.dirty_rects.len() {
-            let r = g.dirty_rects[i]
+        while i < rects.len() {
+            let r = rects[i]
             bx0 = std.num.min(bx0, r.x)
             by0 = std.num.min(by0, r.y)
             bx1 = std.num.max(bx1, r.x + r.w)
             by1 = std.num.max(by1, r.y + r.h)
             i += 1
         }
-        g.dirty_rects.clear()
-        g.dirty_rects.push(DirtyRect { x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0 })
+        rects.clear()
+        rects.push(DirtyRect { x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0 })
         return
     }
     let changed = true
     while changed {
         changed = false
         let i: u64 = 0
-        while i < g.dirty_rects.len() {
-            let r = g.dirty_rects[i]
+        while i < rects.len() {
+            let r = rects[i]
             if r.x <= x1 && r.x + r.w >= x0 && r.y <= y1 && r.y + r.h >= y0 {
                 x0 = std.num.min(x0, r.x)
                 y0 = std.num.min(y0, r.y)
                 x1 = std.num.max(x1, r.x + r.w)
                 y1 = std.num.max(y1, r.y + r.h)
-                let last = g.dirty_rects.len() - 1u64
+                let last = rects.len() - 1u64
                 if i != last {
-                    let moved = g.dirty_rects[last]
-                    g.dirty_rects[i] = moved
+                    let moved = rects[last]
+                    rects[i] = moved
                 }
-                g.dirty_rects.truncate(last)
+                rects.truncate(last)
                 changed = true
             } else {
                 i += 1
             }
         }
     }
-    g.dirty_rects.push(DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    rects.push(DirtyRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+pub fn queue_dirty_rect(mut g: Game, x: u32, y: u32, w: u32, h: u32) {
+    rects_push(mut g.dirty_rects, MAX_DIRTY_RECTS, x, y, w, h)
 }
 
 pub fn raster_world(mut g: Game) {
@@ -520,6 +962,7 @@ pub fn raster_world(mut g: Game) {
         paint_emissive(mut g, e.x, e.y, e.cr, e.cg, e.cb, true)
         i += 1
     }
+    paint_all_props(mut g)
     g.dirty = true
     g.dirty_rects.clear()
 }
@@ -540,7 +983,9 @@ pub fn raster_tile(mut g: Game, tx: u64, ty: u64) {
         }
         i += 1
     }
-    queue_dirty_rect(mut g, (tx * 32u64).to_u32(), (ty * 32u64).to_u32(), 32u32, 32u32)
+    let rect = DirtyRect { x: (tx * 32u64).to_u32(), y: (ty * 32u64).to_u32(), w: 32u32, h: 32u32 }
+    draw_props_in_rect(mut g, rect)
+    queue_dirty_rect(mut g, rect.x, rect.y, rect.w, rect.h)
 }
 
 pub fn set_tile_live(mut g: Game, tx: u64, ty: u64, v: u8) needs { Box2d } {
@@ -549,11 +994,13 @@ pub fn set_tile_live(mut g: Game, tx: u64, ty: u64, v: u8) needs { Box2d } {
     let old = g.tiles[idx]
     if old == v { return }
     g.tiles[idx] = v
-    raster_tile(mut g, tx, ty)
     let old_phys = old == TILE_SOLID || old == TILE_PLATFORM
     let new_phys = v == TILE_SOLID || v == TILE_PLATFORM
     if old_phys || new_phys {
         build_physics(mut g)
+        raster_world(mut g)
+    } else {
+        raster_tile(mut g, tx, ty)
     }
 }
 

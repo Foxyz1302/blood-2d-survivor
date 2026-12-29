@@ -214,7 +214,7 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
         let fx = std.f32.cos(g.facing)
         let fy = std.f32.sin(g.facing)
         let ft0 = Sdl.ticks_ns()
-        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, false)
+        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.tilt, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, false)
         let _ = GpuExec.gpu_time_ns(g.passes.ctx, mut GPU_TIMES.slice_mut(0, 2))
         let ft_ns = Sdl.ticks_ns() - ft0
         let slot = frame_total % FRAME_STATS_WINDOW
@@ -255,7 +255,7 @@ priv fn render_readback(mut g: Game) -> u8 needs { GpuExec, GpuSweep, GpuUpload,
     let k: u64 = 0u64
     while k < settle {
         let up: bool = g.dirty && k == 0u64
-        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, up, g.dirty_rects.view_of(), g.px, g.py, fx, fy, g.flash_mode, g.time, vx, vy_cam, vw, vh, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
+        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, up, g.dirty_rects.view_of(), g.px, g.py, fx, fy, g.tilt, g.flash_mode, g.time, vx, vy_cam, vw, vh, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
         if k == 0u32 {
             g.dirty = false
             g.dirty_rects.clear()
@@ -328,6 +328,18 @@ priv fn run_headless(mut g: Game, frames: u64, out: str, dark: bool) -> u8 needs
     0
 }
 
+priv fn env_fling_frame() -> Option<u64> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("B2D_FLING")
+    if raw is .Some(v) {
+        let n = try { std.num.parse_u64(v)? } catch {
+            std.Malformed { .. } => { return .None },
+            std.Overflow { .. } => { return .None }
+        }
+        return .Some(n)
+    }
+    .None
+}
+
 priv fn run_env_shot(mut g: Game, spec: str) -> u8 needs { GpuExec, GpuSweep, GpuUpload, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let parts = spec.split(":")
     if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
@@ -338,8 +350,10 @@ priv fn run_env_shot(mut g: Game, spec: str) -> u8 needs { GpuExec, GpuSweep, Gp
         std.Malformed { .. } => { std.sys.Stdio.eprintln("v2: bad B2D_SHOT frame: ${parts[0]}"); return 1 },
         std.Overflow { .. } => { std.sys.Stdio.eprintln("v2: bad B2D_SHOT frame: ${parts[0]}"); return 1 }
     }
+    let fling = env_fling_frame()
     let i: u64 = 0
     while i < frame {
+        if fling is .Some(ff) && i == ff { impulse_player(mut g, -700.0, 120.0, 8.5) }
         step(mut g, scripted_input(i, false), DT)
         i += 1
     }
@@ -369,8 +383,10 @@ priv fn run_env_film(mut g: Game, spec: str, every_raw: Option<str>) -> u8 needs
         every = if n == 0u64 { 1u64 } else { n }
     }
     let prefix = parts[1]
+    let fling = env_fling_frame()
     let i: u64 = 0
     while i < frames {
+        if fling is .Some(ff) && i == ff { impulse_player(mut g, -700.0, 120.0, 8.5) }
         if i % every == 0u64 {
             if render_readback(mut g) != 0 { return 1 }
             let out = "${prefix}_${pad3(i)}.png"
@@ -412,7 +428,7 @@ priv fn run_bench(mut g: Game, frames: u64) -> u8 needs { Sdl, GpuExec, GpuSweep
     let nsamples: u64 = 0
     let i: u64 = 0
     while i < frames {
-        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), g.px, g.py, 1.0, 0.0, g.flash_mode, g.time, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
+        let _ = Passes.frame(mut g.passes, g.albedo, g.occ, g.dirty, g.dirty_rects.view_of(), g.px, g.py, 1.0, 0.0, g.tilt, g.flash_mode, g.time, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
         if GpuExec.gpu_time_ns(g.passes.ctx, mut gts.slice_mut(0, 2)) == 1 {
             compute_samples[nsamples] = gts[0]
             draw_samples[nsamples] = gts[1]
@@ -464,6 +480,9 @@ pub fn main() -> u8 {
         if film is .Some(spec) {
             let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }
             return run_env_film(mut g, spec, std.sys.Env.var("B2D_EVERY"))
+        }
+        if args.len() >= 1 && args[0] == "--phystest" {
+            return run_phys_test()
         }
         if args.len() >= 1 && args[0] == "--jumptest" {
             let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }
