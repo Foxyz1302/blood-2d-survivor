@@ -1,16 +1,29 @@
 namespace game
 
-pub fn new_game(sdl_window: u64, seed: u64) -> Game needs { GpuExec, Box2d, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn new_game(sdl_window: u64, seed: u64) -> Game needs { GpuExec, Box2d, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let cfg = load_config("gen_config.json")?
     let cfg_bytes = std.sys.Fs.read("gen_config.json")?
     let passes = Passes.setup(sdl_window)
-    new_game_core(seed, cfg, move passes, move cfg_bytes)
+    let g = new_game_core(seed, cfg, move passes, move cfg_bytes)
+    reload_assets(mut g)
+    g
 }
 
-priv fn reload_assets(mut g: Game) needs { GpuExec, Box2d, std.sys.Fs } {
+priv fn reload_assets(mut g: Game) needs { GpuExec, Box2d, std.sys.Fs, std.sys.Stdio } {
     let n = Passes.reload(mut g.passes)
     g.reloads += n
     if n > 0u32 { g.dirty = true }
+    let tb = try { std.sys.Fs.read("tuning.json")? } catch { std.sys.IoError { .. } => [] }
+    if tb.len() > 0u64 && tb != g.last_tuning {
+        let t: Option<Tuning> = try { .Some(std.json.decode<Tuning>(std.text.from_utf8_slice(tb.view_of())?)?) } catch {
+            std.Malformed { .. } | std.json.Bad { .. } => .None
+        }
+        if t is .Some(v) {
+            apply_tuning(g.passes.ctx, v)
+            std.sys.Stdio.eprintln("tuning: applied tuning.json")
+        }
+        g.last_tuning = tb
+    }
     let cfg_bytes = try { std.sys.Fs.read("gen_config.json")? } catch { std.sys.IoError { .. } => [] }
     if cfg_bytes.len() > 0u64 && cfg_bytes != g.last_cfg {
         let cfg = try {

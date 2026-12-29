@@ -17,6 +17,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
 - Native: `$BLOOD check`, `$BLOOD test` (40 tests), `$BLOOD build --release -o v2`.
+- Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
