@@ -95,7 +95,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let mx = md - vec2i(1, 1);
   if (u.reserved1 > 0.5) {
     var m: f32 = 0.0;
-    for (var k: i32 = -8; k <= 8; k += 1) {
+    for (var k: i32 = -1; k <= 1; k += 1) {
       let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
       m = max(m, textureLoad(t0, q, 0).r);
     }
@@ -103,9 +103,9 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   var sum: f32 = 0.0;
-  for (var k: i32 = -8; k <= 8; k += 1) {
+  for (var k: i32 = -1; k <= 1; k += 1) {
     let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
     sum += KW[k + 8] * textureLoad(t0, q, 0).r;
   }
-  textureStore(outImg, here, vec4f(clamp(sum, 0.0, 1.0), 1.0, beam, 1.0));
+  textureStore(outImg, here, vec4f(clamp(sum / 0.30311, 0.0, 1.0), 1.0, beam, 1.0));
 }

@@ -119,11 +119,11 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   into GBA; row 0 is ordinary solid border, no lamp table.
 - Vision is a blurred visibility mask built from the exact clean baseline
   per-pixel 32px tile-DDA (`shaders/vis_raw.wgsl`: same `visibility_at` and
-  `wall_depth=32`/`wall_fade=12` geometry as clean baseline `b521a9f`), then
+  `WALL_DEPTH=0`/`WALL_FADE=12` and ±1 mask px dilation/±1 Gaussian tap visibility), then
   `shaders/vis_blur.wgsl` then runs max-dilation passes (reserved1>0.5; radius
   8 mask px ≈16 scene px horizontal then vertical; raw slot 6 → 8 → 7) for
   finite-radius see-around, followed by separable 17-tap Gaussian blur passes
-  (sigma 4 mask px; reserved1=0; 7 → 6 → 7) and composite samples slot 7
+  (±1 tap normalized Gaussian; reserved1=0; 7 → 6 → 7) and composite samples slot 7
   bilinearly via binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8,
   fixed 80×80 dispatch grid (5 mask dispatches). This gives radius vision and
   a wide smooth edge without changing baseline shadow geometry/corners.
