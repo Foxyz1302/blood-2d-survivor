@@ -53,7 +53,7 @@ struct Params {
   flash_bounce_gain: f32,
   player_cos: f32,
   player_sin: f32,
-  reserved8: f32,
+  prop_vision_mode: f32,
   reserved9: f32,
   step: u32,
   frame: u32,
