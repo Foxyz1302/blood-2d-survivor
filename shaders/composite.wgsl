@@ -53,7 +53,7 @@ struct Params {
   bounce_gain: f32,
   beam_penumbra: f32,
   direct_beam_gain: f32,
-  reserved5: f32,
+  flash_bounce_gain: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,
@@ -153,6 +153,26 @@ fn sample_radiance(uv: vec2f) -> vec4f {
   return mix(a, b, fr.y);
 }
 
+fn sample_indirect(uv: vec2f) -> vec3f {
+  let dims = vec2i(max(i32(u.light_w), 1), max(i32(u.light_h), 1));
+  let fu = clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(dims);
+  let c = clamp(vec2i(i32(floor(fu.x)), i32(floor(fu.y))), vec2i(0), dims - vec2i(1));
+  let cw = f32(u.scene_w) / f32(dims.x);
+  let ch = f32(u.scene_h) / f32(dims.y);
+  let maxc = vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1);
+  var sum = vec3f(0.0);
+  var wsum = 0.0;
+  var dirs = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+  for (var k = 0; k < 4; k++) {
+    let np = clamp(c + dirs[k], vec2i(0), dims - vec2i(1));
+    let nc = clamp(vec2i(i32(floor((f32(np.x) + 0.5) * cw)), i32(floor((f32(np.y) + 0.5) * ch))), vec2i(0), maxc);
+    let open = select(0.0, 1.0, textureLoad(t2, nc, 0).r < 0.5);
+    sum += textureLoad(t1, np, 0).rgb * open;
+    wsum += open;
+  }
+  return sum / max(wsum, 1.0);
+}
+
 fn bloom_emission(p: vec2f) -> vec3f {
   let sigma = max(u.bloom_sigma, 1.0);
   let spacing = max(u.bloom_radius, 1.0);
@@ -182,7 +202,11 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let pi = clamp(vec2i(i32(floor(sp.x)), i32(floor(sp.y))),
                  vec2i(0, 0), vec2i(i32(u.scene_w) - 1, i32(u.scene_h) - 1));
   let uv = sp / scene_dims;
-  let rad = sample_radiance(uv);
+  let here = occ_at(sp);
+  let rad4 = sample_radiance(uv);
+  // Solid faces do not receive their own bounce emission; they are lit by
+  // radiance arriving from adjacent open cells plus the analytic direct cone.
+  let rad = select(rad4.rgb, sample_indirect(uv), here.r >= 0.5);
   let mv = mask_sample(pos.xy / outdims);
   let vis = mv.x;
   let beam = mv.z;
@@ -197,18 +221,17 @@ fn bloom_emission(p: vec2f) -> vec3f {
     return vec4f(col, 1.0);
   }
   let alb = textureLoad(t0, pi, 0).rgb;
-  let here = occ_at(sp);
   let facing = vec2f(u.facing_x, u.facing_y);
   let fc = pp + facing * u.flash_offset;
   let fscale = flash_scale(u.flash_mode, u.time);
   let emit_near = bloom_emission(sp) * vis;
   let pdist = length(sp - pp);
-  let lum = dot(rad.rgb * vis * u.radiance_gain, vec3f(0.2126, 0.7152, 0.0722));
+  let lum = dot(rad * vis * u.radiance_gain, vec3f(0.2126, 0.7152, 0.0722));
   let dark = 1.0 - smooth01(lum / 0.18);
   let pr = max(u.personal_radius, 1.0);
   let personal = smooth01((pr - pdist) / (pr * 0.8)) * vis * dark;
   let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
-  var col = alb * (ambient + rad.rgb * vis * u.radiance_gain
+  var col = alb * (ambient + rad * vis * u.radiance_gain
                    + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain
                    + emit_near * u.emit_near_gain
                    + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * vis * u.direct_beam_gain);
@@ -220,7 +243,7 @@ fn bloom_emission(p: vec2f) -> vec3f {
   col += em * vis * u.core_gain;
   if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
     let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
-    let recv = 0.20 + rad.rgb * vis * u.radiance_gain
+    let recv = 0.20 + rad4.rgb * vis * u.radiance_gain
              + vec3f(u.beam_r, u.beam_g, u.beam_b) * fscale * u.beam_gain * 0.7;
     let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
     col = base * clamp(recv, vec3f(0.20), vec3f(1.8));

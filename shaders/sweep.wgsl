@@ -59,7 +59,7 @@ struct Params {
   reserved2: f32,
   reserved3: f32,
   reserved4: f32,
-  reserved5: f32,
+  flash_bounce_gain: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,

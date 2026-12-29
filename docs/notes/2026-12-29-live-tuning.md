@@ -11,6 +11,7 @@ frame by `reload_assets` in `src/main.blood`:
 | `bounce_gain` | 172 | temporal albedo bounce strength (0..0.95) |
 | `beam_penumbra` | 176 | flashlight shadow softness past first wall |
 | `direct_beam_gain` | 180 | flashlight intensity (single scalar, area-independent) |
+| `flash_bounce_gain` | 184 | bounded flashlight irradiance coupled into solid-cell bounce (0..2.5) |
 | `beam_fade` | 84 | flashlight distance fade length |
 | `beam_atten` | 140 | flashlight distance attenuation |
 

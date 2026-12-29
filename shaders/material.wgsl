@@ -3,9 +3,10 @@
 // cell size (resolution independent transport), A = transmission (1 open,
 // 0 solid, player_gain inside the player AABB).
 // t0 = occ/emissive, t1 = albedo, t3 = previous frame's display radiance.
-// Solid cells carry albedo-weighted temporal bounce re-emission; open cells
-// carry lamp emission only. The directional flashlight is analytic direct
-// light in vis_raw.wgsl / composite.wgsl, never injected into the sweep.
+// Solid cells carry albedo-weighted temporal bounce re-emission plus a bounded
+// fraction of the analytic flashlight irradiance on the lit wall face; open
+// cells carry lamp emission only. The crisp direct cone stays analytic in
+// vis_raw.wgsl / composite.wgsl.
 struct Params {
   scene_w: u32,
   scene_h: u32,
@@ -53,7 +54,7 @@ struct Params {
   bounce_gain: f32,
   beam_penumbra: f32,
   direct_beam_gain: f32,
-  reserved5: f32,
+  flash_bounce_gain: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,
@@ -92,6 +93,67 @@ fn tile_solid(tx: i32, ty: i32) -> bool {
   return textureLoad(t0, p, 0).r > 0.5;
 }
 
+fn flash_scale(mode: u32, time: f32) -> f32 {
+  if (mode == 0u) { return 0.0; }
+  if (mode == 2u) { return 0.5; }
+  if (mode == 3u) { return select(0.12, 1.0, fract(time * 9.0) < 0.5); }
+  return 1.0;
+}
+
+fn first_solid_dist(origin: vec2f, dir: vec2f, remain: f32) -> f32 {
+  var tx = i32(floor(origin.x / 32.0));
+  var ty = i32(floor(origin.y / 32.0));
+  var hit: f32 = -1.0;
+  if (tile_solid(tx, ty)) { hit = 0.0; }
+  else {
+    let stepx = select(-1, 1, dir.x > 0.0);
+    let stepy = select(-1, 1, dir.y > 0.0);
+    var tmaxx: f32 = 1e30;
+    var tmaxy: f32 = 1e30;
+    if (dir.x > 0.0) { tmaxx = (f32(tx + 1) * 32.0 - origin.x) / dir.x; }
+    else if (dir.x < 0.0) { tmaxx = (f32(tx) * 32.0 - origin.x) / dir.x; }
+    if (dir.y > 0.0) { tmaxy = (f32(ty + 1) * 32.0 - origin.y) / dir.y; }
+    else if (dir.y < 0.0) { tmaxy = (f32(ty) * 32.0 - origin.y) / dir.y; }
+    let tdeltax = select(1e30, 32.0 / abs(dir.x), abs(dir.x) > 1e-6);
+    let tdeltay = select(1e30, 32.0 / abs(dir.y), abs(dir.y) > 1e-6);
+    var t: f32 = 0.0;
+    var n: i32 = 0;
+    loop {
+      if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
+      else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
+      if (t >= remain) { break; }
+      if (tile_solid(tx, ty)) { hit = t + 14.0; break; }
+      n += 1;
+      if (n > 128) { break; }
+    }
+  }
+  return hit;
+}
+
+fn flash_at(p: vec2f) -> f32 {
+  if (u.flash_mode == 0u) { return 0.0; }
+  let pp = vec2f(u.player_x, u.player_y);
+  let d = p - pp;
+  let dist = length(d);
+  if (dist >= u.beam_range) { return 0.0; }
+  let fscale = flash_scale(u.flash_mode, u.time);
+  if (fscale <= 0.0) { return 0.0; }
+  let dir = d / max(dist, 0.0001);
+  let dotv = select(dot(dir, vec2f(u.facing_x, u.facing_y)), 1.0, dist < 1.0);
+  let cone = smooth01((dotv - u.cone_inner) / max(u.cone_outer - u.cone_inner, 0.0001));
+  if (cone <= 0.0) { return 0.0; }
+  let range = smooth01((u.beam_range - dist) / max(u.beam_fade, 0.0001));
+  if (range <= 0.0) { return 0.0; }
+  var shadow = 1.0;
+  if (dist >= 14.0) {
+    let first_entry = first_solid_dist(pp + dir * 14.0, dir, dist - 14.0);
+    if (first_entry >= 0.0) {
+      shadow = 1.0 - smooth01((dist - first_entry - 12.0) / max(u.beam_penumbra, 1.0));
+    }
+  }
+  return fscale * cone * range * shadow / (1.0 + dist * u.beam_atten);
+}
+
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) id: vec3u) {
   let lx = i32(id.x);
@@ -110,20 +172,31 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   if (solid) {
     let alb = textureLoad(t1, center, 0).rgb;
     let gain = clamp(u.bounce_gain, 0.0, 0.6);
-    if (gain <= 0.0) {
+    let fb = clamp(u.flash_bounce_gain, 0.0, 2.5);
+    if (gain <= 0.0 && fb <= 0.0) {
       textureStore(outImg, vec2i(lx, ly), vec4f(0.0, 0.0, 0.0, 0.0));
       return;
     }
     var ext = vec3f(0.0);
-    var dirs = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-    for (var k = 0; k < 4; k++) {
-      let np = clamp(vec2i(lx, ly) + dirs[k], vec2i(0), maxlc);
-      let nc = clamp(vec2i(i32(floor((f32(np.x) + 0.5) * cw)), i32(floor((f32(np.y) + 0.5) * ch))), vec2i(0), maxc);
-      let open = select(0.0, 1.0, textureLoad(t0, nc, 0).r < 0.5);
-      ext += textureLoad(t3, np, 0).rgb * open;
+    if (gain > 0.0) {
+      var dirs = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+      for (var k = 0; k < 4; k++) {
+        let np = clamp(vec2i(lx, ly) + dirs[k], vec2i(0), maxlc);
+        let nc = clamp(vec2i(i32(floor((f32(np.x) + 0.5) * cw)), i32(floor((f32(np.y) + 0.5) * ch))), vec2i(0), maxc);
+        let open = select(0.0, 1.0, textureLoad(t0, nc, 0).r < 0.5);
+        ext += textureLoad(t3, np, 0).rgb * open;
+      }
     }
+    var seed = ext * (0.8 * gain);
+    if (fb > 0.0) {
+      let beam = flash_at(vec2f(x0 + cw * 0.5, y0 + ch * 0.5));
+      seed += vec3f(u.beam_r, u.beam_g, u.beam_b) * (beam * fb);
+    }
+    // Hard cap on incident irradiance bounds the temporal loop Le/(1-rho),
+    // so flashlight-lit walls cannot accumulate into a white blowout.
+    seed = min(seed, vec3f(1.2));
     let escale = max(u.emission_scale, 0.001);
-    let bounce_em = alb * ext * (0.8 * gain / escale);
+    let bounce_em = alb * seed / escale;
     textureStore(outImg, vec2i(lx, ly), vec4f(bounce_em, 0.0));
     return;
   }
