@@ -164,7 +164,7 @@ target was dropped for now (preserved in git history before this commit).
 - `material.wgsl` computes 3×3 occ coverage per cell (walls exact, props
   partial): transmission `A = (1 - cov) × player_absorb`; open part carries
   lamp emission (4x4 precheck + 8x8 taps) and covered part carries albedo
-  bounce weighted by `cov`; 2×2 capsule SDF sampling (uniform 184/188) for
+  bounce weighted by `cov`; 2×2 capsule SDF sampling (uniform 192/196) for
   player absorption; sweep applies finite-range attenuation in `incoming()`.
   Personal light is dark-gated (fades out as lamp luminance approaches 0.18);
   subtle radius 64/gain 0.28. `composite.wgsl` draws the player as a rotated
