@@ -105,3 +105,34 @@ This is being researched separately; design goals: pull the player outward
 (curiosity/rumor/map/waypoint), make journeys risky-but-rewarding, give each
 layer/region a reason to cross it, and keep the procedural world compatible
 with deterministic placement and chunk streaming.
+
+## Exploration design findings (2026-12-29 research)
+Full report: `research-2026-12-28/procedural-exploration-fun.md`.
+Key principle: on-demand generation only breaks goals chosen *during*
+generation; shipped games decide important places at world level (seeded
+grids/rings/arcs) and stamp them deterministically when chunks load. The
+clue → goal → landmark → reward → next-clue loop is the exploration game;
+noise is connective tissue.
+- Evidence: Minecraft structure sets/explorer maps/strongholds; Valheim 64x64
+  zone locations + Vegvisir stones; Subnautica handcrafted set-pieces chained
+  by radio/PDA (abandoned procedural terrain for authored areas); Core Keeper
+  fixed boss arcs (dynamically rolled scenes caused searching frustration).
+- Rewards: SDT autonomy/competence, curiosity = information gap, avoid
+  checklist collectibles; No Man's Sky launch = cosmetic variety collapses.
+- Wayfinding: BotW three-scale landmarks (big/medium/small), Elden Ring
+  earned map fragments + guidance, diegetic cues beat permanent HUD arrows.
+- Proposed MVP for this project: bounded Layer 0 (~1280x256 tiles = 20x4
+  coarse 64x64 cells, 16x16 chunks); every POI fits one coarse cell so
+  `generate_chunk` stamps order-independently. Chain: Camp log → Relay tower
+  (3-4 cells, first upgrade + reveals lab) → Far Lab (7-9 cells east, gate key
+  + major upgrade + next log) → Layer Gate (3-4 cells west, needs key) → Layer 1;
+  plus 2 optional secrets and one small procedural feature per coarse cell.
+  Systems: pure site placement + `PoiTable`, 4 hand-authored ASCII templates
+  (<=64x64 tiles) with emissive beacons/loot/log anchors, journal waypoint
+  states (rumored → visited → resolved) + map pins/fog reveal, temporary edge
+  arrow for selected waypoint, sound ping within ~2 cells, fast-travel
+  waystone at main POIs. Bluntly avoid: infinite empty layers, pure random
+  POI scatter, dynamically rolled unique goals, permanent breadcrumb arrows,
+  fake non-interactive landmarks, palette-swap layers, token collectibles.
+  Prerequisite: a minimal capability reward loop (2-3 flags like jump/hover,
+  light radius, gate key) since the game currently has no combat/inventory.
