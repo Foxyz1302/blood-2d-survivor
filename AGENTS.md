@@ -21,7 +21,9 @@ target was dropped for now (preserved in git history before this commit).
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`, `./v2 --phystest` (deterministic
   controller feel checks: push ratios, crate stand/walk-off, wall/landing
-  bounce, fling/recovery, hover step).
+  bounce, fling/recovery, hover step), `./v2 --soundtest` (prints
+  distance/pan/occlusion/mix peaks for click-source positions + click
+  conversion; no window needed).
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
   60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs. Headless
@@ -36,11 +38,20 @@ target was dropped for now (preserved in git history before this commit).
   code changes.
 
 ## Structure
-- `src/audio.blood`: native SDL3 procedural audio (`SdlAudio`, S16LE mono
-  44.1 kHz, 16-voice pure-Blood tone/noise/PolyBLEP pulse mixer using
-  `pkg/audio`'s `audio.poly_blep`); `main` calls `Sdl.init(8240)` (video+audio+
-  gamepad), `audio_open`, wall-time-paced `audio_pump(a, audio_frames_for_ns(dt))`,
-  and closes on window exit. `src/input_map.blood`: SDL3 `SdlPad` gamepad
+- `src/audio.blood`: native SDL3 procedural audio (`SdlAudio`, **stereo
+  interleaved S16LE 44.1 kHz** (`AUDIO_CHANNELS=2`), 16-voice pure-Blood
+  tone/noise/PolyBLEP pulse mixer using `pkg/audio`'s `audio.poly_blep`,
+  per-voice equal-power L/R gains and one-pole low-pass state); existing
+  cues are center-panned, `audio_spatial_tone`/`audio_play_sound` take pan +
+  cutoff; `main` calls `Sdl.init(8240)` (video+audio+gamepad), `audio_open`,
+  wall-time-paced `audio_pump(a, audio_frames_for_ns(dt))` (4 bytes/frame),
+  and closes on window exit. `src/sound_physics.blood` + `_tests.blood`: pure
+  positional model (inverse distance `ref=96 px` to `range=1200 px` with
+  last-25% fade, clamp `dx/640` equal-power pan, tile-DDA occlusion counting
+  `TILE_SOLID` tiles: gain `0.5^n` floor 0.01, cutoff `18000*0.55^n` floor
+  450 Hz capped 15 tiles, `window_to_world`); native left-click in
+  `run_window` spawns a test `SoundEvent` at the clicked world point.
+  `src/input_map.blood`: SDL3 `SdlPad` gamepad
   polling mapped to `IN_*` bits. `src/char_controller.blood`: `ground_probe`,
   `CharState`/`char_update` (coyote, buffer, variable jump) driving `Game.char`
   in `game_core.step`, plus `JUMP_HOLD_TICKS=14` tuning and tests.

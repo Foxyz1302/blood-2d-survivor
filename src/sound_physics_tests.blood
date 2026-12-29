@@ -1,0 +1,177 @@
+namespace game
+
+priv fn make_tiles(cols: u64, rows: u64) -> Vec<u8> {
+    Vec.filled<u8>(cols * rows, TILE_EMPTY)
+}
+
+priv fn put_wall(mut tiles: Vec<u8>, cols: u64, tx: u64, ty: u64) {
+    tiles[ty * cols + tx] = TILE_SOLID
+}
+
+test "sound distance gain inverse square-ish rolloff and range fade" {
+    let g0 = sound_distance_gain(0.0)
+    let g_ref = sound_distance_gain(SOUND_REF_PX)
+    let g_2x = sound_distance_gain(SOUND_REF_PX * 2.0)
+    let g_5x = sound_distance_gain(SOUND_REF_PX * 5.0)
+    let g_edge = sound_distance_gain(SOUND_RANGE_PX)
+    let g_inside = sound_distance_gain(SOUND_RANGE_PX - 1.0)
+    let g_over = sound_distance_gain(SOUND_RANGE_PX + 100.0)
+    assert g0 == 1.0
+    assert g_ref == 1.0
+    assert std.f32.abs(g_2x - 0.5) < 0.0001
+    assert std.f32.abs(g_5x - 0.2) < 0.0001
+    assert g_inside > 0.0 && g_inside < 0.01
+    assert g_edge == 0.0
+    assert g_over == 0.0
+    let g_fade_start = sound_distance_gain(SOUND_RANGE_PX * (1.0 - SOUND_RANGE_FADE_FRAC))
+    assert std.f32.abs(g_fade_start - SOUND_REF_PX / (SOUND_RANGE_PX * (1.0 - SOUND_RANGE_FADE_FRAC))) < 0.0001
+}
+
+test "sound equal-power pan is clamped and power preserving" {
+    let (l0, r0) = sound_pan_gains(0.0)
+    assert std.f32.abs(l0 - AUDIO_CENTER) < 0.0001
+    assert std.f32.abs(r0 - AUDIO_CENTER) < 0.0001
+    assert std.f32.abs(l0 * l0 + r0 * r0 - 1.0) < 0.0001
+    let (ll, rl) = sound_pan_gains(-1.0)
+    assert std.f32.abs(ll - 1.0) < 0.0001
+    assert rl == 0.0
+    let (lr, rr) = sound_pan_gains(1.0)
+    assert lr == 0.0
+    assert std.f32.abs(rr - 1.0) < 0.0001
+    let (lc, rc) = sound_pan_gains(-9.0)
+    assert std.f32.abs(lc - 1.0) < 0.0001
+    assert rc == 0.0
+    let (ld, rd) = sound_pan_gains(9.0)
+    assert ld == 0.0
+    assert std.f32.abs(rd - 1.0) < 0.0001
+    let p = 0.4
+    let (lp, rp) = sound_pan_gains(p)
+    assert std.f32.abs(lp * lp + rp * rp - 1.0) < 0.0001
+    assert rp > lp
+}
+
+test "sound occlusion counts zero, one, and several solid tiles" {
+    let cols = 12u64
+    let rows = 6u64
+    let tiles = make_tiles(cols, rows)
+    let n0 = sound_occlusion_tiles(tiles.view_of(), cols, rows, 96.0, 96.0, 320.0, 96.0)
+    assert n0 == 0u32
+    put_wall(mut tiles, cols, 5u64, 3u64)
+    let n1 = sound_occlusion_tiles(tiles.view_of(), cols, rows, 96.0, 96.0, 320.0, 96.0)
+    assert n1 == 1u32
+    put_wall(mut tiles, cols, 6u64, 3u64)
+    put_wall(mut tiles, cols, 7u64, 3u64)
+    let n3 = sound_occlusion_tiles(tiles.view_of(), cols, rows, 96.0, 96.0, 320.0, 96.0)
+    assert n3 == 3u32
+    let g0 = sound_occl_gain(0u32)
+    let g1 = sound_occl_gain(1u32)
+    let g3 = sound_occl_gain(3u32)
+    assert g0 == 1.0
+    assert g1 < g0 && g3 < g1
+    assert std.f32.abs(g1 - 0.5) < 0.0001
+    assert std.f32.abs(g3 - 0.125) < 0.0001
+    let c0 = sound_occl_cutoff(0u32)
+    let c1 = sound_occl_cutoff(1u32)
+    let c3 = sound_occl_cutoff(3u32)
+    assert c0 == SOUND_CUTOFF_OPEN_HZ
+    assert c1 < c0 && c3 < c1
+    assert c3 >= SOUND_CUTOFF_MIN_HZ
+    let gmax = sound_occl_gain(99u32)
+    let cmax = sound_occl_cutoff(99u32)
+    assert gmax == SOUND_OCCL_GAIN_FLOOR
+    assert cmax == SOUND_CUTOFF_MIN_HZ
+}
+
+test "sound occlusion ignores non-solid tile classes" {
+    let cols = 8u64
+    let rows = 4u64
+    let tiles = make_tiles(cols, rows)
+    tiles[2u64 * cols + 3u64] = TILE_PLATFORM
+    tiles[2u64 * cols + 4u64] = TILE_NEON
+    tiles[2u64 * cols + 5u64] = TILE_CRYSTAL
+    let n = sound_occlusion_tiles(tiles.view_of(), cols, rows, 48.0, 80.0, 240.0, 80.0)
+    assert n == 0u32
+    tiles[2u64 * cols + 4u64] = TILE_SOLID
+    let n2 = sound_occlusion_tiles(tiles.view_of(), cols, rows, 48.0, 80.0, 240.0, 80.0)
+    assert n2 == 1u32
+}
+
+test "sound propagate combines distance, pan, and wall occlusion" {
+    let cols = 16u64
+    let rows = 8u64
+    let tiles = make_tiles(cols, rows)
+    let lx = 128.0
+    let ly = 128.0
+    let m_open = sound_propagate(tiles.view_of(), cols, rows, lx, ly, lx + 192.0, ly)
+    assert m_open.occl_tiles == 0u32
+    assert std.f32.abs(m_open.dist_gain - 0.5) < 0.0001
+    assert m_open.pan > 0.0 && m_open.pan_r > m_open.pan_l
+    assert std.f32.abs(m_open.total_gain - 0.5) < 0.0001
+    put_wall(mut tiles, cols, 7u64, 4u64)
+    let m_wall = sound_propagate(tiles.view_of(), cols, rows, lx, ly, lx + 192.0, ly)
+    assert m_wall.occl_tiles == 1u32
+    assert m_wall.total_gain < m_open.total_gain
+    assert m_wall.cutoff_hz < m_open.cutoff_hz
+    let m_left = sound_propagate(tiles.view_of(), cols, rows, lx, ly, lx - 192.0, ly)
+    assert m_left.pan < 0.0 && m_left.pan_l > m_left.pan_r
+    let m_far = sound_propagate(tiles.view_of(), cols, rows, lx, ly, lx + 2000.0, ly)
+    assert m_far.dist_gain == 0.0
+    assert m_far.total_gain == 0.0
+}
+
+test "sound lowpass coefficient decreases with cutoff" {
+    let a = sound_lp_coeff(SOUND_CUTOFF_OPEN_HZ, AUDIO_RATE.to_f32())
+    let b = sound_lp_coeff(450.0, AUDIO_RATE.to_f32())
+    let c = sound_lp_coeff(18000.0, AUDIO_RATE.to_f32())
+    assert a > 0.0 && a <= 1.0
+    assert b > 0.0 && b < 0.1
+    assert b < a
+    assert a == c
+    let bypass = sound_lp_coeff(0.0, AUDIO_RATE.to_f32())
+    assert bypass == 1.0
+}
+
+test "window pixel to world conversion matches view mapping" {
+    let (wx, wy) = window_to_world(640.0, 272.0, 1280u32, 544u32, 1000.0, 200.0, 1280.0, 544.0)
+    assert std.f32.abs(wx - 1640.0) < 0.0001
+    assert std.f32.abs(wy - 472.0) < 0.0001
+    let (ax, ay) = window_to_world(0.0, 0.0, 800u32, 600u32, 300.0, 400.0, 1600.0, 1200.0)
+    assert std.f32.abs(ax - 300.0) < 0.0001
+    assert std.f32.abs(ay - 400.0) < 0.0001
+    let (bx, by) = window_to_world(800.0, 600.0, 800u32, 600u32, 300.0, 400.0, 1600.0, 1200.0)
+    assert std.f32.abs(bx - 1900.0) < 0.0001
+    assert std.f32.abs(by - 1600.0) < 0.0001
+    let (cx, cy) = window_to_world(100.0, 50.0, 0u32, 0u32, 0.0, 0.0, 10.0, 10.0)
+    assert std.f32.abs(cx - 1000.0) < 0.0001
+    assert std.f32.abs(cy - 500.0) < 0.0001
+}
+
+test "sound event plays panned and out-of-range events are dropped" {
+    let cols = 16u64
+    let rows = 8u64
+    let tiles = make_tiles(cols, rows)
+    let ev = SoundEvent {
+        x: 320.0,
+        y: 128.0,
+        freq: 440.0,
+        dur: 0.05,
+        gain: 0.5
+    }
+    let mix_left = sound_propagate(tiles.view_of(), cols, rows, 128.0, 128.0, 64.0, 128.0)
+    let a = audio_new()
+    assert audio_play_sound(mut a, ev, mix_left)
+    let _ = audio_mix_frame(mut a)
+    let (l, r) = audio_mix_frame(mut a)
+    assert l != 0.0
+    assert std.f32.abs(l) > std.f32.abs(r)
+    let far = SoundEvent {
+        x: 4000.0,
+        y: 128.0,
+        freq: 440.0,
+        dur: 0.05,
+        gain: 0.5
+    }
+    let mix_far = sound_propagate(tiles.view_of(), cols, rows, 128.0, 128.0, 4000.0, 128.0)
+    let b = audio_new()
+    assert !audio_play_sound(mut b, far, mix_far)
+}

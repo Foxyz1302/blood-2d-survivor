@@ -1,13 +1,14 @@
 namespace game
 
 pub const AUDIO_RATE: u32 = 44100u32
-pub const AUDIO_CHANNELS: i32 = 1
+pub const AUDIO_CHANNELS: i32 = 2
 pub const AUDIO_S16LE: u16 = 0x8010u16
 pub const AUDIO_VOICES: u64 = 16u64
 pub const AUDIO_ATTACK: f32 = 0.004
 pub const AUDIO_SEED: u64 = 0xD1B54A32D192ED03
 pub const AUDIO_CHUNK_FRAMES: u64 = 1024u64
 pub const AUDIO_DEFAULT_DEVICE: u32 = 0xFFFFFFFFu32
+pub const AUDIO_CENTER: f32 = 0.70710678
 
 @repr(C)
 @derive(Copy)
@@ -36,6 +37,10 @@ pub struct Voice {
     pub freq: f32
     pub amp: f32
     pub phase: f32
+    pub gl: f32
+    pub gr: f32
+    pub lp_a: f32
+    pub lp_z: f32
     pub state: u64
 }
 
@@ -50,7 +55,7 @@ pub struct Audio {
 priv fn audio_prng_step(s: u64) -> u64 {
     let z = (s.wrapping_add(0x9E3779B97F4A7C15)).wrapping_mul(0xBF58476D1CE4E5B9)
     let z2 = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
-    z2 ^ (z2 >> 31)
+    z2 ^ (z >> 31)
 }
 
 priv fn zero_voice() -> Voice {
@@ -63,6 +68,10 @@ priv fn zero_voice() -> Voice {
         freq: 0.0,
         amp: 0.0,
         phase: 0.0,
+        gl: AUDIO_CENTER,
+        gr: AUDIO_CENTER,
+        lp_a: 1.0,
+        lp_z: 0.0,
         state: 0u64
     }
 }
@@ -101,7 +110,7 @@ pub fn audio_close(mut a: Audio) needs { SdlAudio } {
     }
 }
 
-priv fn audio_spawn(mut a: Audio, noise: bool, pulse: bool, freq: f32, dur: f32, amp: f32) {
+priv fn audio_spawn_full(mut a: Audio, noise: bool, pulse: bool, freq: f32, dur: f32, amp: f32, gl: f32, gr: f32, cutoff_hz: f32) {
     let slot = a.next_voice
     a.next_voice = (slot + 1u64) % AUDIO_VOICES
     let seed = a.rng
@@ -113,6 +122,7 @@ priv fn audio_spawn(mut a: Audio, noise: bool, pulse: bool, freq: f32, dur: f32,
     let f = std.f32.clamp(freq, 0.0, 12000.0)
     let d = std.f32.clamp(dur, 0.0, 4.0)
     let g = std.f32.clamp(amp, 0.0, 1.0)
+    let lpa = if cutoff_hz <= 0.0 { 1.0 } else { sound_lp_coeff(cutoff_hz, AUDIO_RATE.to_f32()) }
     a.voices[slot] = Voice {
         active: true,
         noise: noise,
@@ -122,8 +132,16 @@ priv fn audio_spawn(mut a: Audio, noise: bool, pulse: bool, freq: f32, dur: f32,
         freq: f,
         amp: g,
         phase: 0.0,
+        gl: std.f32.clamp(gl, 0.0, 1.0),
+        gr: std.f32.clamp(gr, 0.0, 1.0),
+        lp_a: lpa,
+        lp_z: 0.0,
         state: seed
     }
+}
+
+priv fn audio_spawn(mut a: Audio, noise: bool, pulse: bool, freq: f32, dur: f32, amp: f32) {
+    audio_spawn_full(mut a, noise, pulse, freq, dur, amp, AUDIO_CENTER, AUDIO_CENTER, 0.0)
 }
 
 pub fn audio_tone(mut a: Audio, freq: f32, dur: f32, amp: f32) {
@@ -136,6 +154,20 @@ pub fn audio_pulse(mut a: Audio, freq: f32, dur: f32, amp: f32) {
 
 pub fn audio_noise(mut a: Audio, dur: f32, amp: f32) {
     audio_spawn(mut a, true, false, 0.0, dur, amp)
+}
+
+pub fn audio_spatial_tone(mut a: Audio, freq: f32, dur: f32, amp: f32, pan: f32, cutoff_hz: f32) {
+    let (gl, gr) = sound_pan_gains(pan)
+    audio_spawn_full(mut a, false, false, freq, dur, amp, gl, gr, cutoff_hz)
+}
+
+pub fn audio_play_sound(mut a: Audio, ev: SoundEvent, mix: SoundMix) -> bool {
+    let amp = ev.gain * mix.total_gain
+    if ev.dur <= 0.0 || ev.freq <= 0.0 || amp <= 0.00001 {
+        return false
+    }
+    audio_spawn_full(mut a, false, false, ev.freq, ev.dur, amp, mix.pan_l, mix.pan_r, mix.cutoff_hz)
+    true
 }
 
 priv fn audio_env(age: f32, dur: f32) -> f32 {
@@ -151,9 +183,10 @@ priv fn audio_env(age: f32, dur: f32) -> f32 {
     rem * rem
 }
 
-pub fn audio_mix_sample(mut a: Audio) -> f32 {
+pub fn audio_mix_frame(mut a: Audio) -> (f32, f32) {
     let dt = 1.0 / AUDIO_RATE.to_f32()
-    let mix: f32 = 0.0
+    let mix_l: f32 = 0.0
+    let mix_r: f32 = 0.0
     let i: u64 = 0u64
     while i < AUDIO_VOICES {
         let v = a.voices[i]
@@ -184,7 +217,11 @@ pub fn audio_mix_sample(mut a: Audio) -> f32 {
                     }
                     v.phase = ph
                 }
-                mix += s * env * v.amp
+                let z = v.lp_z + v.lp_a * (s - v.lp_z)
+                v.lp_z = z
+                let sig = z * env * v.amp
+                mix_l += sig * v.gl
+                mix_r += sig * v.gr
                 v.age += dt
             }
             a.voices[i] = v
@@ -192,16 +229,23 @@ pub fn audio_mix_sample(mut a: Audio) -> f32 {
         i += 1u64
     }
     a.frames += 1u64
-    std.f32.clamp(mix, -1.0, 1.0)
+    (std.f32.clamp(mix_l, -1.0, 1.0), std.f32.clamp(mix_r, -1.0, 1.0))
+}
+
+pub fn audio_mix_sample(mut a: Audio) -> f32 {
+    let (l, r) = audio_mix_frame(mut a)
+    (l + r) * 0.5
 }
 
 pub fn audio_pump(mut a: Audio, frames: u64) -> Vec<u8> needs { SdlAudio } {
-    let b = std.bytes.Bytes.with_capacity(frames * 2u64)
+    let b = std.bytes.Bytes.with_capacity(frames * 4u64)
     let i: u64 = 0u64
     while i < frames {
-        let s = audio_mix_sample(mut a)
-        let iv = std.f32.to_i32_sat(s * 32767.0)
-        b.push_u16_le(iv.to_u32().to_u16())
+        let (l, r) = audio_mix_frame(mut a)
+        let il = std.f32.to_i32_sat(l * 32767.0)
+        let ir = std.f32.to_i32_sat(r * 32767.0)
+        b.push_u16_le(il.to_u32().to_u16())
+        b.push_u16_le(ir.to_u32().to_u16())
         i += 1u64
     }
     let data = std.bytes.Bytes.into_vec(move b)
