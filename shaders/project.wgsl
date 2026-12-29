@@ -46,15 +46,15 @@ struct Params {
   personal_radius: f32,
   reserved0: f32,
   reserved1: f32,
-  reserved2: f32,
-  reserved3: f32,
-  reserved4: f32,
+  bounce_gain: f32,
+  beam_penumbra: f32,
+  direct_beam_gain: f32,
   mask_aa_strength: f32,
+  flash_bounce_gain: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,
   reserved9: f32,
-  reserved10: f32,
   step: u32,
   frame: u32,
   view_x: f32,
@@ -66,7 +66,8 @@ struct Params {
   los_soft: f32,
   core_gain: f32,
   wall_depth: f32,
-  wall_fade: f32
+  wall_fade: f32,
+
 };
 
 @group(0) @binding(0) var t0: texture_2d<f32>;

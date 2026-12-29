@@ -74,7 +74,7 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
-  160 = personal_radius (164..204 reserved), 208 = step, 216..228 = view
+  160 = personal_radius, 172 = bounce_gain, 176 = beam_penumbra, 180 = direct_beam_gain, 184 = mask_aa_strength, 188 = flash_bounce_gain (reserved slots 164..168, 192..204 remain free), 208 = step, 216..228 = view
   rect, 232/236 = out dims, 248/252 = wall depth/fade (32.0/12.0 in
   `src/passes_core.blood`; keep wall_depth <= tile width to avoid see-through
   walls).
