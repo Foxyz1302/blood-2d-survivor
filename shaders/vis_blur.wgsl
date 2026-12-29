@@ -50,7 +50,7 @@ struct Params {
   bounce_gain: f32,
   beam_penumbra: f32,
   direct_beam_gain: f32,
-  reserved5: f32,
+  mask_aa_strength: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,
@@ -91,7 +91,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   if (x >= md.x || y >= md.y) { return; }
   let here = vec2i(x, y);
   let horiz = u.reserved0 > 0.5;
-  let beam = textureLoad(t0, here, 0).b;
+  var beam = textureLoad(t0, here, 0).b;
   let mx = md - vec2i(1, 1);
   if (u.reserved1 > 0.5) {
     var m: f32 = 0.0;
@@ -107,5 +107,32 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
     sum += KW[k + 8] * textureLoad(t0, q, 0).r;
   }
-  textureStore(outImg, here, vec4f(clamp(sum / 0.62560, 0.0, 1.0), 1.0, beam, 1.0));
+  var r = sum / 0.62560;
+  let aa = clamp(u.mask_aa_strength, 0.0, 1.0);
+  if (aa > 0.001) {
+    let mdf = vec2f(f32(md.x), f32(md.y));
+    let sp = vec2f(u.view_x, u.view_y) + (vec2f(here) + vec2f(0.5)) * vec2f(u.view_w, u.view_h) / mdf;
+    let dist = length(sp - vec2f(u.player_x, u.player_y));
+    let t = aa * smoothstep(0.02, 0.25, dist / max(u.view_w, 1.0));
+    if (t > 0.001) {
+      let sigma = 4.0 + 4.0 * t;
+      let cut = 3.5 + 5.5 * t;
+      var wsum: f32 = 0.0;
+      var wide_r: f32 = 0.0;
+      var wide_b: f32 = 0.0;
+      for (var k: i32 = -9; k <= 9; k += 1) {
+        let ak = abs(f32(k));
+        let wk = exp(-(ak * ak) / (2.0 * sigma * sigma)) * (1.0 - smoothstep(cut - 0.5, cut + 0.5, ak));
+        let q = clamp(here + vec2i(select(0, k, horiz), select(k, 0, horiz)), vec2i(0, 0), mx);
+        let v = textureLoad(t0, q, 0);
+        wide_r += wk * v.r;
+        wide_b += wk * v.b;
+        wsum += wk;
+      }
+      let norm = wsum * 0.9766;
+      r = mix(r, wide_r / max(norm, 0.0001), t);
+      beam = mix(beam, wide_b / max(norm, 0.0001), t);
+    }
+  }
+  textureStore(outImg, here, vec4f(clamp(r, 0.0, 1.0), 1.0, max(beam, 0.0), 1.0));
 }

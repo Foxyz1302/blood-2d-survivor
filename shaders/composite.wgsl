@@ -53,7 +53,7 @@ struct Params {
   bounce_gain: f32,
   beam_penumbra: f32,
   direct_beam_gain: f32,
-  reserved5: f32,
+  mask_aa_strength: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,
@@ -110,6 +110,17 @@ fn mask_dims() -> vec2i {
   return vec2i(max(i32(round(od.x * sc)), 1), max(i32(round(od.y * sc)), 1));
 }
 
+fn bspline_w(t: f32) -> vec4f {
+  let t2 = t * t;
+  let t3 = t2 * t;
+  return vec4f(
+    (1.0 - 3.0 * t + 3.0 * t2 - t3) / 6.0,
+    (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0,
+    (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0,
+    t3 / 6.0
+  );
+}
+
 fn mask_sample(uv: vec2f) -> vec3f {
   let md = mask_dims();
   let mdf = vec2f(f32(md.x), f32(md.y));
@@ -128,9 +139,30 @@ fn mask_sample(uv: vec2f) -> vec3f {
   let v11 = textureLoad(t3, c11, 0);
   let a = mix(v00, v10, fr.x);
   let b = mix(v01, v11, fr.x);
-  let r = clamp(mix(a.r, b.r, fr.y), 0.0, 1.0);
+  let bl_r = clamp(mix(a.r, b.r, fr.y), 0.0, 1.0);
   let bl = max(mix(a.b, b.b, fr.y), 0.0);
-  return vec3f(r, 0.0, bl);
+  let strength = clamp(u.mask_aa_strength, 0.0, 1.0);
+  let grad = max(abs(v00.r - v10.r), abs(v01.r - v11.r))
+           + max(abs(v00.r - v01.r), abs(v10.r - v11.r))
+           + max(abs(v00.b - v10.b), abs(v01.b - v11.b));
+  if (strength <= 0.001 || grad < 0.002) {
+    return vec3f(bl_r, 0.0, bl);
+  }
+  let wx = bspline_w(fr.x);
+  let wy = bspline_w(fr.y);
+  var rows: array<vec4f, 4>;
+  for (var j = -1; j <= 2; j++) {
+    var row = vec4f(0.0);
+    for (var i = -1; i <= 2; i++) {
+      let q = clamp(lo + vec2i(i, j), vec2i(0, 0), mx);
+      row += textureLoad(t3, q, 0) * wx[i + 1];
+    }
+    rows[j + 1] = row;
+  }
+  let sm = rows[0] * wy.x + rows[1] * wy.y + rows[2] * wy.z + rows[3] * wy.w;
+  let r = mix(bl_r, clamp(sm.r, 0.0, 1.0), strength);
+  let bl_out = mix(bl, max(sm.b, 0.0), strength);
+  return vec3f(r, 0.0, bl_out);
 }
 
 fn sample_radiance(uv: vec2f) -> vec4f {

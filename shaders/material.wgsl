@@ -53,7 +53,7 @@ struct Params {
   bounce_gain: f32,
   beam_penumbra: f32,
   direct_beam_gain: f32,
-  reserved5: f32,
+  mask_aa_strength: f32,
   reserved6: f32,
   reserved7: f32,
   reserved8: f32,
