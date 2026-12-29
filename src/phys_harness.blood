@@ -1,0 +1,303 @@
+namespace game
+
+priv fn hm(px: f32) -> f32 { px / SCALE }
+priv fn hp(m: f32) -> f32 { m * SCALE }
+priv fn hdeg(rad: f32) -> f32 { rad * 57.2957795 }
+priv fn pf(ok: bool) -> str { if ok { "PASS" } else { "FAIL" } }
+
+priv fn h_world() -> b2WorldId needs { Box2d } {
+    let wd = Box2d.b2DefaultWorldDef()
+    wd.gravity = b2Vec2 { x: 0.0, y: -30.0 }
+    Box2d.b2CreateWorld(wd)
+}
+
+priv fn h_box(move w: b2WorldId, cx: f32, cy: f32, hw: f32, hh: f32, cat: u64) needs { Box2d } {
+    let bd = Box2d.b2DefaultBodyDef()
+    bd.type = B2_STATIC_BODY
+    bd.position = b2Vec2 { x: cx, y: cy }
+    let body = Box2d.b2CreateBody(w, bd)
+    let sd = Box2d.b2DefaultShapeDef()
+    sd.material.friction = 0.6
+    sd.material.restitution = 0.0
+    sd.filter.categoryBits = cat
+    sd.filter.maskBits = 0xffffffffu64
+    let poly = Box2d.b2MakeBox(hw, hh)
+    let _ = Box2d.b2CreatePolygonShape(body, sd, poly)
+}
+
+priv fn h_ground(move w: b2WorldId, cx: f32, top: f32, hw: f32) needs { Box2d } {
+    h_box(move w, cx, top - 0.5, hw, 0.5, TILE_CAT)
+}
+
+priv fn h_crate(move w: b2WorldId, x: f32, y: f32, density: f32) -> b2BodyId needs { Box2d } {
+    let bd = Box2d.b2DefaultBodyDef()
+    bd.type = B2_DYNAMIC_BODY
+    bd.position = b2Vec2 { x: x, y: y }
+    bd.linearDamping = 0.2
+    bd.angularDamping = 2.0
+    let body = Box2d.b2CreateBody(w, bd)
+    let sd = Box2d.b2DefaultShapeDef()
+    sd.density = density
+    sd.material.friction = 0.6
+    sd.material.restitution = 0.0
+    sd.filter.categoryBits = PROP_CAT
+    sd.filter.maskBits = 0xffffffffu64
+    let poly = Box2d.b2MakeBox(0.24, 0.24)
+    let _ = Box2d.b2CreatePolygonShape(body, sd, poly)
+    body
+}
+
+priv fn h_push(density: f32) -> (f32, f32, f32, f32, bool) needs { Box2d, std.sys.Stdio } {
+    let w = h_world()
+    h_ground(move w, 0.0, 0.0, 20.0)
+    let player = create_player_body(move w, -0.5, 0.5)
+    let crate = h_crate(move w, 0.35, 0.24, density)
+    let mass = Box2d.b2Body_GetMass(player)
+    let fcap = mass * MAX_ACCEL
+    let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: true }
+    let start_crate = Box2d.b2Body_GetTransform(crate).p.x
+    let start_player = Box2d.b2Body_GetTransform(player).p.x
+    let max_f: f32 = 0.0
+    let i: u64 = 0
+    while i < 100u64 {
+        let rb = drive_step(mut drive, 1.0, false, false, DT)
+        if std.f32.abs(rb.fx) > max_f { max_f = std.f32.abs(rb.fx) }
+        i += 1
+    }
+    let crate_dx = hp(Box2d.b2Body_GetTransform(crate).p.x - start_crate)
+    let player_dx = hp(Box2d.b2Body_GetTransform(player).p.x - start_player)
+    let crate_mass = Box2d.b2Body_GetMass(crate)
+    let bounds_ok = max_f <= fcap + 0.01
+    Box2d.b2DestroyWorld(move w)
+    (crate_dx, player_dx, crate_mass, max_f, bounds_ok)
+}
+
+priv fn h_stand() -> (bool, f32, f32, bool, f32, u32) needs { Box2d, std.sys.Stdio } {
+    let w = h_world()
+    h_ground(move w, 0.0, 0.0, 20.0)
+    let crate = h_crate(move w, 0.0, 0.24, 120.0)
+    let player = create_player_body(move w, 0.0, 1.15)
+    let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: true }
+    let i: u64 = 0
+    while i < 90u64 {
+        let _ = drive_step(mut drive, 0.0, false, false, DT)
+        i += 1
+    }
+    let rest_y = hp(Box2d.b2Body_GetTransform(player).p.y)
+    let grounded_on_crate = player_supported(w, player)
+    let gap_crate = rest_y - 24.0 - PLAYER_HALF_H
+    let planted = true
+    if !grounded_on_crate || std.f32.abs(rest_y - (24.0 + PLAYER_HALF_H + HOVER_RIDE_PX)) > 3.0 {
+        planted = false
+    }
+    let crate_before_y = hp(Box2d.b2Body_GetTransform(crate).p.y)
+    let walked_air = false
+    let air_started = 0u32
+    let end_y: f32 = 0.0
+    let j: u64 = 0
+    while j < 140u64 {
+        let _ = drive_step(mut drive, 1.0, false, false, DT)
+        let py = hp(Box2d.b2Body_GetTransform(player).p.y)
+        if j > 5u64 && !walked_air && !player_supported(w, player) && py < rest_y - 2.0 {
+            walked_air = true
+            air_started = j.to_u32()
+        }
+        j += 1
+    }
+    end_y = hp(Box2d.b2Body_GetTransform(player).p.y)
+    let end_grounded = player_supported(w, player)
+    let crate_after_y = hp(Box2d.b2Body_GetTransform(crate).p.y)
+    Box2d.b2DestroyWorld(move w)
+    (planted, gap_crate, end_y, walked_air && end_grounded && crate_before_y == crate_after_y, rest_y, air_started)
+}
+
+priv fn h_wall() -> (u32, f32, f32, bool, f32) needs { Box2d, std.sys.Stdio } {
+    let w = h_world()
+    h_ground(move w, 0.0, 0.0, 20.0)
+    h_box(move w, 1.0, 1.0, 0.1, 1.0, TILE_CAT)
+    let player = create_player_body(move w, 0.0, 0.5)
+    let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: true }
+    let kd0 = 0u32
+    let min_vx: f32 = 999.0
+    let max_x: f32 = -999.0
+    let i: u64 = 0
+    while i < 100u64 {
+        let rb = drive_step(mut drive, 1.0, false, false, DT)
+        let vx = hp(rb.vx)
+        if i > 20u64 && vx < min_vx { min_vx = vx }
+        let x = hp(rb.x)
+        if x > max_x { max_x = x }
+        i += 1
+    }
+    let kd = drive.balance.knockdowns
+    let final_vx = hp(Box2d.b2Body_GetLinearVelocity(player).x)
+    let grounded = player_supported(w, player)
+    Box2d.b2DestroyWorld(move w)
+    (kd, min_vx, final_vx, grounded, max_x)
+}
+
+priv fn h_jump() -> (f32, f32, u32, f32, bool) needs { Box2d, std.sys.Stdio } {
+    let w = h_world()
+    h_ground(move w, 0.0, 0.0, 20.0)
+    let player = create_player_body(move w, 0.0, 0.5)
+    let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: true }
+    let i: u64 = 0
+    while i < 30u64 {
+        let _ = drive_step(mut drive, 0.0, false, false, DT)
+        i += 1
+    }
+    let y0 = Box2d.b2Body_GetTransform(player).p.y
+    let _ = drive_step(mut drive, 0.0, true, true, DT)
+    let peak_tap: f32 = 0.0
+    let k: u64 = 0
+    while k < 80u64 {
+        let rb = drive_step(mut drive, 0.0, false, false, DT)
+        if hp(rb.y - y0) > peak_tap { peak_tap = hp(rb.y - y0) }
+        k += 1
+    }
+    let settle_tap = player_supported(w, player)
+    let i2: u64 = 0
+    while i2 < 30u64 {
+        let _ = drive_step(mut drive, 0.0, false, false, DT)
+        i2 += 1
+    }
+    let y1 = Box2d.b2Body_GetTransform(player).p.y
+    let _ = drive_step(mut drive, 0.0, true, true, DT)
+    let boost_ticks: u64 = 13u64
+    let b2: u64 = 0
+    while b2 < boost_ticks {
+        let _ = drive_step(mut drive, 0.0, false, true, DT)
+        b2 += 1
+    }
+    let peak_held: f32 = 0.0
+    let k2: u64 = 0
+    while k2 < 90u64 {
+        let rb = drive_step(mut drive, 0.0, false, false, DT)
+        if hp(rb.y - y1) > peak_held { peak_held = hp(rb.y - y1) }
+        k2 += 1
+    }
+    let kd = drive.balance.knockdowns
+    let settle_y = hp(Box2d.b2Body_GetTransform(player).p.y)
+    let settle_ok = player_supported(w, player) && std.f32.abs(settle_y - 25.0) < 4.0
+    Box2d.b2DestroyWorld(move w)
+    (peak_tap, peak_held, kd, settle_y, settle_tap && settle_ok)
+}
+
+priv fn h_fling() -> (f32, f32, f32, f32, f32, u32, u32, f32, bool) needs { Box2d, std.sys.Stdio } {
+    let w = h_world()
+    h_ground(move w, 0.0, 0.0, 60.0)
+    let player = create_player_body(move w, 0.0, 0.5)
+    let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: true }
+    let i: u64 = 0
+    while i < 30u64 {
+        let _ = drive_step(mut drive, 0.0, false, false, DT)
+        i += 1
+    }
+    let x0 = Box2d.b2Body_GetTransform(player).p.x
+    let mass = Box2d.b2Body_GetMass(player)
+    let inertia = Box2d.b2Body_GetRotationalInertia(player)
+    let dvx = -12.0
+    let dvy = 4.0
+    let _ = Box2d.b2Body_ApplyLinearImpulseToCenter(player, b2Vec2 { x: dvx * mass, y: dvy * mass }, true)
+    let _ = Box2d.b2Body_ApplyAngularImpulse(player, -7.0 * inertia, true)
+    let _ = balance_trigger(mut drive.balance, dvx, dvy, 0.0, -7.0)
+    let kd0 = drive.balance.knockdowns
+    let peak_v: f32 = 0.0
+    let peak_tilt: f32 = 0.0
+    let peak_omega: f32 = 0.0
+    let min_dx: f32 = 0.0
+    let recover_tick: u32 = 0u32
+    let j: u64 = 0
+    while j < 240u64 {
+        let rb = drive_step(mut drive, 1.0, false, false, DT)
+        if std.f32.abs(rb.vx) > peak_v { peak_v = std.f32.abs(rb.vx) }
+        if std.f32.abs(rb.tilt) > peak_tilt { peak_tilt = std.f32.abs(rb.tilt) }
+        if std.f32.abs(rb.omega) > peak_omega { peak_omega = std.f32.abs(rb.omega) }
+        let dx = hp(rb.x - x0)
+        if dx < min_dx { min_dx = dx }
+        if recover_tick == 0u32 && j > 5u64 && rb.authority >= 1.0 { recover_tick = j.to_u32() }
+        j += 1
+    }
+    let final_v = hp(Box2d.b2Body_GetLinearVelocity(player).x)
+    let final_tilt = hdeg(angle_from_rot(Box2d.b2Body_GetRotation(player)))
+    let ok_bounds = peak_omega <= MAX_OMEGA + 0.01 && peak_tilt <= hdeg(MAX_TILT) + 1.0
+    Box2d.b2DestroyWorld(move w)
+    (hp(peak_v), hdeg(peak_tilt), min_dx, final_v, final_tilt, kd0, recover_tick, peak_omega, ok_bounds)
+}
+
+priv fn h_hover_step(hover: bool) -> (f32, f32, f32, f32, bool) needs { Box2d, std.sys.Stdio } {
+    let w = h_world()
+    h_ground(move w, -1.5, 0.0, 1.5)
+    h_ground(move w, 10.0, 0.64, 10.0)
+    let start_y = if hover { 0.5 } else { 0.34 }
+    let player = create_player_body(move w, -0.8, start_y)
+    let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: hover }
+    let s: u64 = 0
+    while s < 20u64 {
+        let _ = drive_step(mut drive, 0.0, false, false, DT)
+        s += 1
+    }
+    let last_min: f32 = 999.0
+    let last_max: f32 = -999.0
+    let max_y: f32 = -999.0
+    let i: u64 = 0
+    while i < 150u64 {
+        let rb = drive_step(mut drive, 1.0, false, false, DT)
+        let yp = hp(rb.y)
+        if yp > max_y { max_y = yp }
+        if i >= 120u64 {
+            if yp < last_min { last_min = yp }
+            if yp > last_max { last_max = yp }
+        }
+        i += 1
+    }
+    let end = Box2d.b2Body_GetTransform(player).p
+    let end_x = hp(end.x)
+    let end_y = hp(end.y)
+    let osc = last_max - last_min
+    let gap = end_y - (32.0 + PLAYER_HALF_H)
+    let grounded = player_supported(w, player)
+    Box2d.b2DestroyWorld(move w)
+    (max_y, end_x, end_y, gap, grounded)
+}
+
+pub fn run_phys_test() -> u8 needs { Box2d, std.sys.Stdio } {
+    let all = true
+    let (l_dx, l_pdx, l_mass, l_maxf, l_ok) = h_push(2.5)
+    let (h_dx, h_pdx, h_mass, h_maxf, h_ok) = h_push(120.0)
+    let push_ok = l_ok && h_ok && l_dx > 30.0 && h_dx < 8.0
+    std.sys.Stdio.eprintln("${pf(push_ok)} push: light m=${l_mass}kg dx=${l_dx}px player=${l_pdx}px | heavy m=${h_mass}kg dx=${h_dx}px player=${h_pdx}px | maxforce=${l_maxf}/${h_maxf}")
+    all = all && push_ok
+
+    let (planted, gap_crate, end_y, walk_ok, rest_y, air_t) = h_stand()
+    let stand_ok = planted && walk_ok && gap_crate > 4.0 && gap_crate < 12.0 && std.f32.abs(end_y - 25.0) < 5.0
+    std.sys.Stdio.eprintln("${pf(stand_ok)} crate stand: rest_y=${rest_y} gap=${gap_crate}px air_tick=${air_t} end_y=${end_y}px")
+    all = all && stand_ok
+
+    let (kd_w, min_vx, final_vx, g_w, max_x) = h_wall()
+    let wall_ok = kd_w == 0u32 && min_vx > -40.0 && std.f32.abs(final_vx) < 40.0 && g_w
+    std.sys.Stdio.eprintln("${pf(wall_ok)} wall: knockdowns=${kd_w} min_vx=${min_vx}px/s final_vx=${final_vx}px/s max_x=${max_x}px grounded=${g_w}")
+    all = all && wall_ok
+
+    let (tap, held, kd_j, settle_y, j_ok) = h_jump()
+    let jump_ok = kd_j == 0u32 && j_ok && tap > 35.0 && held > tap + 20.0
+    std.sys.Stdio.eprintln("${pf(jump_ok)} jump: tap_apex=${tap}px held_apex=${held}px knockdowns=${kd_j} settle_y=${settle_y}px")
+    all = all && jump_ok
+
+    let (pv, pt, mdx, fv, ft, kd_f, rt, pomega, f_ok) = h_fling()
+    let fling_ok = f_ok && kd_f == 1u32 && pv > 500.0 && mdx < -80.0 && pt > 15.0 && rt > 0u32 && rt <= KNOCKDOWN_TICKS + RECOVERY_TICKS + 6u32 && ft.abs() < 8.0 && fv > 80.0
+    std.sys.Stdio.eprintln("${pf(fling_ok)} fling: peak=${pv}px/s tilt=${pt}deg flung=${mdx}px kd=${kd_f} recover_tick=${rt} omega=${pomega}rad/s final_v=${fv}px/s final_tilt=${ft}deg")
+    all = all && fling_ok
+
+    let (h_max_y, h_ex, h_ey, h_gap, h_g) = h_hover_step(true)
+    let h_ok = h_ex > 15.0 && h_ey > 45.0 && h_gap > 4.0 && h_gap < 12.0 && h_g
+    std.sys.Stdio.eprintln("${pf(h_ok)} hover step: end=(${h_ex},${h_ey})px max_y=${h_max_y}px gap=${h_gap}px grounded=${h_g}")
+    all = all && h_ok
+
+    let (n_max_y, n_ex, n_ey, n_gap, n_g) = h_hover_step(false)
+    let n_ok = n_ex < -5.0 && n_ey < 25.0 && n_g
+    std.sys.Stdio.eprintln("${pf(n_ok)} step hover=off: end=(${n_ex},${n_ey})px max_y=${n_max_y}px gap=${n_gap}px grounded=${n_g}")
+    all = all && n_ok
+
+    if all { 0u8 } else { 1u8 }
+}

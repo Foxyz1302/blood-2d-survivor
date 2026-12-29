@@ -1,7 +1,7 @@
 // material.wgsl -- build the world-grid material map every frame.
 // One texel per light cell: RGB = area-averaged emission density scaled by
 // cell size (resolution independent transport), A = transmission (1 open,
-// 0 solid, player_gain inside the player AABB).
+// 0 solid, player_gain inside the rotated player capsule).
 // t0 = occ/emissive, t1 = albedo, t3 = previous frame's display radiance.
 // Solid cells carry albedo-weighted temporal bounce re-emission plus a bounded
 // fraction of the analytic flashlight irradiance on the lit wall face; open
@@ -56,8 +56,8 @@ struct Params {
   direct_beam_gain: f32,
   mask_aa_strength: f32,
   flash_bounce_gain: f32,
-  reserved6: f32,
-  reserved7: f32,
+  player_cos: f32,
+  player_sin: f32,
   reserved8: f32,
   reserved9: f32,
   step: u32,
@@ -228,9 +228,19 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let cell_scale = 0.5 * (cw + ch) / 8.0 * 1.5;
   var em = density * cell_scale;
   let gain = clamp(u.player_gain, 0.0, 1.0);
-  let ox = max(0.0, min(x0 + cw, u.player_x + 11.0) - max(x0, u.player_x - 11.0));
-  let oy = max(0.0, min(y0 + ch, u.player_y + 17.0) - max(y0, u.player_y - 17.0));
-  let frac = clamp(ox * oy / max(cw * ch, 1e-6), 0.0, 1.0);
+  let pc = u.player_cos;
+  let ps = u.player_sin;
+  var hits: f32 = 0.0;
+  for (var sj = 0; sj < 2; sj++) {
+    for (var si = 0; si < 2; si++) {
+      let q = vec2f(x0 + (f32(si) + 0.5) * cw * 0.5, y0 + (f32(sj) + 0.5) * ch * 0.5) - vec2f(u.player_x, u.player_y);
+      let lx = q.x * pc - q.y * ps;
+      let ly = -q.x * ps - q.y * pc;
+      let qy = max(abs(ly) - 5.0, 0.0);
+      if (length(vec2f(lx, qy)) <= 12.0) { hits += 1.0; }
+    }
+  }
+  let frac = hits * 0.25;
   let absorb = mix(1.0, gain, frac);
   em *= absorb;
   textureStore(outImg, vec2i(lx, ly), vec4f(em, absorb));

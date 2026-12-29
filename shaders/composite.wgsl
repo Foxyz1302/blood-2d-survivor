@@ -55,8 +55,8 @@ struct Params {
   direct_beam_gain: f32,
   mask_aa_strength: f32,
   flash_bounce_gain: f32,
-  reserved6: f32,
-  reserved7: f32,
+  player_cos: f32,
+  player_sin: f32,
   reserved8: f32,
   reserved9: f32,
   step: u32,
@@ -95,6 +95,20 @@ fn flash_scale(mode: u32, time: f32) -> f32 {
 fn smooth01(t: f32) -> f32 {
   let x = clamp(t, 0.0, 1.0);
   return x * x * (3.0 - 2.0 * x);
+}
+
+struct CapHit {
+  inside: bool,
+  edge: bool
+}
+
+fn capsule_at(sp: vec2f, pp: vec2f, pc: f32, ps: f32) -> CapHit {
+  let d = sp - pp;
+  let lx = d.x * pc - d.y * ps;
+  let ly = -d.x * ps - d.y * pc;
+  let qy = max(abs(ly) - 5.0, 0.0);
+  let sdf = length(vec2f(lx, qy)) - 12.0;
+  return CapHit(sdf <= 0.0, sdf > -2.5);
 }
 
 fn occ_at(p: vec2f) -> vec4f {
@@ -244,11 +258,11 @@ fn bloom_emission(p: vec2f) -> vec3f {
   let vis = mv.x;
   let beam = mv.z;
   let pp = vec2f(u.player_x, u.player_y);
+  let cap = capsule_at(sp, pp, u.player_cos, u.player_sin);
   if (vis <= 0.001) {
     var col = vec3f(0.0);
-    if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
-      let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
-      let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
+    if (cap.inside) {
+      let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), cap.edge);
       col = base * 0.20;
     }
     return vec4f(col, 1.0);
@@ -274,11 +288,10 @@ fn bloom_emission(p: vec2f) -> vec3f {
     em += vec3f(u.beam_r, u.beam_g, u.beam_b) * (1.0 - dfc / max(u.flash_radius, 0.001)) * fscale;
   }
   col += em * vis * u.core_gain;
-  if (abs(sp.x - pp.x) <= 11.0 && abs(sp.y - pp.y) <= 17.0) {
-    let edge = abs(sp.x - pp.x) > 8.0 || abs(sp.y - pp.y) > 14.0;
+  if (cap.inside) {
     let recv = 0.20 + rad4.rgb * vis * u.radiance_gain
              + vec3f(u.beam_r, u.beam_g, u.beam_b) * fscale * u.beam_gain * 0.7;
-    let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), edge);
+    let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), cap.edge);
     col = base * clamp(recv, vec3f(0.20), vec3f(1.8));
   }
   return vec4f(col, 1.0);
