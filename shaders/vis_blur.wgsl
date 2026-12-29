@@ -54,7 +54,7 @@ struct Params {
   reserved6: f32,
   player_cos: f32,
   player_sin: f32,
-  reserved9: f32,
+  prop_vision_mode: f32,
   reserved10: f32,
   step: u32,
   frame: u32,

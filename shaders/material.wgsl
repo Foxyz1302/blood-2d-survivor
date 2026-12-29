@@ -58,7 +58,7 @@ struct Params {
   flash_bounce_gain: f32,
   player_cos: f32,
   player_sin: f32,
-  reserved8: f32,
+  prop_vision_mode: f32,
   reserved9: f32,
   step: u32,
   frame: u32,
@@ -99,17 +99,22 @@ fn solid_at(p: vec2f) -> bool {
   return solid_tex(i32(floor(p.x)), i32(floor(p.y)));
 }
 
+fn wall_tex(x: i32, y: i32) -> bool {
+  let c = clamp(vec2i(x, y), vec2i(0, 0), scene_max());
+  return textureLoad(t0, c, 0).r > 0.95;
+}
+
 fn wall_tile(tx: i32, ty: i32) -> bool {
   let cols = i32(u.scene_w) / 32;
   let rows = i32(u.scene_h) / 32;
   if (tx < 0 || ty < 0 || tx >= cols || ty >= rows) { return true; }
   let x0 = tx * 32;
   let y0 = ty * 32;
-  if !solid_tex(x0 + 16, y0 + 16) { return false; }
-  if !solid_tex(x0 + 2, y0 + 2) { return false; }
-  if !solid_tex(x0 + 29, y0 + 2) { return false; }
-  if !solid_tex(x0 + 2, y0 + 29) { return false; }
-  if !solid_tex(x0 + 29, y0 + 29) { return false; }
+  if !wall_tex(x0 + 16, y0 + 16) { return false; }
+  if !wall_tex(x0 + 2, y0 + 2) { return false; }
+  if !wall_tex(x0 + 29, y0 + 2) { return false; }
+  if !wall_tex(x0 + 2, y0 + 29) { return false; }
+  if !wall_tex(x0 + 29, y0 + 29) { return false; }
   return true;
 }
 

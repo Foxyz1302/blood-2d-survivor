@@ -11,9 +11,11 @@ frame by `reload_assets` in `src/main.blood`:
 | `bounce_gain` | 172 | temporal albedo bounce strength (0..0.95) |
 | `beam_penumbra` | 176 | flashlight shadow softness past first wall |
 | `direct_beam_gain` | 180 | flashlight intensity (single scalar, area-independent) |
-| `flash_bounce_gain` | 184 | bounded flashlight irradiance coupled into solid-cell bounce (0..2.5) |
+| `flash_bounce_gain` | 188 | bounded flashlight irradiance coupled into solid-cell bounce (0..2.5) |
+| `mask_aa_strength` | 184 | wide mask blur / AA blend |
 | `beam_fade` | 84 | flashlight distance fade length |
 | `beam_atten` | 140 | flashlight distance attenuation |
+| `props_block_vision` | 200 | prop vision rule: 0 = walls only, 1 = classified natural occluders (occ.r 192), 2 = all solid props (occ.r 128/192) |
 
 Edit `tuning.json` while `./v2` is running: changes apply on the next frame with
 no rebuild (`tuning: applied tuning.json` printed to stderr). Values are clamped

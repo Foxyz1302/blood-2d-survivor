@@ -53,7 +53,7 @@ struct Params {
   flash_bounce_gain: f32,
   player_cos: f32,
   player_sin: f32,
-  reserved8: f32,
+  prop_vision_mode: f32,
   reserved9: f32,
   step: u32,
   frame: u32,
@@ -86,13 +86,19 @@ fn scene_max() -> vec2i {
   return vec2i(max(i32(u.scene_w) - 1, 0), max(i32(u.scene_h) - 1, 0));
 }
 
-fn solid_tex(x: i32, y: i32) -> bool {
-  let c = clamp(vec2i(x, y), vec2i(0, 0), scene_max());
-  return textureLoad(t0, c, 0).r > 0.5;
+fn occ_at(p: vec2f) -> f32 {
+  let c = clamp(vec2i(i32(floor(p.x)), i32(floor(p.y))), vec2i(0, 0), scene_max());
+  return textureLoad(t0, c, 0).r;
 }
 
-fn solid_at(p: vec2f) -> bool {
-  return solid_tex(i32(floor(p.x)), i32(floor(p.y)));
+/// occ.r encoding: 0 open, 128 light-only prop (0.502), 192 vision-blocking
+/// prop (0.753), 255 wall (1.0). Light occlusion threshold is 0.5 everywhere
+/// (material/walls/props); vision uses vision_thresh() plus wall tiles.
+fn vision_thresh() -> f32 {
+  let m = u.prop_vision_mode;
+  if (m < 0.5) { return 2.0; }
+  if (m < 1.5) { return 0.75; }
+  return 0.4;
 }
 
 fn wall_tile(tx: i32, ty: i32) -> bool {
@@ -102,36 +108,49 @@ fn wall_tile(tx: i32, ty: i32) -> bool {
   let cy = clamp(ty, 0, maxy);
   let x0 = cx * 32;
   let y0 = cy * 32;
-  if !solid_tex(x0 + 16, y0 + 16) { return false; }
-  if !solid_tex(x0 + 2, y0 + 2) { return false; }
-  if !solid_tex(x0 + 29, y0 + 2) { return false; }
-  if !solid_tex(x0 + 2, y0 + 29) { return false; }
-  if !solid_tex(x0 + 29, y0 + 29) { return false; }
+  if (occ_at(vec2f(f32(x0 + 16), f32(y0 + 16))) <= 0.95) { return false; }
+  if (occ_at(vec2f(f32(x0 + 2), f32(y0 + 2))) <= 0.95) { return false; }
+  if (occ_at(vec2f(f32(x0 + 29), f32(y0 + 2))) <= 0.95) { return false; }
+  if (occ_at(vec2f(f32(x0 + 2), f32(y0 + 29))) <= 0.95) { return false; }
+  if (occ_at(vec2f(f32(x0 + 29), f32(y0 + 29))) <= 0.95) { return false; }
   return true;
 }
 
-fn march_solid(origin: vec2f, dir: vec2f, t0: f32, t1: f32) -> f32 {
-  if (t1 < t0) { return -1.0; }
+struct MarchHit {
+  light: f32,
+  vis: f32
+}
+
+fn bisect_thresh(origin: vec2f, dir: vec2f, lo: f32, hi: f32, thresh: f32) -> f32 {
+  var a = lo;
+  var b = hi;
+  for (var r = 0; r < 3; r++) {
+    let mid = 0.5 * (a + b);
+    if (occ_at(origin + dir * mid) > thresh) { b = mid; } else { a = mid; }
+  }
+  return b;
+}
+
+fn march_entries(origin: vec2f, dir: vec2f, t0: f32, t1: f32, vthresh: f32) -> MarchHit {
+  if (t1 < t0) { return MarchHit(-1.0, -1.0); }
   let span = t1 - t0;
   let n = max(i32(ceil(span / 5.0)), 1);
   var prev = t0;
-  var first = true;
+  var light: f32 = -1.0;
+  var vis: f32 = -1.0;
   for (var k = 0; k <= n; k++) {
     let s = min(t0 + f32(k) * span / f32(n), t1);
-    if (solid_at(origin + dir * s)) {
-      if first { return s; }
-      var lo = prev;
-      var hi = s;
-      for (var r = 0; r < 3; r++) {
-        let mid = 0.5 * (lo + hi);
-        if (solid_at(origin + dir * mid)) { hi = mid; } else { lo = mid; }
-      }
-      return hi;
+    let o = occ_at(origin + dir * s);
+    if (light < 0.0 && o > 0.5) {
+      light = select(bisect_thresh(origin, dir, prev, s, 0.5), s, k == 0);
     }
+    if (vis < 0.0 && o > vthresh) {
+      vis = select(bisect_thresh(origin, dir, prev, s, vthresh), s, k == 0);
+    }
+    if (light >= 0.0 && vis >= 0.0) { break; }
     prev = s;
-    first = false;
   }
-  return -1.0;
+  return MarchHit(light, vis);
 }
 
 fn smooth01(t: f32) -> f32 {
@@ -141,7 +160,8 @@ fn smooth01(t: f32) -> f32 {
 
 struct VisHit {
   vis: f32,
-  first_entry: f32
+  first_entry: f32,
+  light_entry: f32
 }
 
 fn flash_scale(mode: u32, time: f32) -> f32 {
@@ -156,13 +176,15 @@ fn visibility_at(p: vec2f) -> VisHit {
   let d = p - pp;
   let dist = length(d);
   let radius = 14.0;
-  if (dist < radius) { return VisHit(1.0, -1.0); }
+  if (dist < radius) { return VisHit(1.0, -1.0, -1.0); }
   let dir = d / dist;
   let origin = pp + dir * radius;
   let remain = dist - radius;
   var tx = i32(floor(origin.x / 32.0));
   var ty = i32(floor(origin.y / 32.0));
   var first_entry: f32 = -1.0;
+  var light_entry: f32 = -1.0;
+  let vthresh = vision_thresh();
   let stepx = select(-1, 1, dir.x > 0.0);
   let stepy = select(-1, 1, dir.y > 0.0);
   var tmaxx: f32 = 1e30;
@@ -179,14 +201,15 @@ fn visibility_at(p: vec2f) -> VisHit {
     let t_exit = min(tmaxx, tmaxy);
     let seg_end = min(t_exit, remain);
     if (wall_tile(tx, ty)) {
-      first_entry = t + radius;
+      let we = t + radius;
+      if (first_entry < 0.0) { first_entry = we; }
+      if (light_entry < 0.0) { light_entry = we; }
       break;
     }
-    let hit = march_solid(origin, dir, t, seg_end);
-    if (hit >= 0.0) {
-      first_entry = hit + radius;
-      break;
-    }
+    let hit = march_entries(origin, dir, t, seg_end, vthresh);
+    if (hit.vis >= 0.0 && first_entry < 0.0) { first_entry = hit.vis + radius; }
+    if (hit.light >= 0.0 && light_entry < 0.0) { light_entry = hit.light + radius; }
+    if (first_entry >= 0.0 && light_entry >= 0.0) { break; }
     if (t_exit >= remain) { break; }
     if (tmaxx < tmaxy) { t = tmaxx; tmaxx += tdeltax; tx += stepx; }
     else { t = tmaxy; tmaxy += tdeltay; ty += stepy; }
@@ -201,7 +224,7 @@ fn visibility_at(p: vec2f) -> VisHit {
       vis = 1.0 - smooth01(behind / max(u.wall_fade, 1.0));
     }
   }
-  return VisHit(vis, first_entry);
+  return VisHit(vis, first_entry, light_entry);
 }
 
 fn beam_irradiance(p: vec2f, dist: f32, first_entry: f32) -> f32 {
@@ -230,6 +253,6 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
   let sp = vec2f(u.view_x, u.view_y) + uv * vec2f(u.view_w, u.view_h);
   let hit = visibility_at(sp);
   let dist = length(sp - vec2f(u.player_x, u.player_y));
-  let beam = beam_irradiance(sp, dist, hit.first_entry);
+  let beam = beam_irradiance(sp, dist, hit.light_entry);
   textureStore(outImg, vec2i(i32(id.x), i32(id.y)), vec4f(hit.vis, 1.0, beam, 1.0));
 }

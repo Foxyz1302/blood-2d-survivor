@@ -73,7 +73,9 @@ target was dropped for now (preserved in git history before this commit).
   160 = personal_radius, 172 = bounce_gain, 176 = beam_penumbra,
   180 = direct_beam_gain, 184 = mask_aa_strength, 188 = flash_bounce_gain,
   192/196 = player cos/sin (rotated capsule visual and material absorption),
-  164..168 and 200..204 reserved, 208 = step, 216..228 = view rect,
+  164/168 = vis_blur pass control flags (reserved0/reserved1, rewritten each
+  frame), 200 = prop_vision_mode (live `props_block_vision`: 0 walls only,
+  1 classified vision props, 2 all solid props), 204 reserved, 208 = step, 216..228 = view rect,
   232/236 = out dims, 248/252 = wall depth/fade (32.0/12.0 in
   `src/passes_core.blood`; keep wall_depth <= tile width to avoid see-through
   walls).
@@ -109,12 +111,14 @@ target was dropped for now (preserved in git history before this commit).
   prerequisite; if gameplay destruction arrives bind `b2DestroyBody`, track
   rect→body IDs and rebuild only intersecting statics. Native/wasm share the
   headers; `tools/gen_box2d.py` validates all required structs/functions.
-- Dynamic props are painted into `albedo` and `occ.r` (solid for light and
-  visibility): `sync_props` reads body transforms each step, clears old/new
-  bounds with `clear_rect_base` (restores tile base occ.r), redraws all
-  intersecting props (`draw_prop_clipped`/`prop_sample`, light wooden crate,
-  dark steel heavy crate, striped orange ball; rotates with body angle), and
-  queues `dirty_rects`. `raster_world` repaints all props; `raster_tile`
+- Dynamic props are painted into `albedo` and `occ.r` with strongest-wins max
+  encoding: 0 open, 128 light-only prop, 192 vision-blocking prop, 255 wall.
+  `prop_blocks_vision` (kind >= 3 natural log/boulder and extent >= 14 px;
+  crates/balls never) picks 192 vs 128. `sync_props` reads body transforms each
+  step, clears old/new bounds with `clear_rect_base` (restores tile base
+  occ.r), redraws all intersecting props (`draw_prop_clipped`/`prop_sample`,
+  light wooden crate, dark steel heavy crate, striped orange ball; rotates with
+  body angle), and queues `dirty_rects`. `raster_world` repaints all props; `raster_tile`
   repaints overlapping props. Camera follows the player through `camera_smooth`
   (exponential smoothing `cam_x`/`cam_y`, ~15/s horizontal, ~10/s vertical)
   instead of locked 1:1 follow; `camera_view_at` clamps to scene bounds. Default `gen_config.json` uses `lamp_density:0` so only
@@ -147,10 +151,13 @@ target was dropped for now (preserved in git history before this commit).
   into GBA; row 0 is ordinary solid border, no lamp table.
 - Vision is a blurred visibility mask built from per-pixel 32px tile-DDA
   (`shaders/vis_raw.wgsl`, `WALL_DEPTH=8`/`WALL_FADE=20`, ~1.2 block penetration from a radius-14 circular origin). Wall tiles are identified by
-  center + 4 tile-corner occ samples (so a prop covering a tile center is not a
-  wall); open tiles ray-march occ at ≤5 px steps within each tile face with
-  3-step bisection refinement for props. `material.wgsl` reuses the same
-  tile/prop ray test for its facet `flash_at`.
+  center + 4 tile-corner occ samples all > 0.95 (255 walls only, so large
+  vision props are never mistaken for wall tiles); non-wall tile segments
+  ray-march occ at ≤5 px steps with 3-step bisection refinement tracking both
+  light entry (> 0.5: walls + all props) and vision entry (prop_vision_mode 0:
+  none, 1: > 0.75 = 192, 2: > 0.4 = 128/192). Beam shadow uses light entry;
+  visibility uses vision entry. `material.wgsl` reuses the wall + light ray
+  test (> 0.5 solid) for its facet `flash_at`.
   `shaders/vis_blur.wgsl` runs ±2 mask px max-dilation (reserved1>0.5; ≈12.8
   scene px H then V; raw slot 6 → 8 → 7), followed by ±1-tap normalized separable
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
