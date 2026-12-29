@@ -45,7 +45,7 @@ priv fn budget_mix(mut a: Audio) -> f32 {
 
 test "SdlAudioSpec matches C ABI" {
     assert std.mem.size_of<SdlAudioSpec>() == 12u64
-    assert std.mem.size_of<Voice>() == 32u64
+    assert std.mem.size_of<Voice>() == 48u64
 }
 
 test "silence when no voices" {
@@ -154,11 +154,11 @@ test "audio_mix_sample does not allocate" {
     assert a.frames == 32u64
 }
 
-test "audio_pump emits S16LE mono frames" {
+test "audio_pump emits S16LE stereo frames" {
     provide { SdlAudio } {
         let a = audio_new()
         let silent = audio_pump(mut a, 16u64)
-        assert silent.len() == 32u64
+        assert silent.len() == 64u64
         let i: u64 = 0u64
         while i < silent.len() {
             assert silent[i] == 0u8
@@ -170,7 +170,7 @@ test "audio_pump emits S16LE mono frames" {
         let c = audio_new()
         audio_tone(mut c, 440.0, 0.05, 0.7)
         let p2 = audio_pump(mut c, 32u64)
-        assert p1.len() == 64u64
+        assert p1.len() == 128u64
         assert bytes_eq(p1, p2)
         let nonzero = false
         i = 0u64
@@ -182,6 +182,61 @@ test "audio_pump emits S16LE mono frames" {
         }
         assert nonzero
     }
+}
+
+test "center tone is equal in both stereo channels" {
+    provide { SdlAudio } {
+        let a = audio_new()
+        audio_tone(mut a, 440.0, 0.05, 0.7)
+        let p = audio_pump(mut a, 32u64)
+        assert p.len() == 128u64
+        let i: u64 = 0u64
+        while i < 32u64 {
+            assert p[i * 4u64] == p[i * 4u64 + 2u64]
+            assert p[i * 4u64 + 1u64] == p[i * 4u64 + 3u64]
+            i += 1u64
+        }
+    }
+}
+
+test "hard-left spatial tone is silent on right channel" {
+    provide { SdlAudio } {
+        let a = audio_new()
+        audio_spatial_tone(mut a, 440.0, 0.05, 0.7, -1.0, 0.0)
+        let p = audio_pump(mut a, 64u64)
+        assert p.len() == 256u64
+        let left_nonzero = false
+        let i: u64 = 0u64
+        while i < 64u64 {
+            if p[i * 4u64] != 0u8 || p[i * 4u64 + 1u64] != 0u8 {
+                left_nonzero = true
+            }
+            assert p[i * 4u64 + 2u64] == 0u8
+            assert p[i * 4u64 + 3u64] == 0u8
+            i += 1u64
+        }
+        assert left_nonzero
+    }
+}
+
+test "lowpass voice output is quieter than open voice" {
+    let a = audio_new()
+    audio_spatial_tone(mut a, 2000.0, 0.05, 0.7, 0.0, 0.0)
+    let b = audio_new()
+    audio_spatial_tone(mut b, 2000.0, 0.05, 0.7, 0.0, 450.0)
+    let ea: f32 = 0.0
+    let eb: f32 = 0.0
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let (la, _) = audio_mix_frame(mut a)
+        let (lb, _) = audio_mix_frame(mut b)
+        ea += la * la
+        eb += lb * lb
+        i += 1u64
+    }
+    assert ea > 0.0
+    assert eb > 0.0
+    assert eb < ea
 }
 
 test "audio_frames_for_ns tracks wall time and caps stalls" {
@@ -200,7 +255,7 @@ test "audio_pulse uses bandlimited PolyBLEP and stays deterministic" {
         let i = audio_pump(mut a, 32u64)
         let j = audio_pump(mut b, 32u64)
         assert bytes_eq(i, j)
-        assert i.len() == 64u64
+        assert i.len() == 128u64
         let c = audio_new()
         audio_tone(mut c, 330.0, 0.05, 0.7)
         let k = audio_pump(mut c, 32u64)

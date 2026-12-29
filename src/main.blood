@@ -137,6 +137,7 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
     let frame_samples = Vec.filled<u64>(FRAME_STATS_WINDOW, 0u64)
     let GPU_TIMES = Vec.filled<u64>(2, 0u64)
     let held: u32 = 0
+    let prev_mouse: u64 = 0u64
     let last = Sdl.ticks_ns()
     let audio_last = last
     let acc: u64 = 0
@@ -206,7 +207,9 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
             g.jump_fx = 0u32
             audio_tone(mut audio, 480.0, 0.035, 0.06)
         }
-        let _ = Sdl.mouse_state(mut mx.slice_mut(0, 1), mut my.slice_mut(0, 1))
+        let mb = Sdl.mouse_state(mut mx.slice_mut(0, 1), mut my.slice_mut(0, 1))
+        let click = (mb & 1u64) != 0u64 && (prev_mouse & 1u64) == 0u64
+        prev_mouse = mb
         let _ = Sdl.window_size_pixels(win, mut wbuf.slice_mut(0, 1), mut hbuf.slice_mut(0, 1))
         let out_w = if wbuf[0] > 0i32 { wbuf[0].to_u32() } else { SCENE_W.to_u32() }
         let out_h = if hbuf[0] > 0i32 { hbuf[0].to_u32() } else { SCENE_H.to_u32() }
@@ -217,6 +220,20 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
         camera_smooth(mut g, ipx, ipy, frame_dt)
         let (vx, vy_cam, vw, vh) = camera_view(g.cam_x, g.cam_y, out_w, out_h)
         update_facing(mut g, mx[0], my[0], true, ipx, ipy, vx, vy_cam, vw, vh, out_w, out_h)
+        if click {
+            let (wx0, wy0) = window_to_world(mx[0], my[0], out_w, out_h, vx, vy_cam, vw, vh)
+            let (wx, wy) = sound_clamp_to_scene(wx0, wy0)
+            let ev = SoundEvent {
+                x: wx,
+                y: wy,
+                freq: test_click_freq(wx, wy),
+                dur: 0.18,
+                gain: 0.5
+            }
+            let mix = sound_propagate(g.tiles.view_of(), COLS, ROWS, ipx, ipy, wx, wy)
+            let _ = audio_play_sound(mut audio, ev, mix)
+            std.sys.Stdio.eprintln("click sound: src=(${f3(wx)},${f3(wy)}) listener=(${f3(ipx)},${f3(ipy)}) dist=${f3(mix.dist)} dist_gain=${f3(mix.dist_gain)} occl=${mix.occl_tiles} occl_gain=${f3(mix.occl_gain)} cutoff=${f3(mix.cutoff_hz)} pan=${f3(mix.pan)} L=${f3(mix.pan_l)} R=${f3(mix.pan_r)} total=${f3(mix.total_gain)} amp_l=${f3(ev.gain * mix.total_gain * mix.pan_l)} amp_r=${f3(ev.gain * mix.total_gain * mix.pan_r)}")
+        }
         let fx = std.f32.cos(g.facing)
         let fy = std.f32.sin(g.facing)
         let ft0 = Sdl.ticks_ns()
@@ -235,6 +252,81 @@ priv fn run_window(mut g: Game, win: u64) -> u8 needs { Sdl, SdlAudio, SdlPad, G
         if audio.stream != 0u64 { let _ = audio_pump(mut audio, audio_frames) }
         if steps == 0 { Sdl.delay(1) }
     }
+}
+
+priv fn f3(v: f32) -> f32 {
+    std.f32.round(v * 1000.0) / 1000.0
+}
+
+priv fn print_sound_case(label: str, tiles: [u8], lx: f32, ly: f32, sx: f32, sy: f32, print_audio: bool) needs { std.sys.Stdio } {
+    let mix = sound_propagate(tiles, COLS, ROWS, lx, ly, sx, sy)
+    let ev = SoundEvent {
+        x: sx,
+        y: sy,
+        freq: test_click_freq(sx, sy),
+        dur: 0.18,
+        gain: 0.5
+    }
+    let a = audio_new()
+    let _ = audio_play_sound(mut a, ev, mix)
+    let pk_l: f32 = 0.0
+    let pk_r: f32 = 0.0
+    let frames: u64 = if print_audio { 1024u64 } else { 0u64 }
+    let i: u64 = 0u64
+    while i < frames {
+        let (l, r) = audio_mix_frame(mut a)
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > pk_l { pk_l = al }
+        if ar > pk_r { pk_r = ar }
+        i += 1u64
+    }
+    std.sys.Stdio.eprintln("sound ${label}: src=(${f3(sx)},${f3(sy)}) dist=${f3(mix.dist)} dist_gain=${f3(mix.dist_gain)} occl=${mix.occl_tiles} occl_gain=${f3(mix.occl_gain)} cutoff=${f3(mix.cutoff_hz)} pan=${f3(mix.pan)} L=${f3(mix.pan_l)} R=${f3(mix.pan_r)} total=${f3(mix.total_gain)} amp_l=${f3(ev.gain * mix.total_gain * mix.pan_l)} amp_r=${f3(ev.gain * mix.total_gain * mix.pan_r)} mix_peak_l=${f3(pk_l)} mix_peak_r=${f3(pk_r)}")
+}
+
+priv fn run_sound_test(g: Game) -> u8 needs { std.sys.Stdio } {
+    let lx = g.px
+    let ly = g.py
+    std.sys.Stdio.eprintln("soundtest: listener=(${f3(lx)},${f3(ly)}) rate=${AUDIO_RATE} channels=${AUDIO_CHANNELS} range=${SOUND_RANGE_PX} ref=${SOUND_REF_PX} pan_reach=${SOUND_PAN_REACH_PX}")
+    let tiles = g.tiles.view_of()
+    print_sound_case("center", tiles, lx, ly, lx, ly, true)
+    print_sound_case("near_right", tiles, lx, ly, lx + 200.0, ly, true)
+    print_sound_case("far_right", tiles, lx, ly, lx + 900.0, ly, true)
+    print_sound_case("near_left", tiles, lx, ly, lx - 200.0, ly, true)
+    print_sound_case("beyond_range", tiles, lx, ly, lx + 1400.0, ly, false)
+    let wall_found = false
+    let wall2_found = false
+    let wall_x: f32 = 0.0
+    let wall2_x: f32 = 0.0
+    let k: i32 = 0i32
+    while k < 100i32 {
+        let off = (64i32 + k * 16i32).to_f32()
+        let sx = lx + off
+        if sx > 1.0 && sx < SCENE_W.to_f32() - 1.0 {
+            let m = sound_propagate(tiles, COLS, ROWS, lx, ly, sx, ly)
+            if !wall_found && m.occl_tiles >= 1u32 {
+                wall_found = true
+                wall_x = sx
+            }
+            if wall_found && !wall2_found && m.occl_tiles >= 2u32 {
+                wall2_found = true
+                wall2_x = sx
+            }
+        }
+        k += 1i32
+    }
+    if wall_found {
+        print_sound_case("behind_wall", tiles, lx, ly, wall_x, ly, true)
+    } else {
+        std.sys.Stdio.eprintln("sound behind_wall: none found along +x scan")
+    }
+    if wall2_found {
+        print_sound_case("behind_2walls", tiles, lx, ly, wall2_x, ly, true)
+    }
+    let (vx, vy, vw, vh) = camera_view(g.px, g.py, 1280u32, 544u32)
+    let (cwx, cwy) = window_to_world(960.0, 272.0, 1280u32, 544u32, vx, vy, vw, vh)
+    std.sys.Stdio.eprintln("click-convert: view=(${f3(vx)},${f3(vy)},${f3(vw)},${f3(vh)}) pixel=(960,272) -> world=(${f3(cwx)},${f3(cwy)})")
+    0
 }
 
 priv fn scripted_input(i: u64, dark: bool) -> u32 {
@@ -489,6 +581,10 @@ pub fn main() -> u8 {
         }
         if args.len() >= 1 && args[0] == "--phystest" {
             return run_phys_test()
+        }
+        if args.len() >= 1 && args[0] == "--soundtest" {
+            let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }
+            return run_sound_test(g)
         }
         if args.len() >= 1 && args[0] == "--jumptest" {
             let g = try { new_game(0u64, seed)? } catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1, std.json.Bad { .. } => return 1 }

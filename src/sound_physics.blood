@@ -1,0 +1,210 @@
+namespace game
+
+pub const SOUND_RANGE_PX: f32 = 1200.0
+pub const SOUND_REF_PX: f32 = 96.0
+pub const SOUND_PAN_REACH_PX: f32 = 640.0
+pub const SOUND_RANGE_FADE_FRAC: f32 = 0.25
+pub const SOUND_OCCL_GAIN_PER_TILE: f32 = 0.5
+pub const SOUND_OCCL_GAIN_FLOOR: f32 = 0.01
+pub const SOUND_OCCL_MAX_TILES: u32 = 15
+pub const SOUND_CUTOFF_OPEN_HZ: f32 = 18000.0
+pub const SOUND_CUTOFF_PER_TILE: f32 = 0.55
+pub const SOUND_CUTOFF_MIN_HZ: f32 = 450.0
+
+@derive(Copy)
+pub struct SoundEvent {
+    pub x: f32
+    pub y: f32
+    pub freq: f32
+    pub dur: f32
+    pub gain: f32
+}
+
+@derive(Copy)
+pub struct SoundMix {
+    pub dist: f32
+    pub dist_gain: f32
+    pub occl_tiles: u32
+    pub occl_gain: f32
+    pub cutoff_hz: f32
+    pub pan: f32
+    pub pan_l: f32
+    pub pan_r: f32
+    pub total_gain: f32
+}
+
+pub fn sound_pan_gains(pan: f32) -> (f32, f32) {
+    let p = std.f32.clamp(pan, -1.0, 1.0)
+    let gl = std.f32.sqrt((1.0 - p) * 0.5)
+    let gr = std.f32.sqrt((1.0 + p) * 0.5)
+    (gl, gr)
+}
+
+pub fn sound_distance_gain(dist: f32) -> f32 {
+    if dist >= SOUND_RANGE_PX {
+        return 0.0
+    }
+    let d = std.f32.max(dist, 0.0)
+    let inv = SOUND_REF_PX / std.f32.max(d, SOUND_REF_PX)
+    let fade_start = SOUND_RANGE_PX * (1.0 - SOUND_RANGE_FADE_FRAC)
+    let fade = if d <= fade_start {
+        1.0
+    } else {
+        (SOUND_RANGE_PX - d) / (SOUND_RANGE_PX - fade_start)
+    }
+    inv * std.f32.clamp(fade, 0.0, 1.0)
+}
+
+pub fn sound_tile_solid(tiles: [u8], cols: u64, rows: u64, tx: u64, ty: u64) -> bool {
+    if tx >= cols || ty >= rows {
+        return true
+    }
+    tiles[ty * cols + tx] == TILE_SOLID
+}
+
+pub fn sound_occlusion_tiles(tiles: [u8], cols: u64, rows: u64, lx: f32, ly: f32, sx: f32, sy: f32) -> u32 {
+    let w = cols.to_f32() * TILE_PX.to_f32()
+    let h = rows.to_f32() * TILE_PX.to_f32()
+    let ax = std.f32.clamp(lx, 0.001, w - 0.001)
+    let ay = std.f32.clamp(ly, 0.001, h - 0.001)
+    let bx = std.f32.clamp(sx, 0.001, w - 0.001)
+    let by = std.f32.clamp(sy, 0.001, h - 0.001)
+    let tx0 = std.f32.floor(ax / TILE_PX.to_f32()).to_u64()
+    let ty0 = std.f32.floor(ay / TILE_PX.to_f32()).to_u64()
+    let ex = std.f32.floor(bx / TILE_PX.to_f32()).to_u64()
+    let ey = std.f32.floor(by / TILE_PX.to_f32()).to_u64()
+    if tx0 == ex && ty0 == ey {
+        if sound_tile_solid(tiles, cols, rows, tx0, ty0) { return 1u32 }
+        return 0u32
+    }
+    let dx = bx - ax
+    let dy = by - ay
+    let step_x_pos = dx > 0.0
+    let step_y_pos = dy > 0.0
+    let adx = std.f32.abs(dx)
+    let ady = std.f32.abs(dy)
+    let t_delta_x = if adx < 0.000001 { 1000000000.0 } else { TILE_PX.to_f32() / adx }
+    let t_delta_y = if ady < 0.000001 { 1000000000.0 } else { TILE_PX.to_f32() / ady }
+    let t_max_x = if adx < 0.000001 {
+        1000000000.0
+    } else if dx > 0.0 {
+        ((tx0 + 1u64).to_f32() * TILE_PX.to_f32() - ax) / dx
+    } else {
+        (tx0.to_f32() * TILE_PX.to_f32() - ax) / dx
+    }
+    let t_max_y = if ady < 0.000001 {
+        1000000000.0
+    } else if dy > 0.0 {
+        ((ty0 + 1u64).to_f32() * TILE_PX.to_f32() - ay) / dy
+    } else {
+        (ty0.to_f32() * TILE_PX.to_f32() - ay) / dy
+    }
+    let tx = tx0
+    let ty = ty0
+    let tx_max = t_max_x
+    let ty_max = t_max_y
+    let count: u32 = 0u32
+    let first = true
+    let iter: u64 = 0u64
+    while iter < 2048u64 {
+        if !first {
+            if sound_tile_solid(tiles, cols, rows, tx, ty) {
+                count += 1u32
+                if count >= SOUND_OCCL_MAX_TILES { return SOUND_OCCL_MAX_TILES }
+            }
+        }
+        first = false
+        if tx == ex && ty == ey { break }
+        if tx_max <= ty_max {
+            if step_x_pos {
+                tx += 1u64
+            } else {
+                if tx == 0u64 { break }
+                tx -= 1u64
+            }
+            tx_max += t_delta_x
+        } else {
+            if step_y_pos {
+                ty += 1u64
+            } else {
+                if ty == 0u64 { break }
+                ty -= 1u64
+            }
+            ty_max += t_delta_y
+        }
+        iter += 1u64
+    }
+    count
+}
+
+pub fn sound_occl_gain(tiles_n: u32) -> f32 {
+    let n = std.num.min(tiles_n, SOUND_OCCL_MAX_TILES)
+    let g = 1.0
+    let i: u32 = 0u32
+    while i < n {
+        g = g * SOUND_OCCL_GAIN_PER_TILE
+        i += 1u32
+    }
+    std.f32.max(g, SOUND_OCCL_GAIN_FLOOR)
+}
+
+pub fn sound_occl_cutoff(tiles_n: u32) -> f32 {
+    let n = std.num.min(tiles_n, SOUND_OCCL_MAX_TILES)
+    let fc = SOUND_CUTOFF_OPEN_HZ
+    let i: u32 = 0u32
+    while i < n {
+        fc = fc * SOUND_CUTOFF_PER_TILE
+        i += 1u32
+    }
+    std.f32.max(fc, SOUND_CUTOFF_MIN_HZ)
+}
+
+pub fn sound_lp_coeff(cutoff_hz: f32, rate: f32) -> f32 {
+    if cutoff_hz <= 0.0 || rate <= 0.0 {
+        return 1.0
+    }
+    let w = std.f32.TAU * cutoff_hz / rate
+    std.f32.clamp(1.0 - std.f32.exp(-w), 0.0001, 1.0)
+}
+
+pub fn sound_propagate(tiles: [u8], cols: u64, rows: u64, lx: f32, ly: f32, sx: f32, sy: f32) -> SoundMix {
+    let dx = sx - lx
+    let dy = sy - ly
+    let dist = std.f32.hypot(dx, dy)
+    let dist_gain = sound_distance_gain(dist)
+    let occl_tiles = sound_occlusion_tiles(tiles, cols, rows, lx, ly, sx, sy)
+    let occl_gain = sound_occl_gain(occl_tiles)
+    let cutoff_hz = sound_occl_cutoff(occl_tiles)
+    let pan = std.f32.clamp(dx / SOUND_PAN_REACH_PX, -1.0, 1.0)
+    let (pan_l, pan_r) = sound_pan_gains(pan)
+    let total_gain = dist_gain * occl_gain
+    SoundMix {
+        dist: dist,
+        dist_gain: dist_gain,
+        occl_tiles: occl_tiles,
+        occl_gain: occl_gain,
+        cutoff_hz: cutoff_hz,
+        pan: pan,
+        pan_l: pan_l,
+        pan_r: pan_r,
+        total_gain: total_gain
+    }
+}
+
+pub fn window_to_world(mx: f32, my: f32, out_w: u32, out_h: u32, view_x: f32, view_y: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+    let ow = if out_w == 0u32 { 1.0 } else { out_w.to_f32() }
+    let oh = if out_h == 0u32 { 1.0 } else { out_h.to_f32() }
+    (view_x + (mx / ow) * view_w, view_y + (my / oh) * view_h)
+}
+
+pub fn sound_clamp_to_scene(x: f32, y: f32) -> (f32, f32) {
+    let x0 = std.f32.clamp(x, 0.5, SCENE_W.to_f32() - 0.5)
+    let y0 = std.f32.clamp(y, 0.5, SCENE_H.to_f32() - 0.5)
+    (x0, y0)
+}
+
+pub fn test_click_freq(x: f32, y: f32) -> f32 {
+    let u = std.f32.clamp(x / SCENE_W.to_f32(), 0.0, 1.0)
+    let v = std.f32.clamp(y / SCENE_H.to_f32(), 0.0, 1.0)
+    360.0 + u * 240.0 + (1.0 - v) * 120.0
+}
