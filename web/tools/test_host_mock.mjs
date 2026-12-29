@@ -134,12 +134,12 @@ function analyzeLastFrame(label, p) {
   const hx = Math.ceil(p.lightH / 11);
   for (let s = 0; s < hChunks; s++) {
     const d = dispatches[1 + s];
-    expect(d.x === hx && d.y === p.dirs + 1 && d.z === 4, `${label}: horizontal sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
+    expect(d.x === hx && d.y === 1 && d.z === 4, `${label}: horizontal sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
   const vx = Math.ceil(p.lightW / 11);
   for (let s = 0; s < vChunks; s++) {
     const d = dispatches[1 + hChunks + s];
-    expect(d.x === vx && d.y === p.dirs + 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
+    expect(d.x === vx && d.y === 1 && d.z === 4, `${label}: vertical sweep grid at ${s} = ${d.x},${d.y},${d.z}`);
   }
   const displayIdx = 1 + hChunks + vChunks;
   for (let k = 1; k <= 5; k++) {
