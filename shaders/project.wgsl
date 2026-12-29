@@ -106,7 +106,7 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
     }
     let saved = vec2i(lx, state_rows + bin * lh + ly);
     var c = vec4f(0.0);
-    if ((step & 1) == 0) {
+    if (((step / 4) & 1) == 0) {
       c = textureLoad(t1, saved, 0);
     } else {
       c = textureLoad(t0, saved, 0);

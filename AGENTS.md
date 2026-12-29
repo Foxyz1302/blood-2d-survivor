@@ -92,19 +92,26 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   (`b2Body_GetNext` does not exist in Box2D 3.2). Native and wasm use identical
   Box2D 3.2 headers; struct layouts are validated by `tools/gen_box2d.py`.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
-  horizontal bins (`bin_set=0`, `light_w` steps) -> sweep vertical bins
-  (`bin_set=1`, `light_h` steps) -> display pass (`pipe1 bind2`) -> composite
-  (`pipe2 bind3`). Frame uniforms (incl. player_x/y for 50% absorption) must be
-  set before the material dispatch. Full texture upload only on world dirty;
-  dynamic changes use `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`) from
-  `Game.dirty_rects`; `ge_sweep` batches step uniform snapshots + ping-pong
-  dispatches in C and JS host identically.
+  horizontal bins (`bin_set=0`, `ceil(light_w / 4)` chunks) -> sweep vertical
+  bins (`bin_set=1`, `ceil(light_h / 4)` chunks) -> display pass (`pipe1 bind2`)
+  -> composite (`pipe2 bind3`). `sweep.wgsl` advances 4 sequential steps per
+  dispatch in workgroup shared memory (11 owned rows + 4 halo rows, 15x17
+  threads) with explicit f16 state rounding, so 512x224 d16 is 184 sweep
+  dispatches (191 total) instead of 736 (743 total). Frame uniforms (incl.
+  player_x/y for 50% absorption) must be set before the material dispatch. Full
+  texture upload only on world dirty; dynamic changes use
+  `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`) from `Game.dirty_rects`;
+  `ge_sweep` batches step uniform snapshots + ping-pong dispatches in C and JS
+  host identically.
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
   `128×56`, `256×112`, `512×224` (web + native presets; native grid of 512×224
   = 8 px cells). Cell size must divide 32 so material solidity from one occ
   sample is exact.
-- Sweep saved-bin parity: even step writes slot 3, odd writes slot 2; display
-  reads slot 3 for even step, slot 2 for odd.
+- Sweep saved-bin parity: one dispatch has a single `outImg`, so all 4 steps of
+  a chunk write saved averages to the same slot. Even chunk (`step / 4` even)
+  writes slots 3 (state) and 3 (saved), odd chunk writes slot 2; `project.wgsl`
+  reads slot 3 for even `step / 4`, slot 2 for odd (reduces to the old step
+  parity when `CHUNK_STEPS = 1`).
 - Emissive lamps are discs painted into `occ` GBA (`paint_emissive`); dynamic
   lamps/fruit lights move via `move_emissive` (clears old disc, redraws all
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
