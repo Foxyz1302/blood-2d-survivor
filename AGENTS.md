@@ -117,16 +117,13 @@ same shared core to wasm32 and drives it from plain JS WebGPU (`web/host.js`).
   discs, queues union dirty rect). `set_tile_live`/`raster_tile` re-raster a
   32px tile and rebuild Box2D if collision class changes. Never write occ R
   into GBA; row 0 is ordinary solid border, no lamp table.
-- Vision is a blurred visibility mask built from the exact clean baseline
-  per-pixel 32px tile-DDA (`shaders/vis_raw.wgsl`: same `visibility_at` and
-  `WALL_DEPTH=0`/`WALL_FADE=12` and ±1 mask px dilation/±1 Gaussian tap visibility), then
-  `shaders/vis_blur.wgsl` then runs max-dilation passes (reserved1>0.5; radius
-  8 mask px ≈16 scene px horizontal then vertical; raw slot 6 → 8 → 7) for
-  finite-radius see-around, followed by separable 17-tap Gaussian blur passes
-  (±1 tap normalized Gaussian; reserved1=0; 7 → 6 → 7) and composite samples slot 7
-  bilinearly via binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8,
-  fixed 80×80 dispatch grid (5 mask dispatches). This gives radius vision and
-  a wide smooth edge without changing baseline shadow geometry/corners.
+- Vision is a blurred visibility mask built from per-pixel 32px tile-DDA
+  (`shaders/vis_raw.wgsl`, `WALL_DEPTH=0`/`WALL_FADE=12`, ~0.8 block penetration).
+  `shaders/vis_blur.wgsl` runs ±1 mask px max-dilation (reserved1>0.5; ≈6.4
+  scene px H then V; raw slot 6 → 8 → 7), followed by ±1-tap normalized separable
+  Gaussian blur (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
+  via binding 5. Mask textures are 640×640 RGBA16F slots 6/7/8, fixed 80×80
+  dispatch grid (5 mask dispatches). Visibility is purely multiplicative.
   Executor bind layout has 6 entries in native `gpu_exec.c` and `web/host.js`
   (binding 5 sampled texture, default 1×1). No exact emitter cone mask, no
   memory, no outer-block neighbour rule.
