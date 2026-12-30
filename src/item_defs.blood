@@ -1,0 +1,977 @@
+namespace game
+
+pub const ITEM_DATA_DIR: str = "assets/items"
+pub const MAX_QUALITY_LEVEL: u64 = 5
+pub const TICKS_PER_SECOND: u64 = 60u64
+
+pub const WEAR_BACK: u8 = 1u8
+pub const WEAR_BELT: u8 = 2u8
+pub const WEAR_BODY: u8 = 4u8
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawVocab {
+    pub id: str
+    pub description: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawPocket {
+    pub id: str
+    pub max_volume_ml: u64
+    pub max_weight_g: u64
+    pub max_item_length_mm: u64
+    pub max_item_volume_ml: u64 = 0
+    pub rigid: bool = false
+    pub watertight: bool = false
+    pub allowed_tags: Vec<str> = []
+    pub denied_tags: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawItemQuality {
+    pub id: str
+    pub level: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawItem {
+    pub id: str
+    pub name: str
+    pub weight_g: u64
+    pub volume_ml: u64
+    pub length_mm: u64
+    pub description: str = ""
+    pub tags: Vec<str> = []
+    pub materials: Vec<str> = []
+    pub max_stack: u64 = 1
+    pub durability_max: u64 = 0
+    pub charges_max: u64 = 0
+    pub wear_slots: Vec<str> = []
+    pub qualities: Vec<RawItemQuality> = []
+    pub pockets: Vec<RawPocket> = []
+    pub teaches_recipe: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawRecipeOutput {
+    pub item: str
+    pub count: u64 = 1
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawRecipeInput {
+    pub item: Option<str>
+    pub tag: Option<str>
+    pub count: u64 = 1
+    pub consume: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawRecipeTool {
+    pub quality: str
+    pub level: u64 = 1
+    pub wear: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RawRecipe {
+    pub id: str
+    pub outputs: Vec<RawRecipeOutput>
+    pub inputs: Vec<Vec<RawRecipeInput>>
+    pub time_ticks: u64
+    pub tools: Vec<Vec<RawRecipeTool>> = []
+    pub known: str = "start"
+}
+
+pub struct VocabDef {
+    pub id: str
+    pub description: str
+}
+
+pub struct PocketDef {
+    pub id: str
+    pub max_volume_ml: u64
+    pub max_weight_g: u64
+    pub max_item_volume_ml: u64
+    pub max_item_length_mm: u64
+    pub rigid: bool
+    pub watertight: bool
+    pub allowed_tags: Vec<u32>
+    pub denied_tags: Vec<u32>
+}
+
+@derive(Copy, Eq)
+pub struct ItemQuality {
+    pub quality: u32
+    pub level: u64
+}
+
+@derive(Copy, Eq)
+pub enum InputTarget {
+    Item(u32),
+    Tag(u32),
+}
+
+@derive(Copy, Eq)
+pub struct RecipeInput {
+    pub target: InputTarget
+    pub count: u64
+    pub consume: bool
+}
+
+@derive(Copy, Eq)
+pub struct RecipeTool {
+    pub quality: u32
+    pub level: u64
+    pub wear: u64
+}
+
+@derive(Copy, Eq)
+pub struct RecipeOutput {
+    pub item: u32
+    pub count: u64
+}
+
+@derive(Copy, Eq)
+pub enum KnownMode {
+    Start,
+    Blueprint,
+    Craft,
+}
+
+pub struct ItemDef {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub tags: Vec<u32>
+    pub materials: Vec<u32>
+    pub weight_g: u64
+    pub volume_ml: u64
+    pub length_mm: u64
+    pub max_stack: u64
+    pub durability_max: u64
+    pub charges_max: u64
+    pub wear_slots: u8
+    pub qualities: Vec<ItemQuality>
+    pub pockets: Vec<PocketDef>
+    pub teaches_recipe: Option<u32>
+}
+
+pub struct RecipeDef {
+    pub id: str
+    pub outputs: Vec<RecipeOutput>
+    pub inputs: Vec<Vec<RecipeInput>>
+    pub tools: Vec<Vec<RecipeTool>>
+    pub time_ticks: u64
+    pub known: KnownMode
+}
+
+pub struct ItemData {
+    pub tags: Vec<VocabDef>
+    pub qualities: Vec<VocabDef>
+    pub materials: Vec<VocabDef>
+    pub items: Vec<ItemDef>
+    pub recipes: Vec<RecipeDef>
+}
+
+@derive(Copy, Eq)
+pub enum DataErrorKind {
+    Io,
+    Json,
+    Schema,
+}
+
+pub struct DataDiagnostic {
+    pub kind: DataErrorKind
+    pub file: str
+    pub path: str
+    pub message: str
+}
+
+pub struct DataError {
+    pub diagnostics: Vec<DataDiagnostic>
+}
+
+pub fn DataErrorKind.label(k: DataErrorKind) -> str {
+    if k == DataErrorKind.Io { return "io" }
+    if k == DataErrorKind.Json { return "json" }
+    "schema"
+}
+
+pub fn DataError.format(e: DataError) -> str {
+    let out = ""
+    let i = 0u64
+    while i < e.diagnostics.len() {
+        if i > 0u64 { out.push("\n") }
+        let d = e.diagnostics[i]
+        out.push(DataErrorKind.label(d.kind))
+        out.push(": ")
+        out.push(d.file)
+        if d.path.len() > 0u64 {
+            out.push(": ")
+            out.push(d.path)
+        }
+        out.push(": ")
+        out.push(d.message)
+        i += 1u64
+    }
+    out
+}
+
+pub fn DataError.has_kind(e: DataError, kind: DataErrorKind) -> bool {
+    let i = 0u64
+    while i < e.diagnostics.len() {
+        if e.diagnostics[i].kind == kind { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn DataError.contains(e: DataError, needle: str) -> bool {
+    let i = 0u64
+    while i < e.diagnostics.len() {
+        let d = e.diagnostics[i]
+        if d.message.contains(needle) || d.path.contains(needle) || d.file.contains(needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn add_diag(mut diags: Vec<DataDiagnostic>, kind: DataErrorKind, file: str, path: str, message: str) {
+    diags.push(DataDiagnostic {
+        kind: kind
+        file: file.clone()
+        path: path.clone()
+        message: message.clone()
+    })
+}
+
+pub fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_id_tail(c: u8) -> bool { is_lower(c) || is_digit(c) || c == '_' }
+
+pub fn is_token_id(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if !is_lower(s.byte(0)) { return false }
+    let i = 1u64
+    while i < s.len() {
+        if !is_id_tail(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn range_is_token(s: str, from: u64, to: u64) -> bool {
+    if to <= from { return false }
+    if !is_lower(s.byte(from)) { return false }
+    let i = from + 1u64
+    while i < to {
+        if !is_id_tail(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_namespaced_id(s: str) -> bool {
+    let colon = s.len()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == ':' {
+            if colon != s.len() { return false }
+            colon = i
+        }
+        i += 1u64
+    }
+    if colon == s.len() || colon == 0u64 || colon + 1u64 >= s.len() { return false }
+    range_is_token(s, 0u64, colon) && range_is_token(s, colon + 1u64, s.len())
+}
+
+priv fn find_str(ids: [str], want: str) -> Option<u32> {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == want { return .Some(i.to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_vocab(v: [VocabDef], want: str) -> Option<u32> {
+    let i = 0u64
+    while i < v.len() {
+        if v[i].id == want { return .Some(i.to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_item_index(items: [ItemDef], want: str) -> Option<u32> {
+    let i = 0u64
+    while i < items.len() {
+        if items[i].id == want { return .Some(i.to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_recipe_index(recipes: [RecipeDef], want: str) -> Option<u32> {
+    let i = 0u64
+    while i < recipes.len() {
+        if recipes[i].id == want { return .Some(i.to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ItemData.item_index(d: ItemData, id: str) -> Option<u32> { find_item_index(d.items, id) }
+pub fn ItemData.recipe_index(d: ItemData, id: str) -> Option<u32> { find_recipe_index(d.recipes, id) }
+pub fn ItemData.tag_index(d: ItemData, id: str) -> Option<u32> { find_vocab(d.tags, id) }
+pub fn ItemData.quality_index(d: ItemData, id: str) -> Option<u32> { find_vocab(d.qualities, id) }
+pub fn ItemData.material_index(d: ItemData, id: str) -> Option<u32> { find_vocab(d.materials, id) }
+
+pub fn ItemDef.is_stackable(def: ItemDef) -> bool { def.max_stack > 1u64 }
+pub fn ItemDef.is_container(def: ItemDef) -> bool { def.pockets.len() > 0u64 }
+pub fn ItemDef.is_wearable(def: ItemDef) -> bool { def.wear_slots != 0u8 }
+
+pub fn ItemDef.has_tag(def: ItemDef, tag: u32) -> bool {
+    let i = 0u64
+    while i < def.tags.len() {
+        if def.tags[i] == tag { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ItemDef.has_material(def: ItemDef, mat: u32) -> bool {
+    let i = 0u64
+    while i < def.materials.len() {
+        if def.materials[i] == mat { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ItemDef.quality_level(def: ItemDef, quality: u32) -> u64 {
+    let i = 0u64
+    while i < def.qualities.len() {
+        if def.qualities[i].quality == quality { return def.qualities[i].level }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ItemDef.pocket_index(def: ItemDef, id: str) -> Option<u32> {
+    let i = 0u64
+    while i < def.pockets.len() {
+        if def.pockets[i].id == id { return .Some(i.to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ItemDef.can_wear_slot(def: ItemDef, slot_mask: u8) -> bool {
+    (def.wear_slots & slot_mask) != 0u8
+}
+
+priv fn sort_unique_u32(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort()
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < v.len() {
+        if out.len() == 0u64 || out[out.len() - 1u64] != v[i] {
+            out.push(v[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn input_matches_item(alt: RecipeInput, item_index: u32, item: ItemDef) -> bool {
+    if alt.target is InputTarget.Item(want) { return want == item_index }
+    if alt.target is InputTarget.Tag(tag) { return item.has_tag(tag) }
+    false
+}
+
+priv fn group_matches_item(group: [RecipeInput], item_index: u32, item: ItemDef) -> bool {
+    let i = 0u64
+    while i < group.len() {
+        if input_matches_item(group[i], item_index, item) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn group_has_candidate(group: [RecipeInput], items: [ItemDef]) -> bool {
+    let g = 0u64
+    while g < group.len() {
+        let alt = group[g]
+        if alt.target is InputTarget.Item(want) {
+            if want.to_u64() < items.len() { return true }
+        }
+        if alt.target is InputTarget.Tag(tag) {
+            let i = 0u64
+            while i < items.len() {
+                if items[i].has_tag(tag) { return true }
+                i += 1u64
+            }
+        }
+        g += 1u64
+    }
+    false
+}
+
+priv fn group_has_tool_provider(group: [RecipeTool], items: [ItemDef]) -> bool {
+    let g = 0u64
+    while g < group.len() {
+        let alt = group[g]
+        let i = 0u64
+        while i < items.len() {
+            if items[i].quality_level(alt.quality) >= alt.level
+                && (items[i].durability_max == 0u64 || items[i].durability_max >= alt.wear)
+            {
+                return true
+            }
+            i += 1u64
+        }
+        g += 1u64
+    }
+    false
+}
+
+priv fn check_unique_ids(ids: [str], file: str, kind: str, namespaced: bool, mut diags: Vec<DataDiagnostic>) {
+    let seen: Vec<str> = []
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        let ok = if namespaced { is_namespaced_id(id) } else { is_token_id(id) }
+        if !ok {
+            add_diag(mut diags, DataErrorKind.Schema, file, id.clone(),
+                if namespaced { "invalid $kind id (expected pack:snake_case)" } else { "invalid $kind id (expected snake_case)" })
+        }
+        let dup = false
+        let j = 0u64
+        while j < seen.len() {
+            if seen[j] == id { dup = true }
+            j += 1u64
+        }
+        if dup {
+            add_diag(mut diags, DataErrorKind.Schema, file, id.clone(), "duplicate $kind id")
+        }
+        seen.push(id.clone())
+        i += 1u64
+    }
+}
+
+priv fn build_vocab(file: str, raw: Vec<RawVocab>, kind: str, mut diags: Vec<DataDiagnostic>) -> Vec<VocabDef> {
+    let ids: Vec<str> = []
+    let i = 0u64
+    while i < raw.len() {
+        ids.push(raw[i].id.clone())
+        i += 1u64
+    }
+    check_unique_ids(ids.view_of(), file, kind, false, mut diags)
+    let out: Vec<VocabDef> = []
+    let j = 0u64
+    while j < raw.len() {
+        out.push(VocabDef { id: raw[j].id.clone(), description: raw[j].description.clone() })
+        j += 1u64
+    }
+    out
+}
+
+priv fn resolve_vocab_refs(
+    vocab: [VocabDef], raw: [str], label: str, file: str, path: str, field: str, mut diags: Vec<DataDiagnostic>
+) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let i = 0u64
+    while i < raw.len() {
+        let r = find_vocab(vocab, raw[i])
+        if r is .Some(v) {
+            ids.push(v)
+        } else {
+            add_diag(mut diags, DataErrorKind.Schema, file, path.clone(),
+                "unknown $label '${raw[i]}' in $field")
+        }
+        i += 1u64
+    }
+    sort_unique_u32(mut ids)
+}
+
+priv fn convert_items(
+    move raw_items: Vec<RawItem>,
+    recipe_ids: [str],
+    tags: [VocabDef],
+    qualities: [VocabDef],
+    materials: [VocabDef],
+    mut diags: Vec<DataDiagnostic>
+) -> Vec<ItemDef> {
+    let out: Vec<ItemDef> = []
+    let idx = 0u64
+    for r in move raw_items {
+        let path = if r.id.len() > 0u64 { r.id.clone() } else { "items[$idx]" }
+        if r.name.trim().len() == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "name must not be empty")
+        }
+        if r.weight_g == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "weight_g must be > 0")
+        }
+        if r.volume_ml == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "volume_ml must be > 0")
+        }
+        if r.length_mm == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "length_mm must be > 0")
+        }
+        if r.max_stack == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "max_stack must be >= 1")
+        }
+        if r.max_stack > 1u64 {
+            if r.durability_max > 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "stackable item cannot have durability_max")
+            }
+            if r.charges_max > 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "stackable item cannot have charges_max")
+            }
+            if r.wear_slots.len() > 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "stackable item cannot be worn")
+            }
+            if r.qualities.len() > 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "stackable item cannot have tool qualities")
+            }
+            if r.pockets.len() > 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "stackable item cannot have pockets")
+            }
+            if r.teaches_recipe is .Some(_) {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "stackable item cannot teach a recipe")
+            }
+        }
+        let tag_ids = resolve_vocab_refs(tags, r.tags.view_of(), "tag", "items.json", path.clone(), "tags", mut diags)
+        if r.materials.len() == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "materials must not be empty")
+        }
+        let mat_ids = resolve_vocab_refs(materials, r.materials.view_of(), "material", "items.json", path.clone(), "materials", mut diags)
+        let slot_mask: u8 = 0u8
+        for s in r.wear_slots {
+            if s == "back" { slot_mask = slot_mask | WEAR_BACK }
+            else if s == "belt" { slot_mask = slot_mask | WEAR_BELT }
+            else if s == "body" { slot_mask = slot_mask | WEAR_BODY }
+            else {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "unknown wear slot '${s}'")
+            }
+        }
+        let qlist: Vec<ItemQuality> = []
+        for q in r.qualities {
+            if q.level < 1u64 || q.level > MAX_QUALITY_LEVEL {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(),
+                    "quality '${q.id}' level must be between 1 and ${MAX_QUALITY_LEVEL}")
+            }
+            let qid = find_vocab(qualities, q.id)
+            if qid is .Some(qv) {
+                let dup = false
+                let qi = 0u64
+                while qi < qlist.len() {
+                    if qlist[qi].quality == qv { dup = true }
+                    qi += 1u64
+                }
+                if dup {
+                    add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "duplicate quality '${q.id}'")
+                } else {
+                    qlist.push(ItemQuality { quality: qv, level: q.level })
+                }
+            } else {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "unknown quality '${q.id}'")
+            }
+        }
+        let plist: Vec<PocketDef> = []
+        let pi = 0u64
+        while pi < r.pockets.len() {
+            let ppath = "${path}.pockets[$pi]"
+            let pid = r.pockets[pi].id.clone()
+            if !is_token_id(pid) {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(), "invalid pocket id (expected snake_case)")
+            }
+            let dup_p = false
+            let pj = 0u64
+            while pj < plist.len() {
+                if plist[pj].id == pid { dup_p = true }
+                pj += 1u64
+            }
+            if dup_p {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(), "duplicate pocket id '${pid}'")
+            }
+            if r.pockets[pi].max_volume_ml == 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(), "max_volume_ml must be > 0")
+            }
+            if r.pockets[pi].max_weight_g == 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(), "max_weight_g must be > 0")
+            }
+            if r.pockets[pi].max_item_length_mm == 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(), "max_item_length_mm must be > 0")
+            }
+            let miv = r.pockets[pi].max_item_volume_ml
+            if miv > 0u64 && miv > r.pockets[pi].max_volume_ml {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(),
+                    "max_item_volume_ml must be <= max_volume_ml")
+            }
+            let allowed = resolve_vocab_refs(tags, r.pockets[pi].allowed_tags.view_of(), "tag",
+                "items.json", ppath.clone(), "allowed_tags", mut diags)
+            let denied = resolve_vocab_refs(tags, r.pockets[pi].denied_tags.view_of(), "tag",
+                "items.json", ppath.clone(), "denied_tags", mut diags)
+            let oi = 0u64
+            while oi < allowed.len() {
+                let oj = 0u64
+                while oj < denied.len() {
+                    if allowed[oi] == denied[oj] {
+                        add_diag(mut diags, DataErrorKind.Schema, "items.json", ppath.clone(),
+                            "tag '${tags[allowed[oi].to_u64()].id}' is both allowed and denied")
+                    }
+                    oj += 1u64
+                }
+                oi += 1u64
+            }
+            plist.push(PocketDef {
+                id: pid
+                max_volume_ml: r.pockets[pi].max_volume_ml
+                max_weight_g: r.pockets[pi].max_weight_g
+                max_item_volume_ml: miv
+                max_item_length_mm: r.pockets[pi].max_item_length_mm
+                rigid: r.pockets[pi].rigid
+                watertight: r.pockets[pi].watertight
+                allowed_tags: allowed
+                denied_tags: denied
+            })
+            pi += 1u64
+        }
+        let teaches: Option<u32> = if r.teaches_recipe is .Some(rid) {
+            let found = find_str(recipe_ids, rid)
+            if found is .None {
+                add_diag(mut diags, DataErrorKind.Schema, "items.json", path.clone(), "unknown teaches_recipe '${rid}'")
+            }
+            found
+        } else {
+            .None
+        }
+        out.push(ItemDef {
+            id: r.id.clone()
+            name: r.name.clone()
+            description: r.description.clone()
+            tags: tag_ids
+            materials: mat_ids
+            weight_g: r.weight_g
+            volume_ml: r.volume_ml
+            length_mm: r.length_mm
+            max_stack: r.max_stack
+            durability_max: r.durability_max
+            charges_max: r.charges_max
+            wear_slots: slot_mask
+            qualities: qlist
+            pockets: plist
+            teaches_recipe: teaches
+        })
+        idx += 1u64
+    }
+    out
+}
+
+priv fn convert_recipes(
+    move raw_recipes: Vec<RawRecipe>,
+    item_ids: [str],
+    tags: [VocabDef],
+    qualities: [VocabDef],
+    items: [ItemDef],
+    mut diags: Vec<DataDiagnostic>
+) -> Vec<RecipeDef> {
+    let out: Vec<RecipeDef> = []
+    let idx = 0u64
+    for r in move raw_recipes {
+        let path = if r.id.len() > 0u64 { r.id.clone() } else { "recipes[$idx]" }
+        let outputs: Vec<RecipeOutput> = []
+        if r.outputs.len() == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "outputs must not be empty")
+        }
+        for o in r.outputs {
+            if o.count == 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "output count must be > 0")
+            }
+            let found = find_str(item_ids, o.item)
+            if found is .Some(item_idx) {
+                if o.count > 0u64 && o.count > items[item_idx.to_u64()].max_stack {
+                    add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                        "output count for '${o.item}' exceeds max_stack")
+                }
+                outputs.push(RecipeOutput { item: item_idx, count: o.count })
+            } else {
+                add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "unknown output item '${o.item}'")
+            }
+        }
+        let inputs: Vec<Vec<RecipeInput>> = []
+        if r.inputs.len() == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "inputs must not be empty")
+        }
+        let gi = 0u64
+        while gi < r.inputs.len() {
+            let group: Vec<RecipeInput> = []
+            if r.inputs[gi].len() == 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "input group $gi must not be empty")
+            }
+            let ai = 0u64
+            while ai < r.inputs[gi].len() {
+                let item_opt = r.inputs[gi][ai].item.clone()
+                let tag_opt = r.inputs[gi][ai].tag.clone()
+                let has_item = item_opt is .Some(_)
+                let has_tag = tag_opt is .Some(_)
+                let count = r.inputs[gi][ai].count
+                let consume = r.inputs[gi][ai].consume
+                if count == 0u64 {
+                    add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "input count must be > 0")
+                }
+                if has_item == has_tag {
+                    add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                        "input alternative must set exactly one of item or tag")
+                } else if item_opt is .Some(iid) {
+                    let found = find_str(item_ids, iid)
+                    if found is .Some(iv) {
+                        group.push(RecipeInput { target: InputTarget.Item(iv), count: count, consume: consume })
+                    } else {
+                        add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "unknown input item '${iid}'")
+                    }
+                } else if tag_opt is .Some(tid) {
+                    let found = find_vocab(tags, tid)
+                    if found is .Some(tv) {
+                        group.push(RecipeInput { target: InputTarget.Tag(tv), count: count, consume: consume })
+                    } else {
+                        add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "unknown input tag '${tid}'")
+                    }
+                }
+                ai += 1u64
+            }
+            inputs.push(group)
+            gi += 1u64
+        }
+        let tools: Vec<Vec<RecipeTool>> = []
+        let ti = 0u64
+        while ti < r.tools.len() {
+            let group: Vec<RecipeTool> = []
+            if r.tools[ti].len() == 0u64 {
+                add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "tool group $ti must not be empty")
+            }
+            let ai = 0u64
+            while ai < r.tools[ti].len() {
+                let level = r.tools[ti][ai].level
+                let wear = r.tools[ti][ai].wear
+                if level < 1u64 || level > MAX_QUALITY_LEVEL {
+                    add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                        "tool level must be between 1 and ${MAX_QUALITY_LEVEL}")
+                }
+                let qid = find_vocab(qualities, r.tools[ti][ai].quality)
+                if qid is .Some(qv) {
+                    group.push(RecipeTool { quality: qv, level: level, wear: wear })
+                } else {
+                    add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                        "unknown tool quality '${r.tools[ti][ai].quality}'")
+                }
+                ai += 1u64
+            }
+            tools.push(group)
+            ti += 1u64
+        }
+        if r.time_ticks == 0u64 {
+            add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(), "time_ticks must be > 0")
+        }
+        let known = if r.known == "start" {
+            KnownMode.Start
+        } else if r.known == "blueprint" {
+            KnownMode.Blueprint
+        } else if r.known == "craft" {
+            KnownMode.Craft
+        } else {
+            add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                "unknown known mode '${r.known}' (expected start, blueprint, or craft)")
+            KnownMode.Start
+        }
+        out.push(RecipeDef {
+            id: r.id.clone()
+            outputs: outputs
+            inputs: inputs
+            tools: tools
+            time_ticks: r.time_ticks
+            known: known
+        })
+        idx += 1u64
+    }
+    out
+}
+
+priv fn validate_cross(items: [ItemDef], recipes: [RecipeDef], mut diags: Vec<DataDiagnostic>) {
+    let ri = 0u64
+    while ri < recipes.len() {
+        let path = recipes[ri].id.clone()
+        let gi = 0u64
+        while gi < recipes[ri].inputs.len() {
+            if !group_has_candidate(recipes[ri].inputs[gi].view_of(), items) {
+                add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                    "input group $gi matches no items")
+            }
+            let gj = gi + 1u64
+            while gj < recipes[ri].inputs.len() {
+                let found = false
+                let ii = 0u64
+                while ii < items.len() && !found {
+                    if group_matches_item(recipes[ri].inputs[gi].view_of(), ii.to_u32(), items[ii])
+                        && group_matches_item(recipes[ri].inputs[gj].view_of(), ii.to_u32(), items[ii])
+                    {
+                        found = true
+                        add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                            "input groups $gi and $gj overlap on item '${items[ii].id}'")
+                    }
+                    ii += 1u64
+                }
+                gj += 1u64
+            }
+            gi += 1u64
+        }
+        let tg = 0u64
+        while tg < recipes[ri].tools.len() {
+            if !group_has_tool_provider(recipes[ri].tools[tg].view_of(), items) {
+                add_diag(mut diags, DataErrorKind.Schema, "recipes.json", path.clone(),
+                    "tool group $tg has no capable tool")
+            }
+            tg += 1u64
+        }
+        ri += 1u64
+    }
+}
+
+pub fn decode_item_data(
+    tags_json: str,
+    qualities_json: str,
+    materials_json: str,
+    items_json: str,
+    recipes_json: str
+) -> ItemData fails { DataError } {
+    let diags: Vec<DataDiagnostic> = []
+    let parse_failed = false
+
+    let raw_tags: Vec<RawVocab> = try {
+        std.json.decode<Vec<RawVocab>>(tags_json)?
+    } catch {
+        e => {
+            add_diag(mut diags, DataErrorKind.Json, "tags.json", "", e.format())
+            parse_failed = true
+            []
+        }
+    }
+    let raw_qualities: Vec<RawVocab> = try {
+        std.json.decode<Vec<RawVocab>>(qualities_json)?
+    } catch {
+        e => {
+            add_diag(mut diags, DataErrorKind.Json, "qualities.json", "", e.format())
+            parse_failed = true
+            []
+        }
+    }
+    let raw_materials: Vec<RawVocab> = try {
+        std.json.decode<Vec<RawVocab>>(materials_json)?
+    } catch {
+        e => {
+            add_diag(mut diags, DataErrorKind.Json, "materials.json", "", e.format())
+            parse_failed = true
+            []
+        }
+    }
+    let raw_items: Vec<RawItem> = try {
+        std.json.decode<Vec<RawItem>>(items_json)?
+    } catch {
+        e => {
+            add_diag(mut diags, DataErrorKind.Json, "items.json", "", e.format())
+            parse_failed = true
+            []
+        }
+    }
+    let raw_recipes: Vec<RawRecipe> = try {
+        std.json.decode<Vec<RawRecipe>>(recipes_json)?
+    } catch {
+        e => {
+            add_diag(mut diags, DataErrorKind.Json, "recipes.json", "", e.format())
+            parse_failed = true
+            []
+        }
+    }
+    if parse_failed {
+        fail DataError { diagnostics: diags }
+    }
+
+    let tag_defs = build_vocab("tags.json", raw_tags, "tag", mut diags)
+    let quality_defs = build_vocab("qualities.json", raw_qualities, "quality", mut diags)
+    let material_defs = build_vocab("materials.json", raw_materials, "material", mut diags)
+
+    let item_ids: Vec<str> = []
+    let ii = 0u64
+    while ii < raw_items.len() {
+        item_ids.push(raw_items[ii].id.clone())
+        ii += 1u64
+    }
+    check_unique_ids(item_ids.view_of(), "items.json", "item", true, mut diags)
+    let recipe_ids: Vec<str> = []
+    let ri = 0u64
+    while ri < raw_recipes.len() {
+        recipe_ids.push(raw_recipes[ri].id.clone())
+        ri += 1u64
+    }
+    check_unique_ids(recipe_ids.view_of(), "recipes.json", "recipe", true, mut diags)
+
+    let item_defs = convert_items(move raw_items, recipe_ids.view_of(),
+        tag_defs.view_of(), quality_defs.view_of(), material_defs.view_of(), mut diags)
+    let recipe_defs = convert_recipes(move raw_recipes, item_ids.view_of(),
+        tag_defs.view_of(), quality_defs.view_of(), item_defs.view_of(), mut diags)
+    validate_cross(item_defs.view_of(), recipe_defs.view_of(), mut diags)
+
+    if diags.len() > 0u64 {
+        fail DataError { diagnostics: diags }
+    }
+    ItemData {
+        tags: tag_defs
+        qualities: quality_defs
+        materials: material_defs
+        items: item_defs
+        recipes: recipe_defs
+    }
+}
+
+priv fn read_data_file(path: str) -> str needs { std.sys.Fs } fails { DataError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            fail DataError {
+                diagnostics: [DataDiagnostic {
+                    kind: DataErrorKind.Io
+                    file: path.clone()
+                    path: ""
+                    message: "cannot read JSON file"
+                }]
+            }
+        }
+    }
+}
+
+pub fn load_item_data(dir: str) -> ItemData needs { std.sys.Fs } fails { DataError } {
+    let tags_text = read_data_file(std.path.join(dir, "tags.json"))?
+    let qualities_text = read_data_file(std.path.join(dir, "qualities.json"))?
+    let materials_text = read_data_file(std.path.join(dir, "materials.json"))?
+    let items_text = read_data_file(std.path.join(dir, "items.json"))?
+    let recipes_text = read_data_file(std.path.join(dir, "recipes.json"))?
+    decode_item_data(tags_text, qualities_text, materials_text, items_text, recipes_text)?
+}
+
+pub fn load_item_data_default() -> ItemData needs { std.sys.Fs } fails { DataError } {
+    load_item_data(ITEM_DATA_DIR)?
+}

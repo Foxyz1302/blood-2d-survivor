@@ -1,0 +1,715 @@
+namespace game
+
+pub const MAX_CRAFT_BATCH: u64 = 1000u64
+pub const MAX_SEARCH_NODES: u64 = 4096u64
+
+pub struct KnownRecipes {
+    pub ids: Vec<u32>
+}
+
+pub fn KnownRecipes.new(data: ItemData) -> KnownRecipes {
+    let ids: Vec<u32> = []
+    let i = 0u64
+    while i < data.recipes.len() {
+        if data.recipes[i].known == KnownMode.Start {
+            ids.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    KnownRecipes { ids: ids }
+}
+
+pub fn KnownRecipes.len(k: KnownRecipes) -> u64 { k.ids.len() }
+
+pub fn KnownRecipes.contains(k: KnownRecipes, recipe: u32) -> bool {
+    let i = 0u64
+    while i < k.ids.len() {
+        if k.ids[i] == recipe { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn KnownRecipes.unlock(mut k: KnownRecipes, recipe: u32) -> bool {
+    if k.contains(recipe) { return false }
+    k.ids.push(recipe)
+    k.ids.sort()
+    true
+}
+
+pub fn KnownRecipes.unlock_id(mut k: KnownRecipes, data: ItemData, recipe_id: str) -> bool {
+    let r = data.recipe_index(recipe_id)
+    if r is .Some(v) { return k.unlock(v) }
+    false
+}
+
+pub fn KnownRecipes.unlock_blueprint(mut k: KnownRecipes, data: ItemData, item_idx: u32) -> bool {
+    if item_idx.to_u64() >= data.items.len() { return false }
+    let tr = data.items[item_idx.to_u64()].teaches_recipe
+    if tr is .Some(r) { return k.unlock(r) }
+    false
+}
+
+pub fn KnownRecipes.has_id(k: KnownRecipes, data: ItemData, recipe_id: str) -> bool {
+    let r = data.recipe_index(recipe_id)
+    if r is .Some(v) { return k.contains(v) }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct InputUse {
+    pub item: u32
+    pub count: u64
+    pub consume: bool
+}
+
+@derive(Copy, Eq)
+pub struct ToolUse {
+    pub item: u32
+    pub wear: u64
+}
+
+pub struct CraftPlan {
+    pub recipe: u32
+    pub batch: u64
+    pub inputs: Vec<InputUse>
+    pub tools: Vec<ToolUse>
+    pub outputs: Vec<RecipeOutput>
+    pub time_ticks: u64
+}
+
+@derive(Copy, Eq)
+pub enum ReqKind {
+    Input,
+    Tool,
+}
+
+@derive(Copy, Eq)
+pub enum MissingReason {
+    NoItems,
+    NotEnough,
+    NoTool,
+    QualityTooLow,
+    ToolWear,
+    Contention,
+}
+
+@derive(Copy, Eq)
+pub struct MissingReq {
+    pub kind: ReqKind
+    pub group: u64
+    pub need: u64
+    pub have: u64
+    pub reason: MissingReason
+}
+
+@derive(Copy, Eq)
+pub enum CraftErrorKind {
+    UnknownRecipe,
+    NotKnown,
+    InvalidBatch,
+    Missing,
+    TooComplex,
+    OutputTooHeavy,
+    OutputNoSpace,
+    InvalidInventory,
+}
+
+pub struct CraftError {
+    pub kind: CraftErrorKind
+    pub missing: Vec<MissingReq>
+    pub cause: Option<InvError>
+}
+
+pub fn CraftErrorKind.label(k: CraftErrorKind) -> str {
+    if k == CraftErrorKind.UnknownRecipe { return "unknown recipe" }
+    if k == CraftErrorKind.NotKnown { return "recipe not known" }
+    if k == CraftErrorKind.InvalidBatch { return "invalid batch" }
+    if k == CraftErrorKind.Missing { return "missing requirements" }
+    if k == CraftErrorKind.TooComplex { return "recipe too complex" }
+    if k == CraftErrorKind.OutputTooHeavy { return "output too heavy" }
+    if k == CraftErrorKind.OutputNoSpace { return "output does not fit" }
+    "invalid inventory"
+}
+
+pub fn ReqKind.label(k: ReqKind) -> str {
+    if k == ReqKind.Input { return "input" }
+    "tool"
+}
+
+pub fn MissingReason.label(r: MissingReason) -> str {
+    if r == MissingReason.NoItems { return "no matching items" }
+    if r == MissingReason.NotEnough { return "not enough items" }
+    if r == MissingReason.NoTool { return "no suitable tool" }
+    if r == MissingReason.QualityTooLow { return "tool quality too low" }
+    if r == MissingReason.ToolWear { return "tool durability too low" }
+    "requirements contend for the same item"
+}
+
+pub fn CraftError.format(e: CraftError) -> str {
+    let out = "craft failed: "
+    out.push(CraftErrorKind.label(e.kind))
+    let i = 0u64
+    while i < e.missing.len() {
+        let m = e.missing[i]
+        out.push("\n  ")
+        out.push(ReqKind.label(m.kind))
+        out.push(" group ")
+        std.text.push_u64(mut out, m.group)
+        out.push(": need ")
+        std.text.push_u64(mut out, m.need)
+        out.push(", have ")
+        std.text.push_u64(mut out, m.have)
+        out.push(" (")
+        out.push(MissingReason.label(m.reason))
+        out.push(")")
+        i += 1u64
+    }
+    out
+}
+
+@derive(Copy)
+priv struct ToolCand {
+    pub item: u32
+    pub wear: u64
+    pub level: u64
+    pub durability: u64
+    pub def: u32
+}
+
+priv struct InputAltCands {
+    pub count: u64
+    pub consume: bool
+    pub items: Vec<u32>
+}
+
+priv struct SearchState {
+    pub tool_refs: Vec<u32>
+    pub tool_wear: Vec<u64>
+    pub nodes: u64
+    pub budget_hit: bool
+}
+
+priv fn sorted_carried_keys(inv: Inventory) -> Vec<u64> {
+    let ids = inv.collect_carried_ids()
+    let keys: Vec<u64> = []
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        let def = inv.items[id.to_u64()].def
+        keys.push((def.to_u64() << 32) | id.to_u64())
+        i += 1u64
+    }
+    keys.sort()
+    keys
+}
+
+priv fn cmp_tool_cand(a: ToolCand, b: ToolCand) -> std.Ordering {
+    if a.level != b.level {
+        if a.level > b.level { return .Less }
+        return .Greater
+    }
+    if a.durability != b.durability {
+        if a.durability > b.durability { return .Less }
+        return .Greater
+    }
+    if a.def != b.def {
+        if a.def < b.def { return .Less }
+        return .Greater
+    }
+    if a.item != b.item {
+        if a.item < b.item { return .Less }
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn sort_tool_cands(mut v: Vec<ToolCand>) {
+    let n = v.len()
+    let round = 0u64
+    while round < n {
+        let j = 0u64
+        while j + 1u64 < n {
+            if cmp_tool_cand(v[j], v[j + 1u64]) == .Greater {
+                v.swap(j, j + 1u64)
+            }
+            j += 1u64
+        }
+        round += 1u64
+    }
+}
+
+priv fn collect_tool_group(inv: Inventory, data: ItemData, recipe: u32, gi: u64, batch: u64, sorted_keys: [u64])
+    -> Vec<ToolCand>
+{
+    let out: Vec<ToolCand> = []
+    let ai = 0u64
+    while ai < data.recipes[recipe.to_u64()].tools[gi].len() {
+        let alt = data.recipes[recipe.to_u64()].tools[gi][ai]
+        let need_wear = alt.wear * batch
+        let alt_cands: Vec<ToolCand> = []
+        let i = 0u64
+        while i < sorted_keys.len() {
+            let id = (sorted_keys[i] & 0xFFFFFFFFu64).to_u32()
+            let lvl = inv.tool_level(data, id, alt.quality)
+            if lvl >= alt.level && lvl > 0u64 {
+                let def_idx = inv.items[id.to_u64()].def
+                let def = data.items[def_idx.to_u64()]
+                let dur = inv.tool_durability(data, id)
+                let ok_wear = def.durability_max == 0u64 || inv.items[id.to_u64()].durability >= need_wear
+                if ok_wear {
+                    alt_cands.push(ToolCand {
+                        item: id,
+                        wear: need_wear,
+                        level: lvl,
+                        durability: dur,
+                        def: def_idx
+                    })
+                }
+            }
+            i += 1u64
+        }
+        sort_tool_cands(mut alt_cands)
+        let ci = 0u64
+        while ci < alt_cands.len() {
+            let cand = alt_cands[ci]
+            let dup = false
+            let oi = 0u64
+            while oi < out.len() {
+                if out[oi].item == cand.item { dup = true }
+                oi += 1u64
+            }
+            if !dup { out.push(cand) }
+            ci += 1u64
+        }
+        ai += 1u64
+    }
+    out
+}
+
+priv fn collect_input_groups(inv: Inventory, data: ItemData, recipe: u32, batch: u64, sorted_keys: [u64])
+    -> Vec<Vec<InputAltCands>>
+{
+    let groups: Vec<Vec<InputAltCands>> = []
+    let gi = 0u64
+    while gi < data.recipes[recipe.to_u64()].inputs.len() {
+        let alts_out: Vec<InputAltCands> = []
+        let ai = 0u64
+        while ai < data.recipes[recipe.to_u64()].inputs[gi].len() {
+            let alt = data.recipes[recipe.to_u64()].inputs[gi][ai]
+            let need = alt.count * batch
+            let items: Vec<u32> = []
+            let i = 0u64
+            while i < sorted_keys.len() {
+                let id = (sorted_keys[i] & 0xFFFFFFFFu64).to_u32()
+                let def_idx = inv.items[id.to_u64()].def
+                let def = data.items[def_idx.to_u64()]
+                let matches = if alt.target is InputTarget.Item(want) {
+                    def_idx == want
+                } else if alt.target is InputTarget.Tag(tag) {
+                    def.has_tag(tag)
+                } else {
+                    false
+                }
+                if matches { items.push(id) }
+                i += 1u64
+            }
+            alts_out.push(InputAltCands { count: need, consume: alt.consume, items: items })
+            ai += 1u64
+        }
+        groups.push(alts_out)
+        gi += 1u64
+    }
+    groups
+}
+
+priv fn allocate_components(
+    inv: Inventory, input_groups: [Vec<InputAltCands>], tool_refs: [u32], mut out_inputs: Vec<InputUse>
+) -> bool {
+    let n = inv.items.len()
+    let used: Vec<u64> = Vec.filled(n, 0u64)
+    let ui = 0u64
+    while ui < n {
+        if tool_refs[ui] > 0u32 {
+            used[ui] = inv.items[ui].count
+        }
+        ui += 1u64
+    }
+    let gi = 0u64
+    while gi < input_groups.len() {
+        let found_alt = false
+        let ai = 0u64
+        while ai < input_groups[gi].len() && !found_alt {
+            let need = input_groups[gi][ai].count
+            let consume = input_groups[gi][ai].consume
+            let trial = used.clone()
+            let alloc: Vec<(u32, u64)> = []
+            let rem = need
+            let ii = 0u64
+            while ii < input_groups[gi][ai].items.len() && rem > 0u64 {
+                let id = input_groups[gi][ai].items[ii]
+                let avail = inv.items[id.to_u64()].count - trial[id.to_u64()]
+                let take = std.num.min(avail, rem)
+                if take > 0u64 {
+                    trial[id.to_u64()] += take
+                    alloc.push((id, take))
+                    rem -= take
+                }
+                ii += 1u64
+            }
+            if rem == 0u64 {
+                used = trial
+                let k = 0u64
+                while k < alloc.len() {
+                    out_inputs.push(InputUse { item: alloc[k].0, count: alloc[k].1, consume: consume })
+                    k += 1u64
+                }
+                found_alt = true
+            }
+            ai += 1u64
+        }
+        if !found_alt { return false }
+        gi += 1u64
+    }
+    let _ = n
+    true
+}
+
+priv fn search_tools(
+    data: ItemData, inv: Inventory, batch: u64,
+    tool_groups: [Vec<ToolCand>], input_groups: [Vec<InputAltCands>],
+    gi: u64, mut st: SearchState, mut saved_inputs: Vec<InputUse>
+) -> bool {
+    if gi >= tool_groups.len() {
+        let temp: Vec<InputUse> = []
+        if allocate_components(inv, input_groups, st.tool_refs.view_of(), mut temp) {
+            saved_inputs.clear()
+            let i = 0u64
+            while i < temp.len() {
+                saved_inputs.push(temp[i])
+                i += 1u64
+            }
+            return true
+        }
+        return false
+    }
+    let ci = 0u64
+    while ci < tool_groups[gi].len() {
+        st.nodes += 1u64
+        if st.nodes > MAX_SEARCH_NODES {
+            st.budget_hit = true
+            return false
+        }
+        let cand = tool_groups[gi][ci]
+        let idx = cand.item.to_u64()
+        let prev_wear = st.tool_wear[idx]
+        let new_wear = prev_wear + cand.wear
+        let can_wear = if data.items[cand.def.to_u64()].durability_max > 0u64 {
+            cand.durability >= new_wear
+        } else {
+            true
+        }
+        if can_wear {
+            let prev_refs = st.tool_refs[idx]
+            st.tool_refs[idx] = prev_refs + 1u32
+            st.tool_wear[idx] = new_wear
+            if search_tools(data, inv, batch, tool_groups, input_groups, gi + 1u64, mut st, mut saved_inputs) {
+                return true
+            }
+            st.tool_refs[idx] = prev_refs
+            st.tool_wear[idx] = new_wear - cand.wear
+        }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn count_matching_alt(inv: Inventory, data: ItemData, ids: [u32], alt: RecipeInput) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        let def_idx = inv.items[id.to_u64()].def
+        let def = data.items[def_idx.to_u64()]
+        let matches = if alt.target is InputTarget.Item(want) {
+            def_idx == want
+        } else if alt.target is InputTarget.Tag(tag) {
+            def.has_tag(tag)
+        } else {
+            false
+        }
+        if matches {
+            total += inv.items[id.to_u64()].count
+        }
+        i += 1u64
+    }
+    total
+}
+
+pub fn diagnose_recipe(data: ItemData, inv: Inventory, recipe: u32, batch: u64) -> Vec<MissingReq> {
+    let missing: Vec<MissingReq> = []
+    if recipe.to_u64() >= data.recipes.len() || batch == 0u64 { return missing }
+    let ids = inv.collect_carried_ids()
+    let gi = 0u64
+    while gi < data.recipes[recipe.to_u64()].inputs.len() {
+        let satisfied = false
+        let ai = 0u64
+        while ai < data.recipes[recipe.to_u64()].inputs[gi].len() && !satisfied {
+            let alt = data.recipes[recipe.to_u64()].inputs[gi][ai]
+            let need = alt.count * batch
+            let have = count_matching_alt(inv, data, ids.view_of(), alt)
+            if have >= need { satisfied = true }
+            ai += 1u64
+        }
+        if !satisfied && data.recipes[recipe.to_u64()].inputs[gi].len() > 0u64 {
+            let alt = data.recipes[recipe.to_u64()].inputs[gi][0u64]
+            let need = alt.count * batch
+            let have = count_matching_alt(inv, data, ids.view_of(), alt)
+            let reason = if have == 0u64 { MissingReason.NoItems } else { MissingReason.NotEnough }
+            missing.push(MissingReq {
+                kind: ReqKind.Input,
+                group: gi,
+                need: need,
+                have: have,
+                reason: reason
+            })
+        }
+        gi += 1u64
+    }
+    let ti = 0u64
+    while ti < data.recipes[recipe.to_u64()].tools.len() {
+        let satisfied = false
+        let ai = 0u64
+        while ai < data.recipes[recipe.to_u64()].tools[ti].len() && !satisfied {
+            let alt = data.recipes[recipe.to_u64()].tools[ti][ai]
+            let need_wear = alt.wear * batch
+            let j = 0u64
+            while j < ids.len() {
+                let id = ids[j]
+                let lvl = inv.tool_level(data, id, alt.quality)
+                if lvl >= alt.level && lvl > 0u64 {
+                    let def_idx = inv.items[id.to_u64()].def
+                    let def = data.items[def_idx.to_u64()]
+                    if def.durability_max == 0u64 || inv.items[id.to_u64()].durability >= need_wear {
+                        satisfied = true
+                    }
+                }
+                j += 1u64
+            }
+            ai += 1u64
+        }
+        if !satisfied && data.recipes[recipe.to_u64()].tools[ti].len() > 0u64 {
+            let alt = data.recipes[recipe.to_u64()].tools[ti][0u64]
+            let need_wear = alt.wear * batch
+            let best_level = 0u64
+            let best_dur = 0u64
+            let any_level_ok = false
+            let any_full = false
+            let j = 0u64
+            while j < ids.len() {
+                let id = ids[j]
+                let lvl = inv.tool_level(data, id, alt.quality)
+                if lvl > best_level { best_level = lvl }
+                if lvl >= alt.level && lvl > 0u64 {
+                    any_level_ok = true
+                    let dur = inv.tool_durability(data, id)
+                    if dur > best_dur { best_dur = dur }
+                    if dur >= need_wear { any_full = true }
+                }
+                j += 1u64
+            }
+            if !any_full {
+                let req = if any_level_ok {
+                    MissingReq {
+                        kind: ReqKind.Tool,
+                        group: ti,
+                        need: need_wear,
+                        have: best_dur,
+                        reason: MissingReason.ToolWear
+                    }
+                } else if best_level > 0u64 {
+                    MissingReq {
+                        kind: ReqKind.Tool,
+                        group: ti,
+                        need: alt.level,
+                        have: best_level,
+                        reason: MissingReason.QualityTooLow
+                    }
+                } else {
+                    MissingReq {
+                        kind: ReqKind.Tool,
+                        group: ti,
+                        need: alt.level,
+                        have: 0u64,
+                        reason: MissingReason.NoTool
+                    }
+                }
+                missing.push(req)
+            }
+        }
+        ti += 1u64
+    }
+    missing
+}
+
+pub fn plan_recipe(data: ItemData, inv: Inventory, recipe: u32, batch: u64) -> CraftPlan fails { CraftError } {
+    if recipe.to_u64() >= data.recipes.len() {
+        fail CraftError { kind: CraftErrorKind.UnknownRecipe, missing: [], cause: .None }
+    }
+    if batch == 0u64 || batch > MAX_CRAFT_BATCH {
+        fail CraftError { kind: CraftErrorKind.InvalidBatch, missing: [], cause: .None }
+    }
+    let keys = sorted_carried_keys(inv)
+    let tool_groups: Vec<Vec<ToolCand>> = []
+    let tg = 0u64
+    while tg < data.recipes[recipe.to_u64()].tools.len() {
+        tool_groups.push(collect_tool_group(inv, data, recipe, tg, batch, keys.view_of()))
+        tg += 1u64
+    }
+    let input_groups = collect_input_groups(inv, data, recipe, batch, keys.view_of())
+    let st = SearchState {
+        tool_refs: Vec.filled(inv.items.len(), 0u32),
+        tool_wear: Vec.filled(inv.items.len(), 0u64),
+        nodes: 0u64,
+        budget_hit: false
+    }
+    let saved_inputs: Vec<InputUse> = []
+    let ok = search_tools(data, inv, batch, tool_groups.view_of(), input_groups.view_of(),
+        0u64, mut st, mut saved_inputs)
+    if !ok {
+        if st.budget_hit {
+            fail CraftError { kind: CraftErrorKind.TooComplex, missing: [], cause: .None }
+        }
+        let missing = diagnose_recipe(data, inv, recipe, batch)
+        if missing.len() == 0u64 {
+            missing.push(MissingReq {
+                kind: ReqKind.Input,
+                group: 0u64,
+                need: 0u64,
+                have: 0u64,
+                reason: MissingReason.Contention
+            })
+        }
+        fail CraftError { kind: CraftErrorKind.Missing, missing: missing, cause: .None }
+    }
+    let tools: Vec<ToolUse> = []
+    let ti = 0u64
+    while ti < st.tool_refs.len() {
+        if st.tool_refs[ti] > 0u32 {
+            tools.push(ToolUse { item: ti.to_u32(), wear: st.tool_wear[ti] })
+        }
+        ti += 1u64
+    }
+    let outputs: Vec<RecipeOutput> = []
+    let oi = 0u64
+    while oi < data.recipes[recipe.to_u64()].outputs.len() {
+        let out = data.recipes[recipe.to_u64()].outputs[oi]
+        outputs.push(RecipeOutput { item: out.item, count: out.count * batch })
+        oi += 1u64
+    }
+    CraftPlan {
+        recipe: recipe
+        batch: batch
+        inputs: saved_inputs
+        tools: tools
+        outputs: outputs
+        time_ticks: data.recipes[recipe.to_u64()].time_ticks * batch
+    }
+}
+
+pub fn recipe_can_craft(data: ItemData, inv: Inventory, recipe: u32, batch: u64) -> bool {
+    let ok = try {
+        let _ = plan_recipe(data, inv, recipe, batch)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+pub fn craftable_known_recipes(data: ItemData, inv: Inventory, known: KnownRecipes) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < known.ids.len() {
+        let r = known.ids[i]
+        if recipe_can_craft(data, inv, r, 1u64) {
+            out.push(r)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn craft_recipe(data: ItemData, mut inv: Inventory, recipe: u32, batch: u64) -> CraftPlan fails { CraftError } {
+    let plan = plan_recipe(data, inv, recipe, batch)?
+    let sim = inv.clone()
+    let i = 0u64
+    while i < plan.inputs.len() {
+        let use_in = plan.inputs[i]
+        if use_in.consume {
+            let removed = try {
+                sim.remove_units(data, use_in.item, use_in.count)?
+            } catch {
+                e => {
+                    fail CraftError {
+                        kind: CraftErrorKind.InvalidInventory
+                        missing: []
+                        cause: .Some(e)
+                    }
+                }
+            }
+            let _ = removed
+        }
+        i += 1u64
+    }
+    let ti = 0u64
+    while ti < plan.tools.len() {
+        let t = plan.tools[ti]
+        if t.wear > 0u64 {
+            let def_idx = sim.items[t.item.to_u64()].def
+            let def = data.items[def_idx.to_u64()]
+            if def.durability_max > 0u64 {
+                sim.items[t.item.to_u64()].durability -= t.wear
+            }
+        }
+        ti += 1u64
+    }
+    let oi = 0u64
+    while oi < plan.outputs.len() {
+        let out = plan.outputs[oi]
+        let added = try {
+            sim.add_item(data, out.item, out.count)?
+        } catch {
+            e => {
+                let kind = if e == InvError.TooHeavy {
+                    CraftErrorKind.OutputTooHeavy
+                } else {
+                    CraftErrorKind.OutputNoSpace
+                }
+                fail CraftError { kind: kind, missing: [], cause: .Some(e) }
+            }
+        }
+        let _ = added
+        oi += 1u64
+    }
+    let _ = std.mem.replace(mut inv, sim)
+    plan
+}
+
+pub fn craft_known_recipe(data: ItemData, mut inv: Inventory, mut known: KnownRecipes, recipe_id: str, batch: u64)
+    -> CraftPlan fails { CraftError }
+{
+    let ridx = data.recipe_index(recipe_id)
+    if ridx is .None {
+        fail CraftError { kind: CraftErrorKind.UnknownRecipe, missing: [], cause: .None }
+    }
+    let recipe = if ridx is .Some(v) { v } else { 0u32 }
+    if !known.contains(recipe) {
+        fail CraftError { kind: CraftErrorKind.NotKnown, missing: [], cause: .None }
+    }
+    let plan = craft_recipe(data, mut inv, recipe, batch)?
+    if data.recipes[recipe.to_u64()].known == KnownMode.Craft {
+        let _ = known.unlock(recipe)
+    }
+    plan
+}

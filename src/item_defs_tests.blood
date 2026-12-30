@@ -1,0 +1,283 @@
+namespace game
+
+priv const F_TAGS: str = r#"[
+  {"id": "wood"},
+  {"id": "stone"},
+  {"id": "stick"},
+  {"id": "plank"},
+  {"id": "container"}
+]"#
+
+priv const F_QUALITIES: str = r#"[
+  {"id": "cut"},
+  {"id": "hammer"}
+]"#
+
+priv const F_MATERIALS: str = r#"[
+  {"id": "wood"},
+  {"id": "stone"}
+]"#
+
+priv const F_ITEMS: str = r#"[
+  {
+    "id": "base:branch",
+    "name": "Branch",
+    "tags": ["wood", "stick"],
+    "materials": ["wood"],
+    "weight_g": 350,
+    "volume_ml": 500,
+    "length_mm": 700,
+    "max_stack": 10
+  },
+  {
+    "id": "base:plank",
+    "name": "Plank",
+    "tags": ["wood", "plank"],
+    "materials": ["wood"],
+    "weight_g": 1200,
+    "volume_ml": 1600,
+    "length_mm": 900,
+    "max_stack": 10
+  },
+  {
+    "id": "base:knife",
+    "name": "Knife",
+    "materials": ["stone"],
+    "weight_g": 100,
+    "volume_ml": 80,
+    "length_mm": 150,
+    "durability_max": 10,
+    "qualities": [{"id": "cut", "level": 2}]
+  },
+  {
+    "id": "base:bag",
+    "name": "Bag",
+    "tags": ["container"],
+    "materials": ["wood"],
+    "weight_g": 100,
+    "volume_ml": 300,
+    "length_mm": 300,
+    "pockets": [
+      {
+        "id": "main",
+        "max_volume_ml": 1000,
+        "max_weight_g": 2000,
+        "max_item_volume_ml": 800,
+        "max_item_length_mm": 750
+      }
+    ]
+  }
+]"#
+
+priv const F_RECIPES: str = r#"[
+  {
+    "id": "base:make_stick",
+    "outputs": [{"item": "base:branch", "count": 1}],
+    "inputs": [[{"item": "base:plank", "count": 1}]],
+    "tools": [[{"quality": "cut", "level": 1, "wear": 1}]],
+    "time_ticks": 60
+  }
+]"#
+
+priv fn fixture_err(tags: str, quals: str, mats: str, items: str, recipes: str) -> Option<DataError> {
+    let out: Option<DataError> = .None
+    let ok = try {
+        let _ = decode_item_data(tags, quals, mats, items, recipes)?
+        true
+    } catch {
+        e => {
+            out = .Some(e)
+            false
+        }
+    }
+    let _ = ok
+    out
+}
+
+priv fn fixture_err_items(modified_items: str) -> Option<DataError> {
+    fixture_err(F_TAGS, F_QUALITIES, F_MATERIALS, modified_items, F_RECIPES)
+}
+
+priv fn fixture_err_recipes(modified_recipes: str) -> Option<DataError> {
+    fixture_err(F_TAGS, F_QUALITIES, F_MATERIALS, F_ITEMS, modified_recipes)
+}
+
+priv fn expect_schema_err(err: Option<DataError>, needle: str) {
+    assert err is .Some(_)
+    if err is .Some(e) {
+        assert e.has_kind(DataErrorKind.Schema)
+        assert e.format().len() > 0u64
+        assert e.contains(needle)
+    }
+}
+
+test "committed item data loads and validates" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        assert data.items.len() == 20
+        assert data.recipes.len() == 13
+        assert data.tags.len() == 25
+        assert data.qualities.len() == 8
+        assert data.materials.len() == 6
+        let branch = data.item_index("base:branch") ?? 999u32
+        assert branch != 999u32
+        let stick = data.tag_index("stick") ?? 999u32
+        assert data.items[branch.to_u64()].has_tag(stick)
+        let stick_item = data.item_index("base:stick") ?? 999u32
+        assert data.items[stick_item.to_u64()].has_tag(stick)
+        let axe = data.item_index("base:stone_axe") ?? 999u32
+        let cut = data.quality_index("cut") ?? 999u32
+        let chop = data.quality_index("chop") ?? 999u32
+        let hammer = data.quality_index("hammer") ?? 999u32
+        let ad = data.items[axe.to_u64()]
+        assert ad.quality_level(cut) == 2u64
+        assert ad.quality_level(chop) == 3u64
+        assert ad.quality_level(hammer) == 1u64
+        assert ad.can_wear_slot(WEAR_BACK) == false
+        assert ad.durability_max == 120u64
+        let backpack = data.item_index("base:backpack") ?? 999u32
+        let bp = data.items[backpack.to_u64()]
+        assert bp.is_container()
+        assert bp.pockets.len() == 2u64
+        assert bp.pockets[0u64].id == "main"
+        assert bp.pockets[1u64].id == "side"
+        assert bp.pockets[1u64].rigid
+        assert bp.pockets[0u64].rigid == false
+        assert bp.can_wear_slot(WEAR_BACK)
+        assert bp.pocket_index("side") == .Some(1u32)
+        let recipe = data.recipe_index("base:make_stone_axe") ?? 999u32
+        assert data.recipes[recipe.to_u64()].known == KnownMode.Blueprint
+        assert data.recipes[recipe.to_u64()].time_ticks == 2400u64
+        assert data.recipes[recipe.to_u64()].inputs.len() == 3u64
+        assert data.recipes[recipe.to_u64()].tools.len() == 1u64
+        let bp_doc = data.item_index("base:stone_axe_blueprint") ?? 999u32
+        assert data.items[bp_doc.to_u64()].teaches_recipe == .Some(recipe)
+    }
+}
+
+test "id format helpers" {
+    assert is_token_id("stone_axe")
+    assert is_token_id("cut")
+    assert !is_token_id("")
+    assert !is_token_id("Stone")
+    assert !is_token_id("stone-axe")
+    assert !is_token_id("1cut")
+    assert is_namespaced_id("base:stone_axe")
+    assert is_namespaced_id("my_pack:item_2")
+    assert !is_namespaced_id("base")
+    assert !is_namespaced_id("base:")
+    assert !is_namespaced_id(":item")
+    assert !is_namespaced_id("base:Item")
+    assert !is_namespaced_id("base:a:b")
+    assert !is_namespaced_id("bad-pack:item")
+}
+
+test "valid fixture decodes and indexes" {
+    let data = decode_item_data(F_TAGS, F_QUALITIES, F_MATERIALS, F_ITEMS, F_RECIPES)?
+    assert data.items.len() == 4u64
+    assert data.recipes.len() == 1u64
+    assert data.item_index("base:branch") == .Some(0u32)
+    assert data.item_index("missing:item") is .None
+    assert fixture_err(F_TAGS, F_QUALITIES, F_MATERIALS, F_ITEMS, F_RECIPES) is .None
+}
+
+test "bad json and unknown fields report diagnostics" {
+    let bad_json = fixture_err(F_TAGS, F_QUALITIES, F_MATERIALS, "{not json", F_RECIPES)
+    assert bad_json is .Some(_)
+    if bad_json is .Some(e) {
+        assert e.has_kind(DataErrorKind.Json)
+        assert e.contains("items.json")
+    }
+    let unknown = fixture_err_items(F_ITEMS.replace("\"weight_g\": 350,", "\"weight_g\": 350, \"port\": 1,"))
+    assert unknown is .Some(_)
+    if unknown is .Some(e) {
+        assert e.has_kind(DataErrorKind.Json)
+        assert e.contains("items.json")
+    }
+    let missing = fixture_err_items(F_ITEMS.replace("\"weight_g\": 350,", ""))
+    assert missing is .Some(_)
+    if missing is .Some(e) { assert e.has_kind(DataErrorKind.Json) }
+}
+
+test "missing files and io diagnostics" {
+    provide { std.sys.MemFs } {
+        let err: Option<DataError> = try {
+            let _ = load_item_data("no-such-dir")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err is .Some(_)
+        if err is .Some(e) {
+            assert e.has_kind(DataErrorKind.Io)
+            assert e.contains("tags.json")
+            assert e.format().len() > 0u64
+        }
+    }
+}
+
+test "id uniqueness and namespace rules" {
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"id\": \"base:plank\"", "\"id\": \"base:branch\"")), "duplicate item id")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"id\": \"base:plank\"", "\"id\": \"Plank\"")), "invalid item id")
+    expect_schema_err(fixture_err(F_TAGS.replace("{\"id\": \"wood\"},", "{\"id\": \"wood\"}, {\"id\": \"wood\"},"),
+        F_QUALITIES, F_MATERIALS, F_ITEMS, F_RECIPES), "duplicate tag id")
+    expect_schema_err(fixture_err(F_TAGS.replace("{\"id\": \"wood\"}", "{\"id\": \"Wood\"}"),
+        F_QUALITIES, F_MATERIALS, F_ITEMS, F_RECIPES), "invalid tag id")
+}
+
+test "unknown vocabulary references are rejected" {
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("[\"wood\", \"stick\"]", "[\"wood\", \"stik\"]")), "unknown tag 'stik'")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"materials\": [\"stone\"]", "\"materials\": [\"iron\"]")), "unknown material 'iron'")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"id\": \"cut\"", "\"id\": \"chop\"")), "unknown quality 'chop'")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"materials\": [\"stone\"]", "\"materials\": []")), "materials must not be empty")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"materials\": [\"wood\"],\n    \"weight_g\": 350,", "\"materials\": [\"wood\"],\n    \"weight_g\": 350,\n    \"teaches_recipe\": \"base:nope\",")), "unknown teaches_recipe")
+}
+
+test "item numbers and stack rules are validated" {
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"weight_g\": 350,", "\"weight_g\": 0,")), "weight_g must be > 0")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"volume_ml\": 500,", "\"volume_ml\": 0,")), "volume_ml must be > 0")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"length_mm\": 700,", "\"length_mm\": 0,")), "length_mm must be > 0")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_stack\": 10", "\"max_stack\": 0")), "max_stack must be >= 1")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_stack\": 10", "\"max_stack\": 10, \"durability_max\": 5")), "stackable item cannot have durability_max")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_stack\": 10", "\"max_stack\": 10, \"qualities\": [{\"id\": \"cut\", \"level\": 1}]")), "stackable item cannot have tool qualities")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"id\": \"cut\", \"level\": 2", "\"id\": \"cut\", \"level\": 0")), "between 1 and 5")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"qualities\": [{\"id\": \"cut\", \"level\": 2}]", "\"qualities\": [{\"id\": \"cut\", \"level\": 2}, {\"id\": \"cut\", \"level\": 1}]")), "duplicate quality")
+}
+
+test "pocket definitions are validated" {
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"id\": \"main\"", "\"id\": \"Main Pocket\"")), "invalid pocket id")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_volume_ml\": 1000,", "\"max_volume_ml\": 0,")), "max_volume_ml must be > 0")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_weight_g\": 2000,", "\"max_weight_g\": 0,")), "max_weight_g must be > 0")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_item_length_mm\": 750", "\"max_item_length_mm\": 0")), "max_item_length_mm must be > 0")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_item_volume_ml\": 800,", "\"max_item_volume_ml\": 1200,")), "max_item_volume_ml must be <= max_volume_ml")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_item_length_mm\": 750", "\"max_item_length_mm\": 750, \"allowed_tags\": [\"wood\"], \"denied_tags\": [\"wood\"]")), "both allowed and denied")
+    expect_schema_err(fixture_err_items(F_ITEMS.replace("\"max_item_length_mm\": 750", "\"max_item_length_mm\": 750, \"allowed_tags\": [\"bogus\"]")), "unknown tag 'bogus'")
+    let unknown_field = fixture_err_items(F_ITEMS.replace("\"id\": \"main\",", "\"id\": \"main\", \"id2\": 1,"))
+    assert unknown_field is .Some(_)
+    if unknown_field is .Some(e) {
+        assert e.has_kind(DataErrorKind.Json)
+        assert e.contains("items.json")
+    }
+}
+
+test "recipe references and structure are validated" {
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"id\": \"base:make_stick\"", "\"id\": \"MakeStick\"")), "invalid recipe id")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"item\": \"base:branch\"", "\"item\": \"base:nope\"")), "unknown output item")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"item\": \"base:plank\"", "\"item\": \"base:nope\"")), "unknown input item")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("{\"item\": \"base:plank\", \"count\": 1}", "{\"tag\": \"nope\", \"count\": 1}")), "unknown input tag")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"quality\": \"cut\"", "\"quality\": \"sew\"")), "unknown tool quality")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("{\"item\": \"base:plank\", \"count\": 1}", "{\"item\": \"base:plank\", \"tag\": \"stick\", \"count\": 1}")), "exactly one of item or tag")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("{\"item\": \"base:plank\", \"count\": 1}", "{\"count\": 1}")), "exactly one of item or tag")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"count\": 1}]],", "\"count\": 0}]],")), "input count must be > 0")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("{\"item\": \"base:branch\", \"count\": 1}", "{\"item\": \"base:branch\", \"count\": 0}")), "output count must be > 0")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"count\": 1}", "\"count\": 11}")), "exceeds max_stack")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"level\": 1", "\"level\": 0")), "tool level must be between 1 and 5")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"time_ticks\": 60", "\"time_ticks\": 0")), "time_ticks must be > 0")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"time_ticks\": 60", "\"time_ticks\": 60, \"known\": \"sometimes\"")), "unknown known mode")
+}
+
+test "cross reference and overlap validation" {
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("[[{\"item\": \"base:plank\", \"count\": 1}]]", "[[{\"tag\": \"stone\", \"count\": 1}]]")), "matches no items")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("\"quality\": \"cut\"", "\"quality\": \"hammer\"")), "tool group 0 has no capable tool")
+    expect_schema_err(fixture_err_recipes(F_RECIPES.replace("[[{\"item\": \"base:plank\", \"count\": 1}]]", "[[{\"item\": \"base:plank\", \"count\": 1}], [{\"tag\": \"plank\", \"count\": 1}]]")), "overlap on item")
+}
