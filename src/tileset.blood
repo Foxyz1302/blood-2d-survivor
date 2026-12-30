@@ -1,0 +1,287 @@
+namespace game
+
+// Atlas layout mirrors tools/gen_tileset.py -- keep both in sync.
+pub const TS_TILE: u64 = 32
+pub const TS_COLS: u64 = 16
+pub const TS_FAMILY_COUNT: u64 = 4
+pub const TS_WALL_SETS: u64 = 3
+pub const TS_WALL_BLOCKS: u64 = 47
+pub const TS_EXTRA_FILLS: u64 = 3
+pub const TS_FLOOR_BASE: u64 = 4
+pub const TS_FLOOR_DECALS: u64 = 8
+pub const TS_PLATFORM_FRAMES: u64 = 5
+pub const TS_NEON_FRAMES: u64 = 2
+pub const TS_CRYSTAL_FRAMES: u64 = 2
+pub const TS_WALL_STRIDE: u64 = 141
+pub const TS_OFF_EXTRA: u64 = 141
+pub const TS_OFF_FLOOR: u64 = 144
+pub const TS_OFF_DECAL: u64 = 148
+pub const TS_OFF_PLATFORM: u64 = 156
+pub const TS_OFF_NEON: u64 = 161
+pub const TS_OFF_CRYSTAL: u64 = 163
+pub const TS_FAMILY_STRIDE: u64 = 165
+pub const TS_ATLAS_COLS: u64 = 16
+pub const TS_ATLAS_ROWS: u64 = 42
+pub const TS_ATLAS_W: u64 = TS_ATLAS_COLS * TS_TILE
+pub const TS_ATLAS_H: u64 = TS_ATLAS_ROWS * TS_TILE
+pub const TS_TOTAL_FRAMES: u64 = TS_FAMILY_COUNT * TS_FAMILY_STRIDE
+
+pub const TS_ATLAS_PATH: str = "assets/tileset.png"
+
+// The 47 normalized 8-neighbour blob keys in ascending order (index = frame slot).
+const TS_BLOB_KEYS: [u8; 47] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    19u8, 23u8, 27u8, 31u8, 38u8, 39u8, 46u8, 47u8, 55u8, 63u8, 76u8, 77u8, 78u8, 79u8,
+    95u8, 110u8, 111u8, 127u8, 137u8, 139u8, 141u8, 143u8, 155u8, 159u8, 175u8, 191u8,
+    205u8, 207u8, 223u8, 239u8, 255u8
+]
+
+pub struct TileSet {
+    pub ok: bool
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u8>
+    pub png: Vec<u8>
+}
+
+pub fn TileSet.empty() -> TileSet {
+    TileSet { ok: false, w: 0u64, h: 0u64, pixels: [], png: [] }
+}
+
+pub fn tileset_load(path: str) -> TileSet needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return TileSet.empty() } }
+    decode_tileset(bytes)
+}
+
+pub fn decode_tileset(move bytes: Vec<u8>) -> TileSet {
+    let img = try {
+        image.decode(bytes.view_of(), image.Caps.default())?
+    } catch {
+        image.Error.Malformed => { return TileSet.empty() },
+        image.Error.Unsupported => { return TileSet.empty() },
+        image.Error.PixelLimit { .. } => { return TileSet.empty() }
+    }
+    if !tileset_dims_ok(img.w.to_u64(), img.h.to_u64(), img.pixels.len()) {
+        return TileSet.empty()
+    }
+    let pixels = img.pixels
+    TileSet { ok: true, w: img.w.to_u64(), h: img.h.to_u64(), pixels: pixels, png: bytes }
+}
+
+pub fn tileset_dims_ok(w: u64, h: u64, pixel_bytes: u64) -> bool {
+    w == TS_ATLAS_W && h == TS_ATLAS_H && pixel_bytes == TS_ATLAS_W * TS_ATLAS_H * 4u64
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic hash (identical to tools/gen_tileset.py h32)
+// ---------------------------------------------------------------------------
+pub fn ts_h32(x: u64, y: u64, seed: u64) -> u64 {
+    let n = (x.wrapping_mul(374761393u64)
+        .wrapping_add(y.wrapping_mul(668265263u64))
+        .wrapping_add(seed.wrapping_mul(1442695041u64))) & 0xFFFFFFFFu64
+    let m = ((n ^ (n >> 13u64)).wrapping_mul(1274126177u64)) & 0xFFFFFFFFu64
+    (m ^ (m >> 16u64)) & 0xFFFFFFFFu64
+}
+
+pub fn tile_hash(tx: u64, ty: u64, seed: u64) -> u64 {
+    ts_h32(tx + 4096u64, ty + 8192u64, seed)
+}
+
+// ---------------------------------------------------------------------------
+// Neighbour masks and 47-blob mapping
+// bit0 N, bit1 E, bit2 S, bit3 W, bit4 NE, bit5 SE, bit6 SW, bit7 NW
+// ---------------------------------------------------------------------------
+pub fn normalize_blob(mask: u8) -> u8 {
+    let n = (mask & 1u8) != 0u8
+    let e = (mask & 2u8) != 0u8
+    let s = (mask & 4u8) != 0u8
+    let w = (mask & 8u8) != 0u8
+    let out: u8 = 0u8
+    if n { out = out | 1u8 }
+    if e { out = out | 2u8 }
+    if s { out = out | 4u8 }
+    if w { out = out | 8u8 }
+    if n && e && (mask & 16u8) != 0u8 { out = out | 16u8 }
+    if s && e && (mask & 32u8) != 0u8 { out = out | 32u8 }
+    if s && w && (mask & 64u8) != 0u8 { out = out | 64u8 }
+    if n && w && (mask & 128u8) != 0u8 { out = out | 128u8 }
+    out
+}
+
+pub fn blob_index(norm: u8) -> u64 {
+    let i: u64 = 0u64
+    while i < 47u64 {
+        if TS_BLOB_KEYS[i] == norm {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn tile_id_oob(tiles: [u8], tx: i64, ty: i64) -> u8 {
+    if tx < 0i64 || ty < 0i64 || tx >= COLS.to_i64() || ty >= ROWS.to_i64() {
+        return TILE_SOLID
+    }
+    tiles[ty.to_u64() * COLS + tx.to_u64()]
+}
+
+pub fn raw_neighbor_mask(tiles: [u8], tx: u64, ty: u64) -> u8 {
+    let x = tx.to_i64()
+    let y = ty.to_i64()
+    let m: u8 = 0u8
+    if tile_id_oob(tiles, x, y - 1i64) == TILE_SOLID { m = m | 1u8 }
+    if tile_id_oob(tiles, x + 1i64, y) == TILE_SOLID { m = m | 2u8 }
+    if tile_id_oob(tiles, x, y + 1i64) == TILE_SOLID { m = m | 4u8 }
+    if tile_id_oob(tiles, x - 1i64, y) == TILE_SOLID { m = m | 8u8 }
+    if tile_id_oob(tiles, x + 1i64, y - 1i64) == TILE_SOLID { m = m | 16u8 }
+    if tile_id_oob(tiles, x + 1i64, y + 1i64) == TILE_SOLID { m = m | 32u8 }
+    if tile_id_oob(tiles, x - 1i64, y + 1i64) == TILE_SOLID { m = m | 64u8 }
+    if tile_id_oob(tiles, x - 1i64, y - 1i64) == TILE_SOLID { m = m | 128u8 }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Frame selection (mirrors preview_render in tools/gen_tileset.py)
+// ---------------------------------------------------------------------------
+pub fn family_of(biome: u32) -> u64 {
+    (biome % TS_FAMILY_COUNT.to_u32()).to_u64()
+}
+
+pub fn pick_wall_frame(tx: u64, ty: u64, seed: u64, raw_mask: u8) -> u64 {
+    let nm = normalize_blob(raw_mask)
+    if nm == 255u8 {
+        let sel = tile_hash(tx, ty, seed + 5u64) % (TS_WALL_SETS + TS_EXTRA_FILLS)
+        if sel < TS_WALL_SETS {
+            return sel * TS_WALL_BLOCKS + 46u64
+        }
+        return TS_OFF_EXTRA + (sel - TS_WALL_SETS)
+    }
+    let s = tile_hash(tx, ty, seed + 3u64) % TS_WALL_SETS
+    s * TS_WALL_BLOCKS + blob_index(nm)
+}
+
+// Returns (frame relative to family start, orientation 0..7: rot = ori % 4, flip = ori >= 4)
+pub fn pick_floor_frame(tx: u64, ty: u64, seed: u64) -> (u64, u64) {
+    let r = tile_hash(tx, ty, seed + 11u64) % 100u64
+    let h = tile_hash(tx, ty, seed + 23u64)
+    let f: u64 = 0u64
+    if r < 76u64 {
+        f = TS_OFF_FLOOR + (h % TS_FLOOR_BASE)
+    } else if r < 82u64 {
+        f = TS_OFF_DECAL + (h % 2u64)
+    } else if r < 88u64 {
+        f = TS_OFF_DECAL + 2u64 + (h % 2u64)
+    } else if r < 94u64 {
+        f = TS_OFF_DECAL + 4u64 + (h % 2u64)
+    } else {
+        f = TS_OFF_DECAL + 6u64 + (h % 2u64)
+    }
+    let ori = tile_hash(tx, ty, seed + 29u64) % 8u64
+    (f, ori)
+}
+
+pub fn pick_platform_frame(tiles: [u8], tx: u64, ty: u64, seed: u64) -> u64 {
+    let x = tx.to_i64()
+    let y = ty.to_i64()
+    let lp = tile_id_oob(tiles, x - 1i64, y) == TILE_PLATFORM
+    let rp = tile_id_oob(tiles, x + 1i64, y) == TILE_PLATFORM
+    let kind: u64 = 0u64
+    if lp && rp {
+        kind = if tile_hash(tx, ty, seed + 13u64) % 4u64 == 0u64 { 3u64 } else { 2u64 }
+    } else if lp {
+        kind = 4u64
+    } else if rp {
+        kind = 1u64
+    }
+    TS_OFF_PLATFORM + kind
+}
+
+pub fn pick_neon_frame(tx: u64, ty: u64, seed: u64) -> u64 {
+    TS_OFF_NEON + (tile_hash(tx, ty, seed + 17u64) % TS_NEON_FRAMES)
+}
+
+pub fn pick_crystal_frame(tx: u64, ty: u64, seed: u64) -> u64 {
+    TS_OFF_CRYSTAL + (tile_hash(tx, ty, seed + 19u64) % TS_CRYSTAL_FRAMES)
+}
+
+// ---------------------------------------------------------------------------
+// Floor contact AO: quantized 0..24 multiplier (1.0 = 24)
+// ---------------------------------------------------------------------------
+pub fn floor_ao_q(mask: u8, lx: u64, ly: u64) -> u64 {
+    let x = lx.to_f32() + 0.5
+    let y = ly.to_f32() + 0.5
+    let f: f32 = 1.0
+    if (mask & 1u8) != 0u8 {
+        let t = std.num.max(0.0, 1.0 - y / 10.0)
+        f = f * (1.0 - 0.40 * t * t)
+    }
+    if (mask & 4u8) != 0u8 {
+        let t = std.num.max(0.0, 1.0 - (32.0 - y) / 10.0)
+        f = f * (1.0 - 0.40 * t * t)
+    }
+    if (mask & 8u8) != 0u8 {
+        let t = std.num.max(0.0, 1.0 - x / 9.0)
+        f = f * (1.0 - 0.34 * t * t)
+    }
+    if (mask & 2u8) != 0u8 {
+        let t = std.num.max(0.0, 1.0 - (32.0 - x) / 9.0)
+        f = f * (1.0 - 0.34 * t * t)
+    }
+    if (mask & 128u8) != 0u8 {
+        let d = std.f32.sqrt(x * x + y * y)
+        if d < 8.0 {
+            let s = 1.0 - d / 8.0
+            f = f * (1.0 - 0.30 * s * s * s)
+        }
+    }
+    if (mask & 16u8) != 0u8 {
+        let dx = 32.0 - x
+        let d = std.f32.sqrt(dx * dx + y * y)
+        if d < 8.0 {
+            let s = 1.0 - d / 8.0
+            f = f * (1.0 - 0.30 * s * s * s)
+        }
+    }
+    if (mask & 64u8) != 0u8 {
+        let dy = 32.0 - y
+        let d = std.f32.sqrt(x * x + dy * dy)
+        if d < 8.0 {
+            let s = 1.0 - d / 8.0
+            f = f * (1.0 - 0.30 * s * s * s)
+        }
+    }
+    if (mask & 32u8) != 0u8 {
+        let dx = 32.0 - x
+        let dy = 32.0 - y
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d < 8.0 {
+            let s = 1.0 - d / 8.0
+            f = f * (1.0 - 0.30 * s * s * s)
+        }
+    }
+    (f * 24.0 + 0.5).to_u64()
+}
+
+pub fn ao_mul_byte(v: u8, q: u64) -> u8 {
+    if q >= 24u64 { return v }
+    ((v.to_u64() * q + 12u64) / 24u64).to_u8()
+}
+
+// Source pixel (col, row) inside a 32x32 frame for a transformed output pixel.
+// ori: rot = ori % 4 (counter-clockwise quarter turns), flip = ori >= 4 (mirror X after rotation).
+pub fn ts_src_xy(ori: u64, lx: u64, ly: u64) -> (u64, u64) {
+    let n = TS_TILE - 1u64
+    let x = if ori >= 4u64 { n - lx } else { lx }
+    let y = ly
+    let rot = ori % 4u64
+    if rot == 0u64 {
+        (x, y)
+    } else if rot == 1u64 {
+        (n - y, x)
+    } else if rot == 2u64 {
+        (n - x, n - y)
+    } else {
+        (y, n - x)
+    }
+}

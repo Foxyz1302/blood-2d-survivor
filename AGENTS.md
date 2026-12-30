@@ -16,8 +16,9 @@ target was dropped for now (preserved in git history before this commit).
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test` (49 tests), `$BLOOD build --release -o v2`.
+- Native: `$BLOOD check`, `$BLOOD test` (71 tests), `$BLOOD build --release -o v2`.
 - Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
+- Tileset: `python3 tools/gen_tileset.py` regenerates `assets/tileset.png` + `assets/tileset.json` (~6 s, deterministic; `--preview` also writes raw/lit mock cave maps to `$TMPDIR/tileset_preview`, override `TILESET_PREVIEW_DIR`). The window hot-reloads the atlas when the PNG changes (polled every 30 frames, then `raster_world`); a missing/invalid atlas falls back to legacy procedural tiles.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`, `./v2 --phystest` (deterministic
   controller feel checks: push ratios, crate stand/walk-off, wall/landing
@@ -63,6 +64,14 @@ target was dropped for now (preserved in git history before this commit).
 - `src/phys_controller.blood`: controller constants + pure helpers (`goal_force`,
   `upright_torque`, `hover_force`, `step_lift_force`, `impact_knockdown`,
   `balance_*`, `control_forces`, `prop_sample`/`prop_bound`).
+  `src/tileset.blood` + `src/tileset_tests.blood` + `tools/gen_tileset.py` +
+  `assets/tileset.png`: generated 4-family 32 px tileset atlas (512×1344 RGBA,
+  660 frames) and pure runtime helpers (hash, 47-blob mask/index, frame
+  pickers, contact AO, orientation). `raster_tile_base` blits one atlas frame
+  per tile into `albedo.rgb` (+ binary `occ.r`, zeroing GBA before emissive
+  repaint); open tiles apply per-pixel contact AO; `raster_tile` re-rasters the
+  3×3 neighbourhood; `clear_rect_base` re-blits clipped base tiles for prop
+  dirty rects without touching `occ.GBA`.
   `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
   `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`, glowing
@@ -221,3 +230,12 @@ target was dropped for now (preserved in git history before this commit).
   and verify with `SHA256SUMS`; wgpu-native 29.0.1.1 is an equivalent fallback.
 - Do not commit `.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
+- Tileset atlas layout constants are duplicated in `tools/gen_tileset.py` and
+  `src/tileset.blood` (keep in sync): 165 frames/family = 141 wall (3 sets ×
+  47 normalized blob keys in ascending mask order, index 46 = 255 interior) +
+  3 extra interior fills + 4 floor bases + 8 decals + 5 platforms + 2 neon +
+  2 crystal; hash `ts_h32` matches the Python generator. Wall frames are never
+  rotated/mirrored (bevel must face up); floor/decal frames rotate 90° and
+  optionally mirror by hash. Family = `cfg.biome % 4`. `albedo.a` stays 255
+  (no normal/reflectivity data yet); `assets/tileset.png` is loaded relative
+  to cwd like `gen_config.json`.
