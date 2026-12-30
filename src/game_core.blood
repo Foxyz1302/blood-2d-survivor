@@ -67,6 +67,7 @@ pub struct Game {
     pub balls: Vec<Spawn>,
     pub albedo: Vec<u8>,
     pub occ: Vec<u8>,
+    pub normal: Vec<u8>,
     pub dirty: bool,
     pub dirty_rects: Vec<DirtyRect>,
     pub tick: u64,
@@ -135,6 +136,7 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         balls: gen.balls,
         albedo: Vec.filled<u8>(SCENE_RGBA, 0u8),
         occ: Vec.filled<u8>(SCENE_RGBA, 0u8),
+        normal: Vec.filled<u8>(SCENE_RGBA, 0u8),
         dirty: true,
         dirty_rects: [],
         tick: 0u64,
@@ -844,20 +846,105 @@ priv fn raster_tile_base_legacy(mut g: Game, tx: u64, ty: u64) {
     }
 }
 
+priv fn world_surface(tiles: [u8], wx: u64, wy: u64) -> (f32, f32) {
+    let cx = std.num.min(wx, SCENE_W - 1u64)
+    let cy = std.num.min(wy, SCENE_H - 1u64)
+    let tx = cx / 32u64
+    let ty = cy / 32u64
+    let t = tiles[ty * COLS + tx]
+    let open_l = tx > 0u64 && tiles[ty * COLS + tx - 1u64] != TILE_SOLID
+    let open_r = tx + 1u64 < COLS && tiles[ty * COLS + tx + 1u64] != TILE_SOLID
+    let open_t = ty > 0u64 && tiles[(ty - 1u64) * COLS + tx] != TILE_SOLID
+    let open_b = ty + 1u64 < ROWS && tiles[(ty + 1u64) * COLS + tx] != TILE_SOLID
+    tile_surface(t, tx, ty, cx, cy, open_l, open_r, open_t, open_b)
+}
+
+priv fn write_tile_normal_pixel(mut g: Game, x: u64, y: u64) {
+    let xl = if x > 0u64 { x - 1u64 } else { 0u64 }
+    let xr = std.num.min(x + 1u64, SCENE_W - 1u64)
+    let yu = if y > 0u64 { y - 1u64 } else { 0u64 }
+    let yd = std.num.min(y + 1u64, SCENE_H - 1u64)
+    let tiles = g.tiles.view_of()
+    let (hl, _sl) = world_surface(tiles, xl, y)
+    let (hr, _sr) = world_surface(tiles, xr, y)
+    let (hu, _su) = world_surface(tiles, x, yu)
+    let (hd, _sd) = world_surface(tiles, x, yd)
+    let (hc, sc) = world_surface(tiles, x, y)
+    let (r, gg, b, a) = encode_normal((hr - hl) * 0.5, (hd - hu) * 0.5, hc, sc)
+    let idx = (y * SCENE_W + x) * 4u64
+    g.normal[idx] = r
+    g.normal[idx + 1u64] = gg
+    g.normal[idx + 2u64] = b
+    g.normal[idx + 3u64] = a
+}
+
+priv fn raster_tile_normal(mut g: Game, tx: u64, ty: u64) {
+    let heights = Vec.filled<f32>(34u64 * 34u64, 0.0)
+    let specs = Vec.filled<f32>(34u64 * 34u64, 0.0)
+    let x0 = tx * 32u64
+    let y0 = ty * 32u64
+    let tiles = g.tiles.view_of()
+    let j: u64 = 0
+    while j < 34u64 {
+        let gy = if j == 0u64 {
+            if y0 == 0u64 { 0u64 } else { y0 - 1u64 }
+        } else if j == 33u64 {
+            std.num.min(y0 + 32u64, SCENE_H - 1u64)
+        } else {
+            y0 + j - 1u64
+        }
+        let i: u64 = 0
+        while i < 34u64 {
+            let gx = if i == 0u64 {
+                if x0 == 0u64 { 0u64 } else { x0 - 1u64 }
+            } else if i == 33u64 {
+                std.num.min(x0 + 32u64, SCENE_W - 1u64)
+            } else {
+                x0 + i - 1u64
+            }
+            let (hh, ss) = world_surface(tiles, gx, gy)
+            heights[j * 34u64 + i] = hh
+            specs[j * 34u64 + i] = ss
+            i += 1
+        }
+        j += 1
+    }
+    let ly: u64 = 0
+    while ly < 32u64 {
+        let lx: u64 = 0
+        while lx < 32u64 {
+            let ci = (ly + 1u64) * 34u64 + lx + 1u64
+            let dhdx = (heights[ci + 1u64] - heights[ci - 1u64]) * 0.5
+            let dhdy = (heights[ci + 34u64] - heights[ci - 34u64]) * 0.5
+            let (r, gg, b, a) = encode_normal(dhdx, dhdy, heights[ci], specs[ci])
+            let x = x0 + lx
+            let y = y0 + ly
+            let idx = (y * SCENE_W + x) * 4u64
+            g.normal[idx] = r
+            g.normal[idx + 1u64] = gg
+            g.normal[idx + 2u64] = b
+            g.normal[idx + 3u64] = a
+            lx += 1
+        }
+        ly += 1
+    }
+}
+
 priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
     if !g.tileset.ok {
         raster_tile_base_legacy(mut g, tx, ty)
-        return
-    }
-    let t = g.tiles[ty * COLS + tx]
-    let raw = raw_neighbor_mask(g.tiles.view_of(), tx, ty)
-    if t == TILE_SOLID {
-        let f = pick_wall_frame(tx, ty, g.seed, raw)
-        blit_tile_atlas(mut g, tx, ty, t, f, 0u64, 0u8, 0u64, 0u64, SCENE_W, SCENE_H, true)
     } else {
-        let (f, ori) = pick_open_frame(g, tx, ty, t)
-        blit_tile_atlas(mut g, tx, ty, t, f, ori, raw, 0u64, 0u64, SCENE_W, SCENE_H, true)
+        let t = g.tiles[ty * COLS + tx]
+        let raw = raw_neighbor_mask(g.tiles.view_of(), tx, ty)
+        if t == TILE_SOLID {
+            let f = pick_wall_frame(tx, ty, g.seed, raw)
+            blit_tile_atlas(mut g, tx, ty, t, f, 0u64, 0u8, 0u64, 0u64, SCENE_W, SCENE_H, true)
+        } else {
+            let (f, ori) = pick_open_frame(g, tx, ty, t)
+            blit_tile_atlas(mut g, tx, ty, t, f, ori, raw, 0u64, 0u64, SCENE_W, SCENE_H, true)
+        }
     }
+    raster_tile_normal(mut g, tx, ty)
 }
 
 priv fn prop_box(p: Prop) -> (u64, u64, u64, u64) {
@@ -896,6 +983,14 @@ priv fn draw_prop_clipped(mut g: Game, p: Prop, rx0: u64, ry0: u64, rx1: u64, ry
                 g.albedo[idx + 2u64] = to_byte(sm.3)
                 g.albedo[idx + 3u64] = 255u8
                 if occ_val > g.occ[idx] { g.occ[idx] = occ_val }
+                let (pnx, pny, ph, psp) = prop_surface(p.kind, p.shape, p.half_w, p.half_h, lx, ly)
+                let wnx = c * pnx - sn * pny
+                let wny = -sn * pnx - c * pny
+                let (nr, ng, nb, na) = encode_xy(wnx, wny, ph, psp)
+                g.normal[idx] = nr
+                g.normal[idx + 1u64] = ng
+                g.normal[idx + 2u64] = nb
+                g.normal[idx + 3u64] = na
             }
             x += 1
         }
@@ -955,6 +1050,15 @@ priv fn clear_rect_base(mut g: Game, r: DirtyRect) {
             }
             ty += 1u64
         }
+        let yy = ry0
+        while yy < ry1 {
+            let xx = rx0
+            while xx < rx1 {
+                write_tile_normal_pixel(mut g, xx, yy)
+                xx += 1u64
+            }
+            yy += 1u64
+        }
         return
     }
     let y = r.y
@@ -976,6 +1080,7 @@ priv fn clear_rect_base(mut g: Game, r: DirtyRect) {
                 g.albedo[idx + 2u64] = to_byte(rgb.2)
                 g.albedo[idx + 3u64] = 255u8
                 g.occ[idx] = if t == TILE_SOLID { OCC_WALL } else { OCC_OPEN }
+                write_tile_normal_pixel(mut g, xx, yy)
             }
             x += 1
         }

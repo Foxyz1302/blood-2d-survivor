@@ -1,10 +1,15 @@
 // composite.wgsl -- fullscreen composite (vertex + fragment).
 // Layout: t0 = albedo/scene (RGBA8), t1 = world display radiance
 // (RGBA16F, world-anchored, alpha = 1), t2 = occ/emissive (RGBA8),
-// u = 256-byte Params, binding 5 = blurred visibility mask (slot 7).
-// Composite = warm ambient + bilinear swept radiance with mask visibility base +
-// inline smooth emission bloom + direct emissive discs gated by visibility +
-// analytic direct flashlight (mask B channel, one bounded scalar, no sweep).
+// u = 256-byte Params, binding 5 = blurred visibility mask (slot 7),
+// binding 6 = world normal map (slot 9, RG = normal xy, A = spec mask),
+// binding 7 = light direction field (slot 10, RG = dominant light dir xy,
+// |v| = directional confidence).
+// Composite = warm ambient + bilinear swept radiance (normal-mapped diffuse +
+// Blinn-Phong specular) with mask visibility base + inline smooth emission
+// bloom + direct emissive discs gated by visibility + analytic direct
+// flashlight (mask B channel, one bounded scalar, normal-mapped diffuse +
+// specular).
 
 struct Params {
   scene_w: u32,
@@ -58,7 +63,7 @@ struct Params {
   player_cos: f32,
   player_sin: f32,
   prop_vision_mode: f32,
-  reserved9: f32,
+  normal_strength: f32,
   step: u32,
   frame: u32,
   view_x: f32,
@@ -67,7 +72,7 @@ struct Params {
   view_h: f32,
   out_w: u32,
   out_h: u32,
-  los_soft: f32,
+  spec_gain: f32,
   core_gain: f32,
   wall_depth: f32,
   wall_fade: f32,
@@ -79,6 +84,8 @@ struct Params {
 @group(0) @binding(2) var t2: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> u: Params;
 @group(0) @binding(5) var t3: texture_2d<f32>;
+@group(0) @binding(6) var t4: texture_2d<f32>;
+@group(0) @binding(7) var t5: texture_2d<f32>;
 
 @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
   var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
@@ -200,6 +207,34 @@ fn sample_radiance(uv: vec2f) -> vec4f {
   return mix(a, b, fr.y);
 }
 
+fn sample_light(uv: vec2f) -> vec2f {
+  let dims = vec2f(f32(u.light_w), f32(u.light_h));
+  let f = clamp(uv, vec2f(0.0), vec2f(1.0)) * dims - vec2f(0.5);
+  let fl = floor(f);
+  let lo = vec2i(i32(fl.x), i32(fl.y));
+  let fr = f - fl;
+  let mx = vec2i(i32(u.light_w) - 1, i32(u.light_h) - 1);
+  let c00 = clamp(lo, vec2i(0, 0), mx);
+  let c10 = clamp(lo + vec2i(1, 0), vec2i(0, 0), mx);
+  let c01 = clamp(lo + vec2i(0, 1), vec2i(0, 0), mx);
+  let c11 = clamp(lo + vec2i(1, 1), vec2i(0, 0), mx);
+  let v00 = textureLoad(t5, c00, 0).xy;
+  let v10 = textureLoad(t5, c10, 0).xy;
+  let v01 = textureLoad(t5, c01, 0).xy;
+  let v11 = textureLoad(t5, c11, 0).xy;
+  let a = mix(v00, v10, fr.x);
+  let b = mix(v01, v11, fr.x);
+  return mix(a, b, fr.y);
+}
+
+fn spec_term(ns: vec3f, dir: vec2f, spec_mask: f32) -> f32 {
+  let l3 = normalize(vec3f(dir * 0.78, 1.0));
+  let h3 = normalize(l3 + vec3f(0.0, 0.0, 1.0));
+  let ndh = clamp(dot(ns, h3), 0.0, 1.0);
+  let gloss = mix(10.0, 52.0, spec_mask);
+  return pow(ndh, gloss) * spec_mask;
+}
+
 fn sample_indirect(uv: vec2f) -> vec3f {
   let dims = vec2i(max(i32(u.light_w), 1), max(i32(u.light_h), 1));
   let fu = clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(dims);
@@ -268,20 +303,40 @@ fn bloom_emission(p: vec2f) -> vec3f {
     return vec4f(col, 1.0);
   }
   let alb = textureLoad(t0, pi, 0).rgb;
+  let ntex = textureLoad(t4, pi, 0);
+  let nxy_raw = ntex.rg * 2.0 - 1.0;
+  let nz_raw = sqrt(max(1.0 - dot(nxy_raw, nxy_raw), 0.04));
+  let ns = normalize(vec3f(nxy_raw * max(u.normal_strength, 0.0), max(nz_raw, 0.05)));
+  let spec_mask = clamp(ntex.a, 0.0, 1.0);
+  let lightv = sample_light(uv);
+  let llen = length(lightv);
+  let lconf = clamp(llen, 0.0, 1.0);
+  let ldir = select(vec2f(1.0, 0.0), lightv / max(llen, 0.0001), llen > 0.0001);
   let facing = vec2f(u.facing_x, u.facing_y);
   let fc = pp + facing * u.flash_offset;
   let fscale = flash_scale(u.flash_mode, u.time);
   let emit_near = bloom_emission(sp) * vis;
   let pdist = length(sp - pp);
+  let to_pp = pp - sp;
+  let fdir = to_pp / max(pdist, 0.0001);
+  let shade_lamp = clamp(ns.z + 0.85 * lconf * dot(ns.xy, ldir), 0.05, 2.0);
+  let shade_beam = clamp(ns.z + 0.85 * dot(ns.xy, fdir), 0.05, 2.0);
+  let shade_personal = clamp(ns.z + 0.55 * dot(ns.xy, fdir), 0.05, 2.0);
   let lum = dot(rad * vis * u.radiance_gain, vec3f(0.2126, 0.7152, 0.0722));
   let dark = 1.0 - smooth01(lum / 0.18);
   let pr = max(u.personal_radius, 1.0);
   let personal = smooth01((pr - pdist) / (pr * 0.8)) * vis * dark;
   let ambient = vec3f(u.ambient_r, u.ambient_g, u.ambient_b) * vis;
-  var col = alb * (ambient + rad * vis * u.radiance_gain
-                   + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain
+  let beam_col = vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * vis * u.direct_beam_gain;
+  var col = alb * (ambient + rad * vis * u.radiance_gain * shade_lamp
+                   + vec3f(0.26, 0.30, 0.38) * personal * u.personal_gain * shade_personal
                    + emit_near * u.emit_near_gain
-                   + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * vis * u.direct_beam_gain);
+                   + beam_col * shade_beam);
+  let spec_lamp = spec_term(ns, ldir, spec_mask) * u.spec_gain * lconf;
+  let spec_beam = spec_term(ns, fdir, spec_mask) * u.spec_gain * 1.35;
+  let spec_add = min(rad, vec3f(4.0)) * vis * u.radiance_gain * spec_lamp
+               + vec3f(u.beam_r, u.beam_g, u.beam_b) * beam * vis * u.direct_beam_gain * spec_beam;
+  col += spec_add;
   var em = select(vec3f(0.0), here.gba, here.r < 0.5);
   let dfc = length(sp - fc);
   if (dfc < u.flash_radius) {

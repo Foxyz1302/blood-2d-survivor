@@ -16,6 +16,8 @@ const PERSONAL_GAIN: f32 = 0.28
 const PERSONAL_RADIUS: f32 = 64.0
 const WALL_DEPTH: f32 = 8.0
 const WALL_FADE: f32 = 20.0
+const NORMAL_STRENGTH: f32 = 1.0
+const SPEC_GAIN: f32 = 0.8
 
 extern service GpuSweep {
     fn sweep(ctx: u64, pipe: u32, bind_even: u32, bind_odd: u32, steps: u32, gx: u32, gy: u32, gz: u32, step_offset: u32) -> i32 = "ge_sweep"
@@ -72,7 +74,8 @@ priv fn set_defaults(ctx: u64, light_w: u32, light_h: u32, dirs: u32) needs { Gp
     let _ = GpuExec.set_f32(ctx, 0u32, 220u32, 0.0)
     let _ = GpuExec.set_f32(ctx, 0u32, 224u32, SCENE_W.to_f32())
     let _ = GpuExec.set_f32(ctx, 0u32, 228u32, SCENE_H.to_f32())
-    let _ = GpuExec.set_f32(ctx, 0u32, 240u32, 34.0)
+    let _ = GpuExec.set_f32(ctx, 0u32, 204u32, NORMAL_STRENGTH)
+    let _ = GpuExec.set_f32(ctx, 0u32, 240u32, SPEC_GAIN)
     let _ = GpuExec.set_f32(ctx, 0u32, 244u32, 2.3)
     let _ = GpuExec.set_f32(ctx, 0u32, 144u32, LIGHT_ATTEN)
     let _ = GpuExec.set_f32(ctx, 0u32, 172u32, BOUNCE_GAIN)
@@ -97,6 +100,7 @@ priv fn alloc_light_textures(p: Passes) needs { GpuExec } {
     let _ = GpuExec.texture(ctx, 3u32, state_w, rows, 1u32, 19u32)
     let _ = GpuExec.texture(ctx, 4u32, p.light_w, p.light_h, 1u32, 19u32)
     let _ = GpuExec.texture(ctx, 5u32, p.light_w, p.light_h, 1u32, 3u32)
+    let _ = GpuExec.texture(ctx, 10u32, p.light_w, p.light_h, 1u32, 19u32)
 }
 
 priv fn alloc_mask_textures(ctx: u64) needs { GpuExec } {
@@ -108,8 +112,8 @@ priv fn alloc_mask_textures(ctx: u64) needs { GpuExec } {
 priv fn bind_all(ctx: u64) needs { GpuExec } {
     let b0 = [2u32, 5u32, 1u32, 0u32, 3u32]
     let b1 = [3u32, 5u32, 1u32, 0u32, 2u32]
-    let b2 = [2u32, 3u32, 1u32, 0u32, 4u32]
-    let b3 = [0u32, 4u32, 1u32, 0u32, 6u32, 7u32]
+    let b2 = [2u32, 3u32, 1u32, 0u32, 4u32, 6u32, 7u32, 8u32, 10u32]
+    let b3 = [0u32, 4u32, 1u32, 0u32, 6u32, 7u32, 9u32, 10u32]
     let b4 = [1u32, 0u32, 1u32, 0u32, 5u32, 4u32]
     let b5 = [1u32, 1u32, 1u32, 0u32, 6u32]
     let b6 = [6u32, 6u32, 6u32, 0u32, 8u32]
@@ -118,8 +122,8 @@ priv fn bind_all(ctx: u64) needs { GpuExec } {
     let b9 = [6u32, 6u32, 6u32, 0u32, 7u32]
     let _ = GpuExec.bind(ctx, 0u32, b0, 5u32)
     let _ = GpuExec.bind(ctx, 1u32, b1, 5u32)
-    let _ = GpuExec.bind(ctx, 2u32, b2, 5u32)
-    let _ = GpuExec.bind(ctx, 3u32, b3, 6u32)
+    let _ = GpuExec.bind(ctx, 2u32, b2, 9u32)
+    let _ = GpuExec.bind(ctx, 3u32, b3, 8u32)
     let _ = GpuExec.bind(ctx, 4u32, b4, 6u32)
     let _ = GpuExec.bind(ctx, 5u32, b5, 5u32)
     let _ = GpuExec.bind(ctx, 6u32, b6, 5u32)
@@ -146,6 +150,7 @@ pub fn Passes.init_core(ctx: u64, light_w: u32, light_h: u32, dirs: u32, blur: b
     }
     let _ = GpuExec.texture(ctx, 0u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
     let _ = GpuExec.texture(ctx, 1u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
+    let _ = GpuExec.texture(ctx, 9u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
     alloc_light_textures(p)
     alloc_mask_textures(ctx)
     let _ = GpuExec.buffer(ctx, 0u32, 256u32)
@@ -166,6 +171,7 @@ pub fn Passes.clear_history(p: Passes) needs { GpuExec } {
     let disp_bytes = (p.light_w * p.light_h * 8u32).to_u64()
     let disp_zero = Vec.filled<u8>(disp_bytes, 0u8)
     let _ = GpuExec.upload_tex(p.ctx, 4u32, disp_zero.view_of(), disp_bytes.to_u32())
+    let _ = GpuExec.upload_tex(p.ctx, 10u32, disp_zero.view_of(), disp_bytes.to_u32())
 }
 
 pub fn Passes.configure(mut p: Passes, light_w: u32, light_h: u32, dirs: u32, blur: bool) -> u32 needs { GpuExec } {
@@ -210,7 +216,7 @@ priv fn upload_rect(ctx: u64, slot: u32, src: [u8], r: DirtyRect) needs { GpuUpl
     let _ = GpuUpload.upload_tex_rect(ctx, slot, r.x, r.y, cw, ch, tmp.view_of(), row_bytes)
 }
 
-pub fn Passes.frame(mut p: Passes, albedo: [u8], occ: [u8], upload: bool, rects: [DirtyRect], px: f32, py: f32, fx: f32, fy: f32, rot: f32, mode: u32, time: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32, headless: bool) -> u8 needs { GpuExec, GpuSweep, GpuUpload } {
+pub fn Passes.frame(mut p: Passes, albedo: [u8], occ: [u8], normal: [u8], upload: bool, rects: [DirtyRect], px: f32, py: f32, fx: f32, fy: f32, rot: f32, mode: u32, time: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32, headless: bool) -> u8 needs { GpuExec, GpuSweep, GpuUpload } {
     if p.ctx == 0u64 { return 1 }
     p.frame += 1
     let ctx = p.ctx
@@ -219,10 +225,12 @@ pub fn Passes.frame(mut p: Passes, albedo: [u8], occ: [u8], upload: bool, rects:
     if upload {
         let _ = GpuExec.upload_tex(ctx, 0u32, albedo, SCENE_RGBA.to_u32())
         let _ = GpuExec.upload_tex(ctx, 1u32, occ, SCENE_RGBA.to_u32())
+        let _ = GpuExec.upload_tex(ctx, 9u32, normal, SCENE_RGBA.to_u32())
     } else {
         for r in rects {
             upload_rect(ctx, 0u32, albedo, r)
             upload_rect(ctx, 1u32, occ, r)
+            upload_rect(ctx, 9u32, normal, r)
         }
     }
     let _ = GpuExec.set_u32(ctx, 0u32, 36u32, mode)
