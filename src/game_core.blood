@@ -77,6 +77,8 @@ pub struct Game {
     pub reloads: u32,
     pub fruits: Vec<Fruit>,
     pub fruit_start: u64,
+    pub tileset: TileSet,
+    pub asset_poll: u64,
 }
 
 pub fn default_config() -> GenConfig {
@@ -98,7 +100,7 @@ priv fn to_px(m: f32) -> f32 { m * SCALE }
 priv fn to_py(m: f32) -> f32 { SCENE_H.to_f32() - m * SCALE }
 priv fn to_byte(v: f32) -> u8 { (std.num.clamp(v, 0.0, 1.0) * 255.0).to_u8() }
 
-pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_cfg: Vec<u8>) -> Game needs { Box2d } {
+pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_cfg: Vec<u8>, move tileset: TileSet) -> Game needs { Box2d } {
     let gen = generate(seed, cfg)
     let g = Game {
         passes: passes,
@@ -143,6 +145,8 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         reloads: 0u32,
         fruits: [],
         fruit_start: 0u64,
+        tileset: tileset,
+        asset_poll: 0u64,
     }
     build_physics(mut g)
     setup_fruits(mut g)
@@ -752,7 +756,70 @@ priv fn base_rgb(t: u8, tx: u64, ty: u64, lx: u64, ly: u64) -> (f32, f32, f32) {
     (ar, ag, ab)
 }
 
-priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
+priv fn pick_open_frame(g: Game, tx: u64, ty: u64, t: u8) -> (u64, u64) {
+    if t == TILE_PLATFORM {
+        return (pick_platform_frame(g.tiles.view_of(), tx, ty, g.seed), 0u64)
+    }
+    if t == TILE_NEON {
+        return (pick_neon_frame(tx, ty, g.seed), 0u64)
+    }
+    if t == TILE_CRYSTAL {
+        return (pick_crystal_frame(tx, ty, g.seed), 0u64)
+    }
+    pick_floor_frame(tx, ty, g.seed)
+}
+
+// Blit one 32x32 atlas frame into albedo (and occ.r) clipped to [rx0,rx1)x[ry0,ry1).
+// ori rotates/mirrors the frame (floor frames); ao_mask applies contact AO on open tiles.
+priv fn blit_tile_atlas(mut g: Game, tx: u64, ty: u64, t: u8, frame_rel: u64, ori: u64, ao_mask: u8, rx0: u64, ry0: u64, rx1: u64, ry1: u64, zero_gba: bool) {
+    let family = family_of(g.cfg.biome)
+    let fi = family * TS_FAMILY_STRIDE + frame_rel
+    let ax0 = (fi % TS_ATLAS_COLS) * TS_TILE
+    let ay0 = (fi / TS_ATLAS_COLS) * TS_TILE
+    let aw = g.tileset.w
+    let wx0 = tx * TILE_PX
+    let wy0 = ty * TILE_PX
+    let x0 = std.num.max(wx0, rx0)
+    let y0 = std.num.max(wy0, ry0)
+    let x1 = std.num.min(wx0 + TS_TILE, rx1)
+    let y1 = std.num.min(wy0 + TS_TILE, ry1)
+    if x1 <= x0 || y1 <= y0 { return }
+    let solid = t == TILE_SOLID
+    let occ_r: u8 = if solid { OCC_WALL } else { OCC_OPEN }
+    let ao_on = !solid && ao_mask != 0u8
+    let ly = y0
+    while ly < y1 {
+        let lly = ly - wy0
+        let lx = x0
+        while lx < x1 {
+            let llx = lx - wx0
+            let aq: u64 = if ao_on { floor_ao_q(ao_mask, llx, lly) } else { 24u64 }
+            let (sx, sy) = if ori == 0u64 { (llx, lly) } else { ts_src_xy(ori, llx, lly) }
+            let ai = ((ay0 + sy) * aw + (ax0 + sx)) * 4u64
+            let oi = (ly * SCENE_W + lx) * 4u64
+            if aq < 24u64 {
+                g.albedo[oi] = ao_mul_byte(g.tileset.pixels[ai], aq)
+                g.albedo[oi + 1u64] = ao_mul_byte(g.tileset.pixels[ai + 1u64], aq)
+                g.albedo[oi + 2u64] = ao_mul_byte(g.tileset.pixels[ai + 2u64], aq)
+            } else {
+                g.albedo[oi] = g.tileset.pixels[ai]
+                g.albedo[oi + 1u64] = g.tileset.pixels[ai + 1u64]
+                g.albedo[oi + 2u64] = g.tileset.pixels[ai + 2u64]
+            }
+            g.albedo[oi + 3u64] = 255u8
+            g.occ[oi] = occ_r
+            if zero_gba {
+                g.occ[oi + 1u64] = 0u8
+                g.occ[oi + 2u64] = 0u8
+                g.occ[oi + 3u64] = 0u8
+            }
+            lx += 1
+        }
+        ly += 1
+    }
+}
+
+priv fn raster_tile_base_legacy(mut g: Game, tx: u64, ty: u64) {
     let t = g.tiles[ty * COLS + tx]
     let solid = t == TILE_SOLID
     let ly: u64 = 0
@@ -774,6 +841,22 @@ priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
             lx += 1
         }
         ly += 1
+    }
+}
+
+priv fn raster_tile_base(mut g: Game, tx: u64, ty: u64) {
+    if !g.tileset.ok {
+        raster_tile_base_legacy(mut g, tx, ty)
+        return
+    }
+    let t = g.tiles[ty * COLS + tx]
+    let raw = raw_neighbor_mask(g.tiles.view_of(), tx, ty)
+    if t == TILE_SOLID {
+        let f = pick_wall_frame(tx, ty, g.seed, raw)
+        blit_tile_atlas(mut g, tx, ty, t, f, 0u64, 0u8, 0u64, 0u64, SCENE_W, SCENE_H, true)
+    } else {
+        let (f, ori) = pick_open_frame(g, tx, ty, t)
+        blit_tile_atlas(mut g, tx, ty, t, f, ori, raw, 0u64, 0u64, SCENE_W, SCENE_H, true)
     }
 }
 
@@ -845,6 +928,35 @@ priv fn paint_all_props(mut g: Game) {
 }
 
 priv fn clear_rect_base(mut g: Game, r: DirtyRect) {
+    if g.tileset.ok {
+        let rx0 = r.x.to_u64()
+        let ry0 = r.y.to_u64()
+        let rx1 = std.num.min(SCENE_W, rx0 + r.w.to_u64())
+        let ry1 = std.num.min(SCENE_H, ry0 + r.h.to_u64())
+        if rx1 <= rx0 || ry1 <= ry0 { return }
+        let tx0 = rx0 / TILE_PX
+        let ty0 = ry0 / TILE_PX
+        let tx1 = (rx1 - 1u64) / TILE_PX
+        let ty1 = (ry1 - 1u64) / TILE_PX
+        let ty = ty0
+        while ty <= ty1 {
+            let tx = tx0
+            while tx <= tx1 {
+                let t = g.tiles[ty * COLS + tx]
+                let raw = raw_neighbor_mask(g.tiles.view_of(), tx, ty)
+                if t == TILE_SOLID {
+                    let f = pick_wall_frame(tx, ty, g.seed, raw)
+                    blit_tile_atlas(mut g, tx, ty, t, f, 0u64, 0u8, rx0, ry0, rx1, ry1, false)
+                } else {
+                    let (f, ori) = pick_open_frame(g, tx, ty, t)
+                    blit_tile_atlas(mut g, tx, ty, t, f, ori, raw, rx0, ry0, rx1, ry1, false)
+                }
+                tx += 1u64
+            }
+            ty += 1u64
+        }
+        return
+    }
     let y = r.y
     while y < r.y + r.h {
         let yy = y.to_u64()
@@ -999,11 +1111,29 @@ pub fn raster_world(mut g: Game) {
 
 pub fn raster_tile(mut g: Game, tx: u64, ty: u64) {
     if tx >= COLS || ty >= ROWS { return }
-    raster_tile_base(mut g, tx, ty)
-    let tx0 = tx.to_f32() * 32.0
-    let ty0 = ty.to_f32() * 32.0
-    let tx1 = tx0 + 32.0
-    let ty1 = ty0 + 32.0
+    let x0 = tx
+    let y0 = ty
+    let x1 = tx
+    let y1 = ty
+    if g.tileset.ok {
+        x0 = if tx > 0u64 { tx - 1u64 } else { 0u64 }
+        y0 = if ty > 0u64 { ty - 1u64 } else { 0u64 }
+        x1 = std.num.min(COLS - 1u64, tx + 1u64)
+        y1 = std.num.min(ROWS - 1u64, ty + 1u64)
+    }
+    let tyy = y0
+    while tyy <= y1 {
+        let txx = x0
+        while txx <= x1 {
+            raster_tile_base(mut g, txx, tyy)
+            txx += 1u64
+        }
+        tyy += 1u64
+    }
+    let tx0 = (x0 * TILE_PX).to_f32()
+    let ty0 = (y0 * TILE_PX).to_f32()
+    let tx1 = ((x1 + 1u64) * TILE_PX).to_f32()
+    let ty1 = ((y1 + 1u64) * TILE_PX).to_f32()
     let r = EMISSIVE_DISC_R
     let i: u64 = 0
     while i < g.emissives.len() {
@@ -1013,7 +1143,12 @@ pub fn raster_tile(mut g: Game, tx: u64, ty: u64) {
         }
         i += 1
     }
-    let rect = DirtyRect { x: (tx * 32u64).to_u32(), y: (ty * 32u64).to_u32(), w: 32u32, h: 32u32 }
+    let rect = DirtyRect {
+        x: (x0 * TILE_PX).to_u32(),
+        y: (y0 * TILE_PX).to_u32(),
+        w: ((x1 - x0 + 1u64) * TILE_PX).to_u32(),
+        h: ((y1 - y0 + 1u64) * TILE_PX).to_u32()
+    }
     draw_props_in_rect(mut g, rect)
     queue_dirty_rect(mut g, rect.x, rect.y, rect.w, rect.h)
 }

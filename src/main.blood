@@ -4,15 +4,31 @@ pub fn new_game(sdl_window: u64, seed: u64) -> Game needs { GpuExec, Box2d, std.
     let cfg = load_config("gen_config.json")?
     let cfg_bytes = std.sys.Fs.read("gen_config.json")?
     let passes = Passes.setup(sdl_window)
-    let g = new_game_core(seed, cfg, move passes, move cfg_bytes)
+    let ts = tileset_load(TS_ATLAS_PATH)
+    let g = new_game_core(seed, cfg, move passes, move cfg_bytes, move ts)
     reload_assets(mut g)
     g
+}
+
+priv fn reload_tileset(mut g: Game) needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = try { std.sys.Fs.read(TS_ATLAS_PATH)? } catch { std.sys.IoError { .. } => { return } }
+    if g.tileset.ok && bytes == g.tileset.png { return }
+    let ts = decode_tileset(bytes)
+    if ts.ok {
+        g.tileset = ts
+        raster_world(mut g)
+        std.sys.Stdio.eprintln("tileset: loaded ${TS_ATLAS_PATH}")
+    }
 }
 
 priv fn reload_assets(mut g: Game) needs { GpuExec, Box2d, std.sys.Fs, std.sys.Stdio } {
     let n = Passes.reload(mut g.passes)
     g.reloads += n
     if n > 0u32 { g.dirty = true }
+    g.asset_poll += 1u64
+    if g.asset_poll == 1u64 || (g.asset_poll % 30u64) == 0u64 {
+        reload_tileset(mut g)
+    }
     let tb = try { std.sys.Fs.read("tuning.json")? } catch { std.sys.IoError { .. } => [] }
     if tb.len() > 0u64 && tb != g.last_tuning {
         let t: Option<Tuning> = try { .Some(std.json.decode<Tuning>(std.text.from_utf8_slice(tb.view_of())?)?) } catch {

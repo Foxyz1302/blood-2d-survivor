@@ -1,0 +1,215 @@
+namespace game
+
+test "ts hash helpers match the python generator" {
+    assert ts_h32(1u64, 2u64, 3u64) == 4092109686u64
+    assert tile_hash(5u64, 7u64, 42u64) == 876903580u64
+    // deterministic + varies with position
+    assert tile_hash(0u64, 0u64, 42u64) != tile_hash(1u64, 0u64, 42u64)
+    assert tile_hash(5u64, 7u64, 42u64) == tile_hash(5u64, 7u64, 42u64)
+}
+
+test "blob normalization gates corners and maps 47 keys" {
+    assert normalize_blob(0u8) == 0u8
+    assert normalize_blob(15u8) == 15u8
+    assert normalize_blob(255u8) == 255u8
+    // corner bit without both adjacent cardinals is dropped
+    assert normalize_blob(16u8) == 0u8
+    assert normalize_blob(19u8) == 19u8
+    assert normalize_blob(19u8 | 32u8 | 64u8 | 128u8) == 19u8
+    assert blob_index(0u8) == 0u64
+    assert blob_index(19u8) == 16u64
+    assert blob_index(255u8) == 46u64
+    // every raw 8-bit mask lands inside the 47-frame set
+    let m: u64 = 0u64
+    while m < 256u64 {
+        let nm = normalize_blob(m.to_u8())
+        assert blob_index(nm) < 47u64
+        assert normalize_blob(nm) == nm
+        assert TS_BLOB_KEYS[blob_index(nm)] == nm
+        m += 1u64
+    }
+}
+
+test "neighbor masks respect bounds and solidity" {
+    let tiles = Vec.filled<u8>(TILE_COUNT, TILE_EMPTY)
+    // empty interior tile has no solid neighbors
+    assert raw_neighbor_mask(tiles.view_of(), 10u64, 10u64) == 0u8
+    // only TILE_SOLID counts (platform/neon/crystal are open)
+    tiles[10u64 * COLS + 11u64] = TILE_PLATFORM
+    tiles[9u64 * COLS + 10u64] = TILE_NEON
+    tiles[9u64 * COLS + 11u64] = TILE_CRYSTAL
+    assert raw_neighbor_mask(tiles.view_of(), 10u64, 10u64) == 0u8
+    // west + NE solid (north is neon, so NE is still a raw diagonal bit)
+    tiles[10u64 * COLS + 9u64] = TILE_SOLID
+    tiles[9u64 * COLS + 11u64] = TILE_SOLID
+    assert raw_neighbor_mask(tiles.view_of(), 10u64, 10u64) == (8u8 | 16u8)
+    // out-of-bounds neighbors (cardinal and diagonal) are solid
+    assert raw_neighbor_mask(tiles.view_of(), 0u64, 0u64) == (1u8 | 8u8 | 16u8 | 64u8 | 128u8)
+    assert tile_id_oob(tiles.view_of(), -1i64, 0i64) == TILE_SOLID
+    assert tile_id_oob(tiles.view_of(), 0i64, 0i64) == TILE_EMPTY
+}
+
+test "wall frame picker selects blob, interior fills and stays in range" {
+    // interior mask -> one of 3 set interiors or 3 extra fills
+    let seen_interior: u64 = 0u64
+    let seen_edge: u64 = 0u64
+    let ty: u64 = 0u64
+    while ty < 24u64 {
+        let tx: u64 = 0u64
+        while tx < 24u64 {
+            let f = pick_wall_frame(tx, ty, 42u64, 255u8)
+            assert f == 46u64 || f == 93u64 || f == 140u64 || (f >= TS_OFF_EXTRA && f < TS_OFF_FLOOR)
+            seen_interior = seen_interior | (1u64 << (f % 8u64))
+            let fe = pick_wall_frame(tx, ty, 42u64, 19u8) // N + E + NE corner
+            assert fe < TS_WALL_SETS * TS_WALL_BLOCKS
+            assert fe % TS_WALL_BLOCKS == blob_index(19u8)
+            seen_edge = seen_edge | (1u64 << (fe / TS_WALL_BLOCKS))
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    // all three wall sets appear in both modes
+    assert (seen_edge & 7u64) == 7u64
+    assert seen_interior != 0u64
+}
+
+test "floor frame picker is deterministic and spread" {
+    // sample points verified against tools/gen_tileset.py
+    let (f0, o0) = pick_floor_frame(0u64, 0u64, 42u64)
+    let (f1, o1) = pick_floor_frame(1u64, 0u64, 42u64)
+    let (f2, o2) = pick_floor_frame(5u64, 7u64, 42u64)
+    let (f3, o3) = pick_floor_frame(10u64, 20u64, 42u64)
+    assert f0 == 145u64 && o0 == 2u64
+    assert f1 == 145u64 && o1 == 0u64
+    assert f2 == 146u64 && o2 == 6u64
+    assert f3 == 147u64 && o3 == 4u64
+    let decals: u64 = 0u64
+    let base: u64 = 0u64
+    let ty: u64 = 0u64
+    while ty < 30u64 {
+        let tx: u64 = 0u64
+        while tx < 40u64 {
+            let (f, ori) = pick_floor_frame(tx, ty, 7u64)
+            assert ori < 8u64
+            if f < TS_OFF_DECAL {
+                assert f >= TS_OFF_FLOOR
+                base += 1u64
+            } else {
+                assert f >= TS_OFF_DECAL && f < TS_OFF_PLATFORM
+                decals += 1u64
+            }
+            let (f_again, _) = pick_floor_frame(tx, ty, 7u64)
+            assert f_again == f
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    assert base > decals * 2u64
+    assert decals > 0u64
+}
+
+test "platform, neon and crystal pickers" {
+    let tiles = Vec.filled<u8>(TILE_COUNT, TILE_EMPTY)
+    tiles[10u64 * COLS + 10u64] = TILE_PLATFORM
+    tiles[10u64 * COLS + 11u64] = TILE_PLATFORM
+    tiles[10u64 * COLS + 12u64] = TILE_PLATFORM
+    tiles[10u64 * COLS + 20u64] = TILE_PLATFORM
+    // left end (neighbor to left empty, right platform) -> kind 1
+    assert pick_platform_frame(tiles.view_of(), 10u64, 10u64, 42u64) == TS_OFF_PLATFORM + 1u64
+    // right end -> kind 4
+    assert pick_platform_frame(tiles.view_of(), 12u64, 10u64, 42u64) == TS_OFF_PLATFORM + 4u64
+    // middle -> kind 2 or 3
+    let mid = pick_platform_frame(tiles.view_of(), 11u64, 10u64, 42u64)
+    assert mid == TS_OFF_PLATFORM + 2u64 || mid == TS_OFF_PLATFORM + 3u64
+    // isolated -> single
+    assert pick_platform_frame(tiles.view_of(), 20u64, 10u64, 42u64) == TS_OFF_PLATFORM
+    assert pick_neon_frame(3u64, 4u64, 42u64) < TS_OFF_NEON + TS_NEON_FRAMES
+    assert pick_neon_frame(3u64, 4u64, 42u64) >= TS_OFF_NEON
+    assert pick_crystal_frame(3u64, 4u64, 42u64) < TS_OFF_CRYSTAL + TS_CRYSTAL_FRAMES
+    assert pick_crystal_frame(3u64, 4u64, 42u64) >= TS_OFF_CRYSTAL
+}
+
+test "floor AO quantizes cleanly and fades from walls" {
+    let lx: u64 = 0u64
+    while lx < 32u64 {
+        let ly: u64 = 0u64
+        while ly < 32u64 {
+            assert floor_ao_q(0u8, lx, ly) == 24u64
+            let qn = floor_ao_q(1u8, lx, ly)
+            let qs = floor_ao_q(4u8, lx, ly)
+            let qw = floor_ao_q(8u8, lx, ly)
+            let qe = floor_ao_q(2u8, lx, ly)
+            assert qn <= 24u64 && qs <= 24u64 && qw <= 24u64 && qe <= 24u64
+            ly += 1u64
+        }
+        lx += 1u64
+    }
+    // wall shadow strongest at the edge, gone far away
+    assert floor_ao_q(1u8, 16u64, 0u64) < 18u64
+    assert floor_ao_q(1u8, 16u64, 31u64) == 24u64
+    assert floor_ao_q(4u8, 16u64, 31u64) < 18u64
+    assert floor_ao_q(4u8, 16u64, 0u64) == 24u64
+    assert floor_ao_q(8u8, 0u64, 16u64) < 20u64
+    assert floor_ao_q(8u8, 31u64, 16u64) == 24u64
+    assert floor_ao_q(2u8, 31u64, 16u64) < 20u64
+    // diagonal corner shadow only near that corner
+    assert floor_ao_q(128u8, 0u64, 0u64) < 20u64
+    assert floor_ao_q(128u8, 31u64, 31u64) == 24u64
+    // AO multiplies bytes with rounding
+    assert ao_mul_byte(200u8, 24u64) == 200u8
+    assert ao_mul_byte(200u8, 12u64) == 100u8
+}
+
+test "frame orientation mapping is a bijection matching numpy rot90+flip" {
+    // orientation 0 is identity
+    assert ts_src_xy(0u64, 3u64, 4u64) == (3u64, 4u64)
+    // rotation 1 (90 ccw) maps output (3,4) to source col 31-4, row 3
+    assert ts_src_xy(1u64, 3u64, 4u64) == (27u64, 3u64)
+    assert ts_src_xy(2u64, 3u64, 4u64) == (28u64, 27u64)
+    assert ts_src_xy(3u64, 3u64, 4u64) == (4u64, 28u64)
+    // mirror then rotate: x becomes 31-3 = 28 first
+    assert ts_src_xy(4u64, 3u64, 4u64) == (28u64, 4u64)
+    assert ts_src_xy(5u64, 3u64, 4u64) == (27u64, 28u64)
+    assert ts_src_xy(6u64, 3u64, 4u64) == (3u64, 27u64)
+    assert ts_src_xy(7u64, 3u64, 4u64) == (4u64, 3u64)
+    let ori: u64 = 0u64
+    while ori < 8u64 {
+        let seen = Vec.filled<u8>(1024, 0u8)
+        let ly: u64 = 0u64
+        while ly < 32u64 {
+            let lx: u64 = 0u64
+            while lx < 32u64 {
+                let (sx, sy) = ts_src_xy(ori, lx, ly)
+                assert sx < 32u64 && sy < 32u64
+                let k = sy * 32u64 + sx
+                assert seen[k] == 0u8
+                seen[k] = 1u8
+                lx += 1u64
+            }
+            ly += 1u64
+        }
+        ori += 1u64
+    }
+}
+
+test "tileset decode validates atlas dimensions" {
+    assert tileset_dims_ok(TS_ATLAS_W, TS_ATLAS_H, TS_ATLAS_W * TS_ATLAS_H * 4u64)
+    assert !tileset_dims_ok(TS_ATLAS_W, TS_ATLAS_H, TS_ATLAS_W * TS_ATLAS_H * 4u64 - 4u64)
+    assert !tileset_dims_ok(64u64, 64u64, 64u64 * 64u64 * 4u64)
+    let ts0 = decode_tileset([])
+    assert !ts0.ok
+    // a valid PNG with the wrong dimensions is rejected (falls back to procedural)
+    let px = Vec.filled<u8>(2u32.to_u64() * 2u32.to_u64() * 4u32.to_u64(), 255u8)
+    let png = try {
+        image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: px })?
+    } catch {
+        image.Error.Malformed => [],
+        image.Error.Unsupported => [],
+        image.Error.PixelLimit { .. } => []
+    }
+    assert png.len() > 0u64
+    let ts1 = decode_tileset(png)
+    assert !ts1.ok
+    assert family_of(42u32) == 2u64
+    assert family_of(4u32) == 0u64
+}
