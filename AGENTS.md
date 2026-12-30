@@ -2,7 +2,7 @@
 
 ## Overview
 Native Linux proof of concept for a 2D survivor-like built in
-Blood 0.0.26 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
+Blood 0.0.27 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
 runtime world-anchored radiance sweep (material → sweep → display → composite
 every frame). Native uses SDL3 + `gpu_exec.c` against the wgpu-native 29 C ABI;
 `lib/libwgpu_native.so` is **bgpu-native v0.1.4** (pure-Blood wgpu built with
@@ -12,7 +12,7 @@ Blood 0.0.25, pixel-identical to wgpu-native on our shaders), with the Windows
 target was dropped for now (preserved in git history before this commit).
 
 ## Commands
-- Blood compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.26/blood`
+- Blood compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.27/blood`
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
