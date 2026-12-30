@@ -1,0 +1,172 @@
+namespace game
+
+pub const NORMAL_BAKE_GAIN: f32 = 7.0
+
+pub fn hash01(x: u64, y: u64, salt: u64) -> f32 {
+    let h0 = x.wrapping_mul(374761393u64)
+        .wrapping_add(y.wrapping_mul(668265263u64))
+        .wrapping_add(salt.wrapping_mul(1442695041u64))
+    let h1 = (h0 ^ (h0 >> 13u64)).wrapping_mul(1274126177u64)
+    let h2 = h1 ^ (h1 >> 16u64)
+    (h2 & 0xffffffu64).to_f32() / 16777215.0
+}
+
+pub fn smooth01(t: f32) -> f32 {
+    let x = std.num.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn vnoise(x: f32, y: f32, salt: u64) -> f32 {
+    let xi = std.f32.floor(x)
+    let yi = std.f32.floor(y)
+    let fx = x - xi
+    let fy = y - yi
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let ix = xi.to_u64()
+    let iy = yi.to_u64()
+    let a = hash01(ix, iy, salt)
+    let b = hash01(ix + 1u64, iy, salt)
+    let c = hash01(ix, iy + 1u64, salt)
+    let d = hash01(ix + 1u64, iy + 1u64, salt)
+    let ab = a + (b - a) * ux
+    let cd = c + (d - c) * ux
+    ab + (cd - ab) * uy
+}
+
+pub fn wet_mask(wx: f32, wy: f32) -> f32 {
+    let n1 = vnoise(wx / 86.0, wy / 86.0, 101u64)
+    let n2 = vnoise(wx / 33.0, wy / 33.0, 211u64)
+    let n = n1 * 0.68 + n2 * 0.32
+    smooth01((n - 0.615) / 0.10)
+}
+
+pub fn tile_surface(t: u8, tx: u64, ty: u64, wx: u64, wy: u64, open_l: bool, open_r: bool, open_t: bool, open_b: bool) -> (f32, f32) {
+    let lx = wx % 32u64
+    let ly = wy % 32u64
+    let px = lx.to_f32() + 0.5
+    let py = ly.to_f32() + 0.5
+    if t == TILE_SOLID {
+        let mortar = lx <= 1u64 || ly <= 1u64 || (ly % 16u64) <= 1u64
+        let h: f32 = 0.34
+        let spec: f32 = 0.04
+        if !mortar {
+            let dl = (lx - 1u64).to_f32()
+            let dr = (32u64 - lx).to_f32()
+            let cy = ly % 16u64
+            let dt = (cy - 1u64).to_f32()
+            let db = (16u64 - cy).to_f32()
+            let d = std.num.min(std.num.min(dl, dr), std.num.min(dt, db))
+            let bevel = smooth01((d - 0.6) / 3.4)
+            let brick_row = ty * 2u64 + ly / 16u64
+            let bh = hash01(tx, brick_row, 7u64)
+            let bh2 = hash01(tx, brick_row, 19u64)
+            let grain = (hash01(wx, wy, 3u64) - 0.5) * 0.03
+            h = 0.31 + bevel * (0.52 + 0.12 * bh) + grain
+            spec = 0.14 + 0.12 * bh2
+        }
+        let e: f32 = 99.0
+        if open_l { e = std.num.min(e, px) }
+        if open_r { e = std.num.min(e, 32.0 - px) }
+        if open_t { e = std.num.min(e, py) }
+        if open_b { e = std.num.min(e, 32.0 - py) }
+        if e < 4.5 {
+            let f = 1.0 - smooth01((e - 0.3) / 4.0)
+            h -= 0.30 * f
+            spec += 0.10 * f
+        }
+        return (std.num.clamp(h, 0.0, 1.0), std.num.clamp(spec, 0.0, 1.0))
+    }
+    if t == TILE_PLATFORM {
+        if ly >= 24u64 {
+            let u = (ly - 24u64).to_f32() + 0.5
+            let edge = std.num.min(u, 8.0 - u)
+            let curve = smooth01((edge - 0.4) / 2.2)
+            let rib: f32 = if (lx % 4u64) == 0u64 { 0.78 } else { 1.0 }
+            let grain = (hash01(wx, wy, 59u64) - 0.5) * 0.025
+            let h = 0.34 + 0.24 * curve * rib + grain
+            let spec = 0.46 + 0.16 * curve
+            return (std.num.clamp(h, 0.0, 1.0), std.num.clamp(spec, 0.0, 1.0))
+        }
+        let h = 0.30 + (hash01(wx, wy, 61u64) - 0.5) * 0.03
+        return (h, 0.12)
+    }
+    if t == TILE_NEON || t == TILE_CRYSTAL {
+        let qx = std.f32.abs(px - 16.0) / 16.0
+        let qy = std.f32.abs(py - 16.0) / 16.0
+        let d = std.num.max(qx, qy)
+        let h = 0.30 + 0.38 * (1.0 - d) + (hash01(wx, wy, 71u64) - 0.5) * 0.02
+        return (std.num.clamp(h, 0.0, 1.0), 0.82)
+    }
+    let ed = std.num.min(std.num.min(px, 32.0 - px), std.num.min(py, 32.0 - py))
+    let slab = smooth01((ed - 0.7) / 3.0)
+    let tn = hash01(tx, ty, 41u64)
+    let grain = (hash01(wx, wy, 11u64) - 0.5) * 0.035
+    let fine = (hash01(wx / 2u64, wy / 2u64, 23u64) - 0.5) * 0.022
+    let wet = wet_mask(wx.to_f32() + 0.5, wy.to_f32() + 0.5)
+    let dry_h = 0.32 + 0.10 * slab + 0.03 * (tn - 0.5) + grain + fine
+    let ripple = vnoise(wx.to_f32() / 6.5, wy.to_f32() / 6.5, 307u64) * 0.05
+    let wet_h = 0.27 + 0.015 * slab + ripple + 0.004 * grain
+    let h = dry_h + (wet_h - dry_h) * wet
+    let dry_s = 0.16 + 0.10 * hash01(tx, ty, 47u64)
+    let spec = dry_s + (0.88 - dry_s) * wet
+    (std.num.clamp(h, 0.0, 1.0), std.num.clamp(spec, 0.0, 1.0))
+}
+
+pub fn encode_normal(dhdx: f32, dhdy: f32, height: f32, spec: f32) -> (u8, u8, u8, u8) {
+    let nx = -dhdx * NORMAL_BAKE_GAIN
+    let ny = -dhdy * NORMAL_BAKE_GAIN
+    let m = std.f32.sqrt(nx * nx + ny * ny)
+    if m > 0.95 {
+        nx = nx / m * 0.95
+        ny = ny / m * 0.95
+    }
+    let r = to_u8((nx * 0.5 + 0.5))
+    let g = to_u8((ny * 0.5 + 0.5))
+    let b = to_u8(height)
+    let a = to_u8(spec)
+    (r, g, b, a)
+}
+
+pub fn encode_xy(nx: f32, ny: f32, height: f32, spec: f32) -> (u8, u8, u8, u8) {
+    let x = nx
+    let y = ny
+    let m = std.f32.sqrt(x * x + y * y)
+    if m > 0.95 {
+        x = x / m * 0.95
+        y = y / m * 0.95
+    }
+    (to_u8((x * 0.5 + 0.5)), to_u8((y * 0.5 + 0.5)), to_u8(height), to_u8(spec))
+}
+
+pub fn prop_surface(kind: u32, shape: u32, hw: f32, hh: f32, lx: f32, ly: f32) -> (f32, f32, f32, f32) {
+    if shape == 1u32 {
+        let r = std.num.max(hw, 1.0)
+        let nx = lx / r * 0.82
+        let ny = ly / r * 0.82
+        let h = 0.55 + 0.30 * std.num.clamp(1.0 - (lx * lx + ly * ly) / (r * r), 0.0, 1.0)
+        return (nx, ny, h, 0.86)
+    }
+    let ax = std.f32.abs(lx)
+    let ay = std.f32.abs(ly)
+    let dx = hw - ax
+    let dy = hh - ay
+    let d = std.num.min(dx, dy)
+    let edge = 1.0 - smooth01((d - 0.1) / 2.2)
+    let nx: f32 = 0.0
+    let ny: f32 = 0.0
+    if dx < dy {
+        let sx: f32 = if lx >= 0.0 { 1.0 } else { -1.0 }
+        nx = sx * edge * 0.62
+    } else {
+        let sy: f32 = if ly >= 0.0 { 1.0 } else { -1.0 }
+        ny = sy * edge * 0.62
+    }
+    let h = 0.45 + 0.25 * (1.0 - edge)
+    let spec: f32 = if kind == 1u32 { 0.64 } else { 0.20 }
+    (nx, ny, h, spec)
+}
+
+priv fn to_u8(v: f32) -> u8 {
+    (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}

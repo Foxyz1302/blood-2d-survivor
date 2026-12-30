@@ -4,7 +4,9 @@
 Native Linux proof of concept for a 2D survivor-like built in
 Blood 0.0.27 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
 runtime world-anchored radiance sweep (material → sweep → display → composite
-every frame). Native uses SDL3 + `gpu_exec.c` against the wgpu-native 29 C ABI;
+every frame) with procedural tile/prop normal maps and a retained sweep
+light-direction field driving normal-mapped diffuse + Blinn-Phong specular.
+Native uses SDL3 + `gpu_exec.c` against the wgpu-native 29 C ABI;
 `lib/libwgpu_native.so` is **bgpu-native v0.1.4** (pure-Blood wgpu built with
 Blood 0.0.25, pixel-identical to wgpu-native on our shaders), with the Windows
 `wgpu_native.dll` + `.dll.lib` staged in `lib/` (Win32 HWND surface and
@@ -16,7 +18,7 @@ target was dropped for now (preserved in git history before this commit).
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test` (49 tests), `$BLOOD build --release -o v2`.
+- Native: `$BLOOD check`, `$BLOOD test` (65 tests), `$BLOOD build --release -o v2`.
 - Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
   `./v2 --bench 20`, `./v2 --jumptest`, `./v2 --phystest` (deterministic
@@ -60,6 +62,10 @@ target was dropped for now (preserved in git history before this commit).
   GPU sweep pipeline. `src/path.blood` + `src/path_tests.blood`: pure-Blood
   2D `Paths` (JPS/bucket queue) + `Flow` (multi-goal flow field) ported from
   b2d v0.12.0 with 7 tests; tested utility module, not wired into gameplay.
+  `src/normal_map.blood` + `src/normal_map_tests.blood`: pure procedural
+  surface height/spec bake (wall bricks, floor slabs + value-noise puddle
+  ripples, platforms, crystal/neon facets, box/ball props), normal encode and
+  hash/noise helpers; consumed by `game_core` raster paths.
 - `src/phys_controller.blood`: controller constants + pure helpers (`goal_force`,
   `upright_torque`, `hover_force`, `step_lift_force`, `impact_knockdown`,
   `balance_*`, `control_forces`, `prop_sample`/`prop_bound`).
@@ -67,17 +73,20 @@ target was dropped for now (preserved in git history before this commit).
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
   `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`, glowing
   fruit sway demo), `create_player_body`/`drive_step`/`player_supported`,
-  hover/step-assist rays, dynamic prop bodies and albedo prop painting
-  (`sync_props`, `clear_rect_base`, `draw_props_in_rect`, `paint_all_props`).
+  hover/step-assist rays, dynamic prop bodies and albedo/occ/normal prop
+  painting (`sync_props`, `clear_rect_base`, `draw_props_in_rect`,
+  `paint_all_props`), world normal-map bake in `raster_tile_base` /
+  `write_tile_normal_pixel` (`Game.normal` CPU mirror).
   `src/passes_core.blood`: shared `Passes` runtime pipeline
-  (material/sweep/display/composite, full/region uploads).
+  (material/sweep/display/composite, full/region uploads including normal
+  map slot 9 and light-direction field slot 10).
   `src/main.blood` + `src/passes.blood`: thin native shell.
   `src/phys_harness.blood` + `src/phys_tests.blood`: native `--phystest`
   arena and pure helper unit tests.
 - `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
 
 ## Gotchas
-- All four WGSL `Params` structs must stay byte-identical to the 256-byte
+- All six WGSL `Params` structs must stay byte-identical to the 256-byte
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
   148 = vision_radius, 152 = vision_soft, 156 = personal_gain,
@@ -86,10 +95,10 @@ target was dropped for now (preserved in git history before this commit).
   192/196 = player cos/sin (rotated capsule visual and material absorption),
   164/168 = vis_blur pass control flags (reserved0/reserved1, rewritten each
   frame), 200 = prop_vision_mode (live `props_block_vision`: 0 walls only,
-  1 classified vision props, 2 all solid props), 204 reserved, 208 = step, 216..228 = view rect,
-  232/236 = out dims, 248/252 = wall depth/fade (32.0/12.0 in
-  `src/passes_core.blood`; keep wall_depth <= tile width to avoid see-through
-  walls).
+  1 classified vision props, 2 all solid props), 204 = normal_strength,
+  208 = step, 216..228 = view rect, 232/236 = out dims, 240 = spec_gain
+  (was unused `los_soft`), 244 = core_gain, 248/252 = wall depth/fade
+  (keep wall_depth <= tile width to avoid see-through walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H help; window title shows current preset/grid/dirs.
 - Physics is Box2D 3.2 C (`src/box2d.blood`, 29 raw bindings: capsule,
@@ -142,10 +151,10 @@ target was dropped for now (preserved in git history before this commit).
   threads) with explicit f16 state rounding, so 512x224 d16 is 184 sweep
   dispatches (191 total) instead of 736 (743 total). Frame uniforms (incl.
   player_x/y for 50% absorption) must be set before the material dispatch. Full
-  texture upload only on world dirty; dynamic changes use
-  `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`) from `Game.dirty_rects`;
-  `ge_sweep` batches step uniform snapshots + ping-pong dispatches in C and JS
-  host identically.
+  texture upload (albedo slot 0, occ slot 1, normal slot 9) only on world
+  dirty; dynamic changes use `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`)
+  from `Game.dirty_rects`; `ge_sweep` batches step uniform snapshots +
+  ping-pong dispatches in C identically.
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
   `128×56`, `256×112`, `512×224` (native presets; grid of 512×224
   = 8 px cells). Cell size must divide 32 so aligned wall cells stay exactly
@@ -181,8 +190,9 @@ target was dropped for now (preserved in git history before this commit).
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
   via binding 5. Mask textures are 1280×1280 RGBA16F slots 6/7/8, computed `(mw+7)/8 × (mh+7)/8`
   dispatch grid (5 mask dispatches). Visibility is purely multiplicative.
-  Executor bind layout has 6 entries in native `gpu_exec.c`
-  (binding 5 sampled texture, default 1×1). No exact emitter cone mask, no
+  Executor bind layout has 9 entries in native `gpu_exec.c` (0/1/2 sampled,
+  3 uniform, 4 rgba16float storage, 5/6/7 sampled, 8 second rgba16float
+  storage; missing entries default 1×1/zero). No exact emitter cone mask, no
   memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
   subtle dark-gated radius 64/gain 0.28.
@@ -195,6 +205,20 @@ target was dropped for now (preserved in git history before this commit).
   subtle radius 64/gain 0.28. `composite.wgsl` draws the player as a rotated
   capsule SDF (radius 12, half-segment 5) with a rim band, in both the
   in-shadow and lit branches, so tilt and hover gap are visible.
+- Normal-mapped lighting: slot 9 = world normal map (RGBA8 4096×1792, R/G =
+  normal xy `0.5+0.5*N`, B = height, A = spec/gloss; `Game.normal`, uploaded
+  with albedo/occ); slot 10 = light-direction field (RGBA16F light_w×light_h,
+  RG = luminance-weighted dominant direction toward the light from the saved
+  sweep bins, |v| = confidence; written by `project.wgsl` binding 8, sampled
+  by `composite.wgsl` binding 7). `composite.wgsl` binds normal at binding 6;
+  project `b2 = [2,3,1,0,4,6,7,8,10]`, composite
+  `b3 = [0,4,1,0,6,7,9,10]`. Composite multiplies swept/beam diffuse by
+  `clamp(N.z + 0.85*dot(N.xy, dir)*conf, 0.05, 2)` (personal 0.55, beam dir
+  toward player) and adds Blinn-Phong `pow(N·H, mix(10,52,spec_mask)) *
+  spec_mask * spec_gain` (lamp term tinted by swept radiance * confidence;
+  beam term by beam color * 1.35). Flat normals with `spec_gain=0` reproduce
+  pre-normal output to 1/255. Dials: `tuning.json` `normal_strength` (204) and
+  `spec_gain` (240).
 - Bounce lives in `material.wgsl` (bind `b4` has 6 entries: t0=occ, t1=albedo,
   binding5=previous display radiance slot 4). Solid cells re-emit
   `albedo × 4-neighbour exterior irradiance × BOUNCE_GAIN / emission_scale`

@@ -15,10 +15,20 @@
  *                                                   to fragment stage)
  *   @binding(5) var t3: texture_2d<f32>            (extra sampled texture;
  *                                                   compute + fragment)
+ *   @binding(6) var t4: texture_2d<f32>            (extra sampled texture, e.g.
+ *                                                   world normal map; compute +
+ *                                                   fragment)
+ *   @binding(7) var t5: texture_2d<f32>            (extra sampled texture, e.g.
+ *                                                   light-direction field; compute
+ *                                                   + fragment)
+ *   @binding(8) var outAux: texture_storage_2d<rgba16float, write>
+ *                                                  (second compute output; not
+ *                                                   visible to fragment stage)
  *
  * ge_bind(ctx, slot, res, count): res is a flat array of slot indices,
- * res[i] is the resource bound at binding i (0..count-1; count <= 6):
- *   binding 0,1,2,4,5 -> texture slot; binding 3 -> buffer slot (uniform).
+ * res[i] is the resource bound at binding i (0..count-1; count <= 9):
+ *   binding 0,1,2,4,5,6,7,8 -> texture slot (4 and 8 must be rgba16float
+ *   storage textures); binding 3 -> buffer slot (uniform).
  * Missing entries are filled with safe defaults (1x1 textures / zero uniform).
  * The buffer bound at binding 3 is snapshotted (256 bytes) into an internal
  * uniform arena at every ge_dispatch()/ge_draw(), so callers may update the
