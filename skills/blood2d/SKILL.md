@@ -1,11 +1,11 @@
 ---
 name: blood2d
-description: Make, change, test and speed up this Blood 0.0.27 2D survivor POC (native SDL3/wgpu-native). Use when working on src/*.blood, shaders/*.wgsl, web/*, or when asking about Game, Passes, Box2D, lighting, presets or headless capture in this project.
+description: Make, change, test and speed up this Blood 0.0.28 2D survivor POC (native SDL3/wgpu-native). Use when working on src/*.blood, shaders/*.wgsl, web/*, or when asking about Game, Passes, Box2D, lighting, presets or headless capture in this project.
 ---
 
 # blood2d
 
-A 2D survivor-like POC in Blood 0.0.27: procedural 128x56-tile rooms, Box2D 3.2
+A 2D survivor-like POC in Blood 0.0.28: procedural 128x56-tile rooms, Box2D 3.2
 physics, and a per-frame radiance sweep (material -> sweep -> display -> vision
 mask -> composite). Native uses SDL3 + wgpu-native 29 C ABI (`lib/libwgpu_native.so` is bgpu-native
 v0.1.4, pixel-identical). The web/WASM target is dropped for now. This is not b2d:
@@ -14,7 +14,7 @@ https://blood-lang.org.
 
 ## Commands
 
-Blood 0.0.27 compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.27/blood`
+Blood 0.0.28 compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.28/blood`
 with `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache` and
 `BLOOD_CACHE_MAX_GB=64`.
 
