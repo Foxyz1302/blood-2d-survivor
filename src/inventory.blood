@@ -1,0 +1,1256 @@
+namespace game
+
+pub const HANDS_MAX_VOLUME_ML: u64 = 750u64
+pub const HANDS_MAX_WEIGHT_G: u64 = 1500u64
+pub const HANDS_MAX_ITEM_VOLUME_ML: u64 = 750u64
+pub const HANDS_MAX_ITEM_LENGTH_MM: u64 = 350u64
+pub const MAX_NEST_DEPTH: u64 = 4u64
+pub const DEFAULT_CARRY_CAPACITY_G: u64 = 15000u64
+pub const MAX_PICKUP_RATIO_PERMILLE: u64 = 2000u64
+
+@derive(Copy, Eq)
+pub enum WearSlot {
+    Back,
+    Belt,
+    Body,
+}
+
+pub fn WearSlot.mask(slot: WearSlot) -> u8 {
+    if slot == WearSlot.Back { return WEAR_BACK }
+    if slot == WearSlot.Belt { return WEAR_BELT }
+    WEAR_BODY
+}
+
+pub fn WearSlot.label(slot: WearSlot) -> str {
+    if slot == WearSlot.Back { return "back" }
+    if slot == WearSlot.Belt { return "belt" }
+    "body"
+}
+
+@derive(Copy, Eq)
+pub enum ItemLoc {
+    Ground,
+    Back,
+    Belt,
+    Body,
+    Wielded,
+    Hands,
+    Pocket(u32, u32),
+}
+
+@derive(Copy, Eq)
+pub enum PocketAddr {
+    Hands,
+    Container(u32, u32),
+}
+
+@derive(Copy, Eq)
+pub enum InvError {
+    InvalidCount,
+    NotStackableCount,
+    NoSuchItem,
+    NotCarried,
+    WrongLocation,
+    SlotOccupied,
+    NotEquipped,
+    NotWearable,
+    SlotMismatch,
+    InvalidPocket,
+    SameLocation,
+    NotEnough,
+    NoSpace,
+    TooHeavy,
+    DeniedTag,
+    NotAllowed,
+    TooBigForOpening,
+    TooLong,
+    NoVolume,
+    NoWeight,
+    TooDeep,
+    Cycle,
+}
+
+pub fn InvError.text(e: InvError) -> str {
+    if e == InvError.InvalidCount { return "invalid count" }
+    if e == InvError.NotStackableCount { return "non-stackable item count must be 1" }
+    if e == InvError.NoSuchItem { return "no such item" }
+    if e == InvError.NotCarried { return "item is not carried" }
+    if e == InvError.WrongLocation { return "item is in the wrong location" }
+    if e == InvError.SlotOccupied { return "slot is occupied" }
+    if e == InvError.NotEquipped { return "nothing equipped there" }
+    if e == InvError.NotWearable { return "item cannot be worn" }
+    if e == InvError.SlotMismatch { return "item cannot be worn in that slot" }
+    if e == InvError.InvalidPocket { return "invalid pocket" }
+    if e == InvError.SameLocation { return "item is already there" }
+    if e == InvError.NotEnough { return "not enough items" }
+    if e == InvError.NoSpace { return "no space" }
+    if e == InvError.TooHeavy { return "too heavy" }
+    if e == InvError.DeniedTag { return "pocket denies this item tag" }
+    if e == InvError.NotAllowed { return "pocket does not allow this item" }
+    if e == InvError.TooBigForOpening { return "item is too large for the pocket opening" }
+    if e == InvError.TooLong { return "item is too long for the pocket" }
+    if e == InvError.NoVolume { return "pocket is out of volume" }
+    if e == InvError.NoWeight { return "pocket is out of weight capacity" }
+    if e == InvError.TooDeep { return "container nesting is too deep" }
+    if e == InvError.Cycle { return "container cannot contain itself" }
+    "inventory error"
+}
+
+pub struct ItemInstance {
+    pub def: u32
+    pub count: u64
+    pub durability: u64
+    pub charges: u64
+    pub pocket_contents: Vec<Vec<u32>>
+    pub loc: ItemLoc
+    pub alive: bool
+}
+
+pub struct Inventory {
+    pub items: Vec<ItemInstance>
+    pub back: Option<u32>
+    pub belt: Option<u32>
+    pub body: Option<u32>
+    pub wielded: Option<u32>
+    pub hands: Vec<u32>
+    pub ground: Vec<u32>
+    pub carry_capacity_g: u64
+    pub max_pickup_ratio_permille: u64
+}
+
+@derive(Copy)
+priv struct AddStep {
+    pub dest: PocketAddr
+    pub merge: Option<u32>
+    pub count: u64
+}
+
+pub fn Inventory.new() -> Inventory {
+    Inventory {
+        items: []
+        back: .None
+        belt: .None
+        body: .None
+        wielded: .None
+        hands: []
+        ground: []
+        carry_capacity_g: DEFAULT_CARRY_CAPACITY_G
+        max_pickup_ratio_permille: MAX_PICKUP_RATIO_PERMILLE
+    }
+}
+
+pub fn Inventory.with_capacity(capacity_g: u64) -> Inventory {
+    let inv = Inventory.new()
+    inv.carry_capacity_g = capacity_g
+    inv
+}
+
+pub fn Inventory.max_pickup_weight_g(inv: Inventory) -> u64 {
+    (inv.carry_capacity_g * inv.max_pickup_ratio_permille) / 1000u64
+}
+
+pub fn ItemInstance.is_alive(it: ItemInstance) -> bool { it.alive }
+
+priv fn make_instance(data: ItemData, def_idx: u32, count: u64, loc: ItemLoc) -> ItemInstance {
+    let d = data.items[def_idx.to_u64()]
+    let pockets: Vec<Vec<u32>> = []
+    let i = 0u64
+    while i < d.pockets.len() {
+        pockets.push([])
+        i += 1u64
+    }
+    ItemInstance {
+        def: def_idx
+        count: count
+        durability: d.durability_max
+        charges: d.charges_max
+        pocket_contents: pockets
+        loc: loc
+        alive: true
+    }
+}
+
+priv fn remove_id_from_vec(mut v: Vec<u32>, id: u32) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == id {
+            let last = v.len() - 1u64
+            if i != last {
+                v[i] = v[last]
+            }
+            v.truncate(last)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn item_parent(inv: Inventory, id: u32) -> Option<u32> {
+    let loc = inv.items[id.to_u64()].loc
+    if loc is ItemLoc.Pocket(owner, _) { return .Some(owner) }
+    .None
+}
+
+pub fn Inventory.is_carried(inv: Inventory, id: u32) -> bool {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return false }
+    let cur = id
+    let hops = 0u64
+    let more = true
+    while more && hops < inv.items.len() {
+        let loc = inv.items[cur.to_u64()].loc
+        if loc is ItemLoc.Pocket(owner, _) {
+            cur = owner
+            hops += 1u64
+        } else {
+            more = false
+        }
+    }
+    inv.items[cur.to_u64()].loc != ItemLoc.Ground
+}
+
+pub fn Inventory.item_depth(inv: Inventory, id: u32) -> u64 {
+    let d = 0u64
+    let cur = id
+    let more = true
+    let hops = 0u64
+    while more && hops < inv.items.len() {
+        let loc = inv.items[cur.to_u64()].loc
+        if loc is ItemLoc.Pocket(owner, _) {
+            d += 1u64
+            cur = owner
+            hops += 1u64
+        } else {
+            more = false
+        }
+    }
+    d
+}
+
+priv fn item_height(inv: Inventory, id: u32) -> u64 {
+    let h = 0u64
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        let ci = 0u64
+        while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+            let child = inv.items[id.to_u64()].pocket_contents[pk][ci]
+            let ch = 1u64 + item_height(inv, child)
+            if ch > h { h = ch }
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+    h
+}
+
+priv fn is_descendant_or_self(inv: Inventory, node: u32, ancestor: u32) -> bool {
+    if node == ancestor { return true }
+    let cur = node
+    let more = true
+    let hops = 0u64
+    while more && hops < inv.items.len() {
+        let loc = inv.items[cur.to_u64()].loc
+        if loc is ItemLoc.Pocket(owner, _) {
+            if owner == ancestor { return true }
+            cur = owner
+            hops += 1u64
+        } else {
+            more = false
+        }
+    }
+    false
+}
+
+pub fn Inventory.effective_weight(inv: Inventory, data: ItemData, id: u32) -> u64 {
+    let def_idx = inv.items[id.to_u64()].def
+    let count = inv.items[id.to_u64()].count
+    let def = data.items[def_idx.to_u64()]
+    let total = def.weight_g * count
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        let ci = 0u64
+        while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+            let child = inv.items[id.to_u64()].pocket_contents[pk][ci]
+            total += inv.effective_weight(data, child)
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+    total
+}
+
+pub fn Inventory.effective_volume(inv: Inventory, data: ItemData, id: u32) -> u64 {
+    let def_idx = inv.items[id.to_u64()].def
+    let count = inv.items[id.to_u64()].count
+    let def = data.items[def_idx.to_u64()]
+    let total = def.volume_ml * count
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        if !def.pockets[pk].rigid {
+            let ci = 0u64
+            while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+                let child = inv.items[id.to_u64()].pocket_contents[pk][ci]
+                total += inv.effective_volume(data, child)
+                ci += 1u64
+            }
+        }
+        pk += 1u64
+    }
+    total
+}
+
+pub fn Inventory.effective_length(inv: Inventory, data: ItemData, id: u32) -> u64 {
+    let def_idx = inv.items[id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    let total = def.length_mm
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        let ci = 0u64
+        while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+            let child = inv.items[id.to_u64()].pocket_contents[pk][ci]
+            let cl = inv.effective_length(data, child)
+            if cl > total { total = cl }
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+    total
+}
+
+pub fn Inventory.pocket_used_volume_ml(inv: Inventory, data: ItemData, owner: u32, pocket: u32) -> u64 {
+    let total = 0u64
+    if owner.to_u64() >= inv.items.len() || !inv.items[owner.to_u64()].alive { return 0u64 }
+    if pocket.to_u64() >= inv.items[owner.to_u64()].pocket_contents.len() { return 0u64 }
+    let contents = inv.items[owner.to_u64()].pocket_contents[pocket.to_u64()]
+    let i = 0u64
+    while i < contents.len() {
+        total += inv.effective_volume(data, contents[i])
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.pocket_used_weight_g(inv: Inventory, data: ItemData, owner: u32, pocket: u32) -> u64 {
+    let total = 0u64
+    if owner.to_u64() >= inv.items.len() || !inv.items[owner.to_u64()].alive { return 0u64 }
+    if pocket.to_u64() >= inv.items[owner.to_u64()].pocket_contents.len() { return 0u64 }
+    let contents = inv.items[owner.to_u64()].pocket_contents[pocket.to_u64()]
+    let i = 0u64
+    while i < contents.len() {
+        total += inv.effective_weight(data, contents[i])
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.hands_used_volume_ml(inv: Inventory, data: ItemData) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < inv.hands.len() {
+        total += inv.effective_volume(data, inv.hands[i])
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.hands_used_weight_g(inv: Inventory, data: ItemData) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < inv.hands.len() {
+        total += inv.effective_weight(data, inv.hands[i])
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.carried_weight_g(inv: Inventory, data: ItemData) -> u64 {
+    let total = 0u64
+    if inv.back is .Some(id) { total += inv.effective_weight(data, id) }
+    if inv.belt is .Some(id) { total += inv.effective_weight(data, id) }
+    if inv.body is .Some(id) { total += inv.effective_weight(data, id) }
+    if inv.wielded is .Some(id) { total += inv.effective_weight(data, id) }
+    let i = 0u64
+    while i < inv.hands.len() {
+        total += inv.effective_weight(data, inv.hands[i])
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.carried_volume_ml(inv: Inventory, data: ItemData) -> u64 {
+    let total = 0u64
+    if inv.back is .Some(id) { total += inv.effective_volume(data, id) }
+    if inv.belt is .Some(id) { total += inv.effective_volume(data, id) }
+    if inv.body is .Some(id) { total += inv.effective_volume(data, id) }
+    if inv.wielded is .Some(id) { total += inv.effective_volume(data, id) }
+    let i = 0u64
+    while i < inv.hands.len() {
+        total += inv.effective_volume(data, inv.hands[i])
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.overweight(inv: Inventory, data: ItemData) -> bool {
+    inv.carried_weight_g(data) > inv.carry_capacity_g
+}
+
+pub fn Inventory.encumbrance_permille(inv: Inventory, data: ItemData) -> u64 {
+    if inv.carry_capacity_g == 0u64 { return 0u64 }
+    (inv.carried_weight_g(data) * 1000u64) / inv.carry_capacity_g
+}
+
+pub fn Inventory.speed_factor_permille(inv: Inventory, data: ItemData) -> u64 {
+    let w = inv.carried_weight_g(data)
+    let cap = inv.carry_capacity_g
+    if cap == 0u64 {
+        if w == 0u64 { return 1000u64 }
+        return 500u64
+    }
+    if w <= cap { return 1000u64 }
+    let excess = w - cap
+    let penalty = (250u64 * excess) / cap
+    let capped = if penalty > 500u64 { 500u64 } else { penalty }
+    1000u64 - capped
+}
+
+priv fn collect_subtree(inv: Inventory, id: u32, mut out: Vec<u32>) {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return }
+    out.push(id)
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        let ci = 0u64
+        while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+            let child = inv.items[id.to_u64()].pocket_contents[pk][ci]
+            collect_subtree(inv, child, mut out)
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+}
+
+pub fn Inventory.collect_carried_ids(inv: Inventory) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if inv.back is .Some(id) { collect_subtree(inv, id, mut out) }
+    if inv.belt is .Some(id) { collect_subtree(inv, id, mut out) }
+    if inv.body is .Some(id) { collect_subtree(inv, id, mut out) }
+    if inv.wielded is .Some(id) { collect_subtree(inv, id, mut out) }
+    let i = 0u64
+    while i < inv.hands.len() {
+        collect_subtree(inv, inv.hands[i], mut out)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Inventory.find_item(inv: Inventory, data: ItemData, def_idx: u32) -> Option<u32> {
+    let ids = inv.collect_carried_ids()
+    let i = 0u64
+    while i < ids.len() {
+        if inv.items[ids[i].to_u64()].def == def_idx { return .Some(ids[i]) }
+        i += 1u64
+    }
+    let _ = data
+    .None
+}
+
+pub fn Inventory.find_item_by_tag(inv: Inventory, data: ItemData, tag: u32) -> Option<u32> {
+    let ids = inv.collect_carried_ids()
+    let i = 0u64
+    while i < ids.len() {
+        let def = inv.items[ids[i].to_u64()].def
+        if data.items[def.to_u64()].has_tag(tag) { return .Some(ids[i]) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Inventory.count_def(inv: Inventory, def_idx: u32) -> u64 {
+    let ids = inv.collect_carried_ids()
+    let total = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        if inv.items[ids[i].to_u64()].def == def_idx {
+            total += inv.items[ids[i].to_u64()].count
+        }
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.count_tag(inv: Inventory, data: ItemData, tag: u32) -> u64 {
+    let ids = inv.collect_carried_ids()
+    let total = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        let def = inv.items[ids[i].to_u64()].def
+        if data.items[def.to_u64()].has_tag(tag) {
+            total += inv.items[ids[i].to_u64()].count
+        }
+        i += 1u64
+    }
+    total
+}
+
+pub fn Inventory.tool_level(inv: Inventory, data: ItemData, item_id: u32, quality: u32) -> u64 {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { return 0u64 }
+    let def = data.items[inv.items[item_id.to_u64()].def.to_u64()]
+    let level = def.quality_level(quality)
+    if level == 0u64 { return 0u64 }
+    if def.durability_max > 0u64 && inv.items[item_id.to_u64()].durability == 0u64 { return 0u64 }
+    level
+}
+
+pub fn Inventory.tool_durability(inv: Inventory, data: ItemData, item_id: u32) -> u64 {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { return 0u64 }
+    let def = data.items[inv.items[item_id.to_u64()].def.to_u64()]
+    if def.durability_max == 0u64 { return 1_000_000_000_000u64 }
+    inv.items[item_id.to_u64()].durability
+}
+
+pub fn Inventory.find_tool(inv: Inventory, data: ItemData, quality: u32, level: u64) -> Option<u32> {
+    let ids = inv.collect_carried_ids()
+    let found: Option<u32> = .None
+    let best_level = 0u64
+    let best_dur = 0u64
+    let best_def = 0u32
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        let lvl = inv.tool_level(data, id, quality)
+        if lvl >= level && lvl > 0u64 {
+            let dur = inv.tool_durability(data, id)
+            let def = inv.items[id.to_u64()].def
+            let better = false
+            if found is .None { better = true }
+            else if lvl > best_level { better = true }
+            else if lvl == best_level && dur > best_dur { better = true }
+            else if lvl == best_level && dur == best_dur && def < best_def { better = true }
+            else if lvl == best_level && dur == best_dur && def == best_def && (found is .Some(prev) && id < prev) { better = true }
+            if better {
+                found = .Some(id)
+                best_level = lvl
+                best_dur = dur
+                best_def = def
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn rem_of(max: u64, used: u64) -> u64 {
+    if max > used { max - used } else { 0u64 }
+}
+
+priv fn addr_loc(addr: PocketAddr) -> ItemLoc {
+    if addr is PocketAddr.Hands { return ItemLoc.Hands }
+    if addr is PocketAddr.Container(owner, pidx) { return ItemLoc.Pocket(owner, pidx) }
+    ItemLoc.Ground
+}
+
+priv fn addr_caps(inv: Inventory, data: ItemData, addr: PocketAddr) -> (u64, u64, u64, u64) {
+    if addr is PocketAddr.Hands {
+        return (inv.hands_used_volume_ml(data), inv.hands_used_weight_g(data), HANDS_MAX_VOLUME_ML, HANDS_MAX_WEIGHT_G)
+    }
+    if addr is PocketAddr.Container(owner, pidx) {
+        let p = data.items[inv.items[owner.to_u64()].def.to_u64()].pockets[pidx.to_u64()]
+        return (inv.pocket_used_volume_ml(data, owner, pidx), inv.pocket_used_weight_g(data, owner, pidx),
+            p.max_volume_ml, p.max_weight_g)
+    }
+    (0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn pocket_tag_error(p: PocketDef, def: ItemDef) -> Option<InvError> {
+    let i = 0u64
+    while i < p.denied_tags.len() {
+        if def.has_tag(p.denied_tags[i]) { return .Some(InvError.DeniedTag) }
+        i += 1u64
+    }
+    if p.allowed_tags.len() > 0u64 {
+        let ok = false
+        let j = 0u64
+        while j < p.allowed_tags.len() {
+            if def.has_tag(p.allowed_tags[j]) { ok = true }
+            j += 1u64
+        }
+        if !ok { return .Some(InvError.NotAllowed) }
+    }
+    .None
+}
+
+priv fn new_def_rule_error(inv: Inventory, data: ItemData, addr: PocketAddr, def_idx: u32) -> Option<InvError> {
+    let def = data.items[def_idx.to_u64()]
+    if addr is PocketAddr.Hands {
+        if def.volume_ml > HANDS_MAX_ITEM_VOLUME_ML { return .Some(InvError.TooBigForOpening) }
+        if def.length_mm > HANDS_MAX_ITEM_LENGTH_MM { return .Some(InvError.TooLong) }
+        return .None
+    }
+    if addr is PocketAddr.Container(owner, pidx) {
+        if owner.to_u64() >= inv.items.len() || !inv.items[owner.to_u64()].alive {
+            return .Some(InvError.InvalidPocket)
+        }
+        let od = data.items[inv.items[owner.to_u64()].def.to_u64()]
+        if pidx.to_u64() >= od.pockets.len() { return .Some(InvError.InvalidPocket) }
+        let p = od.pockets[pidx.to_u64()]
+        let tag_err = pocket_tag_error(p, def)
+        if tag_err is .Some(e) { return .Some(e) }
+        if inv.item_depth(owner) + 1u64 > MAX_NEST_DEPTH { return .Some(InvError.TooDeep) }
+        if p.max_item_volume_ml > 0u64 && def.volume_ml > p.max_item_volume_ml {
+            return .Some(InvError.TooBigForOpening)
+        }
+        if def.length_mm > p.max_item_length_mm { return .Some(InvError.TooLong) }
+        return .None
+    }
+    .Some(InvError.InvalidPocket)
+}
+
+priv fn remaining_capacity_error(rem_vol: u64, rem_wt: u64, need_vol: u64, need_wt: u64) -> Option<InvError> {
+    if need_vol > rem_vol { return .Some(InvError.NoVolume) }
+    if need_wt > rem_wt { return .Some(InvError.NoWeight) }
+    .None
+}
+
+priv fn addr_child_count(inv: Inventory, addr: PocketAddr) -> u64 {
+    if addr is PocketAddr.Hands { return inv.hands.len() }
+    if addr is PocketAddr.Container(owner, pidx) {
+        return inv.items[owner.to_u64()].pocket_contents[pidx.to_u64()].len()
+    }
+    0u64
+}
+
+priv fn addr_child_at(inv: Inventory, addr: PocketAddr, i: u64) -> u32 {
+    if addr is PocketAddr.Hands { return inv.hands[i] }
+    if addr is PocketAddr.Container(owner, pidx) {
+        return inv.items[owner.to_u64()].pocket_contents[pidx.to_u64()][i]
+    }
+    0u32
+}
+
+priv fn addr_has_def(inv: Inventory, addr: PocketAddr, def_idx: u32) -> bool {
+    let n = addr_child_count(inv, addr)
+    let i = 0u64
+    while i < n {
+        let child = addr_child_at(inv, addr, i)
+        if inv.items[child.to_u64()].alive && inv.items[child.to_u64()].def == def_idx {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_container_pockets(inv: Inventory, data: ItemData, id: u32, mut out: Vec<PocketAddr>) {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return }
+    let d = data.items[inv.items[id.to_u64()].def.to_u64()]
+    let i = 0u64
+    while i < d.pockets.len() {
+        out.push(PocketAddr.Container(id, i.to_u32()))
+        i += 1u64
+    }
+}
+
+priv fn auto_pockets(inv: Inventory, data: ItemData) -> Vec<PocketAddr> {
+    let out: Vec<PocketAddr> = []
+    if inv.back is .Some(id) { push_container_pockets(inv, data, id, mut out) }
+    if inv.belt is .Some(id) { push_container_pockets(inv, data, id, mut out) }
+    if inv.body is .Some(id) { push_container_pockets(inv, data, id, mut out) }
+    if inv.wielded is .Some(id) { push_container_pockets(inv, data, id, mut out) }
+    out.push(PocketAddr.Hands)
+    out
+}
+
+priv fn plan_insert_units_at(inv: Inventory, data: ItemData, addr: PocketAddr, def_idx: u32, want: u64)
+    -> (Vec<AddStep>, u64, Option<InvError>)
+{
+    let steps: Vec<AddStep> = []
+    if want == 0u64 { return (steps, 0u64, .None) }
+    let rule_err = new_def_rule_error(inv, data, addr, def_idx)
+    if rule_err is .Some(_) { return (steps, want, rule_err) }
+    let caps = addr_caps(inv, data, addr)
+    let def = data.items[def_idx.to_u64()]
+    let max_vol = caps.2
+    let max_wt = caps.3
+    let planned_vol = caps.0
+    let planned_wt = caps.1
+    let remaining = want
+    if def.is_stackable() {
+        let nchild = addr_child_count(inv, addr)
+        let ci = 0u64
+        while ci < nchild && remaining > 0u64 {
+            let child = addr_child_at(inv, addr, ci)
+            if inv.items[child.to_u64()].alive && inv.items[child.to_u64()].def == def_idx
+                && inv.items[child.to_u64()].count < def.max_stack
+            {
+                let room = std.num.min(def.max_stack - inv.items[child.to_u64()].count, remaining)
+                let rem_vol = rem_of(max_vol, planned_vol)
+                let rem_wt = rem_of(max_wt, planned_wt)
+                let fit_v = rem_vol / def.volume_ml
+                let fit_w = rem_wt / def.weight_g
+                let fit = std.num.min(std.num.min(room, fit_v), fit_w)
+                if fit > 0u64 {
+                    steps.push(AddStep { dest: addr, merge: .Some(child), count: fit })
+                    remaining -= fit
+                    planned_vol += fit * def.volume_ml
+                    planned_wt += fit * def.weight_g
+                }
+            }
+            ci += 1u64
+        }
+        while remaining > 0u64 {
+            let rem_vol = rem_of(max_vol, planned_vol)
+            let rem_wt = rem_of(max_wt, planned_wt)
+            let fit_v = rem_vol / def.volume_ml
+            let fit_w = rem_wt / def.weight_g
+            let chunk = std.num.min(remaining, def.max_stack)
+            let fit = std.num.min(std.num.min(chunk, fit_v), fit_w)
+            if fit == 0u64 {
+                if rem_vol < def.volume_ml {
+                    return (steps, remaining, .Some(InvError.NoVolume))
+                }
+                if rem_wt < def.weight_g {
+                    return (steps, remaining, .Some(InvError.NoWeight))
+                }
+                return (steps, remaining, .Some(InvError.NoSpace))
+            }
+            steps.push(AddStep { dest: addr, merge: .None, count: fit })
+            remaining -= fit
+            planned_vol += fit * def.volume_ml
+            planned_wt += fit * def.weight_g
+        }
+    } else {
+        let rem_vol = rem_of(max_vol, planned_vol)
+        let rem_wt = rem_of(max_wt, planned_wt)
+        let cap_err = remaining_capacity_error(rem_vol, rem_wt, def.volume_ml, def.weight_g)
+        if cap_err is .Some(e) { return (steps, 1u64, .Some(e)) }
+        steps.push(AddStep { dest: addr, merge: .None, count: 1u64 })
+        remaining = 0u64
+    }
+    (steps, remaining, .None)
+}
+
+priv fn plan_add(inv: Inventory, data: ItemData, def_idx: u32, want: u64)
+    -> (Vec<AddStep>, u64, Option<InvError>)
+{
+    let all_steps: Vec<AddStep> = []
+    let remaining = want
+    let first_err: Option<InvError> = .None
+    let pockets = auto_pockets(inv, data)
+    let i = 0u64
+    while i < pockets.len() && remaining > 0u64 {
+        let (part, left, err) = plan_insert_units_at(inv, data, pockets[i], def_idx, remaining)
+        let pi = 0u64
+        while pi < part.len() {
+            all_steps.push(part[pi])
+            pi += 1u64
+        }
+        if first_err is .None && err is .Some(e) {
+            first_err = .Some(e)
+        }
+        remaining = left
+        i += 1u64
+    }
+    if remaining > 0u64 && first_err is .None {
+        first_err = .Some(InvError.NoSpace)
+    }
+    (all_steps, remaining, first_err)
+}
+
+priv fn apply_add_steps(mut inv: Inventory, data: ItemData, def_idx: u32, steps: [AddStep]) -> u32 {
+    let first = 0u32
+    let have = false
+    let i = 0u64
+    while i < steps.len() {
+        let s = steps[i]
+        if s.merge is .Some(id) {
+            inv.items[id.to_u64()].count += s.count
+            if !have {
+                first = id
+                have = true
+            }
+        } else {
+            let loc = if s.dest is PocketAddr.Hands {
+                ItemLoc.Hands
+            } else if s.dest is PocketAddr.Container(owner, pidx) {
+                ItemLoc.Pocket(owner, pidx)
+            } else {
+                ItemLoc.Ground
+            }
+            let inst = make_instance(data, def_idx, s.count, loc)
+            let id = inv.items.len().to_u32()
+            inv.items.push(inst)
+            if s.dest is PocketAddr.Hands {
+                inv.hands.push(id)
+            } else if s.dest is PocketAddr.Container(owner, pidx) {
+                inv.items[owner.to_u64()].pocket_contents[pidx.to_u64()].push(id)
+            }
+            if !have {
+                first = id
+                have = true
+            }
+        }
+        i += 1u64
+    }
+    first
+}
+
+priv fn detach_id(mut inv: Inventory, id: u32) {
+    let loc = inv.items[id.to_u64()].loc
+    if loc is ItemLoc.Ground {
+        let _ = remove_id_from_vec(mut inv.ground, id)
+    } else if loc is ItemLoc.Back {
+        if inv.back is .Some(v) && v == id { inv.back = .None }
+    } else if loc is ItemLoc.Belt {
+        if inv.belt is .Some(v) && v == id { inv.belt = .None }
+    } else if loc is ItemLoc.Body {
+        if inv.body is .Some(v) && v == id { inv.body = .None }
+    } else if loc is ItemLoc.Wielded {
+        if inv.wielded is .Some(v) && v == id { inv.wielded = .None }
+    } else if loc is ItemLoc.Hands {
+        let _ = remove_id_from_vec(mut inv.hands, id)
+    } else if loc is ItemLoc.Pocket(owner, pidx) {
+        let oi = owner.to_u64()
+        let pi = pidx.to_u64()
+        if oi < inv.items.len() && pi < inv.items[oi].pocket_contents.len() {
+            let _ = remove_id_from_vec(mut inv.items[oi].pocket_contents[pi], id)
+        }
+    }
+}
+
+priv fn attach_existing_to_addr(mut inv: Inventory, id: u32, addr: PocketAddr) {
+    if addr is PocketAddr.Hands {
+        inv.items[id.to_u64()].loc = ItemLoc.Hands
+        inv.hands.push(id)
+    } else if addr is PocketAddr.Container(owner, pidx) {
+        inv.items[id.to_u64()].loc = ItemLoc.Pocket(owner, pidx)
+        inv.items[owner.to_u64()].pocket_contents[pidx.to_u64()].push(id)
+    }
+}
+
+priv fn destroy_item(mut inv: Inventory, id: u32) {
+    let i = id.to_u64()
+    if i >= inv.items.len() || !inv.items[i].alive { return }
+    let pk = 0u64
+    while pk < inv.items[i].pocket_contents.len() {
+        let n = inv.items[i].pocket_contents[pk].len()
+        let ci = 0u64
+        while ci < n {
+            let child = inv.items[i].pocket_contents[pk][ci]
+            if inv.items[child.to_u64()].alive {
+                inv.items[child.to_u64()].loc = ItemLoc.Ground
+                inv.ground.push(child)
+            }
+            ci += 1u64
+        }
+        inv.items[i].pocket_contents[pk].clear()
+        pk += 1u64
+    }
+    detach_id(mut inv, id)
+    inv.items[i].alive = false
+    inv.items[i].count = 0u64
+    inv.items[i].durability = 0u64
+    inv.items[i].charges = 0u64
+    inv.items[i].loc = ItemLoc.Ground
+}
+
+priv fn check_existing_at(inv: Inventory, data: ItemData, item_id: u32, take_count: u64, addr: PocketAddr)
+    -> Option<InvError>
+{
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive {
+        return .Some(InvError.NoSuchItem)
+    }
+    if addr_loc(addr) == inv.items[item_id.to_u64()].loc {
+        return .Some(InvError.SameLocation)
+    }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    let stackable = def.is_stackable()
+    let height = if stackable { 0u64 } else { item_height(inv, item_id) }
+    let unit_vol = if stackable { def.volume_ml } else { inv.effective_volume(data, item_id) }
+    let eff_len = if stackable { def.length_mm } else { inv.effective_length(data, item_id) }
+    let need_vol = if stackable { def.volume_ml * take_count } else { inv.effective_volume(data, item_id) }
+    let need_wt = if stackable { def.weight_g * take_count } else { inv.effective_weight(data, item_id) }
+    if addr is PocketAddr.Hands {
+        if unit_vol > HANDS_MAX_ITEM_VOLUME_ML { return .Some(InvError.TooBigForOpening) }
+        if eff_len > HANDS_MAX_ITEM_LENGTH_MM { return .Some(InvError.TooLong) }
+        if height > MAX_NEST_DEPTH { return .Some(InvError.TooDeep) }
+        let caps = addr_caps(inv, data, addr)
+        return remaining_capacity_error(rem_of(caps.2, caps.0), rem_of(caps.3, caps.1), need_vol, need_wt)
+    }
+    if addr is PocketAddr.Container(owner, pidx) {
+        if owner.to_u64() >= inv.items.len() || !inv.items[owner.to_u64()].alive {
+            return .Some(InvError.InvalidPocket)
+        }
+        let od = data.items[inv.items[owner.to_u64()].def.to_u64()]
+        if pidx.to_u64() >= od.pockets.len() { return .Some(InvError.InvalidPocket) }
+        if is_descendant_or_self(inv, owner, item_id) { return .Some(InvError.Cycle) }
+        let p = od.pockets[pidx.to_u64()]
+        let tag_err = pocket_tag_error(p, def)
+        if tag_err is .Some(e) { return .Some(e) }
+        let base_depth = inv.item_depth(owner) + 1u64
+        if base_depth + height > MAX_NEST_DEPTH { return .Some(InvError.TooDeep) }
+        if p.max_item_volume_ml > 0u64 && unit_vol > p.max_item_volume_ml {
+            return .Some(InvError.TooBigForOpening)
+        }
+        if eff_len > p.max_item_length_mm { return .Some(InvError.TooLong) }
+        let caps = addr_caps(inv, data, addr)
+        return remaining_capacity_error(rem_of(caps.2, caps.0), rem_of(caps.3, caps.1), need_vol, need_wt)
+    }
+    .Some(InvError.InvalidPocket)
+}
+
+pub fn Inventory.spawn_ground(mut inv: Inventory, data: ItemData, def_idx: u32, count: u64) -> u32 fails { InvError } {
+    if def_idx.to_u64() >= data.items.len() { fail .NoSuchItem }
+    if count == 0u64 { fail .InvalidCount }
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .NotStackableCount }
+    if def.max_stack < count { fail .InvalidCount }
+    let inst = make_instance(data, def_idx, count, ItemLoc.Ground)
+    let id = inv.items.len().to_u32()
+    inv.items.push(inst)
+    inv.ground.push(id)
+    id
+}
+
+pub fn Inventory.add_item(mut inv: Inventory, data: ItemData, def_idx: u32, count: u64) -> u32 fails { InvError } {
+    if def_idx.to_u64() >= data.items.len() { fail .NoSuchItem }
+    if count == 0u64 { fail .InvalidCount }
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .NotStackableCount }
+    let need_wt = def.weight_g * count
+    if inv.carried_weight_g(data) + need_wt > inv.max_pickup_weight_g() { fail .TooHeavy }
+    let (steps, remaining, err) = plan_add(inv, data, def_idx, count)
+    if remaining > 0u64 {
+        if err is .Some(e) { fail e }
+        fail .NoSpace
+    }
+    apply_add_steps(mut inv, data, def_idx, steps.view_of())
+}
+
+pub fn Inventory.max_fit_count(inv: Inventory, data: ItemData, owner: u32, pocket: u32, def_idx: u32) -> u64 {
+    if def_idx.to_u64() >= data.items.len() { return 0u64 }
+    let addr = PocketAddr.Container(owner, pocket)
+    if new_def_rule_error(inv, data, addr, def_idx) is .Some(_) { return 0u64 }
+    let caps = addr_caps(inv, data, addr)
+    let def = data.items[def_idx.to_u64()]
+    let rem_vol = rem_of(caps.2, caps.0)
+    let rem_wt = rem_of(caps.3, caps.1)
+    let fit_v = rem_vol / def.volume_ml
+    let fit_w = rem_wt / def.weight_g
+    let cap = if def.is_stackable() { def.max_stack } else { 1u64 }
+    std.num.min(std.num.min(cap, fit_v), fit_w)
+}
+
+pub fn Inventory.pickup_ground(mut inv: Inventory, data: ItemData, item_id: u32, count: u64) -> u64 fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if inv.items[item_id.to_u64()].loc != ItemLoc.Ground { fail .WrongLocation }
+    if count == 0u64 || count > inv.items[item_id.to_u64()].count { fail .InvalidCount }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .NotStackableCount }
+    if def.is_stackable() {
+        let per_wt = def.weight_g
+        let rem_wt = rem_of(inv.max_pickup_weight_g(), inv.carried_weight_g(data))
+        let max_by_wt = rem_wt / per_wt
+        if max_by_wt == 0u64 { fail .TooHeavy }
+        let want = std.num.min(count, max_by_wt)
+        let (steps, remaining, err) = plan_add(inv, data, def_idx, want)
+        let moved = want - remaining
+        if moved == 0u64 {
+            if err is .Some(e) { fail e }
+            fail .NoSpace
+        }
+        let _ = apply_add_steps(mut inv, data, def_idx, steps.view_of())
+        let left = inv.items[item_id.to_u64()].count - moved
+        if left == 0u64 {
+            destroy_item(mut inv, item_id)
+        } else {
+            inv.items[item_id.to_u64()].count = left
+        }
+        return moved
+    }
+    let eff_wt = inv.effective_weight(data, item_id)
+    if inv.carried_weight_g(data) + eff_wt > inv.max_pickup_weight_g() { fail .TooHeavy }
+    let pockets = auto_pockets(inv, data)
+    let first_err: Option<InvError> = .None
+    let i = 0u64
+    while i < pockets.len() {
+        let addr = pockets[i]
+        let err = check_existing_at(inv, data, item_id, 1u64, addr)
+        if err is .None {
+            inv.items[item_id.to_u64()].loc = ItemLoc.Ground
+            detach_id(mut inv, item_id)
+            attach_existing_to_addr(mut inv, item_id, addr)
+            return 1u64
+        }
+        if first_err is .None && err is .Some(e) { first_err = .Some(e) }
+        i += 1u64
+    }
+    if first_err is .Some(e) { fail e }
+    fail .NoSpace
+}
+
+pub fn Inventory.drop_item(mut inv: Inventory, data: ItemData, item_id: u32, count: u64) -> u32 fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if !inv.is_carried(item_id) { fail .NotCarried }
+    let have = inv.items[item_id.to_u64()].count
+    if count == 0u64 || count > have { fail .InvalidCount }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .InvalidCount }
+    if count == have {
+        detach_id(mut inv, item_id)
+        inv.items[item_id.to_u64()].loc = ItemLoc.Ground
+        inv.ground.push(item_id)
+        return item_id
+    }
+    inv.items[item_id.to_u64()].count = have - count
+    let inst = make_instance(data, def_idx, count, ItemLoc.Ground)
+    let id = inv.items.len().to_u32()
+    inv.items.push(inst)
+    inv.ground.push(id)
+    id
+}
+
+pub fn Inventory.remove_units(mut inv: Inventory, data: ItemData, item_id: u32, count: u64) -> u64 fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if !inv.is_carried(item_id) { fail .NotCarried }
+    if count == 0u64 || count > inv.items[item_id.to_u64()].count { fail .InvalidCount }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .InvalidCount }
+    let left = inv.items[item_id.to_u64()].count - count
+    if left == 0u64 {
+        destroy_item(mut inv, item_id)
+    } else {
+        inv.items[item_id.to_u64()].count = left
+    }
+    count
+}
+
+pub fn Inventory.remove_by_def(mut inv: Inventory, data: ItemData, def_idx: u32, count: u64) -> u64 fails { InvError } {
+    if count == 0u64 { fail .InvalidCount }
+    let ids = inv.collect_carried_ids()
+    let total = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        if inv.items[ids[i].to_u64()].def == def_idx {
+            total += inv.items[ids[i].to_u64()].count
+        }
+        i += 1u64
+    }
+    if total < count { fail .NotEnough }
+    let need = count
+    let j = ids.len()
+    while j > 0u64 && need > 0u64 {
+        j -= 1u64
+        let id = ids[j]
+        if inv.items[id.to_u64()].alive && inv.items[id.to_u64()].def == def_idx && inv.is_carried(id) {
+            let take = std.num.min(need, inv.items[id.to_u64()].count)
+            if take > 0u64 {
+                let _ = inv.remove_units(data, id, take)?
+                need -= take
+            }
+        }
+    }
+    if need > 0u64 { fail .NotEnough }
+    count
+}
+
+pub fn Inventory.remove_by_tag(mut inv: Inventory, data: ItemData, tag: u32, count: u64) -> u64 fails { InvError } {
+    if count == 0u64 { fail .InvalidCount }
+    let ids = inv.collect_carried_ids()
+    let total = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        let def_idx = inv.items[id.to_u64()].def
+        if data.items[def_idx.to_u64()].has_tag(tag) {
+            total += inv.items[id.to_u64()].count
+        }
+        i += 1u64
+    }
+    if total < count { fail .NotEnough }
+    let need = count
+    let j = ids.len()
+    while j > 0u64 && need > 0u64 {
+        j -= 1u64
+        let id = ids[j]
+        let def_idx = inv.items[id.to_u64()].def
+        if inv.items[id.to_u64()].alive && inv.is_carried(id)
+            && data.items[def_idx.to_u64()].has_tag(tag)
+        {
+            let take = std.num.min(need, inv.items[id.to_u64()].count)
+            if take > 0u64 {
+                let _ = inv.remove_units(data, id, take)?
+                need -= take
+            }
+        }
+    }
+    if need > 0u64 { fail .NotEnough }
+    count
+}
+
+priv fn transfer_to_addr(mut inv: Inventory, data: ItemData, item_id: u32, count: u64, addr: PocketAddr)
+    -> u64 fails { InvError }
+{
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if !inv.is_carried(item_id) { fail .NotCarried }
+    let have = inv.items[item_id.to_u64()].count
+    if count == 0u64 || count > have { fail .InvalidCount }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .InvalidCount }
+    if addr is PocketAddr.Container(owner, pidx) {
+        if owner.to_u64() >= inv.items.len() || !inv.items[owner.to_u64()].alive { fail .InvalidPocket }
+        let od = data.items[inv.items[owner.to_u64()].def.to_u64()]
+        if pidx.to_u64() >= od.pockets.len() { fail .InvalidPocket }
+    }
+    if inv.items[item_id.to_u64()].loc == addr_loc(addr) { fail .SameLocation }
+    if def.is_stackable() {
+        if count == have && !addr_has_def(inv, addr, def_idx) {
+            let move_err = check_existing_at(inv, data, item_id, count, addr)
+            if move_err is .Some(e) { fail e }
+            detach_id(mut inv, item_id)
+            attach_existing_to_addr(mut inv, item_id, addr)
+            return count
+        }
+        let (steps, remaining, err) = plan_insert_units_at(inv, data, addr, def_idx, count)
+        if remaining > 0u64 {
+            if err is .Some(e) { fail e }
+            fail .NoSpace
+        }
+        let _ = apply_add_steps(mut inv, data, def_idx, steps.view_of())
+        let left = inv.items[item_id.to_u64()].count - count
+        if left == 0u64 {
+            destroy_item(mut inv, item_id)
+        } else {
+            inv.items[item_id.to_u64()].count = left
+        }
+        return count
+    }
+    let err = check_existing_at(inv, data, item_id, 1u64, addr)
+    if err is .Some(e) { fail e }
+    detach_id(mut inv, item_id)
+    attach_existing_to_addr(mut inv, item_id, addr)
+    1u64
+}
+
+pub fn Inventory.transfer_to_pocket(mut inv: Inventory, data: ItemData, item_id: u32, count: u64, owner: u32, pocket: u32)
+    -> u64 fails { InvError }
+{
+    transfer_to_addr(mut inv, data, item_id, count, PocketAddr.Container(owner, pocket))?
+}
+
+pub fn Inventory.transfer_to_hands(mut inv: Inventory, data: ItemData, item_id: u32, count: u64)
+    -> u64 fails { InvError }
+{
+    transfer_to_addr(mut inv, data, item_id, count, PocketAddr.Hands)?
+}
+
+priv fn slot_is_empty(inv: Inventory, slot: WearSlot) -> bool {
+    if slot == WearSlot.Back { return inv.back is .None }
+    if slot == WearSlot.Belt { return inv.belt is .None }
+    inv.body is .None
+}
+
+priv fn clear_slot(mut inv: Inventory, slot: WearSlot) {
+    if slot == WearSlot.Back { inv.back = .None }
+    else if slot == WearSlot.Belt { inv.belt = .None }
+    else { inv.body = .None }
+}
+
+priv fn set_slot(mut inv: Inventory, slot: WearSlot, id: u32) -> ItemLoc {
+    if slot == WearSlot.Back {
+        inv.back = .Some(id)
+        inv.items[id.to_u64()].loc = ItemLoc.Back
+        return ItemLoc.Back
+    }
+    if slot == WearSlot.Belt {
+        inv.belt = .Some(id)
+        inv.items[id.to_u64()].loc = ItemLoc.Belt
+        return ItemLoc.Belt
+    }
+    inv.body = .Some(id)
+    inv.items[id.to_u64()].loc = ItemLoc.Body
+    ItemLoc.Body
+}
+
+priv fn place_existing_best(mut inv: Inventory, data: ItemData, item_id: u32) -> bool {
+    let pockets = auto_pockets(inv, data)
+    let count = inv.items[item_id.to_u64()].count
+    let i = 0u64
+    while i < pockets.len() {
+        let addr = pockets[i]
+        let err = check_existing_at(inv, data, item_id, count, addr)
+        if err is .None {
+            detach_id(mut inv, item_id)
+            attach_existing_to_addr(mut inv, item_id, addr)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn Inventory.wear(mut inv: Inventory, data: ItemData, item_id: u32, slot: WearSlot) fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if !slot_is_empty(inv, slot) { fail .SlotOccupied }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_wearable() { fail .NotWearable }
+    if !def.can_wear_slot(slot.mask()) { fail .SlotMismatch }
+    if !inv.is_carried(item_id) {
+        if inv.carried_weight_g(data) + inv.effective_weight(data, item_id) > inv.max_pickup_weight_g() {
+            fail .TooHeavy
+        }
+    }
+    detach_id(mut inv, item_id)
+    let _ = set_slot(mut inv, slot, item_id)
+}
+
+pub fn Inventory.wield(mut inv: Inventory, data: ItemData, item_id: u32) fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if inv.wielded is .Some(_) { fail .SlotOccupied }
+    if !inv.is_carried(item_id) {
+        if inv.carried_weight_g(data) + inv.effective_weight(data, item_id) > inv.max_pickup_weight_g() {
+            fail .TooHeavy
+        }
+    }
+    detach_id(mut inv, item_id)
+    inv.wielded = .Some(item_id)
+    inv.items[item_id.to_u64()].loc = ItemLoc.Wielded
+}
+
+priv fn stow_cleared(mut inv: Inventory, data: ItemData, item_id: u32) -> u32 {
+    if !place_existing_best(mut inv, data, item_id) {
+        inv.items[item_id.to_u64()].loc = ItemLoc.Ground
+        inv.ground.push(item_id)
+    }
+    item_id
+}
+
+pub fn Inventory.unwield(mut inv: Inventory, data: ItemData) -> u32 fails { InvError } {
+    let id = if inv.wielded is .Some(v) { v } else { fail .NotEquipped }
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { fail .NoSuchItem }
+    inv.wielded = .None
+    stow_cleared(mut inv, data, id)
+}
+
+pub fn Inventory.remove_worn(mut inv: Inventory, data: ItemData, slot: WearSlot) -> u32 fails { InvError } {
+    let id = if slot == WearSlot.Back {
+        if inv.back is .Some(v) { v } else { fail .NotEquipped }
+    } else if slot == WearSlot.Belt {
+        if inv.belt is .Some(v) { v } else { fail .NotEquipped }
+    } else {
+        if inv.body is .Some(v) { v } else { fail .NotEquipped }
+    }
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { fail .NoSuchItem }
+    clear_slot(mut inv, slot)
+    stow_cleared(mut inv, data, id)
+}
+
+pub fn Inventory.item_loc(inv: Inventory, item_id: u32) -> Option<ItemLoc> {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { return .None }
+    .Some(inv.items[item_id.to_u64()].loc)
+}

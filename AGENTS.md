@@ -22,7 +22,7 @@ nothing links or calls them. The web/WASM target was dropped for now
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (94 tests; plain `$BLOOD test`
+- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (122 tests; plain `$BLOOD test`
   also runs the vendored bgpu workspace members' tests), `$BLOOD build --release -o v2`.
   Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`);
   the window opens fullscreen desktop by default (F11 or Alt+Enter toggles).
@@ -98,6 +98,27 @@ nothing links or calls them. The web/WASM target was dropped for now
   repaint); open tiles apply per-pixel contact AO; `raster_tile` re-rasters the
   3×3 neighbourhood; `clear_rect_base` re-blits clipped base tiles for prop
   dirty rects without touching `occ.GBA`.
+  `src/item_defs.blood` + `src/inventory.blood` + `src/crafting.blood` +
+  matching `*_tests.blood` + `assets/items/{tags,qualities,materials,items,recipes}.json`:
+  pure item/inventory/crafting foundation, not wired into gameplay/UI.
+  `item_defs` loads/validates integer-unit item and recipe JSON (grams, mL, mm,
+  60 Hz ticks; strict unknown fields; structured `DataError` diagnostics; no
+  dangling tag/quality/material/item/recipe refs; overlapping component groups
+  and dead tool groups rejected). Sample data: 20 items, 13 recipes, 25 tags,
+  8 qualities, 6 materials; `base:branch` and `base:stick` share tag `stick`.
+  `inventory`: slot pool with worn `back`/`belt`/`body`, `wielded`, built-in
+  hands pocket (750 mL / 1500 g / 750 mL opening / 350 mm), nested container
+  pockets (rigid vs non-rigid effective volume, weight, opening/length/volume
+  limits, allowed/denied tags, max nest depth 4, cycle guard), add/merge/split,
+  remove by def/tag, transfer, pickup/drop/equip, recursive carried weight and
+  volume, carry capacity/overweight speed factor, tool lookup with broken-tool
+  quality disabling. `crafting`: `KnownRecipes` (start recipes + recipe-ID
+  unlock/blueprint/craft-grant), deterministic bounded matcher (tools first,
+  quality levels, summed tool wear/durability, tool reuse across groups,
+  no tool/component double-use, tag alternatives, batch scaling, non-consuming
+  inputs), missing-requirement diagnostics, atomic instant craft (validates on
+  a cloned inventory, output fit/weight failure leaves original unchanged).
+  Timed craft jobs/stations are deferred.
   `src/game_core.blood`: shared `Game`, physics/step/raster, camera/aim,
   destructible/dynamic-light hooks (dirty rects, `raster_tile`,
   `set_tile_live`, `move_emissive`/`add_emissive`/`remove_emissive`, glowing
@@ -381,6 +402,12 @@ nothing links or calls them. The web/WASM target was dropped for now
   `bgpu-window`.
 - Do not commit `.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
+- Item JSON loads from `assets/items/` relative to cwd like `gen_config.json`
+  and `assets/tileset.png`; tests that load the real item data need the project
+  root as cwd. Item recipe IDs are namespaced (`pack:snake_case`); tags,
+  qualities, and materials are lowercase snake_case vocabulary tokens. Stack
+  instance IDs are stable in-session, but partial stack merges/transfers may
+  create or consume stack instances.
 - Tileset atlas layout constants are duplicated in `tools/gen_tileset.py` and
   `src/tileset.blood` (keep in sync): 165 frames/family = 141 wall (3 sets ×
   47 normalized blob keys in ascending mask order, index 46 = 255 interior) +
