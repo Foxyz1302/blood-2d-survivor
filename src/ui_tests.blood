@@ -1,0 +1,555 @@
+namespace ui
+
+test "ui scale, dpi clamp and logical unit math" {
+    assert ui_scale_effective(1.0, 1.0) == 1.0
+    assert ui_scale_effective(1.0, 1.5) == 1.5
+    assert ui_scale_effective(1.25, 2.0) == 2.5
+    assert ui_scale_effective(2.0, 2.0) == 2.5
+    assert ui_scale_effective(0.5, 1.0) == 0.75
+    assert ui_scale_effective(1.0, 0.25) == 0.75
+    assert ui_scale_logical(1280u32, 1.0) == 1280.0
+    assert std.f32.abs(ui_scale_logical(1920u32, 1.5) - 1280.0) < 0.001
+    assert ui_scale_snap(10.4, 2.0) == 21.0
+    assert ui_scale_snap(10.2, 1.0) == 10.0
+}
+
+test "ui theme tokens and color helpers" {
+    let t = theme_default()
+    assert t.radius > 0.0 && t.border > 0.0 && t.font_body > t.font_caption
+    let c = ACCENT.mix(TEXT, 0.5)
+    assert c.r > ACCENT.r && c.r < TEXT.r
+    let a = TEXT.mul_alpha(0.5)
+    assert a.a == 0.5 && a.r == TEXT.r
+    let b = ACCENT.alpha(0.25)
+    assert b.a == 0.25 && b.g == ACCENT.g
+}
+
+test "ui rect helpers clamp and intersect" {
+    let a = rect(0.0, 0.0, 100.0, 50.0)
+    let b = rect(20.0, 10.0, 40.0, 60.0)
+    assert a.contains(50.0, 25.0) && !a.contains(100.0, 25.0)
+    let i = rect_intersect(a, b)
+    assert i.x == 20.0 && i.y == 10.0 && i.w == 40.0 && i.h == 40.0
+    let z = rect_intersect(a, rect(200.0, 200.0, 10.0, 10.0))
+    assert z.w == 0.0 && z.h == 0.0
+    let p = rect_place_clamped(500.0, 500.0, 120.0, 80.0, 640.0, 480.0, 8.0)
+    assert p.x == 500.0
+    assert p.y == 392.0
+    let q = rect_place_clamped(-50.0, -50.0, 100.0, 40.0, 640.0, 480.0, 8.0)
+    assert q.x == 8.0 && q.y == 8.0
+}
+
+test "ui draw list snaps physical geometry and encodes kinds" {
+    let dl = DrawList.new()
+    dl.set_viewport(100.0, 50.0, 2.0, 200u32, 100u32)
+    assert dl.count == 0u32
+    dl.box(rect(10.0, 5.0, 20.0, 10.0), radii_all(4.0), rgba(1.0, 0.0, 0.0, 0.5), rgba(1.0, 0.0, 0.0, 0.5), 0u32, rgba(0.0, 1.0, 0.0, 1.0), 1.0)
+    assert dl.count == 1u32
+    assert dl.bytes.len() == 128u64
+    assert dl.read_f32(0u32, 0u32) == 20.0 && dl.read_f32(0u32, 1u32) == 10.0
+    assert dl.read_f32(0u32, 2u32) == 40.0 && dl.read_f32(0u32, 3u32) == 20.0
+    assert dl.read_f32(0u32, 4u32) == 8.0 && dl.read_f32(0u32, 7u32) == 8.0
+    assert dl.read_f32(0u32, 8u32) == 1.0 && dl.read_f32(0u32, 11u32) == 0.5
+    assert dl.read_f32(0u32, 16u32) == 2.0 && dl.read_u32(0u32, 17u32) == 0u32 && dl.read_u32(0u32, 18u32) == 0u32
+    assert dl.read_f32(0u32, 28u32) == 0.0 && dl.read_f32(0u32, 31u32) == 1.0
+    assert dl.read_f32(0u32, 20u32) == 0.0 && dl.read_f32(0u32, 22u32) == 200.0
+    dl.push_clip(rect(20.0, 10.0, 10.0, 10.0), 0.0)
+    dl.shadow(rect(10.0, 5.0, 20.0, 10.0), radii_all(4.0), 6.0, SHADOW)
+    assert dl.count == 2u32
+    assert dl.read_f32(1u32, 17u32) == 3.0 && dl.read_f32(1u32, 28u32) == 12.0
+    assert dl.read_f32(1u32, 20u32) == 40.0 && dl.read_f32(1u32, 21u32) == 20.0
+    dl.pop_clip()
+    dl.icon(rect(2.0, 2.0, 16.0, 16.0), 5u32, rgba(1.0, 1.0, 1.0, 1.0))
+    assert dl.read_f32(2u32, 17u32) == 2.0
+    assert dl.read_f32(2u32, 24u32) == 64.0 && dl.read_f32(2u32, 25u32) == 64.0
+    dl.gradient_v(rect(0.0, 0.0, 10.0, 10.0), 2.0, ACCENT, PANEL_BG)
+    assert dl.read_f32(3u32, 18u32) == 2.0
+    dl.glyph(4.0, 6.0, 8.0, 10.0, 12u32, 34u32, TEXT)
+    assert dl.read_f32(4u32, 17u32) == 1.0 && dl.read_f32(4u32, 24u32) == 12.0
+    let full = DrawList.new()
+    full.set_viewport(10.0, 10.0, 1.0, 10u32, 10u32)
+    let k: u32 = 0u32
+    while k < MAX_INSTANCES {
+        full.round_box(rect(0.0, 0.0, 1.0, 1.0), 0.0, TEXT)
+        k += 1u32
+    }
+    assert full.count == MAX_INSTANCES && full.dropped == 0u32
+    full.round_box(rect(0.0, 0.0, 1.0, 1.0), 0.0, TEXT)
+    assert full.count == MAX_INSTANCES && full.dropped == 1u32
+}
+
+test "procedural icon atlas has deterministic covered tiles" {
+    let px = icons_build()
+    assert px.len() == (ICON_ATLAS_W.to_u64() * ICON_ATLAS_H.to_u64() * 4u64)
+    assert icon_name(0u32) == "Gear" && icon_name(7u32) == "Book"
+    assert icon_tile_x(5u32) == 64u32 && icon_tile_y(5u32) == 64u32
+    let id: u32 = 0u32
+    while id < ICON_COUNT {
+        let tx = icon_tile_x(id)
+        let ty = icon_tile_y(id)
+        let opaque: u32 = 0u32
+        let sum: u64 = 0u64
+        let py: u32 = 0u32
+        while py < ICON_TILE {
+            let pxi: u32 = 0u32
+            while pxi < ICON_TILE {
+                let at = (((ty + py) * ICON_ATLAS_W + tx + pxi) * 4u32 + 3u32).to_u64()
+                let a = px[at]
+                if a > 200u8 { opaque += 1u32 }
+                sum += a.to_u64()
+                pxi += 1u32
+            }
+            py += 1u32
+        }
+        assert opaque > 120u32
+        assert sum > 1000u64
+        id += 1u32
+    }
+    let p2 = icons_build()
+    assert px[12345u64] == p2[12345u64] && px[40000u64] == p2[40000u64]
+}
+
+test "ui core zones, focus trap, tab/spatial nav and activation" {
+    let rt = Runtime.new()
+    let warm = input_empty()
+    warm.pointer_x = -100.0
+    warm.pointer_y = -100.0
+    rt.begin_frame(warm, 0.016)
+    rt.push_zone(Zone { id: 1u64, tag: 1u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_WINDOW, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 2u64, tag: 2u64, rect: rect(0.0, 40.0, 100.0, 30.0), layer: LAYER_WINDOW, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 3u64, tag: 3u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 4u64, tag: 4u64, rect: rect(0.0, 60.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE | ZF_DISABLED, area: 0u64 })
+    rt.push_zone(Zone { id: 5u64, tag: 5u64, rect: rect(120.0, 0.0, 80.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 7u64, tag: 7u64, rect: rect(120.0, 40.0, 80.0, 30.0), layer: LAYER_HUD, flags: ZF_SCROLL, area: 7u64 })
+    rt.end_frame()
+    let inp = input_empty()
+    inp.pointer_x = -100.0
+    inp.pointer_y = -100.0
+    inp.key_tab = true
+    rt.begin_frame(inp, 0.016)
+    assert rt.focus_id == 3u64 && rt.focus_visible
+    rt.push_zone(Zone { id: 3u64, tag: 3u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 5u64, tag: 5u64, rect: rect(120.0, 0.0, 80.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.end_frame()
+    let tab2 = input_empty()
+    tab2.pointer_x = -100.0
+    tab2.pointer_y = -100.0
+    tab2.key_tab = true
+    rt.begin_frame(tab2, 0.016)
+    assert rt.focus_id == 5u64
+    rt.push_zone(Zone { id: 3u64, tag: 3u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 5u64, tag: 5u64, rect: rect(120.0, 0.0, 80.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.end_frame()
+    let left = input_empty()
+    left.pointer_x = -100.0
+    left.pointer_y = -100.0
+    left.key_left = true
+    rt.begin_frame(left, 0.016)
+    assert rt.focus_id == 3u64 && rt.focus_visible
+    rt.push_zone(Zone { id: 3u64, tag: 3u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 5u64, tag: 5u64, rect: rect(120.0, 0.0, 80.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.end_frame()
+    let enter = input_empty()
+    enter.pointer_x = -100.0
+    enter.pointer_y = -100.0
+    enter.key_enter = true
+    rt.begin_frame(enter, 0.016)
+    assert rt.activated_id == 3u64
+    // pointer press + release, then release outside.
+    let press = input_empty()
+    press.pointer_x = 10.0
+    press.pointer_y = 20.0
+    press.pointer_pressed = true
+    press.pointer_down = true
+    rt.begin_frame(press, 0.016)
+    assert rt.hover_id == 3u64 && rt.active_id == 3u64 && rt.focus_id == 3u64
+    assert !rt.focus_visible && rt.released_id == 0u64
+    rt.push_zone(Zone { id: 3u64, tag: 3u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.end_frame()
+    let rel = input_empty()
+    rel.pointer_x = 10.0
+    rel.pointer_y = 20.0
+    rel.pointer_released = true
+    rt.begin_frame(rel, 0.016)
+    assert rt.released_id == 3u64
+    rt.push_zone(Zone { id: 3u64, tag: 3u64, rect: rect(0.0, 0.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.end_frame()
+    let out = input_empty()
+    out.pointer_x = -50.0
+    out.pointer_y = -50.0
+    out.pointer_released = true
+    rt.begin_frame(out, 0.016)
+    assert rt.drop_outside && rt.drop_id == 0u64
+    rt.end_frame()
+}
+
+test "ui core drag threshold, wheel area and carry transitions" {
+    let rt = Runtime.new()
+    let a = Zone { id: 10u64, tag: 10u64, rect: rect(10.0, 10.0, 40.0, 40.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE | ZF_CELL | ZF_DRAG, area: 0u64 }
+    let b = Zone { id: 11u64, tag: 11u64, rect: rect(70.0, 10.0, 40.0, 40.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE | ZF_CELL | ZF_DRAG, area: 0u64 }
+    let scr = Zone { id: 12u64, tag: 12u64, rect: rect(10.0, 80.0, 150.0, 100.0), layer: LAYER_MODAL, flags: ZF_SCROLL, area: 12u64 }
+    let warm = input_empty()
+    warm.pointer_x = -100.0
+    warm.pointer_y = -100.0
+    rt.begin_frame(warm, 0.016)
+    rt.push_zone(a)
+    rt.push_zone(b)
+    rt.push_zone(scr)
+    rt.end_frame()
+    let press = input_empty()
+    press.pointer_x = 20.0
+    press.pointer_y = 20.0
+    press.pointer_pressed = true
+    press.pointer_down = true
+    rt.begin_frame(press, 0.016)
+    assert rt.active_id == 10u64 && rt.hover_id == 10u64 && !rt.drag_active
+    rt.push_zone(a)
+    rt.push_zone(b)
+    rt.push_zone(scr)
+    rt.end_frame()
+    let drag = input_empty()
+    drag.pointer_x = 80.0
+    drag.pointer_y = 20.0
+    drag.pointer_down = true
+    drag.pointer_moved = true
+    rt.begin_frame(drag, 0.016)
+    assert rt.active_id == 10u64 && rt.drag_active && rt.drag_started
+    rt.carry_take(10u64, 0u32, 5u32, 3u32, true)
+    assert rt.carry.active && rt.carry.payload == 5u32 && rt.carry.count == 3u32
+    rt.push_zone(a)
+    rt.push_zone(b)
+    rt.push_zone(scr)
+    rt.end_frame()
+    let rel = input_empty()
+    rel.pointer_x = 80.0
+    rel.pointer_y = 20.0
+    rel.pointer_released = true
+    rt.begin_frame(rel, 0.016)
+    assert rt.drop_id == 11u64 && !rt.drop_outside && rt.released_id == 0u64
+    rt.carry_cancel()
+    assert !rt.carry.active
+    rt.push_zone(a)
+    rt.push_zone(b)
+    rt.push_zone(scr)
+    rt.end_frame()
+    let wh = input_empty()
+    wh.pointer_x = 30.0
+    wh.pointer_y = 100.0
+    wh.wheel = 1.0
+    rt.begin_frame(wh, 0.016)
+    assert rt.wheel_area == 12u64 && rt.wheel_delta == 1.0
+    rt.push_zone(a)
+    rt.push_zone(b)
+    rt.push_zone(scr)
+    rt.end_frame()
+    let out = input_empty()
+    out.pointer_x = 5.0
+    out.pointer_y = 5.0
+    out.pointer_pressed = true
+    out.pointer_down = true
+    rt.begin_frame(out, 0.016)
+    assert rt.drop_outside == false
+    rt.push_zone(a)
+    rt.push_zone(b)
+    rt.push_zone(scr)
+    rt.end_frame()
+    let rel2 = input_empty()
+    rel2.pointer_x = -80.0
+    rel2.pointer_y = -80.0
+    rel2.pointer_released = true
+    rt.begin_frame(rel2, 0.016)
+    assert rt.drop_outside && rt.drop_id == 0u64
+    rt.end_frame()
+}
+
+test "ui scroll virtualization ranges and ensure-visible math" {
+    let (f0, l0) = ui_visible_range(0.0, 280.0, 28.0, 2000u32)
+    assert f0 == 0u32 && l0 == 11u32
+    let (f1, l1) = ui_visible_range(560.0, 280.0, 28.0, 2000u32)
+    assert f1 == 19u32 && l1 == 31u32 && (l1 - f1) == 12u32
+    let (f2, l2) = ui_visible_range(60000.0, 280.0, 28.0, 2000u32)
+    assert f2 <= 2000u32 && l2 == 2000u32
+    assert ui_visible_range(0.0, 100.0, 28.0, 0u32) == (0u32, 0u32)
+    let s = Scroll { offset: 0.0, target: 0.0, content_h: 2000.0, view_h: 200.0 }
+    let ns = scroll_ensure_visible(mut s, 500.0, 528.0, 24.0)
+    assert ns.target == 352.0
+    let ns2 = scroll_ensure_visible(mut ns, 0.0, 28.0, 24.0)
+    assert ns2.target == 0.0
+    let maxo = scroll_max(Scroll { content_h: 400.0, view_h: 150.0 })
+    assert maxo == 250.0
+    let ns3 = scroll_ensure_visible(mut Scroll { offset: 0.0, target: 0.0, content_h: 400.0, view_h: 150.0 }, 390.0, 410.0, 10.0)
+    assert ns3.target == 250.0
+    let s2 = Scroll { offset: 100.0, target: 100.0, content_h: 400.0, view_h: 150.0 }
+    let (ty, th) = scroll_thumb_geom(s2)
+    assert th >= 24.0 && th <= 150.0 && ty >= 0.0 && ty + th <= 150.0
+}
+
+test "ui text edit selection, utf8 and clipboard edits" {
+    let e = text_edit_new("abc")
+    assert e.caret == 3u64 && !e.has_selection()
+    e.insert("d")
+    assert e.text == "abcd" && e.caret == 4u64
+    e.backspace()
+    assert e.text == "abc" && e.caret == 3u64
+    e.move_left(false)
+    e.move_left(false)
+    assert e.caret == 1u64
+    e.insert("X")
+    assert e.text == "aXbc" && e.caret == 2u64
+    e.move_left(true)
+    assert e.has_selection() && e.sel_start() == 1u64 && e.sel_end() == 2u64
+    let cut = e.cut_selection()
+    assert cut == "X" && e.text == "abc" && e.caret == 1u64
+    e.insert(cut)
+    assert e.text == "aXbc"
+    e.select_all()
+    assert e.sel_start() == 0u64 && e.sel_end() == 4u64
+    e.insert("z")
+    assert e.text == "z" && e.caret == 1u64
+    e.move_home(false)
+    e.move_end(true)
+    assert e.has_selection() && e.sel_start() == 0u64
+    e.backspace()
+    assert e.text == ""
+    let c = text_edit_new("Каменный")
+    let len = c.text.len()
+    let p = utf8_prev(c.text, len)
+    assert p == len - 2u64
+    assert utf8_next(c.text, p) == len
+    c.move_left(false)
+    c.backspace()
+    assert c.text.len() == len - 2u64
+}
+
+priv fn t_paint_all(mut fr: Frame) {
+    let _ = fr.button(1u64, 1u64, rect(10.0, 10.0, 100.0, 30.0), "Go", false)
+    let _ = fr.toggle(2u64, 2u64, rect(10.0, 50.0, 200.0, 28.0), "Sound", false)
+    let _ = fr.slider(3u64, 3u64, rect(10.0, 90.0, 300.0, 30.0), "Vol", 50.0, 0.0, 100.0, 5.0)
+    let tab_l: [str; 2] = ["A", "B"]
+    let _ = fr.tabs(10u64, rect(10.0, 130.0, 160.0, 28.0), tab_l, 2u32, 0u32)
+    let _ = fr.text_field(20u64, 20u64, rect(10.0, 170.0, 200.0, 30.0), text_edit_new(""), "Type")
+}
+
+priv fn t_warm(mut fr: Frame, t: f32) {
+    let off = Input { pointer_x: -100.0, pointer_y: -100.0 }
+    Frame.begin(mut fr, off, 800u32, 600u32, 1.0, 0.016, t)
+    t_paint_all(mut fr)
+    Frame.end(mut fr)
+}
+
+priv fn t_layout_push(mut rt: Runtime) {
+    rt.push_zone(Zone { id: 1u64, tag: 1u64, rect: rect(10.0, 10.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+    rt.push_zone(Zone { id: 2u64, tag: 2u64, rect: rect(10.0, 50.0, 100.0, 30.0), layer: LAYER_MODAL, flags: ZF_FOCUSABLE, area: 0u64 })
+}
+
+test "ui widgets click, toggle, slider, tabs and text field" {
+    let fr = Frame.new()
+    t_warm(mut fr, 0.0)
+    // Press button.
+    let press = Input { pointer_x: 50.0, pointer_y: 25.0, pointer_pressed: true, pointer_down: true }
+    Frame.begin(mut fr, press, 800u32, 600u32, 1.0, 0.016, 0.016)
+    let b1 = fr.button(1u64, 1u64, rect(10.0, 10.0, 100.0, 30.0), "Go", false)
+    assert !b1
+    Frame.end(mut fr)
+    // Release over button -> click.
+    let rel = Input { pointer_x: 50.0, pointer_y: 25.0, pointer_released: true }
+    Frame.begin(mut fr, rel, 800u32, 600u32, 1.0, 0.016, 0.032)
+    assert fr.button(1u64, 1u64, rect(10.0, 10.0, 100.0, 30.0), "Go", false)
+    Frame.end(mut fr)
+    // Toggle click.
+    t_warm(mut fr, 0.04)
+    let tp = Input { pointer_x: 120.0, pointer_y: 64.0, pointer_pressed: true, pointer_down: true }
+    Frame.begin(mut fr, tp, 800u32, 600u32, 1.0, 0.016, 0.048)
+    let t1 = fr.toggle(2u64, 2u64, rect(10.0, 50.0, 200.0, 28.0), "Sound", false)
+    assert !t1
+    Frame.end(mut fr)
+    let tr = Input { pointer_x: 120.0, pointer_y: 64.0, pointer_released: true }
+    Frame.begin(mut fr, tr, 800u32, 600u32, 1.0, 0.016, 0.064)
+    let t2 = fr.toggle(2u64, 2u64, rect(10.0, 50.0, 200.0, 28.0), "Sound", false)
+    assert t2
+    Frame.end(mut fr)
+    // Slider press at 75% of track.
+    t_warm(mut fr, 0.07)
+    let sp = Input { pointer_x: 215.0, pointer_y: 105.0, pointer_pressed: true, pointer_down: true }
+    Frame.begin(mut fr, sp, 800u32, 600u32, 1.0, 0.016, 0.08)
+    let sv = fr.slider(3u64, 3u64, rect(10.0, 90.0, 300.0, 30.0), "Vol", 50.0, 0.0, 100.0, 5.0)
+    assert sv >= 70.0 && sv <= 80.0
+    Frame.end(mut fr)
+    // Slider keyboard right from focused state.
+    let sk = Input { pointer_x: -100.0, pointer_y: -100.0, key_right: true }
+    fr.rt.focus_id = 3u64
+    fr.rt.focus_visible = true
+    Frame.begin(mut fr, sk, 800u32, 600u32, 1.0, 0.016, 0.096)
+    let sv2 = fr.slider(3u64, 3u64, rect(10.0, 90.0, 300.0, 30.0), "Vol", 55.0, 0.0, 100.0, 5.0)
+    assert sv2 == 60.0
+    assert fr.rt.focus_id == 3u64
+    Frame.end(mut fr)
+    // Tabs click second tab.
+    t_warm(mut fr, 0.10)
+    let tbp = Input { pointer_x: 120.0, pointer_y: 144.0, pointer_pressed: true, pointer_down: true }
+    Frame.begin(mut fr, tbp, 800u32, 600u32, 1.0, 0.016, 0.11)
+    let tab_l2: [str; 2] = ["A", "B"]
+    let _ = fr.tabs(10u64, rect(10.0, 130.0, 160.0, 28.0), tab_l2, 2u32, 0u32)
+    Frame.end(mut fr)
+    let tbr = Input { pointer_x: 120.0, pointer_y: 144.0, pointer_released: true }
+    Frame.begin(mut fr, tbr, 800u32, 600u32, 1.0, 0.016, 0.12)
+    let nt = fr.tabs(10u64, rect(10.0, 130.0, 160.0, 28.0), tab_l2, 2u32, 0u32)
+    assert nt == 1u32
+    Frame.end(mut fr)
+    // Text field click focus then type, space and backspace.
+    t_warm(mut fr, 0.125)
+    let fp = Input { pointer_x: 60.0, pointer_y: 185.0, pointer_pressed: true, pointer_down: true }
+    Frame.begin(mut fr, fp, 800u32, 600u32, 1.0, 0.016, 0.13)
+    let e1 = fr.text_field(20u64, 20u64, rect(10.0, 170.0, 200.0, 30.0), text_edit_new(""), "Type")
+    assert e1.text == ""
+    Frame.end(mut fr)
+    let frp = Input { pointer_x: 60.0, pointer_y: 185.0, pointer_released: true }
+    Frame.begin(mut fr, frp, 800u32, 600u32, 1.0, 0.016, 0.14)
+    let _ = fr.text_field(20u64, 20u64, rect(10.0, 170.0, 200.0, 30.0), text_edit_new(""), "Type")
+    Frame.end(mut fr)
+    let typ = Input { pointer_x: -100.0, pointer_y: -100.0, text: "hi", key_space: true }
+    Frame.begin(mut fr, typ, 800u32, 600u32, 1.0, 0.016, 0.15)
+    let e2 = fr.text_field(20u64, 20u64, rect(10.0, 170.0, 200.0, 30.0), text_edit_new(""), "Type")
+    assert e2.text == "hi "
+    Frame.end(mut fr)
+    let bksp = Input { pointer_x: -100.0, pointer_y: -100.0, key_backspace: true }
+    Frame.begin(mut fr, bksp, 800u32, 600u32, 1.0, 0.016, 0.16)
+    let e3 = fr.text_field(20u64, 20u64, rect(10.0, 170.0, 200.0, 30.0), e2, "Type")
+    assert e3.text == "hi"
+    Frame.end(mut fr)
+}
+
+test "ui text stack, measure cache, wrap and glyph atlas" {
+    provide { std.sys.Host } {
+        let fs = FontSet.new()
+        fs.load_default()
+        assert fs.loaded && fs.regular.ix != fs.bold.ix
+        let w1 = fs.measure("Iron Axe", 14.0, false)
+        assert w1 > 20.0 && w1 < 120.0
+        let misses0 = fs.cache_misses
+        let hits0 = fs.cache_hits
+        let w2 = fs.measure("Iron Axe", 14.0, false)
+        assert w2 == w1 && fs.cache_hits > hits0 && fs.cache_misses == misses0
+        let wb = fs.measure("Iron Axe", 14.0, true)
+        assert wb > 0.0
+        let wcyr = fs.measure("Каменный топор ×3", 14.0, false)
+        assert wcyr > w1
+        assert fs.line_height(14.0, false) > 10.0 && fs.ascent(14.0, false) > 8.0
+        let lines = fs.wrap("The quick brown fox jumps over the lazy dog", 14.0, 110.0, false)
+        assert lines.len() > 1u64
+        for line in lines {
+            assert fs.measure(line, 14.0, false) <= 110.0
+        }
+        let nl = fs.wrap("one\ntwo", 14.0, 200.0, false)
+        assert nl.len() == 2u64
+        let at = GlyphAtlas.new(1024u32, 1024u32)
+        let face = fs.face(false)
+        let gid = fs.db.glyph(face, 'A')
+        assert gid != 0u32
+        let t1 = glyph_tile(mut at, mut fs, face, gid, 24.0, 0u32)
+        assert t1.ok && t1.w > 0u32 && t1.h > 0u32
+        assert at.dirty.len() == 1u64 && at.misses == 1u64
+        let t2 = glyph_tile(mut at, mut fs, face, gid, 24.0, 0u32)
+        assert t2.x == t1.x && t2.y == t1.y && at.hits >= 1u64 && at.dirty.len() == 1u64
+        let lit: u32 = 0u32
+        let py: u32 = 0u32
+        while py < t1.h {
+            let pxi: u32 = 0u32
+            while pxi < t1.w {
+                if at.px[((t1.y + py) * at.w + t1.x + pxi).to_u64()] > 0u8 { lit += 1u32 }
+                pxi += 1u32
+            }
+            py += 1u32
+        }
+        assert lit > 10u32
+        let tiny = GlyphAtlas.new(4u32, 4u32)
+        let bigid = fs.db.glyph(face, 'W')
+        let to = glyph_tile(mut tiny, mut fs, face, bigid, 40.0, 0u32)
+        assert to.ok && to.w == 0u32 && tiny.overflow >= 1u64
+        at.clear_cache()
+        assert at.tiles.len() == 0u64 && at.dirty.len() == 0u64 && at.px[0u64] == 0u8
+        let dl = DrawList.new()
+        dl.set_viewport(200.0, 80.0, 1.0, 200u32, 80u32)
+        let at2 = GlyphAtlas.new(1024u32, 1024u32)
+        let dw = text_draw_line(mut dl, mut at2, mut fs, 4.0, 4.0, "Aa 12", 12.0, false, TEXT)
+        assert dw > 4.0 && dl.count > 0u32
+        assert dl.read_f32(0u32, 17u32) == 1.0
+        let sc = DrawList.new()
+        sc.set_viewport(100.0, 100.0, 2.0, 200u32, 200u32)
+        let at3 = GlyphAtlas.new(1024u32, 1024u32)
+        let drew = text_draw_line(mut sc, mut at3, mut fs, 2.0, 2.0, "Hi", 12.0, true, TEXT)
+        assert drew > 0.0 && sc.count > 0u32
+        let t = glyph_tile(mut at2, mut fs, face, gid, 12.0, 1u32)
+        assert t.ok && t.w > 0u32
+    }
+}
+
+test "ui taffy demo layout holds at resolutions and scales" {
+    let l1 = demo_layout(1280.0, 544.0)
+    assert l1.ok
+    assert l1.panel.w == 1256.0 && l1.panel.h == 520.0
+    assert l1.header.h == 46.0 && l1.footer.h == 24.0
+    assert l1.right.w == 400.0
+    assert l1.settings.h == 170.0
+    assert l1.cells_card.h > 150.0
+    assert l1.cells[0].x < l1.cells[1].x && l1.cells[1].x < l1.cells[2].x && l1.cells[2].x < l1.cells[3].x
+    assert l1.cells[4].y > l1.cells[0].y && l1.cells[4].x == l1.cells[0].x
+    assert l1.cells[7].x + l1.cells[7].w <= l1.cells_card.x + l1.cells_card.w
+    assert l1.list_panel.h > 150.0
+    assert l1.typo.h == 86.0
+    let l2 = demo_layout(2560.0, 1080.0)
+    assert l2.ok && l2.panel.w == 1280.0 && l2.panel.h == 760.0
+    assert l2.panel.x > 0.0 && l2.panel.y > 0.0
+    assert l2.panel.x + l2.panel.w <= 2560.0 && l2.panel.y + l2.panel.h <= 1080.0
+    let l3 = demo_layout(3440.0, 1440.0)
+    assert l3.ok && l3.panel.w == 1280.0 && l3.panel.h == 760.0
+    let l4 = demo_layout(2048.0, 896.0)
+    assert l4.ok && l4.panel.w == 1280.0 && l4.panel.h == 760.0
+    let l5 = demo_layout(std.num.max(1280.0, 0.0) * 1.3333334, 720.0)
+    assert l5.ok && l5.panel.h == 696.0 && l5.cells_card.h > 120.0
+    let l6 = demo_layout(1280.0, 544.0)
+    assert l6.cells[0].w == 48.0 && l6.cells[0].h == 48.0
+    assert l6.cells[3].x - l6.cells[0].x == 162.0
+}
+
+test "ui demo filter, rows and scenarios build without gpu" {
+    let d = demo_state_new()
+    assert d.filtered.len() == DEMO_ROWS.to_u64() && d.filtered_count == DEMO_ROWS
+    assert demo_row_match(0u32, "axe") && demo_row_match(0u32, "AXE")
+    assert demo_row_match(1u32, "ration") && !demo_row_match(0u32, "ration")
+    assert demo_row_name(0u32) == "Iron Axe 001"
+    assert demo_row_meta(0u32) == "4× · T1"
+    provide { std.sys.Host } {
+        let ui = game_ui_new()
+        game_ui_load(mut ui)
+        assert ui.loaded
+        game_ui_set_scales(mut ui, 1.0, 1.0)
+        game_ui_scenario(mut ui, "open", 1280u32, 544u32)
+        assert ui.demo.open && ui.demo.modal
+        assert ui.last_instances > 100u32 && ui.last_instances < MAX_INSTANCES
+        assert ui.demo.filtered_count == DEMO_ROWS
+        assert ui.demo.rows_drawn >= 10u32 && ui.demo.rows_drawn <= 14u32
+        game_ui_scenario(mut ui, "window", 1280u32, 544u32)
+        assert ui.demo.open && !ui.demo.modal
+        game_ui_scenario(mut ui, "typed,scroll", 1280u32, 544u32)
+        assert ui.demo.filtered_count == 250u32 && ui.demo.rows_drawn >= 10u32 && ui.demo.rows_drawn <= 14u32
+        assert ui.demo.filter.text == "axe"
+        assert ui.f.rt.scroll_get(ID_LIST_AREA).offset > 100.0
+        game_ui_scenario(mut ui, "listfocus", 1280u32, 544u32)
+        assert ui.f.rt.focus_id == ID_ROW_BASE + 3u64 && ui.f.rt.focus_visible
+        game_ui_scenario(mut ui, "tooltip", 1280u32, 544u32)
+        assert ui.f.rt.hover_id == ID_INFO && ui.f.rt.hover_time > 0.15
+        game_ui_scenario(mut ui, "focus", 1280u32, 544u32)
+        assert ui.f.rt.focus_id == ID_SLIDER_VOL && ui.f.rt.focus_visible
+        game_ui_scenario(mut ui, "drag", 1280u32, 544u32)
+        assert ui.f.rt.carry.active && ui.f.rt.carry.via_pointer && ui.f.rt.carry.from_index == 0u32
+        game_ui_scenario(mut ui, "context", 1280u32, 544u32)
+        assert ui.demo.ctx_open && ui.f.rt.focus_id == ID_CTX_BASE
+        game_ui_scenario(mut ui, "tab2", 1280u32, 544u32)
+        assert ui.demo.tab == 2u32
+        game_ui_scenario(mut ui, "off", 1280u32, 544u32)
+        assert !ui.demo.open
+        let fresh = demo_state_new()
+        assert !fresh.open && fresh.cells[0u64] == 2u32 && fresh.counts[2u64] == 12u32
+    }
+}

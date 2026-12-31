@@ -9,7 +9,10 @@ light-direction field driving normal-mapped diffuse + Blinn-Phong specular.
 Native host and renderer are Blood-native **bgpu v0.1.5** (`pkg/bgpu` +
 `pkg/bgpu-window`, vendored under `vendor/bgpu/` in a Blood workspace):
 `src/bgpu_host.blood` owns the GPU device/surface/resource tables and drives
-the same six WGSL shaders plus the native-pixel debug UI/logo overlay;
+the same six WGSL shaders plus the native-pixel debug UI/logo overlay and a
+dedicated GPU game-UI pass (`shaders/ui.wgsl`, instanced SDF panels/glyphs/
+icons, real Liberation Sans text via vendored Blood Browser fonts, Taffy
+layout);
 `bgpu_window` handles the window, keys, mouse, title and default fullscreen,
 while SDL3 is initialized only for audio + gamepad + timer (no SDL video
 window). C `gpu_exec.c`/`gpu_exec.h`, `include/webgpu/` and
@@ -22,8 +25,8 @@ nothing links or calls them. The web/WASM target was dropped for now
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (122 tests; plain `$BLOOD test`
-  also runs the vendored bgpu workspace members' tests), `$BLOOD build --release -o v2`.
+- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (135 tests; plain `$BLOOD test`
+  also runs the vendored bgpu/fonts workspace members' tests), `$BLOOD build --release -o v2`.
   Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`);
   the window opens fullscreen desktop by default (F11 or Alt+Enter toggles).
   Presentation: default `B2D_PRESENT=fifo` (vsync); options `mailbox`,
@@ -48,6 +51,19 @@ nothing links or calls them. The web/WASM target was dropped for now
   (11 rows incl. `Blood logo`), 280×72 HUD, procedural 66×19 logo/drips and
   11×11 HUD mark; menu rows are clickable/keyboard-driven; `--bench` prints
   overlay build/upload timing when visible.
+- Game UI demo (separate from debug UI): `F4` toggles the "UI Foundation"
+  demo screen; Esc cancels context menu/carry, else closes UI, else closes
+  debug menu, else quits. Env `B2D_UI=open|window|aside|modal|tooltip|
+  tooltipcell|scroll|focus|listfocus|drag|context|typed|tab1|tab2`
+  (comma-separated tokens; empty/off/none = closed), `B2D_UI_SCALE`
+  (0.5..3.0, default 1), `B2D_DPI_SCALE` (0.5..4.0 test override; otherwise
+  X11 physical-DPI estimate / 1.0 other backends). Modal mode blocks gameplay
+  keys/pointer/world clicks; `Window` mode blocks pointer/world clicks but
+  gameplay keys pass; F1–F3/F11 still work; debug menu owns input while open.
+  `--bench` prints `ui: build/prepare` and UI GPU pass p50/max when `B2D_UI`
+  is open. Demo: typography+icons, tabs, button/toggle/slider, filter text
+  field + 2000-row virtual list (wheel/scrollbar/keyboard focus), 4×2 drag/drop
+  cells with keyboard pick/drop + right-click context menu + tooltips.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
   60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs. Headless
@@ -164,6 +180,20 @@ nothing links or calls them. The web/WASM target was dropped for now
   toggleFullScreen:).
   `src/phys_harness.blood` + `src/phys_tests.blood`: native `--phystest`
   arena and pure helper unit tests.
+  `src/ui_*.blood` (`namespace ui`) + `src/ui_tests.blood` + `shaders/ui.wgsl`:
+  separate game-UI foundation (distinct from debug `debug_ui`/`ui_overlay`).
+  `ui_theme` tokens/scale math; `ui_text` `FontSet` (Liberation Sans regular/
+  bold from `assets/fonts/`, measure cache, wrap) + 1024² R8 `GlyphAtlas`
+  shelf cache/dirty uploads; `ui_draw` 128-byte instance `DrawList` (clips,
+  snapping, shapes/icons/glyphs); `ui_icons` procedural 8-tile RGBA8 atlas;
+  `ui_core` zones/last-frame hit test/focus trap/spatial nav/scroll/carry/
+  TextEdit/Frame; `ui_widgets` button/toggle/slider/tabs/text_field/cell/
+  tooltip/context_menu; `ui_demo` Taffy-laid-out demo screen, GameUi wrapper,
+  capture scenarios. `vendor/blood-browser/{base,raster,fonts,unorm}` is the
+  MIT Hematite v0.3.2 text stack (see its README); `taffy` v0.2.0 is a pinned
+  Git dep in `package.blood`/`package.lock`; `brotli` locked for `fonts`.
+  `tools/` none added; reference screenshots outside git under
+  `/mnt/torrents/Projects/blood/reference-shots/2026-12-31-uifound/`.
 - `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
 
 ## Ecosystem research
@@ -421,6 +451,29 @@ nothing links or calls them. The web/WASM target was dropped for now
   `bgpu-window`.
 - Do not commit `.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
+- Game UI GPU pass: separate BGL/pipeline/pipeline layout in `bgpu_host.blood`
+  (binding 0 read-only storage instances, 1 R8 glyph atlas, 2 RGBA8 icon
+  atlas, 3 32-byte uniform), appended after composite with `LoadOp=Load` on
+  the same target view; no game BGL/Params changes. UI resources use texture
+  slots 13/14 (created lazily on first open), max 4096 instances (128 B each;
+  extras dropped and counted), glyph atlas 1024² R8 + 32-byte uniform
+  (`vp_w,vp_h,glyph_w,h,icon_w,h,srgb_flag,0`). `pick_headless_dims` scans
+  only slots < 13 so UI atlases never become the offscreen target. Timestamp
+  query set count 6 (compute 0/1, composite 2/3, UI 4/5, 48-byte resolve);
+  `gpu_time_ns` fills `out[2]` only when given a 3-element slice. UI shader
+  converts sRGB theme colors to linear when pipeline target is sRGB
+  (`ui_srgb` flag set in `gpu_ui_reload`) so window matches headless unorm
+  captures; headless flag 0 is byte-identical. `gpu_ui_reload` reads
+  `shaders/ui.wgsl` when open; closed UI does no upload/shader/pass work.
+  `Window.display_scale` (bgpu-window patch) is X11 physical-DPI estimate
+  (clamped 1..3), 1.0 elsewhere; effective scale = clamp(user*display,
+  0.75..2.5); layout logical, rects snapped physical, glyphs rasterized at
+  physical px. UI input is ASCII keys + mouse/wheel (X11 keysyms + Windows VK
+  mapping in main; no SDL text input/IME; Ctrl+A/C/X/V internal clipboard).
+  Live modal UI blocks gameplay hotkeys except F1–F3/F4/F11; debug menu keeps
+  input priority; game UI pass renders after composite so it sits above debug
+  overlay when both are open. `ui_*` module names live in `namespace ui`,
+  separate from debug overlay `Canvas`/`UiRaster` in `namespace game`.
 - Item JSON loads from `assets/items/` relative to cwd like `gen_config.json`
   and `assets/tileset.png`; tests that load the real item data need the project
   root as cwd. Item recipe IDs are namespaced (`pack:snake_case`); tags,

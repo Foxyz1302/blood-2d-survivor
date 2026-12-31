@@ -2,6 +2,7 @@ namespace game
 
 pub const GPU_FMT_RGBA8_UNORM: u32 = 0u32
 pub const GPU_FMT_RGBA16_FLOAT: u32 = 1u32
+pub const GPU_FMT_R8_UNORM: u32 = 2u32
 pub const GPU_USAGE_SAMPLED: u32 = 1u32
 pub const GPU_USAGE_STORAGE: u32 = 2u32
 pub const GPU_USAGE_RENDER: u32 = 4u32
@@ -14,6 +15,13 @@ pub const GPU_MAX_PIPES: u32 = 32u32
 pub const GPU_MAX_SHADERS: u32 = 32u32
 pub const GPU_MAX_BINDS: u32 = 64u32
 pub const GPU_NO_UNIFORM: u32 = 0xFFFFFFFFu32
+pub const GPU_UI_GLYPH_SLOT: u32 = 13u32
+pub const GPU_UI_ICON_SLOT: u32 = 14u32
+pub const GPU_UI_MAX_INSTANCES: u32 = 4096u32
+pub const GPU_UI_INSTANCE_BYTES: u64 = 128u64
+pub const GPU_UI_UNIFORM_BYTES: u64 = 32u64
+pub const GPU_TS_QUERIES: u32 = 6u32
+pub const GPU_TS_BYTES: u64 = 48u64
 
 pub bundle GpuApi = { bgpu.Gpu, std.Log }
 pub bundle WindowApi = { bgpu.Gpu, std.Log, bgpu_window.System }
@@ -105,13 +113,32 @@ pub linear struct GpuHost {
     priv ts_readback: Option<bgpu.Buffer>
     priv ts_pending: bool
     priv ts_period: f32
+    priv ts_ui_active: bool
     priv tex_gen: u64
+    priv ui_bgl: Option<bgpu.BindGroupLayout>
+    priv ui_pl: Option<bgpu.PipelineLayout>
+    priv ui_pipe: Option<bgpu.RenderPipeline>
+    priv ui_bind: Option<bgpu.BindGroup>
+    priv ui_shader: Option<bgpu.ShaderModule>
+    priv ui_inst: Option<bgpu.Buffer>
+    priv ui_uniform: Option<bgpu.Buffer>
+    priv ui_shader_bytes: Vec<u8>
+    priv ui_count: u32
+    priv ui_gw: u32
+    priv ui_gh: u32
+    priv ui_iw: u32
+    priv ui_ih: u32
+    priv ui_srgb: bool
 }
 
 priv fn align_up(v: u64, a: u64) -> u64 { ((v + a - 1u64) / a) * a }
 
 priv fn fmt_of(fmt: u32) -> bgpu_types.TextureFormat {
-    if fmt == GPU_FMT_RGBA16_FLOAT { .Rgba16Float } else { .Rgba8Unorm }
+    if fmt == GPU_FMT_RGBA16_FLOAT { .Rgba16Float } else if fmt == GPU_FMT_R8_UNORM { .R8Unorm } else { .Rgba8Unorm }
+}
+
+priv fn tex_bpp(fmt: u32) -> u32 {
+    if fmt == GPU_FMT_RGBA16_FLOAT { 8u32 } else if fmt == GPU_FMT_R8_UNORM { 1u32 } else { 4u32 }
 }
 
 priv fn host_assemble(
@@ -189,8 +216,8 @@ priv fn host_assemble(
     let ts_resolve: Option<bgpu.Buffer> = .None
     let wants_ts = device.features().contains(bgpu_types.Features.TIMESTAMP_QUERY)
     if wants_ts {
-        ts_query = .Some(device.create_query_set(label: "gpu host timestamps", count: 4u32, ty: .Timestamp))
-        ts_resolve = .Some(device.create_buffer(label: "gpu host timestamp resolve", size: 32u64, usage: bgpu_types.BufferUsages.QUERY_RESOLVE | bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.COPY_DST))
+        ts_query = .Some(device.create_query_set(label: "gpu host timestamps", count: GPU_TS_QUERIES, ty: .Timestamp))
+        ts_resolve = .Some(device.create_buffer(label: "gpu host timestamp resolve", size: GPU_TS_BYTES, usage: bgpu_types.BufferUsages.QUERY_RESOLVE | bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.COPY_DST))
     }
     let ts_period = device.get_timestamp_period()
     let info = adapter.get_info()
@@ -244,7 +271,22 @@ priv fn host_assemble(
         ts_readback: .None,
         ts_pending: false,
         ts_period: ts_period,
-        tex_gen: 0u64
+        ts_ui_active: false,
+        tex_gen: 0u64,
+        ui_bgl: .None,
+        ui_pl: .None,
+        ui_pipe: .None,
+        ui_bind: .None,
+        ui_shader: .None,
+        ui_inst: .None,
+        ui_uniform: .None,
+        ui_shader_bytes: [],
+        ui_count: 0u32,
+        ui_gw: 0u32,
+        ui_gh: 0u32,
+        ui_iw: 0u32,
+        ui_ih: 0u32,
+        ui_srgb: false
     }
 }
 
@@ -410,7 +452,7 @@ pub fn gpu_pipeline(mut h: GpuHost, slot: u32, compute: bool, entry: str) -> i32
 pub fn gpu_texture(mut h: GpuHost, slot: u32, w: u32, hgt: u32, fmt: u32, usage: u32) -> i32 needs { GpuApi } {
     if slot >= GPU_MAX_TEXTURES { return -1 }
     if w == 0u32 || hgt == 0u32 { return -1 }
-    if fmt > GPU_FMT_RGBA16_FLOAT { return -1 }
+    if fmt > GPU_FMT_R8_UNORM { return -1 }
     if (usage & ~(GPU_USAGE_SAMPLED | GPU_USAGE_STORAGE | GPU_USAGE_RENDER | GPU_USAGE_COPY_SRC | GPU_USAGE_COPY_DST)) != 0u32 { return -1 }
     let u: u32 = 0u32
     if (usage & GPU_USAGE_SAMPLED) != 0u32 { u = u | bgpu_types.TextureUsages.TEXTURE_BINDING }
@@ -437,7 +479,7 @@ pub fn gpu_upload_tex(mut h: GpuHost, slot: u32, data: [u8]) -> i32 needs { GpuA
     let e = h.textures[slot.to_u64()]
     if !e.valid || (e.usage & GPU_USAGE_COPY_DST) == 0u32 { return -1 }
     let .Some(tex) = e.tex else { return -1 }
-    let bpp: u32 = if e.fmt == GPU_FMT_RGBA16_FLOAT { 8u32 } else { 4u32 }
+    let bpp: u32 = tex_bpp(e.fmt)
     let need = (e.w * e.h * bpp).to_u64()
     if data.len() != need { return -1 }
     let layout = bgpu_types.TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(e.w * bpp), rows_per_image: .Some(e.h) }
@@ -453,7 +495,7 @@ pub fn gpu_upload_tex_rect(mut h: GpuHost, slot: u32, x: u32, y: u32, w: u32, hg
     if w == 0u32 || hgt == 0u32 { return -1 }
     if x.to_u64() + w.to_u64() > e.w.to_u64() || y.to_u64() + hgt.to_u64() > e.h.to_u64() { return -1 }
     if (e.usage & GPU_USAGE_COPY_DST) == 0u32 { return -1 }
-    let bpp: u32 = if e.fmt == GPU_FMT_RGBA16_FLOAT { 8u32 } else { 4u32 }
+    let bpp: u32 = tex_bpp(e.fmt)
     if row_bytes.to_u64() < w.to_u64() * bpp.to_u64() { return -1 }
     let need = (hgt.to_u64() - 1u64) * row_bytes.to_u64() + w.to_u64() * bpp.to_u64()
     if data.len() < need { return -1 }
@@ -462,6 +504,145 @@ pub fn gpu_upload_tex_rect(mut h: GpuHost, slot: u32, x: u32, y: u32, w: u32, hg
     let layout = bgpu_types.TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(row_bytes), rows_per_image: .Some(hgt) }
     let size = bgpu_types.Extent3d { width: w, height: hgt, depth_or_array_layers: 1u32 }
     h.device.write_texture(dest, data, layout, size)
+    0
+}
+
+priv fn ui_set_f32(mut buf: Vec<u8>, off: u64, val: f32) {
+    let bits = val.to_bits()
+    buf[off] = (bits & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn gpu_ui_ready(h: GpuHost) -> bool {
+    h.ui_pipe is .Some(_) && h.ui_bind is .Some(_)
+}
+
+pub fn gpu_ui_clear(mut h: GpuHost) {
+    h.ui_count = 0u32
+}
+
+pub fn gpu_ui_reload(mut h: GpuHost) -> i32 needs { GpuApi, std.sys.Fs, std.sys.Stdio } {
+    let .Some(pl) = h.ui_pl else { return -1 }
+    let bytes = try { std.sys.Fs.read("shaders/ui.wgsl")? } catch { std.sys.IoError { .. } => [] }
+    if bytes.len() == 0u64 { return 0 }
+    if bytes == h.ui_shader_bytes && h.ui_pipe is .Some(_) { return 0 }
+    let src = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => { return -1 } }
+    let scope = h.device.push_error_scope(.Validation)
+    let module = h.device.create_shader_module(label: "shaders/ui.wgsl", source: .Wgsl(src))
+    let err = scope.pop(h.device)
+    if err is .Some(e) {
+        std.sys.Stdio.eprintln("bgpu: ui shader failed: ${e.message}")
+        let ci = h.device.get_compilation_info(module)
+        for m in ci.messages {
+            if m.location is .Some(loc) {
+                std.sys.Stdio.eprintln("  ${m.message} (line ${loc.line_number}, col ${loc.line_position})")
+            } else {
+                std.sys.Stdio.eprintln("  ${m.message}")
+            }
+        }
+        h.device.drop(module)
+        return -1
+    }
+    let tf = if h.headless { bgpu_types.TextureFormat.Rgba8Unorm } else { h.surface_format }
+    let scope2 = h.device.push_error_scope(.Validation)
+    let pipe = h.device.create_render_pipeline(
+        label: "gpu ui pipeline",
+        layout: .Some(pl),
+        vertex: .{ module: module, entry_point: "vs" },
+        fragment: .Some(.{
+            module: module,
+            entry_point: "fs",
+            targets: [.Some(bgpu_types.ColorTargetState {
+                format: tf,
+                blend: .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: 0xFu32
+            })]
+        })
+    )
+    let err2 = scope2.pop(h.device)
+    if err2 is .Some(e) {
+        std.sys.Stdio.eprintln("bgpu: ui pipeline failed: ${e.message}")
+        h.device.drop(module)
+        return -1
+    }
+    let old_pipe = h.ui_pipe
+    if old_pipe is .Some(p) { h.device.drop(p) }
+    let old_mod = h.ui_shader
+    if old_mod is .Some(m) { h.device.drop(m) }
+    h.ui_pipe = .Some(pipe)
+    h.ui_shader = .Some(module)
+    h.ui_shader_bytes = bytes
+    h.ui_srgb = tf is .Rgba8UnormSrgb || tf is .Bgra8UnormSrgb
+    1
+}
+
+pub fn gpu_ui_init(mut h: GpuHost, glyph_w: u32, glyph_h: u32, icon_w: u32, icon_h: u32) -> i32 needs { GpuApi, std.sys.Fs, std.sys.Stdio } {
+    if h.ui_pipe is .Some(_) && h.ui_bind is .Some(_) { return 0 }
+    if glyph_w == 0u32 || glyph_h == 0u32 || icon_w == 0u32 || icon_h == 0u32 { return -1 }
+    if gpu_texture(mut h, GPU_UI_GLYPH_SLOT, glyph_w, glyph_h, GPU_FMT_R8_UNORM, GPU_USAGE_SAMPLED | GPU_USAGE_COPY_DST) != 0 { return -1 }
+    if gpu_texture(mut h, GPU_UI_ICON_SLOT, icon_w, icon_h, GPU_FMT_RGBA8_UNORM, GPU_USAGE_SAMPLED | GPU_USAGE_COPY_DST) != 0 { return -1 }
+    let .Some(gview) = h.textures[GPU_UI_GLYPH_SLOT.to_u64()].view else { return -1 }
+    let .Some(iview) = h.textures[GPU_UI_ICON_SLOT.to_u64()].view else { return -1 }
+    let stor_ty = bgpu_types.BindingType.Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: .Some(GPU_UI_INSTANCE_BYTES) }
+    let tex_ty = bgpu_types.BindingType.Texture { sample_type: .Float { filterable: false }, view_dimension: .D2, multisampled: false }
+    let uni_ty = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .Some(GPU_UI_UNIFORM_BYTES) }
+    let vert = bgpu_types.ShaderStages.VERTEX
+    let frag = bgpu_types.ShaderStages.FRAGMENT
+    let entries: Vec<bgpu_types.BindGroupLayoutEntry> = [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32, visibility: vert | frag, ty: stor_ty },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32, visibility: frag, ty: tex_ty },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32, visibility: frag, ty: tex_ty },
+        bgpu_types.BindGroupLayoutEntry { binding: 3u32, visibility: vert | frag, ty: uni_ty }
+    ]
+    let bgl = h.device.create_bind_group_layout(label: "gpu ui layout", entries: entries.view_of())
+    let pl = h.device.create_pipeline_layout(label: "gpu ui pipeline layout", bind_group_layouts: [.Some(bgl)])
+    let inst = h.device.create_buffer(label: "gpu ui instances", size: GPU_UI_MAX_INSTANCES.to_u64() * GPU_UI_INSTANCE_BYTES, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let uni = h.device.create_buffer(label: "gpu ui uniform", size: GPU_UI_UNIFORM_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let bind_entries: Vec<bgpu.BindGroupEntry> = [
+        bgpu.BindGroupEntry { binding: 0u32, resource: .Buffer(bgpu.BufferBinding { buffer: inst, offset: 0u64, size: .None }) },
+        bgpu.BindGroupEntry { binding: 1u32, resource: .TextureView(gview) },
+        bgpu.BindGroupEntry { binding: 2u32, resource: .TextureView(iview) },
+        bgpu.BindGroupEntry { binding: 3u32, resource: .Buffer(bgpu.BufferBinding { buffer: uni, offset: 0u64, size: .Some(GPU_UI_UNIFORM_BYTES) }) }
+    ]
+    let group = h.device.create_bind_group(label: "gpu ui bind group", layout: bgl, entries: bind_entries.view_of())
+    h.ui_bgl = .Some(bgl)
+    h.ui_pl = .Some(pl)
+    h.ui_inst = .Some(inst)
+    h.ui_uniform = .Some(uni)
+    h.ui_bind = .Some(group)
+    h.ui_gw = glyph_w
+    h.ui_gh = glyph_h
+    h.ui_iw = icon_w
+    h.ui_ih = icon_h
+    let rc = gpu_ui_reload(mut h)
+    if rc < 0 { return -1 }
+    0
+}
+
+pub fn gpu_ui_prepare(mut h: GpuHost, data: [u8], count: u32, vp_w: u32, vp_h: u32) -> i32 needs { GpuApi } {
+    if count == 0u32 {
+        h.ui_count = 0u32
+        return 0
+    }
+    if count > GPU_UI_MAX_INSTANCES { return -1 }
+    let need = count.to_u64() * GPU_UI_INSTANCE_BYTES
+    if data.len() < need { return -1 }
+    let .Some(inst) = h.ui_inst else { return -1 }
+    let .Some(uni) = h.ui_uniform else { return -1 }
+    h.device.write_buffer(inst, 0u64, data[0..need])
+    let ub = Vec.filled(GPU_UI_UNIFORM_BYTES, 0u8)
+    ui_set_f32(mut ub, 0u64, vp_w.to_f32())
+    ui_set_f32(mut ub, 4u64, vp_h.to_f32())
+    ui_set_f32(mut ub, 8u64, h.ui_gw.to_f32())
+    ui_set_f32(mut ub, 12u64, h.ui_gh.to_f32())
+    ui_set_f32(mut ub, 16u64, h.ui_iw.to_f32())
+    ui_set_f32(mut ub, 20u64, h.ui_ih.to_f32())
+    ui_set_f32(mut ub, 24u64, if h.ui_srgb { 1.0 } else { 0.0 })
+    ui_set_f32(mut ub, 28u64, 0.0)
+    h.device.write_buffer(uni, 0u64, ub.view_of())
+    h.ui_count = count
     0
 }
 
@@ -549,7 +730,7 @@ priv fn pick_headless_dims(h: GpuHost) -> (u32, u32) {
     let bw: u32 = 0u32
     let bh: u32 = 0u32
     let i: u32 = 0u32
-    while i < GPU_MAX_TEXTURES {
+    while i < GPU_UI_GLYPH_SLOT {
         let e = h.textures[i.to_u64()]
         if e.valid && e.fmt == GPU_FMT_RGBA8_UNORM {
             let area = e.w.to_u64() * e.h.to_u64()
@@ -631,12 +812,30 @@ priv fn encode_submit(mut h: GpuHost, target_view: bgpu.TextureView, target_fmt:
     rp.draw(0..3)
     rp.end(mut enc)
 
+    let ui_on = h.ui_count > 0u32 && h.ui_pipe is .Some(_) && h.ui_bind is .Some(_)
+    if ui_on {
+        let ui_p_opt = h.ui_pipe
+        let ui_g_opt = h.ui_bind
+        if ui_p_opt is .Some(ui_p) && ui_g_opt is .Some(ui_g) {
+            let ui_tw: Option<bgpu.PassTimestampWrites> = .None
+            if h.ts_query is .Some(q) {
+                ui_tw = .Some(bgpu.PassTimestampWrites { query_set: q, beginning_of_pass_write_index: .Some(4u32), end_of_pass_write_index: .Some(5u32) })
+            }
+            let rp2 = enc.begin_render_pass(label: "gpu ui pass", color_attachments: [.Some(.{ view: target_view, ops: .{ load: .Load, store: .Store } })], timestamp_writes: ui_tw)
+            rp2.set_pipeline(ui_p)
+            rp2.set_bind_group(0u32, ui_g, [])
+            rp2.draw(0u64..6u64, 0u64..h.ui_count.to_u64())
+            rp2.end(mut enc)
+        }
+    }
+    h.ts_ui_active = ui_on
+
     let mut_rb: Option<bgpu.Buffer> = .None
     if !h.ts_pending {
         if h.ts_query is .Some(q) && h.ts_resolve is .Some(resolve_buf) {
-            let rb = h.device.create_buffer(label: "gpu host timestamp readback", size: 32u64, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
-            enc.resolve_query_set(q, 0..4, resolve_buf, 0u64)
-            enc.copy_buffer_to_buffer(resolve_buf, 0u64, rb, 0u64, .Some(32u64))
+            let rb = h.device.create_buffer(label: "gpu host timestamp readback", size: GPU_TS_BYTES, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
+            enc.resolve_query_set(q, 0u64..GPU_TS_QUERIES.to_u64(), resolve_buf, 0u64)
+            enc.copy_buffer_to_buffer(resolve_buf, 0u64, rb, 0u64, .Some(GPU_TS_BYTES))
             mut_rb = .Some(rb)
         }
     }
@@ -645,7 +844,7 @@ priv fn encode_submit(mut h: GpuHost, target_view: bgpu.TextureView, target_fmt:
     if mut_rb is .Some(rb) {
         h.ts_readback = .Some(rb)
         h.ts_pending = true
-        let _ = h.device.map_async(rb, .Read, 0u64, .Some(32u64))
+        let _ = h.device.map_async(rb, .Read, 0u64, .Some(GPU_TS_BYTES))
     }
     h.uniform_count = 0u32
     h.pending.clear()
@@ -829,7 +1028,7 @@ pub fn gpu_time_ns(mut h: GpuHost, mut out: [u64]) -> i32 needs { GpuApi } {
     let _ = try { h.device.poll(.Poll)? } catch { _ => { return 0 } }
     match h.device.map_status(rb) {
         .Mapped(_) => {
-            let bytes = try { h.device.read_mapped(rb, 0u64, .Some(32u64))? } catch { _ => {
+            let bytes = try { h.device.read_mapped(rb, 0u64, .Some(GPU_TS_BYTES))? } catch { _ => {
                 h.device.unmap(rb)
                 h.device.drop(rb)
                 h.ts_readback = .None
@@ -841,12 +1040,16 @@ pub fn gpu_time_ns(mut h: GpuHost, mut out: [u64]) -> i32 needs { GpuApi } {
             h.ts_readback = .None
             h.ts_pending = false
             let q = bgpu.to_u64s(bytes.view_of())
-            if q.len() < 4u64 { return 0 }
+            if q.len() < GPU_TS_QUERIES.to_u64() { return 0 }
             let c = if q[1] > q[0] { q[1] - q[0] } else { 0u64 }
             let d = if q[3] > q[2] { q[3] - q[2] } else { 0u64 }
+            let u_ns = if h.ts_ui_active && q[5] > q[4] { q[5] - q[4] } else { 0u64 }
             let per = h.ts_period.to_f64()
             out[0] = (c.to_f64() * per).to_u64()
             out[1] = (d.to_f64() * per).to_u64()
+            if out.len() >= 3u64 {
+                out[2] = (u_ns.to_f64() * per).to_u64()
+            }
             return 1
         },
         .Failed(_) => {

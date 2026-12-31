@@ -53,6 +53,7 @@ the old one superseded. One note per branch/experiment or topic per date.
 | `notes/2026-12-31-bgpu-host.md` | current | Blood-native bgpu v0.1.5 host/renderer port (headless/X11 parity, timestamps) |
 | `notes/2026-12-31-bgpu-host-fullscreen-debugui.md` | current | Fullscreen toggle, debug UI/logo port onto bgpu host |
 | `notes/2026-12-31-bgpufix2-resize-present.md` | current | Smooth live resize, Fifo default present mode, FPS cap |
+| `notes/2026-12-31-ui-foundation.md` | current | Global game UI foundation: bgpu UI pass, fonts/atlas, DPI scaling, widgets/virtual list/cells, demo |
 
 ### Archived notes (`docs/notes/archive/`)
 

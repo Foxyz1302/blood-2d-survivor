@@ -1,0 +1,290 @@
+namespace ui
+
+pub const MAX_INSTANCES: u32 = 4096u32
+pub const INST_F32: u32 = 32u32
+pub const INST_BYTES: u32 = 128u32
+
+@derive(Copy)
+pub struct Radii {
+    pub tl: f32,
+    pub tr: f32,
+    pub br: f32,
+    pub bl: f32,
+}
+
+pub fn radii_all(r: f32) -> Radii {
+    Radii { tl: r, tr: r, br: r, bl: r }
+}
+
+pub fn radii4(tl: f32, tr: f32, br: f32, bl: f32) -> Radii {
+    Radii { tl: tl, tr: tr, br: br, bl: bl }
+}
+
+@derive(Copy)
+pub struct V4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+@derive(Copy)
+struct Clip {
+    x0: f32 = 0.0,
+    y0: f32 = 0.0,
+    x1: f32 = 1.0,
+    y1: f32 = 1.0,
+    r: f32 = 0.0,
+}
+
+pub struct DrawList {
+    pub bytes: Vec<u8>,
+    pub count: u32,
+    pub dropped: u32,
+    pub scale: f32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub log_w: f32,
+    pub log_h: f32,
+    clips: [Clip; 8],
+    clip_n: u32,
+}
+
+pub fn DrawList.new() -> DrawList {
+    let clips: [Clip; 8] = [Clip {}; 8]
+    DrawList {
+        bytes: Vec.with_capacity((MAX_INSTANCES * INST_BYTES).to_u64()),
+        count: 0u32,
+        dropped: 0u32,
+        scale: 1.0,
+        out_w: 1u32,
+        out_h: 1u32,
+        log_w: 1.0,
+        log_h: 1.0,
+        clips: clips,
+        clip_n: 1u32
+    }
+}
+
+pub fn DrawList.set_viewport(mut dl: DrawList, log_w: f32, log_h: f32, scale: f32, out_w: u32, out_h: u32) {
+    dl.log_w = std.num.max(log_w, 1.0)
+    dl.log_h = std.num.max(log_h, 1.0)
+    dl.scale = std.num.max(scale, 0.01)
+    dl.out_w = std.num.max(out_w, 1u32)
+    dl.out_h = std.num.max(out_h, 1u32)
+    dl.bytes.clear()
+    dl.count = 0u32
+    dl.dropped = 0u32
+    dl.clip_n = 1u32
+    dl.clips[0] = Clip { x0: 0.0, y0: 0.0, x1: dl.out_w.to_f32(), y1: dl.out_h.to_f32(), r: 0.0 }
+}
+
+priv fn push_f32(mut b: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    b.push((bits & 0xFFu32).to_u8())
+    b.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    b.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    b.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_v4(mut b: Vec<u8>, v: V4) {
+    push_f32(mut b, v.x)
+    push_f32(mut b, v.y)
+    push_f32(mut b, v.z)
+    push_f32(mut b, v.w)
+}
+
+priv fn emit(mut dl: DrawList, a: V4, b: V4, c: V4, d: V4, e: V4, f: V4, g: V4, h: V4) {
+    if dl.count >= MAX_INSTANCES {
+        dl.dropped += 1u32
+        return
+    }
+    push_v4(mut dl.bytes, a)
+    push_v4(mut dl.bytes, b)
+    push_v4(mut dl.bytes, c)
+    push_v4(mut dl.bytes, d)
+    push_v4(mut dl.bytes, e)
+    push_v4(mut dl.bytes, f)
+    push_v4(mut dl.bytes, g)
+    push_v4(mut dl.bytes, h)
+    dl.count += 1u32
+}
+
+fn col(c: Rgba) -> V4 {
+    V4 { x: c.r, y: c.g, z: c.b, w: c.a }
+}
+
+priv fn clipped(dl: DrawList) -> Clip {
+    dl.clips[(dl.clip_n - 1u32).to_u64()]
+}
+
+pub fn DrawList.clip_rect(dl: DrawList) -> Rect {
+    let c = clipped(dl)
+    let s = std.num.max(dl.scale, 0.01)
+    // Return logical clip for hit/culling helpers: physical clipped rect divided by scale.
+    Rect {
+        x: c.x0 / s,
+        y: c.y0 / s,
+        w: (c.x1 - c.x0) / s,
+        h: (c.y1 - c.y0) / s
+    }
+}
+
+pub fn DrawList.push_clip(mut dl: DrawList, r: Rect, radius: f32) {
+    if dl.clip_n >= 8u32 { return }
+    let s = std.num.max(dl.scale, 0.01)
+    let x0 = std.f32.round(r.x * s)
+    let y0 = std.f32.round(r.y * s)
+    let x1 = std.f32.round((r.x + r.w) * s)
+    let y1 = std.f32.round((r.y + r.h) * s)
+    let prev = clipped(dl)
+    let nx0 = std.num.max(prev.x0, x0)
+    let ny0 = std.num.max(prev.y0, y0)
+    let nx1 = std.num.min(prev.x1, x1)
+    let ny1 = std.num.min(prev.y1, y1)
+    let cr = std.f32.round(radius * s)
+    let clipped_shrunk = nx0 > x0 + 0.5 || ny0 > y0 + 0.5 || nx1 < x1 - 0.5 || ny1 < y1 - 0.5
+    dl.clips[dl.clip_n.to_u64()] = Clip {
+        x0: std.num.max(nx0, 0.0),
+        y0: std.num.max(ny0, 0.0),
+        x1: std.num.max(nx1, 0.0),
+        y1: std.num.max(ny1, 0.0),
+        r: if clipped_shrunk { 0.0 } else { cr }
+    }
+    dl.clip_n += 1u32
+}
+
+pub fn DrawList.pop_clip(mut dl: DrawList) {
+    if dl.clip_n > 1u32 { dl.clip_n -= 1u32 }
+}
+
+priv fn phys_rect(dl: DrawList, r: Rect) -> (f32, f32, f32, f32) {
+    let s = std.num.max(dl.scale, 0.01)
+    let x0 = std.f32.round(r.x * s)
+    let y0 = std.f32.round(r.y * s)
+    let x1 = std.f32.round((r.x + r.w) * s)
+    let y1 = std.f32.round((r.y + r.h) * s)
+    (x0, y0, std.num.max(x1 - x0, 0.0), std.num.max(y1 - y0, 0.0))
+}
+
+pub fn DrawList.box(mut dl: DrawList, r: Rect, radii: Radii, c1: Rgba, c2: Rgba, grad: u32, border: Rgba, border_w: f32) {
+    let (x, y, w, h) = phys_rect(dl, r)
+    if w <= 0.0 || h <= 0.0 { return }
+    let s = dl.scale
+    let cl = clipped(dl)
+    let rr = Radii {
+        tl: std.f32.round(radii.tl * s),
+        tr: std.f32.round(radii.tr * s),
+        br: std.f32.round(radii.br * s),
+        bl: std.f32.round(radii.bl * s)
+    }
+    let bw = if border_w > 0.0 && border.a > 0.0 { std.num.max(border_w * s, 0.5) } else { 0.0 }
+    let _ = emit(mut dl,
+        V4 { x: x, y: y, z: w, w: h },
+        V4 { x: rr.tl, y: rr.tr, z: rr.br, w: rr.bl },
+        col(c1),
+        col(c2),
+        V4 { x: bw, y: 0.0, z: grad.to_f32(), w: cl.r },
+        V4 { x: cl.x0, y: cl.y0, z: cl.x1, w: cl.y1 },
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        col(border)
+    )
+}
+
+pub fn DrawList.round_box(mut dl: DrawList, r: Rect, radius: f32, fill: Rgba) {
+    dl.box(r, radii_all(radius), fill, fill, 0u32, rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+}
+
+pub fn DrawList.box_border(mut dl: DrawList, r: Rect, radius: f32, fill: Rgba, border: Rgba, border_w: f32) {
+    dl.box(r, radii_all(radius), fill, fill, 0u32, border, border_w)
+}
+
+pub fn DrawList.shadow(mut dl: DrawList, r: Rect, radii: Radii, blur: f32, color: Rgba) {
+    if color.a <= 0.0 || blur <= 0.0 { return }
+    let (x, y, w, h) = phys_rect(dl, r)
+    if w <= 0.0 || h <= 0.0 { return }
+    let s = dl.scale
+    let cl = clipped(dl)
+    let rr = Radii {
+        tl: std.f32.round(radii.tl * s),
+        tr: std.f32.round(radii.tr * s),
+        br: std.f32.round(radii.br * s),
+        bl: std.f32.round(radii.bl * s)
+    }
+    let _ = emit(mut dl,
+        V4 { x: x, y: y, z: w, w: h },
+        V4 { x: rr.tl, y: rr.tr, z: rr.br, w: rr.bl },
+        col(color),
+        col(color),
+        V4 { x: 0.0, y: 3.0, z: 0.0, w: cl.r },
+        V4 { x: cl.x0, y: cl.y0, z: cl.x1, w: cl.y1 },
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        V4 { x: blur * s, y: 0.0, z: 0.0, w: 0.0 }
+    )
+}
+
+pub fn DrawList.icon(mut dl: DrawList, r: Rect, icon_id: u32, tint: Rgba) {
+    let id = std.num.clamp(icon_id, 0u32, ICON_COUNT - 1u32)
+    let (x, y, w, h) = phys_rect(dl, r)
+    if w <= 0.0 || h <= 0.0 { return }
+    let cl = clipped(dl)
+    let _ = emit(mut dl,
+        V4 { x: x, y: y, z: w, w: h },
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        col(tint),
+        col(tint),
+        V4 { x: 0.0, y: 2.0, z: 0.0, w: cl.r },
+        V4 { x: cl.x0, y: cl.y0, z: cl.x1, w: cl.y1 },
+        V4 { x: icon_tile_x(id).to_f32(), y: icon_tile_y(id).to_f32(), z: ICON_TILE.to_f32(), w: ICON_TILE.to_f32() },
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    )
+}
+
+pub fn DrawList.glyph(mut dl: DrawList, px: f32, py: f32, w: f32, h: f32, tx: u32, ty: u32, color: Rgba) {
+    if w <= 0.0 || h <= 0.0 || color.a <= 0.0 { return }
+    let cl = clipped(dl)
+    let _ = emit(mut dl,
+        V4 { x: px, y: py, z: w, w: h },
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        col(color),
+        col(color),
+        V4 { x: 0.0, y: 1.0, z: 0.0, w: cl.r },
+        V4 { x: cl.x0, y: cl.y0, z: cl.x1, w: cl.y1 },
+        V4 { x: tx.to_f32(), y: ty.to_f32(), z: w, w: h },
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    )
+}
+
+pub fn DrawList.line(mut dl: DrawList, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Rgba) {
+    if std.f32.abs(y1 - y0) < 0.001 {
+        let xa = std.num.min(x0, x1)
+        let xb = std.num.max(x0, x1)
+        let rr = std.num.max(width * 0.5, 0.5)
+        dl.box(Rect { x: xa, y: y0 - rr, w: xb - xa, h: rr * 2.0 }, radii_all(rr), color, color, 0u32, color, 0.0)
+    } else if std.f32.abs(x1 - x0) < 0.001 {
+        let ya = std.num.min(y0, y1)
+        let yb = std.num.max(y0, y1)
+        let rr = std.num.max(width * 0.5, 0.5)
+        dl.box(Rect { x: x0 - rr, y: ya, w: rr * 2.0, h: yb - ya }, radii_all(rr), color, color, 0u32, color, 0.0)
+    } else {
+        dl.box(Rect { x: std.num.min(x0, x1), y: std.num.min(y0, y1) - width * 0.5, w: std.f32.abs(x1 - x0), h: std.f32.abs(y1 - y0) + width }, radii_all(width * 0.5), color, color, 0u32, color, 0.0)
+    }
+}
+
+pub fn DrawList.gradient_v(mut dl: DrawList, r: Rect, radius: f32, top: Rgba, bottom: Rgba) {
+    dl.box(r, radii_all(radius), top, bottom, 2u32, rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+}
+
+pub fn DrawList.gradient_h(mut dl: DrawList, r: Rect, radius: f32, left: Rgba, right: Rgba) {
+    dl.box(r, radii_all(radius), left, right, 1u32, rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+}
+
+pub fn DrawList.read_u32(dl: DrawList, inst: u32, lane: u32) -> u32 {
+    let off = inst.to_u64() * INST_BYTES.to_u64() + lane.to_u64() * 4u64
+    if off + 4u64 > dl.bytes.len() { return 0u32 }
+    dl.bytes[off].to_u32() | (dl.bytes[off + 1u64].to_u32() << 8u32) | (dl.bytes[off + 2u64].to_u32() << 16u32) | (dl.bytes[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn DrawList.read_f32(dl: DrawList, inst: u32, lane: u32) -> f32 {
+    std.f32.from_bits(dl.read_u32(inst, lane))
+}

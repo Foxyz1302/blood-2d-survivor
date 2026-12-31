@@ -1,0 +1,356 @@
+namespace ui
+
+pub const GLYPH_ATLAS_W: u32 = 1024u32
+pub const GLYPH_ATLAS_H: u32 = 1024u32
+
+@derive(Copy, Eq, Hash)
+struct GlyphKey {
+    face: u32,
+    glyph: u32,
+    size: u32,
+    sub: u32,
+}
+
+@derive(Copy)
+pub struct GlyphTile {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub ox: i32,
+    pub oy: i32,
+    pub ok: bool,
+}
+
+@derive(Copy)
+pub struct GlyphDirty {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub struct GlyphAtlas {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u8>,
+    tiles: Map<GlyphKey, GlyphTile>,
+    shelf_x: u32,
+    shelf_y: u32,
+    shelf_h: u32,
+    pub dirty: Vec<GlyphDirty>,
+    pub overflow: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn GlyphAtlas.new(w: u32, h: u32) -> GlyphAtlas {
+    GlyphAtlas {
+        w: w,
+        h: h,
+        px: Vec.filled(w.to_u64() * h.to_u64(), 0u8),
+        tiles: Map.new(),
+        shelf_x: 0u32,
+        shelf_y: 0u32,
+        shelf_h: 0u32,
+        dirty: [],
+        overflow: 0u64,
+        hits: 0u64,
+        misses: 0u64
+    }
+}
+
+pub fn GlyphAtlas.clear_cache(mut a: GlyphAtlas) {
+    a.tiles.clear()
+    a.shelf_x = 0u32
+    a.shelf_y = 0u32
+    a.shelf_h = 0u32
+    a.dirty.clear()
+    let n = a.px.len()
+    let i: u64 = 0u64
+    while i < n {
+        a.px[i] = 0u8
+        i += 1u64
+    }
+}
+
+priv fn GlyphAtlas.alloc(mut a: GlyphAtlas, w: u32, h: u32) -> Option<(u32, u32)> {
+    if w == 0u32 || h == 0u32 { return .Some((0u32, 0u32)) }
+    if w > a.w || h > a.h { return .None }
+    let x = a.shelf_x
+    let y = a.shelf_y
+    let sh = a.shelf_h
+    if x + w > a.w {
+        x = 0u32
+        y += sh + 1u32
+        sh = 0u32
+    }
+    if y + h > a.h { return .None }
+    let ox = x
+    let oy = y
+    a.shelf_x = x + w + 1u32
+    a.shelf_y = y
+    if h > sh { a.shelf_h = h } else { a.shelf_h = sh }
+    .Some((ox, oy))
+}
+
+pub fn glyph_tile(mut atlas: GlyphAtlas, mut fs: FontSet, face: fonts.FaceId, glyph: u32, size: f32, sub: u32) -> GlyphTile {
+    let bits = std.f32.to_bits(size)
+    let key = GlyphKey { face: face.ix, glyph: glyph, size: bits, sub: sub & 3u32 }
+    let cached = atlas.tiles.lookup(key)
+    if cached is .Some(t) {
+        atlas.hits += 1u64
+        return t
+    }
+    atlas.misses += 1u64
+    let q = fs.db.outline(face, glyph)
+    let empty = GlyphTile { x: 0u32, y: 0u32, w: 0u32, h: 0u32, ox: 0i32, oy: 0i32, ok: true }
+    if q.verbs.len() == 0u64 {
+        atlas.tiles.insert(key, empty)
+        return empty
+    }
+    let m = base.Affine { a: size, b: 0.0, c: 0.0, d: 0.0 - size, e: (sub & 3u32).to_f32() / 4.0, f: 0.0 }
+    let mask = raster.mask(q, m)
+    if mask.w == 0u32 || mask.h == 0u32 {
+        atlas.tiles.insert(key, empty)
+        return empty
+    }
+    let placed = atlas.alloc(mask.w, mask.h)
+    if placed is .None {
+        atlas.overflow += 1u64
+        atlas.tiles.insert(key, empty)
+        return empty
+    }
+    let (ax, ay) = placed ?? (0u32, 0u32)
+    let row: u32 = 0u32
+    while row < mask.h {
+        let src = (row * mask.w).to_u64()
+        let dst = ((ay + row) * atlas.w + ax).to_u64()
+        let col: u32 = 0u32
+        while col < mask.w {
+            atlas.px[dst + col.to_u64()] = mask.a[src + col.to_u64()]
+            col += 1u32
+        }
+        row += 1u32
+    }
+    let tile = GlyphTile {
+        x: ax,
+        y: ay,
+        w: mask.w,
+        h: mask.h,
+        ox: mask.x,
+        oy: mask.y,
+        ok: true
+    }
+    atlas.tiles.insert(key, tile)
+    atlas.dirty.push(GlyphDirty { x: ax, y: ay, w: mask.w, h: mask.h })
+    tile
+}
+
+pub fn GlyphAtlas.upload_dirty(mut a: GlyphAtlas, mut h: game.GpuHost) -> u32 needs { game.GpuApi } {
+    let n = a.dirty.len().to_u32()
+    if n == 0u32 { return 0u32 }
+    let i: u32 = 0u32
+    let sent: u32 = 0u32
+    while i < n {
+        let d = a.dirty[i.to_u64()]
+        if d.w > 0u32 && d.h > 0u32 {
+            let tmp = Vec.filled(d.w.to_u64() * d.h.to_u64(), 0u8)
+            let row: u32 = 0u32
+            while row < d.h {
+                let src = ((d.y + row) * a.w + d.x).to_u64()
+                let dst = (row * d.w).to_u64()
+                let col: u32 = 0u32
+                while col < d.w {
+                    tmp[dst + col.to_u64()] = a.px[src + col.to_u64()]
+                    col += 1u32
+                }
+                row += 1u32
+            }
+            if game.gpu_upload_tex_rect(mut h, game.GPU_UI_GLYPH_SLOT, d.x, d.y, d.w, d.h, tmp.view_of(), d.w) == 0 {
+                sent += 1u32
+            }
+        }
+        i += 1u32
+    }
+    a.dirty.clear()
+    sent
+}
+
+pub const MEASURE_CACHE_SLOTS: u32 = 128u32
+
+pub struct FontSet {
+    pub db: fonts.FontDb,
+    pub regular: fonts.FaceId,
+    pub bold: fonts.FaceId,
+    pub loaded: bool,
+    cache_keys: [u64; 128],
+    cache_vals: [f32; 128],
+    cache_used: [bool; 128],
+    cache_next: u32,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+pub fn FontSet.new() -> FontSet {
+    FontSet {
+        db: fonts.FontDb.new(),
+        regular: fonts.FaceId { ix: 0u32 },
+        bold: fonts.FaceId { ix: 0u32 },
+        loaded: false,
+        cache_keys: [0u64; 128],
+        cache_vals: [0.0; 128],
+        cache_used: [false; 128],
+        cache_next: 0u32,
+        cache_hits: 0u64,
+        cache_misses: 0u64
+    }
+}
+
+pub fn FontSet.load_default(mut fs: FontSet) needs { std.sys.Fs } {
+    let reg = try { std.sys.Fs.read("assets/fonts/LiberationSans-Regular.ttf")? } catch { std.sys.IoError { .. } => [] }
+    let bold = try { std.sys.Fs.read("assets/fonts/LiberationSans-Bold.ttf")? } catch { std.sys.IoError { .. } => [] }
+    if reg.len() == 0u64 || bold.len() == 0u64 {
+        fs.loaded = false
+        return
+    }
+    fs.db.add_file("LiberationSans-Regular.ttf", move reg)
+    fs.db.add_file("LiberationSans-Bold.ttf", move bold)
+    let rq = fonts.Query { families: ["Liberation Sans"], weight: 400u16 }
+    fs.regular = fs.db.select(rq, 'A')
+    let bq = fonts.Query { families: ["Liberation Sans"], weight: 700u16 }
+    fs.bold = fs.db.select(bq, 'A')
+    fs.loaded = true
+}
+
+pub fn FontSet.face(fs: FontSet, bold: bool) -> fonts.FaceId {
+    if bold { fs.bold } else { fs.regular }
+}
+
+priv fn fnv_bytes(mut_hash: u64, bytes: [u8]) -> u64 {
+    let h: u64 = mut_hash
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+pub fn FontSet.measure(mut fs: FontSet, text: str, size: f32, bold: bool) -> f32 {
+    if text.len() == 0u64 || size <= 0.0 { return 0.0 }
+    let key = fnv_bytes(1469598103934665603u64, text)
+    key = std.u64.wrapping_mul(key ^ std.f32.to_bits(size).to_u64(), 1099511628211u64)
+    key = std.u64.wrapping_mul(key ^ (if bold { 1u64 } else { 0u64 }), 1099511628211u64)
+    let slot: u32 = 0u32
+    while slot < MEASURE_CACHE_SLOTS {
+        if fs.cache_used[slot.to_u64()] && fs.cache_keys[slot.to_u64()] == key {
+            fs.cache_hits += 1u64
+            return fs.cache_vals[slot.to_u64()]
+        }
+        slot += 1u32
+    }
+    fs.cache_misses += 1u64
+    let face = fs.face(bold)
+    let run = fs.db.shape(text, face, fonts.ShapeOptions { size: size })
+    let w = run.width
+    let at = fs.cache_next.to_u64()
+    fs.cache_keys[at] = key
+    fs.cache_vals[at] = w
+    fs.cache_used[at] = true
+    fs.cache_next = (fs.cache_next + 1u32) % MEASURE_CACHE_SLOTS
+    w
+}
+
+pub fn FontSet.clear_measure_cache(mut fs: FontSet) {
+    let i: u32 = 0u32
+    while i < MEASURE_CACHE_SLOTS {
+        fs.cache_used[i.to_u64()] = false
+        i += 1u32
+    }
+    fs.cache_next = 0u32
+}
+
+pub fn FontSet.line_height(mut fs: FontSet, size: f32, bold: bool) -> f32 {
+    let m = fs.db.metrics(fs.face(bold), size)
+    m.ascent + m.descent + m.line_gap
+}
+
+pub fn FontSet.ascent(mut fs: FontSet, size: f32, bold: bool) -> f32 {
+    fs.db.metrics(fs.face(bold), size).ascent
+}
+
+pub fn FontSet.wrap(mut fs: FontSet, text: str, size: f32, max_w: f32, bold: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() == 0u64 { return out }
+    let lim = std.num.max(max_w, 1.0)
+    let space_w = fs.measure(" ", size, bold)
+    for para in text.split("\n") {
+        if para.len() == 0u64 {
+            out.push("")
+            continue
+        }
+        let words = para.split(" ")
+        let line: str = ""
+        let lw: f32 = 0.0
+        for w in words {
+            let ww = fs.measure(w, size, bold)
+            if line.len() > 0u64 && lw + space_w + ww > lim {
+                out.push("${line}")
+                line = "${w}"
+                lw = ww
+            } else if line.len() == 0u64 {
+                line = "${w}"
+                lw = ww
+            } else {
+                line = "${line} ${w}"
+                lw += space_w + ww
+            }
+        }
+        out.push("${line}")
+    }
+    out
+}
+
+pub fn text_draw_line(
+    mut dl: DrawList,
+    mut atlas: GlyphAtlas,
+    mut fs: FontSet,
+    x: f32,
+    y_top: f32,
+    text: str,
+    size: f32,
+    bold: bool,
+    color: Rgba
+) -> f32 {
+    let scale = dl.scale
+    if text.len() == 0u64 || size <= 0.0 || color.a <= 0.0 { return 0.0 }
+    let psize = size * scale
+    let face = fs.face(bold)
+    let m = fs.db.metrics(face, psize)
+    let baseline = std.f32.floor(y_top * scale + 0.5) + m.ascent
+    let run = fs.db.shape(text, face, fonts.ShapeOptions { size: psize })
+    let pen = x * scale
+    let i: u64 = 0u64
+    while i < run.glyphs.len() {
+        let g = run.glyphs[i]
+        let gx = pen + g.dx
+        pen += g.advance
+        let ax = gx + 0.125
+        let ix = std.f32.floor(ax)
+        let sub = (std.f32.floor((ax - ix) * 4.0).to_i32() & 3i32).to_u32()
+        let iy = std.f32.floor(baseline - g.dy + 0.5)
+        let tile = glyph_tile(mut atlas, mut fs, face, g.id, psize, sub)
+        if tile.ok && tile.w > 0u32 && tile.h > 0u32 {
+            let px = ix + tile.ox.to_f32()
+            let py = iy + tile.oy.to_f32()
+            dl.glyph(px, py, tile.w.to_f32(), tile.h.to_f32(), tile.x, tile.y, color)
+        }
+        i += 1u64
+    }
+    run.width / scale
+}
+
+pub fn glyph_latin1_tests() -> u32 {
+    0u32
+}

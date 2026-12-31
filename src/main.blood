@@ -91,9 +91,10 @@ priv fn update_window_title(win: bgpu_window.Window, idx: u32) needs { WindowApi
 
 priv fn print_hotkeys() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("native presets: 1 Minimal 128x56 d8 | 2 Low 256x112 d8 | 3 Medium 256x112 d16 | 4 High 512x224 d8 | 5 Ultra 512x224 d16")
-    std.sys.Stdio.eprintln("hotkeys: [ / ] cycle quality | P frame-time summary | H or ? help | F1 debug menu | F2 HUD | F3 debug draw | F11/Alt+Enter fullscreen | Esc quit/close menu")
+    std.sys.Stdio.eprintln("hotkeys: [ / ] cycle quality | P frame-time summary | H or ? help | F1 debug menu | F2 HUD | F3 debug draw | F4 game UI demo | F11/Alt+Enter fullscreen | Esc quit/close menu")
     std.sys.Stdio.eprintln("debug env: B2D_DEBUG_UI=1|hud|menu|all  B2D_DEBUG_DRAW=tiles,physics,rays,lights,labels,all|none  B2D_DEBUG_LOGO=0|1  B2D_SIZE=WxH (capture)")
     std.sys.Stdio.eprintln("display env: B2D_PRESENT=fifo|mailbox|immediate|fifo_relaxed (default fifo vsync)  B2D_FPS_CAP=0|N (0/off = no extra cap; tuning.json fps_cap live otherwise)")
+    std.sys.Stdio.eprintln("game ui env: B2D_UI=open|window|tooltip|scroll|focus|drag|context|typed|tab1|tab2  B2D_UI_SCALE=0.75..2.5  B2D_DPI_SCALE=1..3  (P prints UI timings when open)")
 }
 
 priv fn print_frame_stats(samples: [u64], count: u64, total: u64) needs { std.sys.Stdio } {
@@ -139,6 +140,79 @@ priv fn apply_native_quality(mut g: Game, mut h: GpuHost, win: bgpu_window.Windo
 priv fn close_input_audio(mut a: Audio, pad: u64) needs { SdlAudio, SdlPad } {
     if pad != 0u64 { SdlPad.close_gamepad(pad) }
     if a.stream != 0u64 { audio_close(mut a) }
+}
+
+pub fn env_ui_scenario() -> str needs { std.sys.Env } {
+  let raw = std.sys.Env.var("B2D_UI")
+  if raw is .Some(v) {
+    if v.len() == 0u64 || v == "off" || v == "none" { return "" }
+    return "${v}"
+  }
+  ""
+}
+
+priv fn parse_env_f32(name: str, def: f32) -> f32 needs { std.sys.Env } {
+  if std.sys.Env.var(name) is .Some(v) {
+    let n = try { std.num.parse_f32(v)? } catch { std.Malformed { .. } => def }
+    return n
+  }
+  def
+}
+
+pub fn env_ui_user_scale() -> f32 needs { std.sys.Env } {
+  std.num.clamp(parse_env_f32("B2D_UI_SCALE", 1.0), 0.5, 3.0)
+}
+
+pub fn env_ui_display_override() -> Option<f32> needs { std.sys.Env } {
+  let raw = std.sys.Env.var("B2D_DPI_SCALE")
+  if raw is .Some(v) {
+    let n = try { std.num.parse_f32(v)? } catch { std.Malformed { .. } => 0.0 }
+    if n >= 0.5 && n <= 4.0 { return .Some(n) }
+  }
+  .None
+}
+
+priv fn ui_is_delete_code(code: u32) -> bool {
+  if std.os.target() is .Windows { return code == 46u32 }
+  code == 65535u32
+}
+
+priv fn ui_is_home_code(code: u32) -> bool {
+  if std.os.target() is .Windows { return code == 36u32 }
+  code == 65360u32
+}
+
+priv fn ui_is_end_code(code: u32) -> bool {
+  if std.os.target() is .Windows { return code == 35u32 }
+  code == 65367u32
+}
+
+priv fn ui_is_pgup_code(code: u32) -> bool {
+  if std.os.target() is .Windows { return code == 33u32 }
+  code == 65365u32
+}
+
+priv fn ui_is_pgdn_code(code: u32) -> bool {
+  if std.os.target() is .Windows { return code == 34u32 }
+  code == 65366u32
+}
+
+priv fn ui_append_key_text(mut out: Vec<u8>, key: bgpu_window.Key, shift: bool, ctrl: bool) {
+  if key is .Char(c) {
+    let ch = c
+    if c >= 65u8 && c <= 90u8 {
+      let lc = c + 32u8
+      if ctrl { ch = lc } else if shift { ch = c } else { ch = lc }
+    }
+    out.push(ch)
+  } else if key is .Other(code) {
+    if std.os.target() is .Windows {
+      return
+    }
+    if code >= 32u32 && code < 127u32 {
+      out.push(code.to_u8())
+    }
+  }
 }
 
 priv fn env_debug_ui() -> DebugUi needs { std.sys.Env } {
@@ -208,6 +282,7 @@ priv fn key_is_f(key: bgpu_window.Key, n: u32) -> bool {
             if n == 1u32 { return code == 112u32 }
             if n == 2u32 { return code == 113u32 }
             if n == 3u32 { return code == 114u32 }
+            if n == 4u32 { return code == 115u32 }
             if n == 11u32 { return code == 122u32 }
             return false
         }
@@ -215,7 +290,7 @@ priv fn key_is_f(key: bgpu_window.Key, n: u32) -> bool {
             return code == 65470u32 + (n - 1u32)
         }
         if std.os.target() is .MacOs {
-            let mc: u32 = if n == 1u32 { 122u32 } else if n == 2u32 { 120u32 } else if n == 3u32 { 99u32 } else if n == 11u32 { 103u32 } else { 0u32 }
+            let mc: u32 = if n == 1u32 { 122u32 } else if n == 2u32 { 120u32 } else if n == 3u32 { 99u32 } else if n == 4u32 { 118u32 } else if n == 11u32 { 103u32 } else { 0u32 }
             return mc != 0u32 && code == mc
         }
     }
@@ -280,11 +355,46 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
     debug.live = true
     debug.quality = quality
     let fps_env = env_fps_cap()
+    let gui = ui.game_ui_new()
+    ui.game_ui_load(mut gui)
+    let ui_user_scale = env_ui_user_scale()
+    let ui_disp_override = env_ui_display_override()
+    let ui_scenario = env_ui_scenario()
+    let ui_disp0 = if ui_disp_override is .Some(d) { d } else { bgpu_window.Window.display_scale(win) }
+    ui.game_ui_set_scales(mut gui, ui_user_scale, ui_disp0)
+    if ui_scenario.len() > 0u64 {
+        let (sw0, sh0) = bgpu_window.Window.size(win)
+        ui.game_ui_scenario(mut gui, ui_scenario, if sw0 > 0u32 { sw0 } else { SCENE_W.to_u32() }, if sh0 > 0u32 { sh0 } else { SCENE_H.to_u32() })
+    }
+    let ui_down: bool = false
+    let shift_down: bool = false
+    let ctrl_down: bool = false
+    let ui_text_bytes = Vec.with_capacity(32u64)
     update_window_title(win, quality)
     print_hotkeys()
     while !quit && bgpu_window.Window.is_open(win) {
         let frame_start = Sdl.ticks_ns()
         let click: bool = false
+        let ui_pressed: bool = false
+        let ui_released: bool = false
+        let ui_moved: bool = false
+        let ui_right_pressed: bool = false
+        let ui_wheel: f32 = 0.0
+        let ui_key_tab: bool = false
+        let ui_key_enter: bool = false
+        let ui_key_space: bool = false
+        let ui_key_escape: bool = false
+        let ui_key_backspace: bool = false
+        let ui_key_delete: bool = false
+        let ui_key_left: bool = false
+        let ui_key_right: bool = false
+        let ui_key_up: bool = false
+        let ui_key_down: bool = false
+        let ui_key_home: bool = false
+        let ui_key_end: bool = false
+        let ui_key_page_up: bool = false
+        let ui_key_page_down: bool = false
+        ui_text_bytes.clear()
         while true {
             let ev = bgpu_window.Window.next_event(mut win)
             if ev is .None { break }
@@ -295,6 +405,29 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                 .Key { key, pressed } => {
                     let bit = key_bit(key)
                     if key is .Alt { alt_down = pressed }
+                    if key is .Shift { shift_down = pressed }
+                    if key is .Control { ctrl_down = pressed }
+                    if pressed && !debug.menu_open && ui.game_ui_visible(gui) {
+                        if key is .Tab { ui_key_tab = true }
+                        if key is .Enter { ui_key_enter = true }
+                        if key is .Space { ui_key_space = true }
+                        if key is .Escape { ui_key_escape = true }
+                        if key is .Backspace { ui_key_backspace = true }
+                        if key is .Left { ui_key_left = true }
+                        if key is .Right { ui_key_right = true }
+                        if key is .Up { ui_key_up = true }
+                        if key is .Down { ui_key_down = true }
+                        if key is .Char(_) || key is .Other(_) {
+                            ui_append_key_text(mut ui_text_bytes, key, shift_down, ctrl_down)
+                        }
+                        if key is .Other(code) {
+                            if ui_is_delete_code(code) { ui_key_delete = true }
+                            if ui_is_home_code(code) { ui_key_home = true }
+                            if ui_is_end_code(code) { ui_key_end = true }
+                            if ui_is_pgup_code(code) { ui_key_page_up = true }
+                            if ui_is_pgdn_code(code) { ui_key_page_down = true }
+                        }
+                    }
                     if key_is_f(key, 11u32) && pressed {
                         toggle_fullscreen(mut win)
                     } else if pressed && key is .Enter && alt_down {
@@ -306,9 +439,17 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                         debug.hud_on = !debug.hud_on
                     } else if pressed && key_is_f(key, 3u32) {
                         debug.layers = if debug.layers != 0u32 { 0u32 } else { DBG_TILES | DBG_PHYSICS | DBG_RAYS }
+                    } else if pressed && key_is_f(key, 4u32) {
+                        ui.game_ui_toggle(mut gui)
                     } else if pressed && key is .Escape {
                         if debug.menu_open {
                             debug.menu_open = false
+                        } else if ui.game_ui_visible(gui) {
+                            if gui.demo.ctx_open || gui.f.rt.carry.active {
+                                // UI consumes Escape to cancel the popup or carried cell.
+                            } else {
+                                ui.game_ui_close_ui(mut gui)
+                            }
                         } else {
                             quit = true
                         }
@@ -328,6 +469,10 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                                 debug.cursor = row
                                 quality = debug_activate_row(mut g, mut debug, mut h, win, row, 1i32, quality)
                             }
+                        }
+                    } else if ui.game_ui_visible(gui) && gui.demo.modal {
+                        if bit != 0u32 {
+                            if pressed { held = held | bit } else { held = held & (0xFFFFFFFFu32 ^ bit) }
                         }
                     } else {
                         if pressed {
@@ -349,6 +494,12 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                                         std.sys.Stdio.eprintln("gpu-time: compute=${std.f64.round(c_ms * r2) / r2} ms draw=${std.f64.round(d_ms * r2) / r2} ms")
                                     } else {
                                         std.sys.Stdio.eprintln("gpu-time: unavailable (timestamp query unsupported)")
+                                    }
+                                    if ui.game_ui_visible(gui) {
+                                        let r2: f64 = 100.0
+                                        let b_ms = gui.last_build_ns.to_f64() / 1000000.0
+                                        let p_ms = gui.last_prepare_ns.to_f64() / 1000000.0
+                                        std.sys.Stdio.eprintln("ui: build=${std.f64.round(b_ms * r2) / r2} ms prepare=${std.f64.round(p_ms * r2) / r2} ms instances=${gui.last_instances} rows=${gui.last_rows} dropped=${gui.last_dropped}")
                                     }
                                 },
                                 .Char(72u8) => print_hotkeys(),
@@ -432,12 +583,27 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                 .MouseMoved { x, y } => {
                     mouse_x = x
                     mouse_y = y
+                    ui_moved = true
                 },
                 .MouseButton { button, pressed } => {
-                    if button is .Left && pressed { click = true }
+                    if button is .Left {
+                        if pressed {
+                            click = true
+                            if !debug.menu_open { ui_pressed = true }
+                            ui_down = true
+                        } else {
+                            if !debug.menu_open { ui_released = true }
+                            ui_down = false
+                        }
+                    }
+                    if button is .Right && pressed && !debug.menu_open {
+                        ui_right_pressed = true
+                    }
                 },
                 .MouseMotion { .. } => (),
-                .Scrolled(_) => ()
+                .Scrolled(v) => {
+                    if !debug.menu_open { ui_wheel += v }
+                }
             }
         }
         if quit || !bgpu_window.Window.is_open(win) { break }
@@ -454,8 +620,71 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
         if win_w > 0u32 && win_h > 0u32 { gpu_host_resize(mut h, win_w, win_h) }
         let ui_sc = ui_scale(out_w, out_h)
         debug.hover_row = if debug.menu_open { menu_mouse_row(mouse_x, mouse_y, out_w, out_h, ui_sc) } else { -1i32 }
+        let ui_disp = if ui_disp_override is .Some(d) { d } else { bgpu_window.Window.display_scale(win) }
+        ui.game_ui_set_scales(mut gui, ui_user_scale, ui_disp)
+        let ui_visible = ui.game_ui_visible(gui)
+        let ui_modal = ui_visible && gui.demo.modal
+        let ui_in = ui.input_empty()
+        if ui_visible && !debug.menu_open {
+            let us = gui.eff_scale
+            ui_in.pointer_x = mouse_x / us
+            ui_in.pointer_y = mouse_y / us
+            ui_in.pointer_down = ui_down
+            ui_in.pointer_pressed = ui_pressed
+            ui_in.pointer_released = ui_released
+            ui_in.pointer_moved = ui_moved
+            ui_in.right_pressed = ui_right_pressed
+            ui_in.wheel = ui_wheel
+            ui_in.mod_shift = shift_down
+            ui_in.mod_ctrl = ctrl_down
+            let allow_keys = gui.demo.modal || gui.demo.ctx_open
+            if allow_keys {
+                ui_in.key_tab = ui_key_tab
+                ui_in.key_enter = ui_key_enter
+                ui_in.key_space = ui_key_space
+                ui_in.key_escape = ui_key_escape
+                ui_in.key_backspace = ui_key_backspace
+                ui_in.key_delete = ui_key_delete
+                ui_in.key_left = ui_key_left
+                ui_in.key_right = ui_key_right
+                ui_in.key_up = ui_key_up
+                ui_in.key_down = ui_key_down
+                ui_in.key_home = ui_key_home
+                ui_in.key_end = ui_key_end
+                ui_in.key_page_up = ui_key_page_up
+                ui_in.key_page_down = ui_key_page_down
+                if ui_text_bytes.len() > 0u64 {
+                    let txt = try { std.text.from_utf8_slice(ui_text_bytes.view_of())? } catch { std.Malformed { .. } => "" }
+                    ui_in.text = txt
+                }
+            } else {
+                ui_in.key_escape = ui_key_escape
+            }
+        } else {
+            ui_in.pointer_x = -1000.0
+            ui_in.pointer_y = -1000.0
+        }
+        ui_pressed = false
+        ui_released = false
+        ui_moved = false
+        ui_right_pressed = false
+        ui_wheel = 0.0
+        ui_key_tab = false
+        ui_key_enter = false
+        ui_key_space = false
+        ui_key_escape = false
+        ui_key_backspace = false
+        ui_key_delete = false
+        ui_key_left = false
+        ui_key_right = false
+        ui_key_up = false
+        ui_key_down = false
+        ui_key_home = false
+        ui_key_end = false
+        ui_key_page_up = false
+        ui_key_page_down = false
         let pad_input = if pad != 0u64 { pad_read(pad) } else { 0u32 }
-        let frame_input = if debug.menu_open { 0u32 } else { held | pad_input }
+        let frame_input = if debug.menu_open || ui_modal { 0u32 } else { held | pad_input }
         let step_t0 = std.perf.now_ns()
         let steps: u64 = 0u64
         while acc >= 16666667u64 && steps < 5u64 {
@@ -470,6 +699,7 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
             audio_tone(mut audio, 480.0, 0.035, 0.06)
         }
         reload_assets(mut g, mut h)
+        if ui_visible { ui.game_ui_reload(mut gui, mut h) }
         let alpha = std.num.clamp(acc.to_f32() / 16666667.0, 0.0, 1.0)
         let ipx = g.prev_px + (g.px - g.prev_px) * alpha
         let ipy = g.prev_py + (g.py - g.prev_py) * alpha
@@ -481,6 +711,8 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                 if debug.hover_row >= 0i32 {
                     quality = debug_activate_row(mut g, mut debug, mut h, win, debug.hover_row.to_u32(), 1i32, quality)
                 }
+            } else if ui_visible {
+                // Game UI owns pointer clicks while open; do not spawn world click sounds.
             } else {
                 let (wx0, wy0) = window_to_world(mouse_x, mouse_y, out_w, out_h, vx, vy_cam, vw, vh)
                 let (wx, wy) = sound_clamp_to_scene(wx0, wy0)
@@ -508,6 +740,18 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
             Passes.clear_overlay(mut g.passes)
         }
         let ui_ns = Sdl.ticks_ns() - ui_t0
+        if ui_visible {
+            ui.game_ui_frame(mut gui, ui_in, out_w, out_h, frame_dt)
+            let up0 = Sdl.ticks_ns()
+            let _ = ui.game_ui_prepare(mut gui, mut h)
+            let ui_prep_ns = Sdl.ticks_ns() - up0
+            if ui.game_ui_visible(gui) && gui.last_dropped > 0u32 {
+                // capped draw list; reported through --bench
+                let _ = ui_prep_ns
+            }
+        } else {
+            gpu_ui_clear(mut h)
+        }
         let ft0 = Sdl.ticks_ns()
         let _ = Passes.frame(mut g.passes, mut h, g.albedo, g.occ, g.normal, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.tilt, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, false)
         if gpu_time_ns(mut h, mut GPU_TIMES.slice_mut(0, 2)) == 1 {
@@ -629,7 +873,7 @@ priv fn scripted_input(i: u64, dark: bool) -> u32 {
     input
 }
 
-priv fn render_readback(mut g: Game, mut h: GpuHost, mut d: DebugUi, out_w: u32, out_h: u32) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Stdio, std.sys.Env } {
+priv fn render_readback(mut g: Game, mut h: GpuHost, mut d: DebugUi, out_w: u32, out_h: u32) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let fx = std.f32.cos(g.facing)
     let fy = std.f32.sin(g.facing)
     let (vx, vy_cam, vw, vh) = camera_view(g.px, g.py, out_w, out_h)
@@ -651,6 +895,18 @@ priv fn render_readback(mut g: Game, mut h: GpuHost, mut d: DebugUi, out_w: u32,
         Passes.set_overlay_rects(mut g.passes, mut h, d.canvas.px.view_of(), d.out_w, d.out_h, d.canvas.up)
     } else {
         Passes.clear_overlay(mut g.passes)
+    }
+    let ui_scenario = env_ui_scenario()
+    if ui_scenario.len() > 0u64 {
+        let gui = ui.game_ui_new()
+        ui.game_ui_load(mut gui)
+        let user = env_ui_user_scale()
+        let disp = env_ui_display_override() ?? 1.0
+        ui.game_ui_set_scales(mut gui, user, disp)
+        ui.game_ui_scenario(mut gui, ui_scenario, out_w, out_h)
+        let _ = ui.game_ui_prepare(mut gui, mut h)
+    } else {
+        gpu_ui_clear(mut h)
     }
     let k: u64 = 0u64
     while k < settle {
@@ -839,7 +1095,7 @@ priv fn run_jump_test(mut g: Game) -> u8 needs { Box2d, std.sys.Stdio } {
     0
 }
 
-priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi, Sdl, UiRaster, Box2d, std.sys.Stdio, std.sys.Env } {
+priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi, Sdl, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let debug = env_debug_ui()
     let debug_on = debug_ui_visible(debug)
     debug.live = true
@@ -859,10 +1115,23 @@ priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi
     } else {
         Passes.clear_overlay(mut g.passes)
     }
+    let gui_scenario = env_ui_scenario()
+    let gui_on = gui_scenario.len() > 0u64
+    let gui = ui.game_ui_new()
+    if gui_on {
+        ui.game_ui_load(mut gui)
+        ui.game_ui_set_scales(mut gui, env_ui_user_scale(), env_ui_display_override() ?? 1.0)
+        ui.game_ui_scenario(mut gui, gui_scenario, SCENE_W.to_u32(), SCENE_H.to_u32())
+    } else {
+        gpu_ui_clear(mut h)
+    }
+    let gui_build_ns: u64 = 0u64
+    let gui_prep_ns: u64 = 0u64
     let t0 = std.perf.now_ns()
-    let gts = Vec.filled<u64>(2, 0u64)
+    let gts = Vec.filled<u64>(if gui_on { 3u64 } else { 2u64 }, 0u64)
     let compute_samples = Vec.filled<u64>(frames, 0u64)
     let draw_samples = Vec.filled<u64>(frames, 0u64)
+    let ui_samples = Vec.filled<u64>(frames, 0u64)
     let nsamples: u64 = 0u64
     let i: u64 = 0u64
     while i < frames {
@@ -877,10 +1146,21 @@ priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi
             ui_upload_ns += ui_t2 - ui_t1
             ui_ns_total += ui_t2 - ui_t0
         }
+        if gui_on {
+            let gb0 = std.perf.now_ns()
+            ui.game_ui_frame(mut gui, ui.input_empty(), SCENE_W.to_u32(), SCENE_H.to_u32(), DT)
+            let gb1 = std.perf.now_ns()
+            let _ = ui.game_ui_prepare(mut gui, mut h)
+            let gb2 = std.perf.now_ns()
+            gui_build_ns += gb1 - gb0
+            gui_prep_ns += gb2 - gb1
+        }
         let _ = Passes.frame(mut g.passes, mut h, g.albedo, g.occ, g.normal, g.dirty, g.dirty_rects.view_of(), g.px, g.py, 1.0, 0.0, g.tilt, g.flash_mode, g.time, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
-        if gpu_time_ns(mut h, mut gts.slice_mut(0, 2)) == 1 {
+        let ts_len: u64 = if gui_on { 3u64 } else { 2u64 }
+        if gpu_time_ns(mut h, mut gts.slice_mut(0, ts_len)) == 1 {
             compute_samples[nsamples] = gts[0]
             draw_samples[nsamples] = gts[1]
+            if gui_on { ui_samples[nsamples] = gts[2] }
             nsamples += 1u64
         }
         g.dirty = false
@@ -896,12 +1176,19 @@ priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi
     } else {
         std.sys.Stdio.eprintln("bench: ${dt} ms/frame (${frames} frames)")
     }
+    if gui_on {
+        let gb_ms = gui_build_ns.to_f64() / 1000000.0 / frames.to_f64()
+        let gp_ms = gui_prep_ns.to_f64() / 1000000.0 / frames.to_f64()
+        std.sys.Stdio.eprintln("ui: build=${gb_ms} ms/frame prepare=${gp_ms} ms/frame instances=${gui.last_instances} rows=${gui.last_rows} dropped=${gui.last_dropped}")
+    }
     let drain: u64 = 0u64
     while nsamples == 0u64 && drain < 100u64 {
         Sdl.delay(1u32)
-        if gpu_time_ns(mut h, mut gts.slice_mut(0, 2)) == 1 {
+        let ts_len: u64 = if gui_on { 3u64 } else { 2u64 }
+        if gpu_time_ns(mut h, mut gts.slice_mut(0, ts_len)) == 1 {
             compute_samples[0] = gts[0]
             draw_samples[0] = gts[1]
+            if gui_on { ui_samples[0] = gts[2] }
             nsamples = 1u64
         }
         drain += 1u64
@@ -916,7 +1203,15 @@ priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi
         let dp50 = draw_samples[nsamples / 2u64].to_f64() / 1000000.0
         let cmax = compute_samples[nsamples - 1u64].to_f64() / 1000000.0
         let dmax = draw_samples[nsamples - 1u64].to_f64() / 1000000.0
-        std.sys.Stdio.eprintln("gpu-time: compute p50=${std.f64.round(cp50 * r2) / r2} max=${std.f64.round(cmax * r2) / r2} ms | draw p50=${std.f64.round(dp50 * r2) / r2} max=${std.f64.round(dmax * r2) / r2} ms (${nsamples} samples)")
+        if gui_on {
+            let us = ui_samples.slice_mut(0, nsamples)
+            us.sort()
+            let up50 = ui_samples[nsamples / 2u64].to_f64() / 1000000.0
+            let umax = ui_samples[nsamples - 1u64].to_f64() / 1000000.0
+            std.sys.Stdio.eprintln("gpu-time: compute p50=${std.f64.round(cp50 * r2) / r2} max=${std.f64.round(cmax * r2) / r2} ms | draw p50=${std.f64.round(dp50 * r2) / r2} max=${std.f64.round(dmax * r2) / r2} ms | ui p50=${std.f64.round(up50 * r2) / r2} max=${std.f64.round(umax * r2) / r2} ms (${nsamples} samples)")
+        } else {
+            std.sys.Stdio.eprintln("gpu-time: compute p50=${std.f64.round(cp50 * r2) / r2} max=${std.f64.round(cmax * r2) / r2} ms | draw p50=${std.f64.round(dp50 * r2) / r2} max=${std.f64.round(dmax * r2) / r2} ms (${nsamples} samples)")
+        }
     } else {
         std.sys.Stdio.eprintln("gpu-time: unavailable (timestamp query unsupported)")
     }
