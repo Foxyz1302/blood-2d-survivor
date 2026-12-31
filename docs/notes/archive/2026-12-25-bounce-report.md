@@ -1,5 +1,7 @@
 # Bounce / GI for dynamic Blood 2D lighting — options & recommendation
 
+**Status:** historical — 2026-12-25 research; bounce shipped instead as temporal albedo bounce/coupling (`../2026-12-29-flash-bounce.md`), not a second sweep. Archived; text below preserved.
+
 **Bottom line:** ship **A, an optional sequential one-bounce sweep**, at **256×112** (bounce with 8 dirs, direct 8 or 16). It should land at **~5–6 ms** on the GTX 1080, inside the ~8 ms budget. A full second sweep at **512×224** does not fit; keep 512×224 as direct-only (or coarse bounce at 128×56). Do **not** build Radiance Cascades/HRC for this feature: high implementation cost, more memory, artifacts, and published HRC does not give reflective wall bounce for free. Use ambient/irradiance blur as the fallback.
 
 *Caveat:* `src/passes.blood` currently declares `LIGHT_W=1024, LIGHT_H=448, DIRS=16`; confirm the live preset constants. Numbers below are interpolations of the 2026-12-25 audit (512×218 / 256×109, C1+DDA+early-out); they are planning estimates, not new measurements. The audit's `run_window` time excludes GPU completion — verify with GPU timestamps.

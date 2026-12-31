@@ -1,7 +1,9 @@
 # Modding design notes (2026-12-29)
 
-Status: speculative design, **not scheduled or implemented**. Blood pin at time of writing: 0.0.26.
-Detailed evidence, code citations and URL indexes live in `/mnt/torrents/Projects/blood/research-2026-12-28/`:
+**Status:** current design proposal — speculative, not scheduled or implemented. Blood pin at time of writing: 0.0.26.
+
+Detailed evidence, code citations and URL indexes live in the external research library
+`/mnt/torrents/Projects/blood/research-2026-12-28/reports/` (see its `README.md`):
 `moddable-game-designs.md`, `blood-wasm-modding-feasibility.md`, `novel-modding-architectures.md`,
 `bitey-datadriven-audit.md`, `deep-blood-tools.md`, `bandage-and-gaps.md`.
 
@@ -78,7 +80,7 @@ host:
 ## Cheap insurance to do as the game grows (no mod system required yet)
 
 - `schema_version` and `game_api_version` on every JSON root; `gen_version` in saves
-  (already in `docs/notes/2026-12-25-world-arch.md`).
+  (already in `docs/notes/archive/2026-12-25-world-arch.md`).
 - Namespaced string IDs and `Catalog<T>` inheritance (`LayerDef`, `EnemyDef`,
   `HazardDef`) when `world-arch.md` phase 5 starts.
 - Generational entity IDs in `src/ecs.blood` — current free-list reuse is unsafe for

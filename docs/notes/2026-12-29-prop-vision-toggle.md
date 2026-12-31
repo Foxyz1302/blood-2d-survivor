@@ -1,5 +1,7 @@
 # Prop vision blocking toggle (2026-12-29)
 
+**Status:** current — implemented on main; supersedes archived `archive/2026-12-29-prop-vision.md`.
+
 - Decision: physics props should not all block vision; only large/natural
   occluders (log/plank/boulder) do, while small crates/balls and built pieces
   stay light-only. Live dial `props_block_vision` (uniform offset 200, free

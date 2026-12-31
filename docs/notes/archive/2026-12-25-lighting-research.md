@@ -1,5 +1,7 @@
 # 2D Lighting & GI Research — Radiance Cascades / HRC vs. the World-Anchored Sweep
 
+**Status:** historical — 2026-12-25 research; sweep architecture retained and later optimized; current architecture in `../../../AGENTS.md`. Archived; text below preserved.
+
 **For:** Blood 2D Survivor POC (WGSL + wgpu-native / WebGPU, GTX 1080 target, 60 fps, ~50% GPU budget)
 **Date:** 2026-12-25
 **Scope:** online research plus a read-only inspection of `/tmp/opencode/blood-game-v2` (`shaders/*.wgsl`, `src/passes_core.blood`, `web/app.js`). No project files were modified and no GPU benchmarks were run here. All timings below are third-party published numbers, not measurements of Blood.

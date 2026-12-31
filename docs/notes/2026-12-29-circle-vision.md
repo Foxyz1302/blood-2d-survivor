@@ -1,5 +1,7 @@
 # Finite-radius viewer disk visibility (2026-12-29)
 
+**Status:** current — implemented on main; supersedes archived `archive/2026-12-29-vision-tuned2.md` (and its predecessors).
+
 Branch `exp/circle-vision` on canonical `main` @ `87e1529`, Blood 0.0.26,
 bgpu-native v0.1.4, GTX 1080.
 

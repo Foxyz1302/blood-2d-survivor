@@ -1,5 +1,7 @@
 # Controller merge, camera smoothing, prop lighting (2026-12-29)
 
+**Status:** current — controller/camera merge and prop paint hooks implemented on main; prop `occ` encoding was later refined by `2026-12-29-prop-vision-toggle.md`.
+
 - Merged `exp/controller2` (`a58d1ff`) into `exp/fixes-combined`; resolved uniform
   conflict by moving player capsule cos/sin into free slots 192/196
   (`player_cos`/`player_sin`); `mask_aa_strength` stays 184, `flash_bounce_gain`

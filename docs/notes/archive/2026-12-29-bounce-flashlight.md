@@ -1,5 +1,7 @@
 # 2026-12-29 — bounce + shadowed flashlight (exp/bounce)
 
+**Status:** superseded — in-sweep flashlight replaced by analytic direct light (`../2026-12-29-analytic-flashlight.md`); temporal bounce extended by `../2026-12-29-flash-bounce.md`. Archived; text below preserved.
+
 Verified on Blood 0.0.26, GTX 1080 / bgpu-native v0.1.4, native default
 512×224 d16 preset, seed 42.
 

@@ -1,5 +1,7 @@
 # Vision tuning v2 (2026-12-29)
 
+**Status:** superseded — superseded by `../2026-12-29-circle-vision.md` + `../2026-12-29-mask-res.md`. Archived; text below preserved.
+
 Branch `exp/vision-tuned2`, on top of `exp/vision-tuned`. Answers to the two
 issues seen there:
 - **Blockiness:** caused by shrinking the mask blur to ±1 tap and dilation to

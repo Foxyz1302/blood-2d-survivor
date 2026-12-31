@@ -1,5 +1,7 @@
 # Vision/light tuning (2026-12-29)
 
+**Status:** superseded — superseded by `2026-12-29-vision-tuned2.md`, then `../2026-12-29-circle-vision.md` + `../2026-12-29-mask-res.md`. Archived; text below preserved.
+
 Branch `exp/vision-tuned`: original baseline vision chain + analytic shadowed
 flashlight, temporal bounce, fixed 4-step chunked sweep and GPU timestamps.
 

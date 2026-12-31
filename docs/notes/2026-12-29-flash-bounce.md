@@ -1,5 +1,7 @@
 # 2026-12-29 — bounded flashlight-to-bounce coupling (exp/flash-bounce)
 
+**Status:** current — implemented on main; later refined by `2026-12-29-prop-vision-toggle.md` and `2026-12-30-normal-maps.md`.
+
 Blood 0.0.26, bgpu-native v0.1.4 (GTX 1080), native default 512×224 d16
 preset, 1280×1280 visibility mask, seed 42, B2D_SETTLE=4 unless noted.
 Verified on branch `exp/flash-bounce` based on `exp/vision-maskres` (a5732b3).

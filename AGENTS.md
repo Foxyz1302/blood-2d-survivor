@@ -71,10 +71,13 @@ nothing links or calls them. The web/WASM target was dropped for now
   `TILE_SOLID` tiles: gain `0.5^n` floor 0.01, cutoff `18000*0.55^n` floor
   450 Hz capped 15 tiles, `window_to_world`); native left-click in
   `run_window` spawns a test `SoundEvent` at the clicked world point.
-  `src/input_map.blood`: SDL3 `SdlPad` gamepad
-  polling mapped to `IN_*` bits. `src/char_controller.blood`: `ground_probe`,
-  `CharState`/`char_update` (coyote, buffer, variable jump) driving `Game.char`
-  in `game_core.step`, plus `JUMP_HOLD_TICKS=14` tuning and tests.
+  `src/input_map.blood`: SDL3 `SdlPad` gamepad polling mapped to `IN_*` bits.
+  `src/char_controller.blood`: `ground_probe`, `CharState`/`char_update`
+  (coyote, buffer, variable jump) driving `Game.char` in `game_core.step`, plus
+  `JUMP_HOLD_TICKS=14` tuning and tests.
+  `src/worldgen.blood` + `src/worldgen_tests.blood`: deterministic seeded
+  room/corridor/platform/lamp/crate/ball generation (`GenConfig` clamps:
+  `room_count` 1..24, `lamp_density` 0..8, etc.); `src/ecs.blood` SoA ECS.
   `src/fan_light.blood`: pure-Blood DDA `fan_cast` + additive `fan_shine` from
   b2d Cavern, tested and available as a reference/fallback; not wired into the
   GPU sweep pipeline. `src/path.blood` + `src/path_tests.blood`: pure-Blood
@@ -143,10 +146,13 @@ nothing links or calls them. The web/WASM target was dropped for now
   https://blood-watch.kit-langton.workers.dev/ (hourly repo/line tracker),
   https://buildwithblood.com/ (showcase; check freshness).
 - Check existing Blood game engines/games too, not only new repos — notably
-  `bjarneo/b2d` (engine with menus/widgets/cells/virtual lists/gamepad/touch,
-  `docs/menus.md`, `src/menu.blood`, `src/widgets.blood`), `Joseluk/bgpu`,
-  `Blood-Libs/taffy`, `Morphexe/hematite`, `anveld-dev/bandage`.
-- Reports live in `/mnt/torrents/Projects/blood/research-2026-12-28/`.
+  `bjarneo/b2d` (v0.16.0 verified on Blood 0.0.28; menus/widgets/cells/virtual
+  lists/gamepad/touch; see b2d's `docs/menus.md`, `src/menu.blood`,
+  `src/widgets.blood`), `Joseluk/bgpu`, `Blood-Libs/taffy`,
+  `Morphexe/hematite`, `anveld-dev/bandage`.
+- Research library (not in git): `/mnt/torrents/Projects/blood/research-2026-12-28/`
+  — start at its `README.md` (`reports/` curated, `reports/archive/` superseded,
+  `raw/` unindexed source material). Project docs map and tiers: `docs/README.md`.
 
 ## Gotchas
 - Native host/uniform ordering: `GpuHost` is a linear value owned by `main`
@@ -211,7 +217,13 @@ nothing links or calls them. The web/WASM target was dropped for now
   1 classified vision props, 2 all solid props), 204 = normal_strength,
   208 = step, 216..228 = view rect, 232/236 = out dims, 240 = spec_gain
   (was unused `los_soft`), 244 = core_gain, 248/252 = wall depth/fade
-  (keep wall_depth <= tile width to avoid see-through walls).
+  (keep wall_depth <= tile width to avoid see-through walls). `gpu_exec.h`'s
+  `GeParams` names are a stale legacy snapshot; source of truth is the six
+  `Params` structs plus `passes_core`/`passes` writes. Tuning defaults:
+  `light_atten 0.00093`, `wall_depth 8`, `wall_fade 20`, `bounce_gain 0.6`,
+  `beam_penumbra 14`, `direct_beam_gain 1.5`, `flash_bounce_gain 0.8`,
+  `beam_fade 1350`, `beam_atten 0.00053`, `mask_aa_strength 0.75`,
+  `props_block_vision 1`, `normal_strength 1.0`, `spec_gain 0.8`.
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H/? help, F1 debug menu, F2 HUD, F3 world layers, F11/Alt+Enter fullscreen,
   Esc closes menu else quits; window title shows current preset/grid/dirs.
@@ -258,8 +270,10 @@ nothing links or calls them. The web/WASM target was dropped for now
   body angle), and queues `dirty_rects`. `raster_world` repaints all props; `raster_tile`
   repaints overlapping props. Camera follows the player through `camera_smooth`
   (exponential smoothing `cam_x`/`cam_y`, ~15/s horizontal, ~10/s vertical)
-  instead of locked 1:1 follow; `camera_view_at` clamps to scene bounds. Default `gen_config.json` uses `lamp_density:0` so only
-  fruit lamps + flashlight light the viewed room.
+  instead of locked 1:1 follow; `camera_view_at` clamps to scene bounds.
+  Committed `gen_config.json` uses `lamp_density: 0.5` (in-code `default_config`
+  1.0; worldgen clamps 0..8); `lamp_density: 0` leaves only the 3
+  `setup_fruits` fruit lamps + flashlight as emitters.
 - Lighting is runtime per-frame: material pass (`pipe3 bind4`) -> sweep
   horizontal bins (`bin_set=0`, `ceil(light_w / 4)` chunks) -> sweep vertical
   bins (`bin_set=1`, `ceil(light_h / 4)` chunks) -> display pass (`pipe1 bind2`)

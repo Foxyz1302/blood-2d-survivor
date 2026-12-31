@@ -1,5 +1,7 @@
 # Live tuning dials (2026-12-29)
 
+**Status:** current — table below updated for `normal_strength`/`spec_gain` added in `2026-12-30-normal-maps.md`; web references are historical.
+
 `tuning.json` at the project root holds the visual dials and is watched every
 frame by `reload_assets` in `src/main.blood`:
 
@@ -16,6 +18,8 @@ frame by `reload_assets` in `src/main.blood`:
 | `beam_fade` | 84 | flashlight distance fade length |
 | `beam_atten` | 140 | flashlight distance attenuation |
 | `props_block_vision` | 200 | prop vision rule: 0 = walls only, 1 = classified natural occluders (occ.r 192), 2 = all solid props (occ.r 128/192) |
+| `normal_strength` | 204 | normal-map xy strength (0..2) |
+| `spec_gain` | 240 | Blinn-Phong specular gain (0..2) |
 
 Edit `tuning.json` while `./v2` is running: changes apply on the next frame with
 no rebuild (`tuning: applied tuning.json` printed to stderr). Values are clamped
