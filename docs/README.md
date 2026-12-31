@@ -50,6 +50,7 @@ the old one superseded. One note per branch/experiment or topic per date.
 | `notes/2026-12-29-world-plan.md` | design proposal | Consolidated world-expansion plan; no streaming code yet |
 | `notes/2026-12-30-normal-maps.md` | current | Normal map slot 9 + light-direction field slot 10 + specular |
 | `notes/2026-12-30-tileset-textures.md` | current | Generated 32 px tileset atlas, autotiling, AO, biome families |
+| `notes/2026-12-31-ui-foundation.md` | current | Global game UI foundation: bgpu UI pass, fonts/atlas, DPI scaling, widgets/virtual list/cells, demo |
 
 ### Archived notes (`docs/notes/archive/`)
 

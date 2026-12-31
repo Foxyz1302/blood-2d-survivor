@@ -1,0 +1,365 @@
+namespace ui
+
+pub fn Frame.text(mut f: Frame, x: f32, y: f32, text: str, size: f32, bold: bool, color: Rgba) -> f32 {
+    text_draw_line(mut f.dl, mut f.glyphs, mut f.fonts, x, y, text, size, bold, color)
+}
+
+pub fn Frame.text_centered(mut f: Frame, r: Rect, text: str, size: f32, bold: bool, color: Rgba) {
+    let w = f.fonts.measure(text, size, bold)
+    let lh = f.fonts.line_height(size, bold)
+    let _ = f.text(r.x + (r.w - w) * 0.5, r.y + (r.h - lh) * 0.5, text, size, bold, color)
+}
+
+pub fn Frame.text_wrapped(mut f: Frame, x: f32, y: f32, text: str, size: f32, bold: bool, color: Rgba, max_w: f32) -> f32 {
+    let lines = f.fonts.wrap(text, size, max_w, bold)
+    let lh = f.fonts.line_height(size, bold)
+    let cy = y
+    for line in lines {
+        let _ = f.text(x, cy, line, size, bold, color)
+        cy += lh
+    }
+    cy - y
+}
+
+pub fn Frame.focus_ring(mut f: Frame, r: Rect, radius: f32) {
+    let t = rgba(0.0, 0.0, 0.0, 0.0)
+    f.dl.box(r.expand(2.0), radii_all(radius + 2.0), t, t, 0u32, FOCUS, 1.6)
+}
+
+pub fn Frame.card(mut f: Frame, r: Rect, radius: f32, top: Rgba, bottom: Rgba, border: Rgba, shadow_blur: f32) {
+    if shadow_blur > 0.0 {
+        f.dl.shadow(Rect { x: r.x, y: r.y + 3.0, w: r.w, h: r.h }, radii_all(radius), shadow_blur, SHADOW)
+    }
+    f.dl.box(r, radii_all(radius), top, bottom, 2u32, border, THEME.border)
+}
+
+pub fn Frame.button(mut f: Frame, id: u64, tag: u64, r: Rect, label: str, primary: bool) -> bool {
+    f.zone(id, tag, r, ZF_FOCUSABLE, 0u64)
+    let hot = f.rt.hot(id)
+    let pressed = f.rt.active_id == id && f.input.pointer_down
+    let clicked = f.rt.clicked(id) || f.rt.activated(id)
+    let focused = f.rt.focus_ring(id)
+    if focused { f.focus_ring(r, THEME.radius_sm) }
+    let c1 = BUTTON_BG
+    if primary {
+        c1 = if pressed { BUTTON_PRIMARY.mix(BUTTON_DOWN, 0.35) } else if hot { BUTTON_PRIMARY_HOVER } else { BUTTON_PRIMARY }
+    } else {
+        c1 = if pressed { BUTTON_DOWN } else if hot { BUTTON_HOVER } else { BUTTON_BG }
+    }
+    let c2 = c1.mix(rgba(0.0, 0.0, 0.0, 1.0), 0.22)
+    let brd = if focused { FOCUS } else { BORDER_SOFT }
+    f.dl.box(Rect { x: r.x, y: r.y + 1.0, w: r.w, h: r.h - 1.0 }, radii_all(THEME.radius_sm), c1, c2, 2u32, brd, 1.0)
+    f.text_centered(r, label, THEME.font_body, primary, TEXT)
+    clicked
+}
+
+pub fn Frame.toggle(mut f: Frame, id: u64, tag: u64, r: Rect, label: str, on: bool) -> bool {
+    f.zone(id, tag, r, ZF_FOCUSABLE, 0u64)
+    let hot = f.rt.hot(id)
+    let pressed = f.rt.active_id == id && f.input.pointer_down
+    let clicked = f.rt.clicked(id) || f.rt.activated(id)
+    let focused = f.rt.focus_ring(id)
+    if focused { f.focus_ring(r.inset(1.0), THEME.radius_sm) }
+    if hot && !pressed || pressed {
+        let bg = if pressed { ROW_SEL.mul_alpha(0.35) } else { ROW_HOVER.mul_alpha(0.35) }
+        f.dl.round_box(r, THEME.radius_sm, bg)
+    }
+    let lh = f.fonts.line_height(THEME.font_body, false)
+    let _ = f.text(r.x + 8.0, r.y + (r.h - lh) * 0.5, label, THEME.font_body, false, TEXT)
+    let pill = Rect { x: r.right() - 50.0, y: r.y + (r.h - 22.0) * 0.5, w: 42.0, h: 22.0 }
+    let pbg = if on { ACCENT } else { TRACK_BG }
+    f.dl.box(pill, radii_all(11.0), pbg, pbg.mix(rgba(0.0, 0.0, 0.0, 1.0), 0.15), 2u32, if on { ACCENT } else { BORDER_SOFT }, 1.0)
+    let knob_x = if on { pill.right() - 11.0 } else { pill.x + 11.0 }
+    let knob = Rect { x: knob_x - 8.0, y: pill.y + 3.0, w: 16.0, h: 16.0 }
+    let kc = if on { TEXT } else { TEXT_MUTED }
+    f.dl.box(knob, radii_all(8.0), kc, kc, 0u32, kc, 0.0)
+    clicked
+}
+
+pub fn Frame.slider(mut f: Frame, id: u64, tag: u64, r: Rect, label: str, value: f32, lo: f32, hi: f32, step: f32) -> f32 {
+    f.zone(id, tag, r, ZF_FOCUSABLE | ZF_SLIDER, 0u64)
+    let hot = f.rt.hot(id)
+    let focused = f.rt.focus_ring(id)
+    let is_focus = f.rt.focus_visible && f.rt.focus_id == id
+    let v = std.num.clamp(value, lo, hi)
+    let span = std.num.max(hi - lo, 0.0001)
+    let label_w = 88.0
+    let val_w = 46.0
+    let track = Rect {
+        x: r.x + label_w + 6.0,
+        y: r.y + r.h * 0.5 - 3.0,
+        w: std.num.max(r.w - label_w - val_w - 18.0, 20.0),
+        h: 6.0
+    }
+    if f.rt.active_id == id && (f.input.pointer_down || f.rt.released_id == id) {
+        let t = std.num.clamp((f.input.pointer_x - track.x) / track.w, 0.0, 1.0)
+        v = lo + t * span
+        if step > 0.0001 {
+            v = lo + std.f32.round((v - lo) / step) * step
+        }
+        v = std.num.clamp(v, lo, hi)
+    } else if is_focus {
+        let dv: f32 = 0.0
+        if f.input.key_left { dv = 0.0 - step }
+        if f.input.key_right { dv = step }
+        if dv != 0.0 {
+            v = std.num.clamp(v + dv, lo, hi)
+        }
+    }
+    if f.rt.activated(id) {
+        v = lo
+    }
+    if focused { f.focus_ring(Rect { x: r.x + 2.0, y: r.y + 1.0, w: r.w - 4.0, h: r.h - 2.0 }, THEME.radius_sm) }
+    if hot { f.dl.round_box(r, THEME.radius_sm, ROW_HOVER.mul_alpha(0.25)) }
+    let lh = f.fonts.line_height(THEME.font_body, false)
+    let _ = f.text(r.x + 8.0, r.y + (r.h - lh) * 0.5, label, THEME.font_body, false, TEXT)
+    f.dl.box(track, radii_all(3.0), TRACK_BG, TRACK_BG, 0u32, BORDER_SOFT, 1.0)
+    let t = std.num.clamp((v - lo) / span, 0.0, 1.0)
+    if t > 0.001 {
+        let fill = Rect { x: track.x, y: track.y, w: std.num.max(track.w * t, 2.0), h: track.h }
+        f.dl.box(fill, radii_all(3.0), ACCENT_DIM, ACCENT, 1u32, ACCENT, 0.0)
+    }
+    let tx = track.x + track.w * t
+    let thumb = Rect { x: tx - 7.0, y: r.y + r.h * 0.5 - 7.0, w: 14.0, h: 14.0 }
+    f.dl.box(thumb, radii_all(7.0), TEXT, TEXT.mix(TEXT_MUTED, 0.25), 2u32, if focused { FOCUS } else { BORDER }, 1.2)
+    let vt = ui_fmt_f32(v, 0u32)
+    let vw = f.fonts.measure(vt, THEME.font_small, false)
+    let vlh = f.fonts.line_height(THEME.font_small, false)
+    let _ = f.text(r.right() - 8.0 - vw, r.y + (r.h - vlh) * 0.5, vt, THEME.font_small, false, TEXT_MUTED)
+    v
+}
+
+pub fn Frame.tabs(mut f: Frame, id_base: u64, r: Rect, labels: [str], count: u32, active: u32) -> u32 {
+    let next = active
+    let n = std.num.max(count, 1u32)
+    let tw = r.w / n.to_f32()
+    f.dl.box(r, radii_all(THEME.radius_sm), TRACK_BG, TRACK_BG, 0u32, BORDER_SOFT, 1.0)
+    let i: u32 = 0u32
+    while i < count && i < n {
+        let tr = Rect { x: r.x + tw * i.to_f32(), y: r.y, w: tw, h: r.h }
+        let id = id_base + i.to_u64()
+        f.zone(id, id_base + i.to_u64(), tr, ZF_FOCUSABLE, 0u64)
+        let hot = f.rt.hot(id)
+        let focused = f.rt.focus_ring(id)
+        let hit = f.rt.clicked(id) || f.rt.activated(id)
+        if hit { next = i }
+        if focused { f.focus_ring(tr.inset(1.5), THEME.radius_sm - 1.0) }
+        if i == active {
+            f.dl.box(tr.inset(2.0), radii_all(THEME.radius_sm - 1.0), ACCENT_DIM.mix(ACCENT, 0.25), ACCENT_DIM, 2u32, ACCENT, 1.2)
+        } else if hot {
+            f.dl.round_box(tr.inset(2.0), THEME.radius_sm - 1.0, ROW_HOVER.mul_alpha(0.35))
+        }
+        f.text_centered(tr, labels[i.to_u64()], THEME.font_small, i == active, if i == active { TEXT } else { TEXT_MUTED })
+        i += 1u32
+    }
+    next
+}
+
+priv fn caret_from_x(mut fs: FontSet, text: str, size: f32, x0: f32, px: f32) -> u64 {
+    let target = px - x0
+    let best: u64 = 0u64
+    let best_d = std.f32.abs(target)
+    let i: u64 = 0u64
+    while i < text.len() {
+        i = utf8_next(text, i)
+        let w = fs.measure("${text[0..i]}", size, false)
+        let d = std.f32.abs(w - target)
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best
+}
+
+pub fn Frame.text_field(mut f: Frame, id: u64, tag: u64, r: Rect, input_edit: TextEdit, placeholder: str) -> TextEdit {
+    let edit = input_edit.clone()
+    f.zone(id, tag, r, ZF_FOCUSABLE | ZF_TEXT, 0u64)
+    let focused = f.rt.text_focus == id
+    let ring = f.rt.focus_ring(id)
+    let hot = f.rt.hot(id)
+    let size = THEME.font_body
+    let pad = 8.0
+    let inner = Rect { x: r.x + pad, y: r.y + pad * 0.5, w: std.num.max(r.w - pad * 2.0, 1.0), h: std.num.max(r.h - pad, 1.0) }
+    let lh = f.fonts.line_height(size, false)
+    let total_w = f.fonts.measure(edit.text, size, false)
+    let caret_measure = f.fonts.measure("${edit.text[0..edit.caret]}", size, false)
+    let scroll_x = std.num.max(caret_measure - inner.w + 2.0, 0.0)
+    if total_w + 2.0 < inner.w { scroll_x = 0.0 }
+    // Click / drag places the caret.
+    if f.rt.active_id == id && f.input.pointer_down && (f.input.pointer_pressed || f.rt.drag_active) {
+        let c = caret_from_x(mut f.fonts, edit.text, size, inner.x - scroll_x, f.input.pointer_x)
+        edit.move_caret(c, f.input.mod_shift)
+    }
+    if focused {
+        if f.input.mod_ctrl {
+            if f.input.key_ctrl_a() { edit.select_all() }
+            if f.input.key_ctrl_c() {
+                if edit.has_selection() { f.rt.clipboard = edit.selected_text() }
+            }
+            if f.input.key_ctrl_x() {
+                if edit.has_selection() {
+                    f.rt.clipboard = edit.cut_selection()
+                }
+            }
+            if f.input.key_ctrl_v() && f.rt.clipboard.len() > 0u64 {
+                let clip = "${f.rt.clipboard}"
+                edit.insert(clip)
+            }
+        } else {
+            if f.input.key_backspace { edit.backspace() }
+            if f.input.key_delete { edit.delete_forward() }
+            if f.input.key_left { edit.move_left(f.input.mod_shift) }
+            if f.input.key_right { edit.move_right(f.input.mod_shift) }
+            if f.input.key_home { edit.move_home(f.input.mod_shift) }
+            if f.input.key_end { edit.move_end(f.input.mod_shift) }
+            if f.input.text.len() > 0u64 {
+                let ins = "${f.input.text}"
+                edit.insert(ins)
+            }
+            if f.input.key_space { edit.insert(" ") }
+        }
+    }
+    let caret_measure2 = f.fonts.measure("${edit.text[0..edit.caret]}", size, false)
+    let total_w2 = f.fonts.measure(edit.text, size, false)
+    scroll_x = std.num.max(caret_measure2 - inner.w + 2.0, 0.0)
+    if total_w2 + 2.0 < inner.w { scroll_x = 0.0 }
+    if ring { f.focus_ring(r, THEME.radius_sm) }
+    let bg = if focused { SLOT_BG } else if hot { SLOT_HOVER } else { SLOT_EMPTY }
+    f.dl.box(r, radii_all(THEME.radius_sm), bg, bg, 0u32, if focused { FOCUS } else { BORDER_SOFT }, 1.0)
+    f.dl.push_clip(Rect { x: r.x + 2.0, y: r.y + 2.0, w: r.w - 4.0, h: r.h - 4.0 }, THEME.radius_sm - 1.0)
+    let ty = r.y + (r.h - lh) * 0.5
+    let tx = r.x + pad - scroll_x
+    if edit.has_selection() {
+        let sx0 = f.fonts.measure("${edit.text[0..edit.sel_start()]}", size, false)
+        let sx1 = f.fonts.measure("${edit.text[0..edit.sel_end()]}", size, false)
+        let sr = Rect { x: tx + sx0, y: r.y + 4.0, w: std.num.max(sx1 - sx0, 1.5), h: r.h - 8.0 }
+        f.dl.round_box(sr, 2.0, SELECTION)
+    }
+    if edit.text.len() > 0u64 {
+        let _ = f.text(tx, ty, edit.text, size, false, TEXT)
+    } else if !focused && placeholder.len() > 0u64 {
+        let _ = f.text(r.x + pad, ty, placeholder, size, false, TEXT_DIM)
+    }
+    if focused {
+        let cx = tx + caret_measure2
+        let cr = Rect { x: cx, y: r.y + 5.0, w: 1.5, h: r.h - 10.0 }
+        f.dl.round_box(cr, 0.75, FOCUS)
+    }
+    f.dl.pop_clip()
+    edit
+}
+
+@derive(Copy)
+pub struct CellResp {
+    pub hot: bool,
+    pub pressed: bool,
+    pub clicked: bool,
+    pub activated: bool,
+    pub focused: bool,
+    pub carry_here: bool,
+}
+
+pub fn Frame.cell(mut f: Frame, id: u64, tag: u64, r: Rect, has_item: bool, icon_id: u32, count: u32, area: u64) -> CellResp {
+    f.zone(id, tag, r, ZF_FOCUSABLE | ZF_CELL | ZF_DRAG, area)
+    let hot = f.rt.hot(id)
+    let pressed = f.rt.active_id == id && f.input.pointer_down
+    let clicked = f.rt.clicked(id)
+    let activated = f.rt.activated(id)
+    let focused = f.rt.focus_ring(id)
+    let carrying = f.rt.carry.active
+    let is_source = carrying && f.rt.carry.from_id == id && f.rt.carry.via_pointer
+    let carry_here = carrying && hot && f.rt.carry.from_id != id
+    if focused { f.focus_ring(r, 8.0) }
+    let c1 = SLOT_BG
+    if !has_item { c1 = SLOT_EMPTY }
+    if hot && !carrying { c1 = SLOT_HOVER }
+    if pressed { c1 = SLOT_HOVER.mix(ACCENT_DIM, 0.25) }
+    if carry_here { c1 = SLOT_HOVER.mix(ACCENT_DIM, 0.35) }
+    let c2 = c1.mix(rgba(0.0, 0.0, 0.0, 1.0), 0.22)
+    let brd = if carry_here { ACCENT } else if focused { FOCUS } else if has_item { BORDER_SOFT } else { BORDER_SOFT.mul_alpha(0.5) }
+    let bw = if carry_here { 2.0 } else { 1.0 }
+    f.dl.box(r, radii_all(8.0), c1, c2, 2u32, brd, bw)
+    if has_item {
+        let dim = if is_source { 0.35 } else { 1.0 }
+        let isz = std.num.min(r.w, r.h) * 0.62
+        let ir = Rect { x: r.x + (r.w - isz) * 0.5, y: r.y + (r.h - isz) * 0.5 - 3.0, w: isz, h: isz }
+        f.dl.icon(ir, icon_id, rgba(1.0, 1.0, 1.0, dim))
+        if true {
+            let ct = ui_fmt_u64(count.to_u64())
+            let cw = f.fonts.measure(ct, THEME.font_small, true)
+            let clh = f.fonts.line_height(THEME.font_small, true)
+            let _ = f.text(r.right() - cw - 5.0, r.bottom() - clh - 2.0, ct, THEME.font_small, true, TEXT.alpha(dim))
+        }
+    }
+    CellResp { hot: hot, pressed: pressed, clicked: clicked, activated: activated, focused: focused, carry_here: carry_here }
+}
+
+pub fn Frame.tooltip(mut f: Frame, anchor: Rect, pointer_x: f32, pointer_y: f32, title: str, body: str) {
+    let max_w = 320.0
+    let pad = 10.0
+    let title_w = f.fonts.measure(title, THEME.font_body, true)
+    let lines = f.fonts.wrap(body, THEME.font_small, max_w - pad * 2.0, false)
+    let body_w: f32 = 0.0
+    for l in lines {
+        let w = f.fonts.measure(l, THEME.font_small, false)
+        if w > body_w { body_w = w }
+    }
+    let w = std.num.clamp(std.num.max(title_w, body_w) + pad * 2.0, 150.0, max_w)
+    let th = f.fonts.line_height(THEME.font_body, true)
+    let blh = f.fonts.line_height(THEME.font_small, false)
+    let h = pad + th + 4.0 + blh * lines.len().to_f32() + pad - 2.0
+    let x = pointer_x + 14.0
+    let y = pointer_y + 18.0
+    if x + w > f.log_w - 8.0 { x = f.log_w - w - 8.0 }
+    if y + h > f.log_h - 8.0 { y = pointer_y - h - 14.0 }
+    let r = rect_place_clamped(x, y, w, h, f.log_w, f.log_h, 8.0)
+    let _ = anchor
+    f.dl.shadow(Rect { x: r.x, y: r.y + 2.0, w: r.w, h: r.h }, radii_all(8.0), 14.0, SHADOW)
+    f.dl.box(r, radii_all(8.0), TOOLTIP_BG, TOOLTIP_BG, 0u32, BORDER, 1.0)
+    let _ = f.text(r.x + pad, r.y + pad, title, THEME.font_body, true, TEXT)
+    let _ = f.text_wrapped(r.x + pad, r.y + pad + th + 4.0, body, THEME.font_small, false, TEXT_MUTED, w - pad * 2.0)
+}
+
+pub fn Frame.context_menu(mut f: Frame, id_base: u64, x: f32, y: f32, items: [str], count: u32) -> i32 {
+    let item_h = 28.0
+    let pad = 4.0
+    let w = 186.0
+    let h = item_h * count.to_f32() + pad * 2.0
+    let r = rect_place_clamped(x, y, w, h, f.log_w, f.log_h, 8.0)
+    let old_layer = f.layer
+    f.layer = LAYER_POPUP
+    f.dl.shadow(Rect { x: r.x, y: r.y + 3.0, w: r.w, h: r.h }, radii_all(8.0), 16.0, SHADOW)
+    f.dl.box(r, radii_all(8.0), PANEL_BG, CARD_BG2, 2u32, BORDER, 1.0)
+    let result: i32 = -1
+    let i: u32 = 0u32
+    while i < count {
+        let ir = Rect { x: r.x + pad, y: r.y + pad + item_h * i.to_f32(), w: w - pad * 2.0, h: item_h }
+        let id = id_base + i.to_u64()
+        f.zone(id, id, ir, ZF_FOCUSABLE, 0u64)
+        let hot = f.rt.hot(id)
+        let focused = f.rt.focus_ring(id)
+        if f.rt.clicked(id) || f.rt.activated(id) { result = i.to_i32() }
+        if focused || hot {
+            f.dl.round_box(ir, 5.0, if focused { ROW_SEL } else { ROW_HOVER.mul_alpha(0.55) })
+        }
+        let lh = f.fonts.line_height(THEME.font_small, false)
+        let _ = f.text(ir.x + 8.0, ir.y + (ir.h - lh) * 0.5, items[i.to_u64()], THEME.font_small, false, TEXT)
+        i += 1u32
+    }
+    f.layer = old_layer
+    result
+}
+
+pub fn Input.key_ctrl_a(i: Input) -> bool {
+    i.mod_ctrl && i.text == "a"
+}
+pub fn Input.key_ctrl_c(i: Input) -> bool {
+    i.mod_ctrl && i.text == "c"
+}
+pub fn Input.key_ctrl_x(i: Input) -> bool {
+    i.mod_ctrl && i.text == "x"
+}
+pub fn Input.key_ctrl_v(i: Input) -> bool {
+    i.mod_ctrl && i.text == "v"
+}
