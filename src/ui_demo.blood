@@ -854,6 +854,7 @@ pub fn demo_build(mut f: Frame, mut d: DemoState) {
 pub struct GameUi {
     pub f: Frame,
     pub demo: DemoState,
+    pub inv: game.InvUi,
     pub icons_px: Vec<u8>,
     pub loaded: bool,
     pub host_ready: bool,
@@ -874,6 +875,7 @@ pub fn game_ui_new() -> GameUi {
     GameUi {
         f: Frame.new(),
         demo: demo_state_new(),
+        inv: game.invui_empty(),
         icons_px: [],
         loaded: false,
         host_ready: false,
@@ -895,6 +897,7 @@ pub fn game_ui_load(mut ui: GameUi) needs { std.sys.Fs } {
     if ui.loaded { return }
     ui.f.fonts.load_default()
     ui.icons_px = icons_build()
+    ui.inv = game.invui_load_demo(0.0, 0.0, [])
     ui.loaded = true
 }
 
@@ -905,7 +908,7 @@ pub fn game_ui_set_scales(mut ui: GameUi, user: f32, display: f32) {
 }
 
 pub fn game_ui_visible(ui: GameUi) -> bool {
-    ui.demo.open
+    ui.demo.open || ui.inv.hud_on
 }
 
 pub fn game_ui_frame(mut ui: GameUi, input: Input, out_w: u32, out_h: u32, dt: f32) {
@@ -917,16 +920,18 @@ pub fn game_ui_frame(mut ui: GameUi, input: Input, out_w: u32, out_h: u32, dt: f
     Frame.begin(mut ui.f, input, ui.out_w, ui.out_h, ui.eff_scale, dt, ui.time)
     if ui.demo.open {
         demo_build(mut ui.f, mut ui.demo)
+    } else if ui.inv.hud_on {
+        game.invui_frame(mut ui.f, mut ui.inv)
     }
     ui.last_instances = ui.f.dl.count
-    ui.last_rows = ui.demo.rows_drawn
+    ui.last_rows = if ui.inv.hud_on { ui.inv.rows_drawn } else { ui.demo.rows_drawn }
     ui.last_dropped = ui.f.dl.dropped
     Frame.end(mut ui.f)
     ui.last_build_ns = std.perf.now_ns() - t0
 }
 
 pub fn game_ui_prepare(mut ui: GameUi, mut h: game.GpuHost) -> i32 needs { game.GpuApi, std.sys.Fs, std.sys.Stdio } {
-    if !ui.demo.open {
+    if !ui.demo.open && !ui.inv.hud_on {
         game.gpu_ui_clear(mut h)
         return 0
     }
@@ -946,7 +951,7 @@ pub fn game_ui_prepare(mut ui: GameUi, mut h: game.GpuHost) -> i32 needs { game.
 }
 
 pub fn game_ui_reload(mut ui: GameUi, mut h: game.GpuHost) needs { game.GpuApi, std.sys.Fs, std.sys.Stdio } {
-    if !ui.demo.open || !game.gpu_ui_ready(h) { return }
+    if (!ui.demo.open && !ui.inv.hud_on) || !game.gpu_ui_ready(h) { return }
     let rc = game.gpu_ui_reload(mut h)
     if rc > 0 { std.sys.Stdio.eprintln("ui: shaders/ui.wgsl reloaded") }
 }
@@ -954,6 +959,7 @@ pub fn game_ui_reload(mut ui: GameUi, mut h: game.GpuHost) needs { game.GpuApi, 
 pub fn game_ui_close_ui(mut ui: GameUi) {
     ui.demo.open = false
     ui.demo.ctx_open = false
+    game.invui_close_layer(mut ui.inv)
     ui.f.rt.carry_cancel()
     ui.f.rt.clear_active_pointer()
 }
@@ -965,11 +971,315 @@ pub fn game_ui_toggle(mut ui: GameUi) {
         let kept_tab = ui.demo.tab
         let kept_vol = ui.demo.volume
         let kept_sound = ui.demo.sound_on
+        game.invui_close_layer(mut ui.inv)
         ui.demo.open = true
         ui.demo.tab = kept_tab
         ui.demo.volume = kept_vol
         ui.demo.sound_on = kept_sound
         ui.demo.ctx_open = false
+    }
+}
+
+pub fn game_ui_inv_place_world(mut ui: GameUi, px: f32, py: f32, tiles: [u8]) {
+    game.invui_place_demo(mut ui.inv, px, py, tiles)
+}
+
+pub fn game_ui_inv_set_world(mut ui: GameUi, px: f32, py: f32, vx: f32, vy: f32, vw: f32, vh: f32, out_w: u32, out_h: u32) {
+    game.invui_place_world_context(mut ui.inv, px, py, vx, vy, vw, vh, out_w, out_h)
+}
+
+pub fn game_ui_inv_toggle(mut ui: GameUi) {
+    if !ui.inv.loaded { return }
+    if ui.demo.open {
+        ui.demo.open = false
+        ui.demo.ctx_open = false
+        ui.f.rt.carry_cancel()
+        ui.f.rt.clear_active_pointer()
+    }
+    game.invui_toggle_panel(mut ui.inv)
+}
+
+pub fn game_ui_inv_hotkey(mut ui: GameUi, letter: u8) -> bool {
+    if ui.demo.open { return false }
+    game.invui_hotkey(mut ui.inv, letter)
+}
+
+pub fn game_ui_text_focused(ui: GameUi) -> bool {
+    ui.inv.hud_on && ui.f.rt.text_focus != 0u64
+}
+
+pub fn game_ui_inv_panel_open(ui: GameUi) -> bool {
+    ui.inv.hud_on && (ui.inv.panel_open || ui.inv.box.opened)
+}
+
+pub fn game_ui_inv_ctx_open(ui: GameUi) -> bool {
+    ui.inv.hud_on && ui.inv.ctx_open
+}
+
+pub fn game_ui_suppresses_world_click(ui: GameUi) -> bool {
+    if ui.demo.open { return true }
+    if !ui.inv.hud_on { return false }
+    if ui.inv.panel_open || ui.inv.box.opened || ui.inv.ctx_open { return true }
+    let z = ui.f.rt.hover_id
+    z >= game.INV_ID_QUICK_BASE && z < game.INV_ID_QUICK_BASE + 6u64
+}
+
+pub fn game_ui_blocks_gameplay(ui: GameUi) -> bool {
+    if ui.demo.open && ui.demo.modal { return true }
+    if ui.inv.hud_on && (ui.inv.ctx_open || game_ui_text_focused(ui)) { return true }
+    false
+}
+
+pub fn game_ui_escape(mut ui: GameUi) -> bool {
+    if ui.demo.open {
+        if ui.demo.ctx_open || ui.f.rt.carry.active { return true }
+        ui.demo.open = false
+        return true
+    }
+    if ui.inv.hud_on {
+        if ui.inv.ctx_open { return true }
+        if ui.inv.drag.active {
+            game.invui_cancel_drag(mut ui.inv)
+            ui.f.rt.clear_active_pointer()
+            return true
+        }
+        if ui.inv.box.panel_dragging {
+            ui.inv.box.panel_dragging = false
+            ui.f.rt.clear_active_pointer()
+            return true
+        }
+        if ui.inv.box.opened {
+            game.invui_close_container(mut ui.inv)
+            return true
+        }
+        if ui.inv.panel_open {
+            game.invui_close_panel(mut ui.inv)
+            ui.f.rt.text_focus = 0u64
+            ui.f.rt.focus_visible = false
+            ui.f.rt.clear_active_pointer()
+            return true
+        }
+        game.invui_close_layer(mut ui.inv)
+        ui.f.rt.text_focus = 0u64
+        ui.f.rt.focus_visible = false
+        ui.f.rt.clear_active_pointer()
+        return true
+    }
+    false
+}
+
+priv fn inv_warm(mut ui: GameUi, out_w: u32, out_h: u32, dt: f32, k: u32) {
+    let n = 0u32
+    while n < k {
+        game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
+        n += 1u32
+    }
+}
+
+pub fn game_ui_inv_scenario(mut ui: GameUi, scenario: str, out_w: u32, out_h: u32) {
+    let sc = "${scenario}"
+    let lw = out_w.to_f32() / std.num.max(ui.eff_scale, 0.01)
+    let lh = out_h.to_f32() / std.num.max(ui.eff_scale, 0.01)
+    if sc == "" || sc == "off" || sc == "none" {
+        game.invui_close_layer(mut ui.inv)
+        ui.out_w = out_w
+        ui.out_h = out_h
+        return
+    }
+    // Reset transient scenario state so scenarios are re-runnable on one GameUi.
+    if ui.inv.hud_on {
+        game.invui_set_search(mut ui.inv, "")
+        ui.inv.filter_kind = game.InvFilter.All
+        ui.inv.sort = game.InvSort.Name
+        ui.inv.view_mode = game.InvViewMode.List
+        ui.inv.collapsed.clear()
+        game.invui_close_ctx(mut ui.inv)
+        game.invui_cancel_drag(mut ui.inv)
+        ui.inv.box.opened = false
+        ui.inv.status = ""
+        ui.inv.status_ticks = 0u32
+        ui.f.rt.focus_visible = false
+        ui.f.rt.text_focus = 0u64
+        ui.f.rt.clear_active_pointer()
+    }
+    ui.demo.open = false
+    ui.inv.hud_on = true
+    ui.inv.panel_open = true
+    let dt = 1.0 / 60.0
+    if scenario_has(sc, "hud") || scenario_has(sc, "quickbar") {
+        ui.inv.panel_open = false
+        ui.inv.box.opened = false
+    }
+    if scenario_has(sc, "unknown") {
+        game.invui_add_unknown_demo(mut ui.inv)
+    }
+    if scenario_has(sc, "grid") {
+        ui.inv.view_mode = game.InvViewMode.Grid
+    }
+    if scenario_has(sc, "tools") {
+        ui.inv.filter_kind = game.InvFilter.Tools
+    } else if scenario_has(sc, "gear") {
+        ui.inv.filter_kind = game.InvFilter.Gear
+    } else if scenario_has(sc, "use") {
+        ui.inv.filter_kind = game.InvFilter.Use
+    } else if scenario_has(sc, "mats") {
+        ui.inv.filter_kind = game.InvFilter.Mats
+    }
+    if scenario_has(sc, "weight") {
+        ui.inv.sort = game.InvSort.Weight
+    } else if scenario_has(sc, "type") {
+        ui.inv.sort = game.InvSort.Type
+    }
+    for t in sc.split(",") {
+        if t.starts_with("search:") {
+            game.invui_set_search(mut ui.inv, t[7..t.len()])
+        }
+    }
+    ui.inv.rows_dirty = true
+    inv_warm(mut ui, out_w, out_h, dt, 2u32)
+    if scenario_has(sc, "container") {
+        let _ = game.invui_open_container(mut ui.inv, lw, lh)
+        inv_warm(mut ui, out_w, out_h, dt, 2u32)
+    }
+    if scenario_has(sc, "containerdrag") {
+        if !ui.inv.box.opened { let _ = game.invui_open_container(mut ui.inv, lw, lh) }
+        inv_warm(mut ui, out_w, out_h, dt, 2u32)
+    }
+    if scenario_has(sc, "searchfocus") {
+        ui.f.rt.focus_id = game.INV_ID_FILTER
+        ui.f.rt.focus_tag = game.INV_ID_FILTER
+        ui.f.rt.focus_visible = false
+        ui.f.rt.text_focus = game.INV_ID_FILTER
+        game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
+        game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
+    }
+    if scenario_has(sc, "tooltip") {
+        let item = game.invui_demo_item_id(ui.inv, "base:stone_axe")
+        if item is .Some(id) {
+            if ui.f.rt.zone_rect_prev(game.INV_ID_ITEM_BASE + id.to_u64()) is .Some(r) {
+                let px = r.x + std.num.min(r.w * 0.4, 160.0)
+                let py = r.cy()
+                let k = 0u32
+                while k < 14u32 {
+                    game_ui_frame(mut ui, ui_empty_input(px, py), out_w, out_h, dt)
+                    k += 1u32
+                }
+            }
+        }
+    }
+    if scenario_has(sc, "tooltipbox") {
+        inv_warm(mut ui, out_w, out_h, dt, 1u32)
+        let item = game.invui_demo_item_id(ui.inv, "base:stone_hammer")
+        if item is .Some(id) {
+            if ui.f.rt.zone_rect_prev(game.INV_ID_ITEM_BASE + id.to_u64()) is .Some(r) {
+                let px = r.x + 120.0
+                let py = r.cy()
+                let k = 0u32
+                while k < 14u32 {
+                    game_ui_frame(mut ui, ui_empty_input(px, py), out_w, out_h, dt)
+                    k += 1u32
+                }
+            }
+        }
+    }
+    if scenario_has(sc, "quicktip") {
+        if ui.f.rt.zone_rect_prev(game.INV_ID_QUICK_BASE) is .Some(r) {
+            let px = r.cx()
+            let py = r.cy()
+            let k = 0u32
+            while k < 14u32 {
+                game_ui_frame(mut ui, ui_empty_input(px, py), out_w, out_h, dt)
+                k += 1u32
+            }
+        }
+    }
+    if scenario_has(sc, "drag") || scenario_has(sc, "dragvalid") {
+        if !ui.inv.box.opened {
+            let _ = game.invui_open_container(mut ui.inv, lw, lh)
+            inv_warm(mut ui, out_w, out_h, dt, 2u32)
+        }
+        let item = game.invui_demo_item_id(ui.inv, "base:stone_axe")
+        if item is .Some(id) {
+            let _ = game.invui_drag_start(mut ui.inv, game.DragOrigin.Player, id, true, false)
+            if ui.f.rt.zone_rect_prev(game.INV_ID_CONT_PANEL) is .Some(r) {
+                let px = r.x + r.w * 0.5
+                let py = r.y + r.h * 0.55
+                let k = 0u32
+                while k < 3u32 {
+                    game_ui_frame(mut ui, ui_empty_input(px, py), out_w, out_h, dt)
+                    k += 1u32
+                }
+            }
+        }
+    }
+    if scenario_has(sc, "draginvalid") {
+        let gitem = game.invui_demo_ground_id(ui.inv, "base:cloth_rag")
+        if gitem is .Some(id) {
+            let _ = game.invui_drag_start(mut ui.inv, game.DragOrigin.Ground, id, true, false)
+            if ui.f.rt.zone_rect_prev(game.INV_ID_QUICK_BASE + 2u64) is .Some(r) {
+                let px = r.cx() + 4.0
+                let py = r.cy() - 3.0
+                let k = 0u32
+                while k < 3u32 {
+                    game_ui_frame(mut ui, ui_empty_input(px, py), out_w, out_h, dt)
+                    k += 1u32
+                }
+            }
+        }
+    }
+    if scenario_has(sc, "dragsplit") {
+        let item = game.invui_demo_item_id(ui.inv, "base:branch")
+        if item is .Some(id) {
+            let _ = game.invui_drag_start(mut ui.inv, game.DragOrigin.Player, id, true, true)
+            let wpx = lw * 0.56
+            if ui.f.rt.zone_rect_prev(game.INV_ID_PANEL_BG) is .Some(pr) { wpx = pr.right() + 120.0 }
+            let wpy = lh - 112.0
+            let k = 0u32
+            while k < 3u32 {
+                game_ui_frame(mut ui, ui_empty_input(wpx, wpy), out_w, out_h, dt)
+                k += 1u32
+            }
+        }
+    }
+    if scenario_has(sc, "grounddrop") || scenario_has(sc, "dropdrag") {
+        let item = game.invui_demo_item_id(ui.inv, "base:cloth_rag")
+        if item is .Some(id) {
+            let _ = game.invui_drag_start(mut ui.inv, game.DragOrigin.Player, id, true, false)
+            let wpx = lw * 0.56
+            if ui.f.rt.zone_rect_prev(game.INV_ID_PANEL_BG) is .Some(pr) { wpx = pr.right() + 120.0 }
+            let wpy = lh - 112.0
+            let k = 0u32
+            while k < 3u32 {
+                game_ui_frame(mut ui, ui_empty_input(wpx, wpy), out_w, out_h, dt)
+                k += 1u32
+            }
+        }
+    }
+    if scenario_has(sc, "context") {
+        let item = game.invui_demo_item_id(ui.inv, "base:stone_axe")
+        if item is .Some(id) {
+            let cx = lw * 0.4
+            let cy = lh * 0.35
+            if ui.f.rt.zone_rect_prev(game.INV_ID_ITEM_BASE + id.to_u64()) is .Some(r) {
+                cx = r.x + r.w * 0.5
+                cy = r.y + 10.0
+            }
+            game.invui_open_ctx(mut ui.inv, game.CTX_PLAYER_ITEM, id, 0u32, cx, cy)
+            ui.f.rt.focus_id = game.INV_ID_CTX_BASE
+            ui.f.rt.focus_tag = game.INV_ID_CTX_BASE
+            ui.f.rt.focus_visible = true
+            ui.f.rt.text_focus = 0u64
+            game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
+            game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
+        }
+    }
+    if scenario_has(sc, "focus") {
+        ui.f.rt.focus_id = game.INV_ID_MODE
+        ui.f.rt.focus_tag = game.INV_ID_MODE
+        ui.f.rt.focus_visible = true
+        ui.f.rt.text_focus = 0u64
+        game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
+        game_ui_frame(mut ui, ui_empty_input(-1000.0, -1000.0), out_w, out_h, dt)
     }
 }
 

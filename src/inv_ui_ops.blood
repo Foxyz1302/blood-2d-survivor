@@ -1,0 +1,1264 @@
+namespace game
+
+// Interaction wrappers, drag/drop validation, context actions, layout for InvUi.
+
+pub fn invui_name_of(ui: InvUi, origin: DragOrigin, item_id: u32) -> (Option<u32>, u64) {
+    if origin == DragOrigin.Player {
+        if item_id.to_u64() < ui.inv.items.len() && ui.inv.items[item_id.to_u64()].alive {
+            let it = ui.inv.items[item_id.to_u64()]
+            return (.Some(it.def), it.count)
+        }
+    } else if origin == DragOrigin.Container {
+        if item_id.to_u64() < ui.box.inv.items.len() && ui.box.inv.items[item_id.to_u64()].alive {
+            let it = ui.box.inv.items[item_id.to_u64()]
+            return (.Some(it.def), it.count)
+        }
+    } else {
+        if item_id.to_u64() < ui.inv.items.len() && ui.inv.items[item_id.to_u64()].alive
+            && ui.inv.items[item_id.to_u64()].loc == ItemLoc.Ground
+        {
+            let it = ui.inv.items[item_id.to_u64()]
+            return (.Some(it.def), it.count)
+        }
+    }
+    (.None, 0u64)
+}
+
+pub fn invui_item_label(ui: InvUi, def_idx: u32, count: u64) -> str {
+    if def_idx.to_u64() >= ui.data.items.len() { return "Item" }
+    let def = ui.data.items[def_idx.to_u64()]
+    if count > 1u64 { return "${def.name} ×${count}" }
+    def.name.clone()
+}
+
+pub fn invui_use_item_at(mut ui: InvUi, item_id: u32) -> bool {
+    if item_id.to_u64() >= ui.inv.items.len() || !ui.inv.items[item_id.to_u64()].alive {
+        let e = InvError.NoSuchItem
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    let known = ui.known.clone()
+    let msg = ""
+    let err: Option<InvError> = .None
+    let ok = try {
+        msg = inv_use_item(mut ui.inv, ui.data, item_id, mut known)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    ui.known = known
+    invui_sync(mut ui)
+    invui_good(mut ui, msg)
+    true
+}
+
+pub fn invui_stow_item(mut ui: InvUi, item_id: u32) -> bool {
+    let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item_id)
+    let def_idx = def_opt ?? 0u32
+    let label = invui_item_label(ui, def_idx, count)
+    let err: Option<InvError> = .None
+    let ok = try {
+        inv_stow(mut ui.inv, ui.data, item_id)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Stowed ${label}")
+    true
+}
+
+pub fn invui_player_to_hands(mut ui: InvUi, item_id: u32, count: u64) -> bool {
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Player, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let ok = try {
+        inv_player_to_hands(mut ui.inv, ui.data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Moved ${label} to off-hand")
+    true
+}
+
+pub fn invui_player_to_pocket(mut ui: InvUi, item_id: u32, count: u64, owner: u32, pocket: u32) -> bool {
+    let err: Option<InvError> = .None
+    let ok = try {
+        let _ = ui.inv.transfer_to_pocket(ui.data, item_id, count, owner, pocket)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Stored item")
+    true
+}
+
+pub fn invui_player_to_container(mut ui: InvUi, item_id: u32, count: u64) -> bool {
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Player, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let ok = try {
+        let _ = inv_player_to_container(mut ui.inv, mut ui.box.inv, ui.data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Sent ${label} to crate")
+    true
+}
+
+pub fn invui_container_to_player(mut ui: InvUi, item_id: u32, count: u64) -> bool {
+    if !ui.box.opened {
+        invui_set_status(mut ui, "Container is closed", true)
+        return false
+    }
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Container, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let ok = try {
+        let _ = inv_container_to_player(mut ui.box.inv, mut ui.inv, ui.data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Took ${label}")
+    true
+}
+
+pub fn invui_container_to_player_hands(mut ui: InvUi, item_id: u32, count: u64) -> bool {
+    if !ui.box.opened {
+        invui_set_status(mut ui, "Container is closed", true)
+        return false
+    }
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Container, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let p_bak = ui.inv.clone()
+    let c_bak = ui.box.inv.clone()
+    let err: Option<InvError> = .None
+    let ok = try {
+        let dest = inv_container_to_player(mut ui.box.inv, mut ui.inv, ui.data, item_id, count)?
+        inv_player_to_hands(mut ui.inv, ui.data, dest, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        ui.inv = p_bak
+        ui.box.inv = c_bak
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Took ${label} to off-hand")
+    true
+}
+
+pub fn invui_ground_to_container(mut ui: InvUi, item_id: u32, count: u64) -> bool {
+    if !ui.box.opened {
+        invui_set_status(mut ui, "Container is closed", true)
+        return false
+    }
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Ground, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let ok = try {
+        let _ = inv_ground_to_container(mut ui.inv, mut ui.box.inv, ui.data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    invui_good(mut ui, "Stored ${label} in crate")
+    true
+}
+
+pub fn invui_ground_pickup(mut ui: InvUi, item_id: u32, count: u64, to_hands: bool) -> bool {
+    let (def_opt, have) = invui_name_of(ui, DragOrigin.Ground, item_id)
+    let def_idx = def_opt ?? 0u32
+    let take = std.num.min(count, have)
+    let label = invui_item_label(ui, def_idx, take)
+    if !to_hands {
+        let err: Option<InvError> = .None
+        let moved = 0u64
+        let ok = try {
+            moved = inv_ground_to_player(mut ui.inv, ui.data, item_id, take)?
+            true
+        } catch {
+            e => {
+                err = .Some(e)
+                false
+            }
+        }
+        if !ok {
+            let e = err ?? InvError.NoSpace
+            invui_fail_err(mut ui, e)
+            return false
+        }
+        invui_sync(mut ui)
+        let lbl = invui_item_label(ui, def_idx, moved)
+        invui_good(mut ui, "Picked up ${lbl}")
+        return true
+    }
+    let p_bak = ui.inv.clone()
+    let err: Option<InvError> = .None
+    let moved = 0u64
+    let ok = try {
+        moved = inv_ground_to_player(mut ui.inv, ui.data, item_id, take)?
+        if moved == 0u64 { fail InvError.NoSpace }
+        let found = ui.inv.find_item(ui.data, def_idx)
+        if found is .None { fail InvError.NoSpace }
+        let fid = found ?? 0u32
+        inv_player_to_hands(mut ui.inv, ui.data, fid, moved)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        ui.inv = p_bak
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    let lbl = invui_item_label(ui, def_idx, moved)
+    invui_good(mut ui, "Picked up ${lbl} to off-hand")
+    true
+}
+
+pub fn invui_player_to_ground(mut ui: InvUi, item_id: u32, count: u64, gx: f32, gy: f32) -> bool {
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Player, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let gid = 0u32
+    let ok = try {
+        gid = inv_player_to_ground(mut ui.inv, ui.data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    ground_markers_add(mut ui.ground, gid, gx, gy)
+    invui_sync(mut ui)
+    invui_good(mut ui, "Dropped ${label}")
+    true
+}
+
+pub fn invui_container_to_ground(mut ui: InvUi, item_id: u32, count: u64, gx: f32, gy: f32) -> bool {
+    let (def_opt, _) = invui_name_of(ui, DragOrigin.Container, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let gid = 0u32
+    let ok = try {
+        gid = inv_container_to_ground(mut ui.inv, mut ui.box.inv, ui.data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    ground_markers_add(mut ui.ground, gid, gx, gy)
+    invui_sync(mut ui)
+    invui_good(mut ui, "Dropped ${label} from crate")
+    true
+}
+
+pub fn invui_ground_relocate(mut ui: InvUi, item_id: u32, gx: f32, gy: f32) -> bool {
+    if ground_marker_find(ui.ground.view_of(), item_id) is .None {
+        invui_set_status(mut ui, "Ground item missing", true)
+        return false
+    }
+    ground_markers_add(mut ui.ground, item_id, gx, gy)
+    invui_sync(mut ui)
+    invui_good(mut ui, "Moved ground item")
+    true
+}
+
+pub fn invui_equip(mut ui: InvUi, item_id: u32, slot_idx: u32) -> bool {
+    let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item_id)
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    let err: Option<InvError> = .None
+    let ok = try {
+        inv_equip_slot(mut ui.inv, ui.data, item_id, slot_idx)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !ok {
+        let e = err ?? InvError.NoSpace
+        invui_fail_err(mut ui, e)
+        return false
+    }
+    invui_sync(mut ui)
+    if slot_idx == 3u32 {
+        invui_good(mut ui, "Equipped ${label} in main hand")
+    } else if slot_idx == 4u32 {
+        invui_good(mut ui, "Moved ${label} to off-hand")
+    } else {
+        invui_good(mut ui, "Equipped ${label}")
+    }
+    true
+}
+
+pub fn invui_tick_sync(mut ui: InvUi) {
+    quickbar_sync(mut ui.quickbar, ui.inv, ui.data)
+    ground_markers_cleanup(mut ui.ground, ui.inv)
+    ground_markers_ensure(mut ui.ground, ui.inv, ui.world.player_x, ui.world.player_y)
+}
+
+pub fn invui_bind_quick(mut ui: InvUi, index: u32, item_id: u32) -> bool {
+    if index >= QUICKBAR_SLOTS { return false }
+    let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item_id)
+    if def_opt is .None { invui_set_status(mut ui, "Quick slots bind carried items", true); return false }
+    let ok = quickbar_bind_item(mut ui.quickbar, ui.inv, ui.data, index, item_id)
+    if !ok {
+        invui_set_status(mut ui, "Quick slots bind carried items", true)
+        return false
+    }
+    let label = invui_item_label(ui, def_opt ?? 0u32, count)
+    invui_sync(mut ui)
+    invui_good(mut ui, "Bound ${label} to ${quick_slot_key_label(index)}")
+    true
+}
+
+pub fn invui_unbind_quick(mut ui: InvUi, index: u32) -> bool {
+    if index >= QUICKBAR_SLOTS { return false }
+    quickbar_unbind(mut ui.quickbar, index)
+    invui_good(mut ui, "Quick slot ${quick_slot_key_label(index)} unbound")
+    true
+}
+
+pub fn invui_quick_use(mut ui: InvUi, index: u32) -> bool {
+    let known = ui.known.clone()
+    let res = quickbar_use(mut ui.quickbar, mut ui.inv, ui.data, mut known, index)
+    ui.known = known
+    if res.ok {
+        invui_sync(mut ui)
+        invui_good(mut ui, res.msg)
+        true
+    } else {
+        invui_set_status(mut ui, res.msg, true)
+        false
+    }
+}
+
+pub fn invui_hotkey(mut ui: InvUi, letter: u8) -> bool {
+    if !ui.loaded { return false }
+    let idx = quick_slot_key_index(letter)
+    if idx is .None { return false }
+    ui.hud_on = true
+    let _ = invui_quick_use(mut ui, idx ?? 0u32)
+    true
+}
+
+pub fn invui_player_shift(mut ui: InvUi, item_id: u32) -> bool {
+    let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item_id)
+    if def_opt is .None || count == 0u64 { return false }
+    if ui.box.opened {
+        return invui_player_to_container(mut ui, item_id, count)
+    }
+    let (gx, gy) = inv_drop_point(ui.world.player_x, ui.world.player_y, ui.world.player_x + 44.0, ui.world.player_y + 8.0, ui.ground.view_of(), 0xFFFFFFFFu32, [])
+    invui_player_to_ground(mut ui, item_id, count, gx, gy)
+}
+
+pub fn invui_container_shift(mut ui: InvUi, item_id: u32) -> bool {
+    let (def_opt, count) = invui_name_of(ui, DragOrigin.Container, item_id)
+    if def_opt is .None || count == 0u64 { return false }
+    invui_container_to_player(mut ui, item_id, count)
+}
+
+// ---- drag/drop ----
+
+pub fn invui_drag_start(mut ui: InvUi, origin: DragOrigin, item_id: u32, via_pointer: bool, half: bool) -> bool {
+    let (def_opt, total) = invui_name_of(ui, origin, item_id)
+    if def_opt is .None || total == 0u64 { return false }
+    let def_idx = def_opt ?? 0u32
+    let def = ui.data.items[def_idx.to_u64()]
+    let count = if half && def.is_stackable() && total > 1u64 { (total + 1u64) / 2u64 } else { total }
+    ui.drag = DragState {
+        active: true
+        origin: origin
+        item_id: item_id
+        def_idx: def_idx
+        count: count
+        total: total
+        half: half && def.is_stackable() && total > 1u64
+        via_pointer: via_pointer
+    }
+    ui.rows_dirty = true
+    true
+}
+
+pub fn invui_cancel_drag(mut ui: InvUi) {
+    if ui.drag.active {
+        ui.drag = drag_empty()
+        ui.rows_dirty = true
+    }
+}
+
+pub fn invui_zone_item_id(ui: InvUi, zone_id: u64) -> Option<u32> {
+    if zone_id >= INV_ID_ITEM_BASE && zone_id < INV_ID_CONT_ITEM_BASE {
+        let id = (zone_id - INV_ID_ITEM_BASE).to_u32()
+        if id.to_u64() < ui.inv.items.len() && ui.inv.items[id.to_u64()].alive { return .Some(id) }
+        return .None
+    }
+    if zone_id >= INV_ID_CONT_ITEM_BASE && zone_id < INV_ID_GROUND_ROW_BASE {
+        let id = (zone_id - INV_ID_CONT_ITEM_BASE).to_u32()
+        if id.to_u64() < ui.box.inv.items.len() && ui.box.inv.items[id.to_u64()].alive { return .Some(id) }
+        return .None
+    }
+    if zone_id >= INV_ID_GROUND_ROW_BASE && zone_id < INV_ID_GROUND_MARK_BASE {
+        let id = (zone_id - INV_ID_GROUND_ROW_BASE).to_u32()
+        if id.to_u64() < ui.inv.items.len() && ui.inv.items[id.to_u64()].alive && ui.inv.items[id.to_u64()].loc == ItemLoc.Ground {
+            return .Some(id)
+        }
+        return .None
+    }
+    if zone_id >= INV_ID_GROUND_MARK_BASE && zone_id < INV_ID_CRATE_MARK {
+        let id = (zone_id - INV_ID_GROUND_MARK_BASE).to_u32()
+        if id.to_u64() < ui.inv.items.len() && ui.inv.items[id.to_u64()].alive && ui.inv.items[id.to_u64()].loc == ItemLoc.Ground {
+            return .Some(id)
+        }
+        return .None
+    }
+    if zone_id >= INV_ID_EQUIP_BASE && zone_id < INV_ID_EQUIP_BASE + 5u64 {
+        let k = (zone_id - INV_ID_EQUIP_BASE).to_u32()
+        let occ: Option<u32> = if k == 0u32 { ui.inv.back } else if k == 1u32 { ui.inv.belt } else if k == 2u32 { ui.inv.body } else if k == 3u32 { ui.inv.wielded } else if ui.inv.hands.len() > 0u64 { .Some(ui.inv.hands[0u64]) } else { .None }
+        return occ
+    }
+    .None
+}
+
+pub fn invui_zone_origin(ui: InvUi, zone_id: u64) -> DragOrigin {
+    let _ = ui
+    if zone_id >= INV_ID_CONT_ITEM_BASE && zone_id < INV_ID_GROUND_ROW_BASE { return DragOrigin.Container }
+    if zone_id >= INV_ID_GROUND_ROW_BASE && zone_id < INV_ID_CRATE_MARK { return DragOrigin.Ground }
+    DragOrigin.Player
+}
+
+priv fn invui_zone_is_quick(zone_id: u64) -> bool {
+    zone_id >= INV_ID_QUICK_BASE && zone_id < INV_ID_QUICK_BASE + QUICKBAR_SLOTS.to_u64()
+}
+
+priv fn invui_zone_is_equip(zone_id: u64) -> bool {
+    zone_id >= INV_ID_EQUIP_BASE && zone_id < INV_ID_EQUIP_BASE + 5u64
+}
+
+priv fn invui_zone_is_pack(zone_id: u64) -> bool {
+    zone_id == INV_ID_PACK_AREA || zone_id == INV_ID_PACK_LIST || (zone_id >= INV_ID_ITEM_BASE && zone_id < INV_ID_CONT_ITEM_BASE)
+}
+
+priv fn invui_zone_is_container(zone_id: u64) -> bool {
+    zone_id == INV_ID_CONT_PANEL || zone_id == INV_ID_CONT_AREA || zone_id == INV_ID_CONT_HEADER || zone_id == INV_ID_CONT_BAR || (zone_id >= INV_ID_CONT_ITEM_BASE && zone_id < INV_ID_GROUND_ROW_BASE)
+}
+
+priv fn invui_zone_is_ground(zone_id: u64) -> bool {
+    zone_id == 0u64 || (zone_id >= INV_ID_GROUND_ROW_BASE && zone_id < INV_ID_GROUND_MARK_BASE) || (zone_id >= INV_ID_GROUND_MARK_BASE && zone_id < INV_ID_CRATE_MARK)
+}
+
+priv fn sim_pickup_ok(inv: Inventory, data: ItemData, item_id: u32, count: u64) -> bool {
+    let c = inv.clone()
+    let ok = try {
+        let m = c.pickup_ground(data, item_id, count)?
+        m > 0u64
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+    ok
+}
+
+priv fn sim_stow_ok(inv: Inventory, data: ItemData, item_id: u32) -> bool {
+    let c = inv.clone()
+    try {
+        inv_stow(mut c, data, item_id)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+}
+
+priv fn sim_hands_ok(inv: Inventory, data: ItemData, item_id: u32, count: u64) -> bool {
+    let c = inv.clone()
+    try {
+        inv_player_to_hands(mut c, data, item_id, count)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+}
+
+priv fn sim_player_to_cont_ok(player: Inventory, cont: Inventory, data: ItemData, item_id: u32, count: u64) -> bool {
+    let p = player.clone()
+    let c = cont.clone()
+    try {
+        let _ = inv_player_to_container(mut p, mut c, data, item_id, count)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+}
+
+priv fn sim_ground_to_cont_ok(player: Inventory, cont: Inventory, data: ItemData, item_id: u32, count: u64) -> bool {
+    let p = player.clone()
+    let c = cont.clone()
+    try {
+        let _ = inv_ground_to_container(mut p, mut c, data, item_id, count)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+}
+
+priv fn sim_cont_to_player_ok(player: Inventory, cont: Inventory, data: ItemData, item_id: u32, count: u64) -> bool {
+    let p = player.clone()
+    let c = cont.clone()
+    try {
+        let _ = inv_container_to_player(mut c, mut p, data, item_id, count)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+}
+
+pub fn invui_drop_valid(ui: InvUi, zone_id: u64) -> bool {
+    if !ui.drag.active || !ui.loaded { return false }
+    let d = ui.drag
+    if d.def_idx.to_u64() >= ui.data.items.len() { return false }
+    let have = 0u64
+    if d.origin == DragOrigin.Player {
+        if d.item_id.to_u64() >= ui.inv.items.len() || !ui.inv.items[d.item_id.to_u64()].alive || !ui.inv.is_carried(d.item_id) { return false }
+        have = ui.inv.items[d.item_id.to_u64()].count
+    } else if d.origin == DragOrigin.Container {
+        if !ui.box.opened { return false }
+        if d.item_id.to_u64() >= ui.box.inv.items.len() || !ui.box.inv.items[d.item_id.to_u64()].alive || !ui.box.inv.is_carried(d.item_id) { return false }
+        have = ui.box.inv.items[d.item_id.to_u64()].count
+    } else {
+        if d.item_id.to_u64() >= ui.inv.items.len() || !ui.inv.items[d.item_id.to_u64()].alive || ui.inv.items[d.item_id.to_u64()].loc != ItemLoc.Ground { return false }
+        have = ui.inv.items[d.item_id.to_u64()].count
+    }
+    if d.count == 0u64 || d.count > have { return false }
+    if invui_zone_is_quick(zone_id) {
+        return d.origin == DragOrigin.Player && ui.inv.is_carried(d.item_id)
+    }
+    if invui_zone_is_equip(zone_id) {
+        if d.origin != DragOrigin.Player { return false }
+        let k = (zone_id - INV_ID_EQUIP_BASE).to_u32()
+        let def = ui.data.items[d.def_idx.to_u64()]
+        if k <= 2u32 {
+            let mask: u8 = if k == 0u32 { 1u8 } else if k == 1u32 { 2u8 } else { 4u8 }
+            if !def.can_wear_slot(mask) { return false }
+            let occ: Option<u32> = if k == 0u32 { ui.inv.back } else if k == 1u32 { ui.inv.belt } else { ui.inv.body }
+            return !(occ is .Some(cur) && cur == d.item_id)
+        }
+        if k == 3u32 {
+            return !(ui.inv.wielded is .Some(cur) && cur == d.item_id)
+        }
+        if quickbar_item_in_hands(ui.inv, d.item_id) { return false }
+        return sim_hands_ok(ui.inv, ui.data, d.item_id, d.count)
+    }
+    if invui_zone_is_container(zone_id) {
+        if !ui.box.opened { return false }
+        if d.origin == DragOrigin.Player {
+            return sim_player_to_cont_ok(ui.inv, ui.box.inv, ui.data, d.item_id, d.count)
+        }
+        if d.origin == DragOrigin.Ground {
+            return sim_ground_to_cont_ok(ui.inv, ui.box.inv, ui.data, d.item_id, d.count)
+        }
+        return false
+    }
+    if invui_zone_is_pack(zone_id) {
+        if d.origin == DragOrigin.Ground {
+            return sim_pickup_ok(ui.inv, ui.data, d.item_id, d.count)
+        }
+        if d.origin == DragOrigin.Container {
+            return sim_cont_to_player_ok(ui.inv, ui.box.inv, ui.data, d.item_id, d.count)
+        }
+        let loc = ui.inv.items[d.item_id.to_u64()].loc
+        if loc == ItemLoc.Back || loc == ItemLoc.Belt || loc == ItemLoc.Body || loc == ItemLoc.Wielded || loc == ItemLoc.Hands {
+            return sim_stow_ok(ui.inv, ui.data, d.item_id)
+        }
+        if loc is ItemLoc.Pocket(owner, pocket) {
+            let _ = owner
+            let _ = pocket
+            if zone_id >= INV_ID_ITEM_BASE && zone_id < INV_ID_CONT_ITEM_BASE {
+                let target = (zone_id - INV_ID_ITEM_BASE).to_u32()
+                if target != d.item_id && target.to_u64() < ui.inv.items.len() && ui.inv.items[target.to_u64()].alive {
+                    let tdef_idx = ui.inv.items[target.to_u64()].def
+                    if ui.data.items[tdef_idx.to_u64()].pockets.len() > 0u64 {
+                        let c = ui.inv.clone()
+                        let ok = try {
+                            let _ = c.transfer_to_pocket(ui.data, d.item_id, d.count, target, 0u32)?
+                            true
+                        } catch {
+                            e => {
+                                let _ = e
+                                false
+                            }
+                        }
+                        return ok
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if invui_zone_is_ground(zone_id) {
+        return true
+    }
+    false
+}
+
+pub fn invui_apply_drop(mut ui: InvUi, zone_id: u64, gx: f32, gy: f32) -> bool {
+    if !ui.drag.active { return false }
+    let d = ui.drag
+    let valid = invui_drop_valid(ui, zone_id)
+    if !valid {
+        ui.drag = drag_empty()
+        ui.rows_dirty = true
+        invui_set_status(mut ui, "Cannot drop there", true)
+        return false
+    }
+    let ok = false
+    if invui_zone_is_quick(zone_id) {
+        let idx = (zone_id - INV_ID_QUICK_BASE).to_u32()
+        ok = invui_bind_quick(mut ui, idx, d.item_id)
+    } else if invui_zone_is_equip(zone_id) {
+        let k = (zone_id - INV_ID_EQUIP_BASE).to_u32()
+        if k == 4u32 {
+            ok = invui_player_to_hands(mut ui, d.item_id, d.count)
+        } else {
+            ok = invui_equip(mut ui, d.item_id, k)
+        }
+    } else if invui_zone_is_container(zone_id) {
+        if d.origin == DragOrigin.Player {
+            ok = invui_player_to_container(mut ui, d.item_id, d.count)
+        } else if d.origin == DragOrigin.Ground {
+            ok = invui_ground_to_container(mut ui, d.item_id, d.count)
+        }
+    } else if invui_zone_is_pack(zone_id) {
+        if d.origin == DragOrigin.Ground {
+            ok = invui_ground_pickup(mut ui, d.item_id, d.count, false)
+        } else if d.origin == DragOrigin.Container {
+            ok = invui_container_to_player(mut ui, d.item_id, d.count)
+        } else {
+            let loc = ui.inv.items[d.item_id.to_u64()].loc
+            if loc is ItemLoc.Pocket(owner, pocket) {
+                let _ = owner
+                let _ = pocket
+                if zone_id >= INV_ID_ITEM_BASE && zone_id < INV_ID_CONT_ITEM_BASE {
+                    let target = (zone_id - INV_ID_ITEM_BASE).to_u32()
+                    if target != d.item_id && target.to_u64() < ui.inv.items.len() && ui.inv.items[target.to_u64()].alive {
+                        let tdef_idx = ui.inv.items[target.to_u64()].def
+                        if ui.data.items[tdef_idx.to_u64()].pockets.len() > 0u64 {
+                            ok = invui_player_to_pocket(mut ui, d.item_id, d.count, target, 0u32)
+                        }
+                    }
+                }
+            } else {
+                ok = invui_stow_item(mut ui, d.item_id)
+            }
+        }
+    } else if invui_zone_is_ground(zone_id) {
+        if d.origin == DragOrigin.Player {
+            ok = invui_player_to_ground(mut ui, d.item_id, d.count, gx, gy)
+        } else if d.origin == DragOrigin.Container {
+            ok = invui_container_to_ground(mut ui, d.item_id, d.count, gx, gy)
+        } else {
+            ok = invui_ground_relocate(mut ui, d.item_id, gx, gy)
+        }
+    }
+    ui.drag = drag_empty()
+    ui.rows_dirty = true
+    ok
+}
+
+// ---- context menu ----
+
+pub fn invui_close_ctx(mut ui: InvUi) {
+    ui.ctx_open = false
+    ui.ctx_kind = 0u32
+    ui.ctx_item = 0u32
+    ui.ctx_slot = 0u32
+    ui.ctx_labels.clear()
+    ui.ctx_actions.clear()
+}
+
+priv fn ctx_push(mut labels: Vec<str>, mut actions: Vec<u32>, label: str, action: u32) {
+    labels.push(label.clone())
+    actions.push(action)
+}
+
+pub fn invui_open_ctx(mut ui: InvUi, kind: u32, item_id: u32, slot: u32, x: f32, y: f32) {
+    let labels: Vec<str> = []
+    let actions: Vec<u32> = []
+    if kind == CTX_PLAYER_ITEM {
+        if item_id.to_u64() >= ui.inv.items.len() || !ui.inv.items[item_id.to_u64()].alive { return }
+        let def_idx = ui.inv.items[item_id.to_u64()].def
+        let loc = ui.inv.items[item_id.to_u64()].loc
+        let act = item_action(ui.data, def_idx)
+        ctx_push(mut labels, mut actions, "${item_action_label(act)} item", ACT_USE)
+        if loc == ItemLoc.Hands {
+            ctx_push(mut labels, mut actions, "Stow to pack", ACT_STOW)
+        } else {
+            ctx_push(mut labels, mut actions, "Move to off-hand", ACT_HANDS)
+        }
+        ctx_push(mut labels, mut actions, "Drop to ground", ACT_DROP)
+        if ui.box.opened {
+            ctx_push(mut labels, mut actions, "Send to crate", ACT_TO_CRATE)
+        }
+        let qi: u32 = 0u32
+        while qi < 4u32 {
+            ctx_push(mut labels, mut actions, "Bind quick ${quick_slot_key_label(qi)}", ACT_BIND_QUICK_BASE + qi)
+            qi += 1u32
+        }
+        ctx_push(mut labels, mut actions, "Cancel", ACT_NONE)
+    } else if kind == CTX_CONTAINER_ITEM {
+        if item_id.to_u64() >= ui.box.inv.items.len() || !ui.box.inv.items[item_id.to_u64()].alive { return }
+        ctx_push(mut labels, mut actions, "Take to pack", ACT_TAKE)
+        ctx_push(mut labels, mut actions, "Take to off-hand", ACT_TAKE_HANDS)
+        ctx_push(mut labels, mut actions, "Drop to ground", ACT_DROP)
+        ctx_push(mut labels, mut actions, "Cancel", ACT_NONE)
+    } else if kind == CTX_GROUND_ITEM {
+        if item_id.to_u64() >= ui.inv.items.len() || !ui.inv.items[item_id.to_u64()].alive { return }
+        ctx_push(mut labels, mut actions, "Pick up", ACT_TAKE)
+        ctx_push(mut labels, mut actions, "Pick up to off-hand", ACT_TAKE_HANDS)
+        if ui.box.opened {
+            ctx_push(mut labels, mut actions, "Send to crate", ACT_TO_CRATE)
+        }
+        ctx_push(mut labels, mut actions, "Cancel", ACT_NONE)
+    } else if kind == CTX_QUICK_SLOT {
+        let v = ui.quickbar.view(ui.inv, ui.data, slot)
+        if !v.bound { return }
+        if v.available {
+            ctx_push(mut labels, mut actions, "Use ${quick_slot_key_label(slot)}", ACT_USE)
+        }
+        ctx_push(mut labels, mut actions, "Unbind ${quick_slot_key_label(slot)}", ACT_UNBIND)
+        ctx_push(mut labels, mut actions, "Cancel", ACT_NONE)
+    } else {
+        return
+    }
+    ui.ctx_open = true
+    ui.ctx_kind = kind
+    ui.ctx_item = item_id
+    ui.ctx_slot = slot
+    ui.ctx_x = x
+    ui.ctx_y = y
+    ui.ctx_labels = labels
+    ui.ctx_actions = actions
+}
+
+pub fn invui_ctx_pick(mut ui: InvUi, picked: i32) -> bool {
+    if !ui.ctx_open { return false }
+    if picked < 0i32 || picked.to_u64() >= ui.ctx_actions.len() {
+        invui_close_ctx(mut ui)
+        return false
+    }
+    let action = ui.ctx_actions[picked.to_u64()]
+    let kind = ui.ctx_kind
+    let item = ui.ctx_item
+    let slot = ui.ctx_slot
+    invui_close_ctx(mut ui)
+    if action == ACT_NONE { return false }
+    let (gx, gy) = inv_drop_point(ui.world.player_x, ui.world.player_y, ui.world.player_x + 44.0, ui.world.player_y + 8.0, ui.ground.view_of(), 0xFFFFFFFFu32, [])
+    if action == ACT_USE {
+        if kind == CTX_QUICK_SLOT {
+            let _ = invui_quick_use(mut ui, slot)
+        } else if kind == CTX_PLAYER_ITEM {
+            let _ = invui_use_item_at(mut ui, item)
+        }
+        return true
+    }
+    if action == ACT_STOW {
+        let _ = invui_stow_item(mut ui, item)
+        return true
+    }
+    if action == ACT_HANDS {
+        if kind == CTX_PLAYER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item)
+            let _ = def_opt
+            let _ = invui_player_to_hands(mut ui, item, count)
+        } else if kind == CTX_CONTAINER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Container, item)
+            let _ = def_opt
+            let _ = invui_container_to_player_hands(mut ui, item, count)
+        } else if kind == CTX_GROUND_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Ground, item)
+            let _ = def_opt
+            let _ = invui_ground_pickup(mut ui, item, count, true)
+        }
+        return true
+    }
+    if action == ACT_DROP {
+        if kind == CTX_PLAYER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item)
+            let _ = def_opt
+            let _ = invui_player_to_ground(mut ui, item, count, gx, gy)
+        } else if kind == CTX_CONTAINER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Container, item)
+            let _ = def_opt
+            let _ = invui_container_to_ground(mut ui, item, count, gx, gy)
+        }
+        return true
+    }
+    if action == ACT_TO_CRATE {
+        if kind == CTX_PLAYER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Player, item)
+            let _ = def_opt
+            let _ = invui_player_to_container(mut ui, item, count)
+        } else if kind == CTX_GROUND_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Ground, item)
+            let _ = def_opt
+            let _ = invui_ground_to_container(mut ui, item, count)
+        }
+        return true
+    }
+    if action == ACT_TAKE {
+        if kind == CTX_CONTAINER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Container, item)
+            let _ = def_opt
+            let _ = invui_container_to_player(mut ui, item, count)
+        } else if kind == CTX_GROUND_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Ground, item)
+            let _ = def_opt
+            let _ = invui_ground_pickup(mut ui, item, count, false)
+        }
+        return true
+    }
+    if action == ACT_TAKE_HANDS {
+        if kind == CTX_CONTAINER_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Container, item)
+            let _ = def_opt
+            let _ = invui_container_to_player_hands(mut ui, item, count)
+        } else if kind == CTX_GROUND_ITEM {
+            let (def_opt, count) = invui_name_of(ui, DragOrigin.Ground, item)
+            let _ = def_opt
+            let _ = invui_ground_pickup(mut ui, item, count, true)
+        }
+        return true
+    }
+    if action == ACT_UNBIND {
+        let _ = invui_unbind_quick(mut ui, slot)
+        return true
+    }
+    if action >= ACT_BIND_QUICK_BASE && action < ACT_BIND_QUICK_BASE + 4u32 {
+        let qi = action - ACT_BIND_QUICK_BASE
+        let _ = invui_bind_quick(mut ui, qi, item)
+        return true
+    }
+    false
+}
+
+// ---- open/close/layer helpers ----
+
+pub fn invui_open_panel(mut ui: InvUi) {
+    if !ui.loaded { return }
+    ui.hud_on = true
+    ui.panel_open = true
+    ui.rows_dirty = true
+}
+
+pub fn invui_close_panel(mut ui: InvUi) {
+    ui.panel_open = false
+    invui_close_ctx(mut ui)
+    invui_cancel_drag(mut ui)
+    ui.box.opened = false
+    ui.box.panel_dragging = false
+    ui.drag = drag_empty()
+}
+
+pub fn invui_toggle_panel(mut ui: InvUi) {
+    if !ui.loaded { return }
+    if ui.panel_open {
+        invui_close_panel(mut ui)
+    } else {
+        invui_open_panel(mut ui)
+    }
+}
+
+pub fn invui_close_layer(mut ui: InvUi) {
+    invui_close_panel(mut ui)
+    ui.hud_on = false
+    ui.status = ""
+    ui.status_ticks = 0u32
+}
+
+pub fn invui_container_default_x(log_w: f32) -> f32 {
+    std.num.max(log_w - CONTAINER_W - 12.0, 8.0)
+}
+
+pub fn invui_container_height(log_h: f32) -> f32 {
+    std.num.clamp(log_h * 0.66, 240.0, 480.0)
+}
+
+pub fn invui_container_default_y() -> f32 {
+    12.0
+}
+
+pub fn invui_clamp_container_panel(mut ui: InvUi, log_w: f32, log_h: f32) {
+    let ch = invui_container_height(log_h)
+    let qb_top = log_h - 10.0 - QUICKBAR_H
+    let max_x = std.num.max(log_w - CONTAINER_W - 8.0, 8.0)
+    let max_y = std.num.max(qb_top - 8.0 - ch, 8.0)
+    ui.box.panel_x = std.num.clamp(ui.box.panel_x, 8.0, max_x)
+    ui.box.panel_y = std.num.clamp(ui.box.panel_y, 8.0, max_y)
+}
+
+pub fn invui_open_container(mut ui: InvUi, log_w: f32, log_h: f32) -> bool {
+    if !ui.loaded { return false }
+    let dist = inv_dist(ui.world.player_x, ui.world.player_y, ui.box.x, ui.box.y)
+    if dist > CONTAINER_OPEN_RADIUS {
+        invui_set_status(mut ui, "Too far from container — move closer", true)
+        return false
+    }
+    ui.box.opened = true
+    ui.box.panel_dragging = false
+    if !ui.box.panel_placed {
+        ui.box.panel_x = invui_container_default_x(log_w)
+        ui.box.panel_y = invui_container_default_y()
+        ui.box.panel_placed = true
+    }
+    invui_clamp_container_panel(mut ui, log_w, log_h)
+    ui.rows_dirty = true
+    ui.ground_scroll_dirty = true
+    invui_good(mut ui, "Opened ${ui.data.items[ui.box.def_idx.to_u64()].name}")
+    true
+}
+
+pub fn invui_close_container(mut ui: InvUi) {
+    ui.box.opened = false
+    ui.box.panel_dragging = false
+    invui_close_ctx(mut ui)
+    ui.rows_dirty = true
+}
+
+pub fn invui_box_proximity(ui: InvUi) -> f32 {
+    inv_dist(ui.world.player_x, ui.world.player_y, ui.box.x, ui.box.y)
+}
+
+pub fn invui_box_too_far(ui: InvUi) -> bool {
+    invui_box_proximity(ui) > CONTAINER_OPEN_RADIUS
+}
+
+// ---- layout (Taffy for panel structure) ----
+
+pub struct InvLayout {
+    pub log_w: f32
+    pub log_h: f32
+    pub panel: ui.Rect
+    pub header: ui.Rect
+    pub body: ui.Rect
+    pub footer: ui.Rect
+    pub left: ui.Rect
+    pub pack: ui.Rect
+    pub right: ui.Rect
+    pub quickbar: ui.Rect
+    pub quick_slots: [ui.Rect; 6]
+    pub container: ui.Rect
+    pub ok: bool
+}
+
+pub fn invui_layout_empty() -> InvLayout {
+    let z = ui.Rect.zero()
+    InvLayout {
+        log_w: 1.0
+        log_h: 1.0
+        panel: z
+        header: z
+        body: z
+        footer: z
+        left: z
+        pack: z
+        right: z
+        quickbar: z
+        quick_slots: [z; 6]
+        container: z
+        ok: false
+    }
+}
+
+priv fn il_root(w: f32, h: f32) -> taffy.Style {
+    let s = taffy.Style.default()
+    s.display = .Flex
+    s.flex_direction = .Column
+    s.box_sizing = .BorderBox
+    s.size.width = .Length(w)
+    s.size.height = .Length(h)
+    s
+}
+
+priv fn il_fixed_h(h: f32) -> taffy.Style {
+    let s = taffy.Style.default()
+    s.display = .Flex
+    s.box_sizing = .BorderBox
+    s.size.height = .Length(h)
+    s.flex_shrink = 0.0
+    s
+}
+
+priv fn il_body() -> taffy.Style {
+    let s = taffy.Style.default()
+    s.display = .Flex
+    s.flex_direction = .Row
+    s.box_sizing = .BorderBox
+    s.padding.left = .Length(10.0)
+    s.padding.right = .Length(10.0)
+    s.padding.top = .Length(10.0)
+    s.padding.bottom = .Length(10.0)
+    s.gap.width = .Length(8.0)
+    s.gap.height = .Length(8.0)
+    s.flex_grow = 1.0
+    s.flex_basis = .Length(0.0)
+    s.min_size.height = .Length(0.0)
+    s
+}
+
+priv fn il_col(w: f32) -> taffy.Style {
+    let s = taffy.Style.default()
+    s.display = .Flex
+    s.flex_direction = .Column
+    s.box_sizing = .BorderBox
+    s.size.width = .Length(w)
+    s.flex_shrink = 0.0
+    s.min_size.height = .Length(0.0)
+    s
+}
+
+priv fn il_pack() -> taffy.Style {
+    let s = taffy.Style.default()
+    s.display = .Flex
+    s.flex_direction = .Column
+    s.box_sizing = .BorderBox
+    s.flex_grow = 1.0
+    s.flex_basis = .Length(0.0)
+    s.flex_shrink = 1.0
+    s.min_size.width = .Length(0.0)
+    s.min_size.height = .Length(0.0)
+    s
+}
+
+priv fn il_node(mut tree: taffy.TaffyTree, move style: taffy.Style, children: [taffy.NodeId]) -> taffy.NodeId {
+    let n = try { tree.new_with_children(move style, children)? } catch {
+        e => {
+            let _ = e
+            tree.new_leaf(taffy.Style.default())
+        }
+    }
+    n
+}
+
+priv fn il_abs(tree: taffy.TaffyTree, root: taffy.NodeId, node: taffy.NodeId) -> ui.Rect {
+    let l0 = try { tree.layout(node)? } catch { e => { let _ = e; taffy.Layout.new() } }
+    let x = l0.location.x
+    let y = l0.location.y
+    let w = l0.size.width
+    let h = l0.size.height
+    let cur = node
+    let guard: u32 = 0u32
+    while guard < 64u32 && cur != root {
+        let par: Option<taffy.NodeId> = try { tree.parent(cur)? } catch { e => { let _ = e; .None } }
+        if par is .Some(p) {
+            let pl = try { tree.layout(p)? } catch { e => { let _ = e; taffy.Layout.new() } }
+            x += pl.location.x
+            y += pl.location.y
+            cur = p
+        } else {
+            break
+        }
+        guard += 1u32
+    }
+    ui.Rect { x: x, y: y, w: w, h: h }
+}
+
+pub fn invui_layout(w: f32, h: f32, container_open: bool, cont_x: f32, cont_y: f32) -> InvLayout {
+    let lw = std.num.max(w, 1.0)
+    let lh = std.num.max(h, 1.0)
+    let lay = invui_layout_empty()
+    lay.log_w = lw
+    lay.log_h = lh
+    let avail_w = std.num.max(lw - 24.0, 320.0)
+    let center_cap = std.num.min(960.0, std.num.max(lw * 0.5 - 40.0, 520.0))
+    let want_w = std.num.min(std.num.max(lw * 0.47, 520.0), center_cap)
+    let panel_w = std.num.min(want_w, avail_w)
+    let panel_h = std.num.min(std.num.max(lh - 128.0, 140.0), 760.0)
+    let px = 12.0
+    let py = 12.0
+    lay.panel = ui.rect(px, py, panel_w, panel_h)
+    let tree = taffy.TaffyTree.with_capacity(16u64)
+    let header = tree.new_leaf(il_fixed_h(42.0))
+    let left = tree.new_leaf(il_col(200.0))
+    let pack = tree.new_leaf(il_pack())
+    let body = il_node(mut tree, il_body(), [left, pack])
+    let footer = tree.new_leaf(il_fixed_h(26.0))
+    let root = il_node(mut tree, il_root(panel_w, panel_h), [header, body, footer])
+    let ok = try {
+        tree.compute_layout(root, taffy.AvailableSpace.size_max_content())?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+    if !ok { return lay }
+    lay.ok = true
+    let hr = il_abs(tree, root, header)
+    let br = il_abs(tree, root, body)
+    let fr = il_abs(tree, root, footer)
+    let lr = il_abs(tree, root, left)
+    let pr = il_abs(tree, root, pack)
+    lay.header = ui.rect(px + hr.x, py + hr.y, hr.w, hr.h)
+    lay.body = ui.rect(px + br.x, py + br.y, br.w, br.h)
+    lay.footer = ui.rect(px + fr.x, py + fr.y, fr.w, fr.h)
+    lay.left = ui.rect(px + lr.x, py + lr.y, lr.w, lr.h)
+    lay.pack = ui.rect(px + pr.x, py + pr.y, pr.w, pr.h)
+    lay.right = ui.Rect.zero()
+    let qx = (lw - QUICKBAR_W) * 0.5
+    let qy = lh - 10.0 - QUICKBAR_H
+    lay.quickbar = ui.rect(qx, qy, QUICKBAR_W, QUICKBAR_H)
+    let zi = ui.Rect.zero()
+    let qi: u32 = 0u32
+    while qi < 4u32 {
+        lay.quick_slots[qi.to_u64()] = ui.rect(qx + 12.0 + qi.to_f32() * 60.0, qy + 24.0, 54.0, 54.0)
+        qi += 1u32
+    }
+    let hj: u32 = 0u32
+    while hj < 2u32 {
+        lay.quick_slots[(4u32 + hj).to_u64()] = ui.rect(qx + 260.0 + hj.to_f32() * 60.0, qy + 24.0, 54.0, 54.0)
+        hj += 1u32
+    }
+    let _ = zi
+    if container_open {
+        lay.container = ui.rect(cont_x, cont_y, CONTAINER_W, invui_container_height(lh))
+    } else {
+        lay.container = ui.Rect.zero()
+    }
+    lay
+}
+
+pub fn invui_set_search(mut st: InvUi, text: str) {
+    let owned = "${text}"
+    st.filter = ui.text_edit_new(owned)
+    st.last_filter = "sentinel"
+    invui_sync_filter(mut st)
+    st.rows_dirty = true
+}
+
+pub fn invui_demo_item_id(st: InvUi, def_id: str) -> Option<u32> {
+    let d = st.data.item_index(def_id)
+    if d is .None { return .None }
+    st.inv.find_item(st.data, d ?? 0u32)
+}
+
+pub fn invui_demo_ground_id(st: InvUi, def_id: str) -> Option<u32> {
+    let d = st.data.item_index(def_id)
+    if d is .None { return .None }
+    let di = d ?? 0u32
+    let i = 0u64
+    while i < st.inv.ground.len() {
+        let id = st.inv.ground[i]
+        if st.inv.items[id.to_u64()].alive && st.inv.items[id.to_u64()].def == di { return .Some(id) }
+        i += 1u64
+    }
+    .None
+}

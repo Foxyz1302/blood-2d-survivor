@@ -1,0 +1,465 @@
+namespace game
+
+// Atomic inventory transactions shared by the quickbar, inventory UI and tests.
+// All cross-inventory moves snapshot both sides and roll back on InvError.
+
+priv fn inv_clear_pockets(mut inv: Inventory, id: u32) {
+    let pk = 0u64
+    let n = inv.items[id.to_u64()].pocket_contents.len()
+    while pk < n {
+        inv.items[id.to_u64()].pocket_contents[pk].clear()
+        pk += 1u64
+    }
+}
+
+priv fn inv_copy_children(mut dst: Inventory, src: Inventory, src_parent: u32, dst_parent: u32) {
+    let npk = src.items[src_parent.to_u64()].pocket_contents.len()
+    let pk = 0u64
+    while pk < npk {
+        let n = src.items[src_parent.to_u64()].pocket_contents[pk].len()
+        let ci = 0u64
+        while ci < n {
+            let child = src.items[src_parent.to_u64()].pocket_contents[pk][ci]
+            if src.items[child.to_u64()].alive {
+                let empty: Vec<Vec<u32>> = []
+                let cnp = src.items[child.to_u64()].pocket_contents.len()
+                let k = 0u64
+                while k < cnp {
+                    empty.push([])
+                    k += 1u64
+                }
+                let inst = ItemInstance {
+                    def: src.items[child.to_u64()].def
+                    count: src.items[child.to_u64()].count
+                    durability: src.items[child.to_u64()].durability
+                    charges: src.items[child.to_u64()].charges
+                    pocket_contents: empty
+                    loc: ItemLoc.Pocket(dst_parent, pk.to_u32())
+                    alive: true
+                }
+                let nid = dst.items.len().to_u32()
+                dst.items.push(inst)
+                dst.items[dst_parent.to_u64()].pocket_contents[pk].push(nid)
+                inv_copy_children(mut dst, src, child, nid)
+            }
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+}
+
+priv fn inv_copy_item_into(mut dst: Inventory, data: ItemData, mut src: Inventory, src_id: u32, count: u64)
+    -> u32 fails { InvError }
+{
+    if src_id.to_u64() >= src.items.len() || !src.items[src_id.to_u64()].alive { fail .NoSuchItem }
+    let have = src.items[src_id.to_u64()].count
+    if count == 0u64 || count > have { fail .InvalidCount }
+    let def_idx = src.items[src_id.to_u64()].def
+    if def_idx.to_u64() >= data.items.len() { fail .NoSuchItem }
+    let def = data.items[def_idx.to_u64()]
+    if def.is_stackable() {
+        let nid = dst.add_item(data, def_idx, count)?
+        return nid
+    }
+    if count != 1u64 { fail .NotStackableCount }
+    let nid = dst.add_item(data, def_idx, 1u64)?
+    dst.items[nid.to_u64()].durability = src.items[src_id.to_u64()].durability
+    dst.items[nid.to_u64()].charges = src.items[src_id.to_u64()].charges
+    inv_copy_children(mut dst, src, src_id, nid)
+    inv_clear_pockets(mut src, src_id)
+    nid
+}
+
+priv fn inv_remove_ground_id(mut inv: Inventory, id: u32) {
+    let i = 0u64
+    while i < inv.ground.len() {
+        if inv.ground[i] == id {
+            let last = inv.ground.len() - 1u64
+            if i != last { inv.ground[i] = inv.ground[last] }
+            inv.ground.truncate(last)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn inv_remove_ground_units(mut inv: Inventory, data: ItemData, item_id: u32, count: u64) fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if inv.items[item_id.to_u64()].loc != ItemLoc.Ground { fail .WrongLocation }
+    let have = inv.items[item_id.to_u64()].count
+    if count == 0u64 || count > have { fail .InvalidCount }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_stackable() && count != 1u64 { fail .NotStackableCount }
+    if count == have {
+        inv_clear_pockets(mut inv, item_id)
+        inv.items[item_id.to_u64()].alive = false
+        inv.items[item_id.to_u64()].count = 0u64
+        inv.items[item_id.to_u64()].durability = 0u64
+        inv.items[item_id.to_u64()].charges = 0u64
+        inv_remove_ground_id(mut inv, item_id)
+    } else {
+        inv.items[item_id.to_u64()].count = have - count
+    }
+}
+
+pub fn inv_swap_wield(mut inv: Inventory, data: ItemData, item_id: u32) fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if inv.wielded is .Some(cur) && cur == item_id { return }
+    let bak = inv.clone()
+    if inv.wielded is .Some(old) {
+        let _ = inv.unwield(data)?
+        if inv.items[old.to_u64()].loc == ItemLoc.Ground {
+            inv = bak
+            fail .NoSpace
+        }
+    }
+    let err: Option<InvError> = .None
+    let done = try {
+        let _ = inv.wield(data, item_id)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        inv = bak
+        fail err ?? InvError.NoSpace
+    }
+}
+
+pub fn inv_equip_slot(mut inv: Inventory, data: ItemData, item_id: u32, slot_idx: u32) fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if slot_idx > 3u32 { fail .SlotMismatch }
+    if slot_idx == 3u32 {
+        inv_swap_wield(mut inv, data, item_id)?
+        return
+    }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_wearable() { fail .NotWearable }
+    let mask: u8 = if slot_idx == 0u32 { 1u8 } else if slot_idx == 1u32 { 2u8 } else { 4u8 }
+    if !def.can_wear_slot(mask) { fail .SlotMismatch }
+    let slot = if slot_idx == 0u32 { WearSlot.Back } else if slot_idx == 1u32 { WearSlot.Belt } else { WearSlot.Body }
+    let occ: Option<u32> = if slot_idx == 0u32 { inv.back } else if slot_idx == 1u32 { inv.belt } else { inv.body }
+    if occ is .Some(cur) && cur == item_id { return }
+    let bak = inv.clone()
+    if occ is .Some(cur) {
+        let _ = inv.remove_worn(data, slot)?
+        if inv.items[cur.to_u64()].loc == ItemLoc.Ground || !inv.items[cur.to_u64()].alive {
+            inv = bak
+            fail .NoSpace
+        }
+    }
+    let err: Option<InvError> = .None
+    let done = try {
+        inv.wear(data, item_id, slot)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        inv = bak
+        fail err ?? InvError.NoSpace
+    }
+}
+
+pub fn inv_stow(mut inv: Inventory, data: ItemData, item_id: u32) fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    let loc = inv.items[item_id.to_u64()].loc
+    if loc == ItemLoc.Back || loc == ItemLoc.Belt || loc == ItemLoc.Body {
+        let bak = inv.clone()
+        let slot = if loc == ItemLoc.Back { WearSlot.Back } else if loc == ItemLoc.Belt { WearSlot.Belt } else { WearSlot.Body }
+        let _ = inv.remove_worn(data, slot)?
+        if inv.items[item_id.to_u64()].loc == ItemLoc.Ground {
+            inv = bak
+            fail .NoSpace
+        }
+        return
+    }
+    if loc == ItemLoc.Wielded {
+        let bak = inv.clone()
+        let _ = inv.unwield(data)?
+        if inv.items[item_id.to_u64()].loc == ItemLoc.Ground {
+            inv = bak
+            fail .NoSpace
+        }
+        return
+    }
+    if loc == ItemLoc.Hands {
+        let bak = inv.clone()
+        let count = inv.items[item_id.to_u64()].count
+        let owners: Vec<u32> = []
+        if inv.back is .Some(o) { owners.push(o) }
+        if inv.belt is .Some(o) { owners.push(o) }
+        if inv.body is .Some(o) { owners.push(o) }
+        if inv.wielded is .Some(o) { owners.push(o) }
+        let oi = 0u64
+        while oi < owners.len() {
+            let owner = owners[oi]
+            if owner.to_u64() < inv.items.len() && inv.items[owner.to_u64()].alive {
+                let od = data.items[inv.items[owner.to_u64()].def.to_u64()]
+                let pk = 0u64
+                while pk < od.pockets.len() {
+                    let ok = try {
+                        let _ = inv.transfer_to_pocket(data, item_id, count, owner, pk.to_u32())?
+                        true
+                    } catch {
+                        e => {
+                            let _ = e
+                            false
+                        }
+                    }
+                    if ok { return }
+                    pk += 1u64
+                }
+            }
+            oi += 1u64
+        }
+        inv = bak
+        fail .NoSpace
+    }
+    if loc == ItemLoc.Ground { fail .NotCarried }
+    fail .SameLocation
+}
+
+pub fn inv_use_item(mut inv: Inventory, data: ItemData, item_id: u32, mut known: KnownRecipes) -> str fails { InvError } {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if !inv.is_carried(item_id) { fail .NotCarried }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    let name = def.name.clone()
+    let act = item_action(data, def_idx)
+    if act == ItemAction.Consume {
+        let before = inv.items[item_id.to_u64()].count
+        let _ = inv.remove_units(data, item_id, 1u64)?
+        let left = before - 1u64
+        if left > 0u64 { return "Used ${name} (${left} left)" }
+        return "Used ${name}"
+    }
+    if act == ItemAction.Read {
+        let added = known.unlock_blueprint(data, def_idx)
+        if added { return "Read ${name}: recipe unlocked" }
+        return "${name}: recipe already known"
+    }
+    if act == ItemAction.Wear {
+        let loc = inv.items[item_id.to_u64()].loc
+        if loc == ItemLoc.Back || loc == ItemLoc.Belt || loc == ItemLoc.Body {
+            inv_stow(mut inv, data, item_id)?
+            return "Stowed ${name}"
+        }
+        let target = inv_wear_slot_for(data, inv, item_id)
+        if target < 0i32 { fail .NotWearable }
+        inv_equip_slot(mut inv, data, item_id, target.to_u32())?
+        return "Worn ${name}"
+    }
+    if inv.wielded is .Some(w) && w == item_id {
+        let _ = inv.unwield(data)?
+        return "Stowed ${name}"
+    }
+    inv_swap_wield(mut inv, data, item_id)?
+    "Wielded ${name}"
+}
+
+pub fn inv_wear_slot_for(data: ItemData, inv: Inventory, item_id: u32) -> i32 {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { return -1i32 }
+    let def_idx = inv.items[item_id.to_u64()].def
+    let def = data.items[def_idx.to_u64()]
+    let i: u32 = 0u32
+    while i < 3u32 {
+        let mask: u8 = if i == 0u32 { 1u8 } else if i == 1u32 { 2u8 } else { 4u8 }
+        if def.can_wear_slot(mask) {
+            let empty = if i == 0u32 { inv.back is .None } else if i == 1u32 { inv.belt is .None } else { inv.body is .None }
+            if empty { return i.to_i32() }
+        }
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < 3u32 {
+        let mask: u8 = if j == 0u32 { 1u8 } else if j == 1u32 { 2u8 } else { 4u8 }
+        if def.can_wear_slot(mask) { return j.to_i32() }
+        j += 1u32
+    }
+    -1i32
+}
+
+pub fn inv_player_to_hands(mut inv: Inventory, data: ItemData, item_id: u32, count: u64) fails { InvError } {
+    let bak = inv.clone()
+    let err: Option<InvError> = .None
+    let done = try {
+        let _ = inv.transfer_to_hands(data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        inv = bak
+        fail err ?? InvError.NoSpace
+    }
+}
+
+pub fn inv_player_to_container(mut player: Inventory, mut cont: Inventory, data: ItemData, item_id: u32, count: u64)
+    -> u32 fails { InvError }
+{
+    let p_bak = player.clone()
+    let c_bak = cont.clone()
+    let dest: u32 = 0u32
+    let err: Option<InvError> = .None
+    let done = try {
+        let nid = inv_copy_item_into(mut cont, data, mut player, item_id, count)?
+        let _ = player.remove_units(data, item_id, count)?
+        dest = nid
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        player = p_bak
+        cont = c_bak
+        fail err ?? InvError.NoSpace
+    }
+    dest
+}
+
+pub fn inv_container_to_player(mut cont: Inventory, mut player: Inventory, data: ItemData, item_id: u32, count: u64)
+    -> u32 fails { InvError }
+{
+    let p_bak = player.clone()
+    let c_bak = cont.clone()
+    let dest: u32 = 0u32
+    let err: Option<InvError> = .None
+    let done = try {
+        let nid = inv_copy_item_into(mut player, data, mut cont, item_id, count)?
+        let _ = cont.remove_units(data, item_id, count)?
+        dest = nid
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        cont = c_bak
+        player = p_bak
+        fail err ?? InvError.NoSpace
+    }
+    dest
+}
+
+pub fn inv_ground_to_container(mut player: Inventory, mut cont: Inventory, data: ItemData, item_id: u32, count: u64)
+    -> u32 fails { InvError }
+{
+    if item_id.to_u64() >= player.items.len() || !player.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    if player.items[item_id.to_u64()].loc != ItemLoc.Ground { fail .WrongLocation }
+    let p_bak = player.clone()
+    let c_bak = cont.clone()
+    let dest: u32 = 0u32
+    let err: Option<InvError> = .None
+    let done = try {
+        let nid = inv_copy_item_into(mut cont, data, mut player, item_id, count)?
+        inv_remove_ground_units(mut player, data, item_id, count)?
+        dest = nid
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        player = p_bak
+        cont = c_bak
+        fail err ?? InvError.NoSpace
+    }
+    dest
+}
+
+pub fn inv_ground_to_player(mut player: Inventory, data: ItemData, item_id: u32, count: u64) -> u64 fails { InvError } {
+    let bak = player.clone()
+    let moved: u64 = 0u64
+    let err: Option<InvError> = .None
+    let done = try {
+        moved = player.pickup_ground(data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        player = bak
+        fail err ?? InvError.NoSpace
+    }
+    moved
+}
+
+pub fn inv_player_to_ground(mut player: Inventory, data: ItemData, item_id: u32, count: u64) -> u32 fails { InvError } {
+    let bak = player.clone()
+    let gid: u32 = 0u32
+    let err: Option<InvError> = .None
+    let done = try {
+        gid = player.drop_item(data, item_id, count)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        player = bak
+        fail err ?? InvError.NoSpace
+    }
+    gid
+}
+
+pub fn inv_container_to_ground(mut player: Inventory, mut cont: Inventory, data: ItemData, item_id: u32, count: u64)
+    -> u32 fails { InvError }
+{
+    if item_id.to_u64() >= cont.items.len() || !cont.items[item_id.to_u64()].alive { fail .NoSuchItem }
+    let p_bak = player.clone()
+    let c_bak = cont.clone()
+    let gid: u32 = 0u32
+    let err: Option<InvError> = .None
+    let done = try {
+        let have = cont.items[item_id.to_u64()].count
+        if count == 0u64 || count > have { fail .InvalidCount }
+        let def_idx = cont.items[item_id.to_u64()].def
+        let def = data.items[def_idx.to_u64()]
+        if !def.is_stackable() && count != 1u64 { fail .NotStackableCount }
+        let nid = player.spawn_ground(data, def_idx, count)?
+        if !def.is_stackable() {
+            player.items[nid.to_u64()].durability = cont.items[item_id.to_u64()].durability
+            player.items[nid.to_u64()].charges = cont.items[item_id.to_u64()].charges
+            inv_copy_children(mut player, cont, item_id, nid)
+            inv_clear_pockets(mut cont, item_id)
+        }
+        let _ = cont.remove_units(data, item_id, count)?
+        gid = nid
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        player = p_bak
+        cont = c_bak
+        fail err ?? InvError.NoSpace
+    }
+    gid
+}

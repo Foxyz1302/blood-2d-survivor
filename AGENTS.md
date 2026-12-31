@@ -12,7 +12,8 @@ Native host and renderer are Blood-native **bgpu v0.1.5** (`pkg/bgpu` +
 the same six WGSL shaders plus the native-pixel debug UI/logo overlay and a
 dedicated GPU game-UI pass (`shaders/ui.wgsl`, instanced SDF panels/glyphs/
 icons, real Liberation Sans text via vendored Blood Browser fonts, Taffy
-layout);
+layout) driving a non-blocking inventory/container/ground/quickbar screen over
+the real item/inventory definitions plus the separate F4 foundation demo;
 `bgpu_window` handles the window, keys, mouse, title and default fullscreen,
 while SDL3 is initialized only for audio + gamepad + timer (no SDL video
 window). C `gpu_exec.c`/`gpu_exec.h`, `include/webgpu/` and
@@ -25,7 +26,7 @@ nothing links or calls them. The web/WASM target was dropped for now
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (135 tests; plain `$BLOOD test`
+- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (149 tests; plain `$BLOOD test`
   also runs the vendored bgpu/fonts workspace members' tests), `$BLOOD build --release -o v2`.
   Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`);
   the window opens fullscreen desktop by default (F11 or Alt+Enter toggles).
@@ -51,19 +52,33 @@ nothing links or calls them. The web/WASM target was dropped for now
   (11 rows incl. `Blood logo`), 280×72 HUD, procedural 66×19 logo/drips and
   11×11 HUD mark; menu rows are clickable/keyboard-driven; `--bench` prints
   overlay build/upload timing when visible.
-- Game UI demo (separate from debug UI): `F4` toggles the "UI Foundation"
-  demo screen; Esc cancels context menu/carry, else closes UI, else closes
-  debug menu, else quits. Env `B2D_UI=open|window|aside|modal|tooltip|
-  tooltipcell|scroll|focus|listfocus|drag|context|typed|tab1|tab2`
-  (comma-separated tokens; empty/off/none = closed), `B2D_UI_SCALE`
+- Game UI (separate from debug UI): two mutually exclusive screens in `GameUi`
+  (`ui_demo.blood`). `I` toggles the non-blocking inventory panel (world
+  continues; A/D/Space/V/R pass, arrows/Tab/Enter navigate UI while panel open;
+  search text focus or open context menu temporarily blocks gameplay keys;
+  quickbar HUD persists after closing the panel until Esc closes it; Esc chain:
+  cancel drag/context → close container → close panel → hide HUD → F4 demo →
+  debug menu → quit). `Q/E/Z/X` use quick slots 1–4, `C` toggles main hand,
+  `F` toggles off-hand/hands pocket; hotkeys work panel-open, HUD-only or
+  before first open (which activates HUD and places demo crate/ground markers
+  near the current player position). `F4` toggles the separate "UI Foundation"
+  demo (opening closes inventory layer, and vice versa); demo modal/Window
+  semantics unchanged. Env `B2D_UI=open|window|aside|modal|tooltip|tooltipcell|
+  scroll|focus|listfocus|drag|context|typed|tab1|tab2` (demo) and
+  `B2D_INV_UI=open|grid|container|drag|dragvalid|draginvalid|dragsplit|
+  grounddrop|tooltip|tooltipbox|quicktip|context|hud|quickbar|unknown|
+  search:<text>,searchfocus|tools|gear|use|mats|weight|type|focus|off`
+  (inventory; comma-separated; empty/off/none = closed), `B2D_UI_SCALE`
   (0.5..3.0, default 1), `B2D_DPI_SCALE` (0.5..4.0 test override; otherwise
-  X11 physical-DPI estimate / 1.0 other backends). Modal mode blocks gameplay
-  keys/pointer/world clicks; `Window` mode blocks pointer/world clicks but
-  gameplay keys pass; F1–F3/F11 still work; debug menu owns input while open.
-  `--bench` prints `ui: build/prepare` and UI GPU pass p50/max when `B2D_UI`
-  is open. Demo: typography+icons, tabs, button/toggle/slider, filter text
-  field + 2000-row virtual list (wheel/scrollbar/keyboard focus), 4×2 drag/drop
-  cells with keyboard pick/drop + right-click context menu + tooltips.
+  X11 physical-DPI estimate / 1.0 other backends). `--bench` prints
+  `ui: build/prepare` and UI GPU pass p50/max when either screen is active.
+  Demo: typography+icons, tabs, button/toggle/slider, filter text field +
+  2000-row virtual list, 4×2 cells drag/drop, tooltips, context menu.
+  Inventory: worn/main/off-hand slots + capacity bars, grouped collapsible
+  pack list or icon grid, search/filter chips/sort, quickslot + hands dock,
+  world crate marker → draggable container panel, ground markers/list,
+  drag/drop with ghost/valid-invalid highlight/split half, shift/ctrl/double
+  click + context menus, tooltips, world drop reticle.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
   60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs. Headless
@@ -185,15 +200,25 @@ nothing links or calls them. The web/WASM target was dropped for now
   `ui_theme` tokens/scale math; `ui_text` `FontSet` (Liberation Sans regular/
   bold from `assets/fonts/`, measure cache, wrap) + 1024² R8 `GlyphAtlas`
   shelf cache/dirty uploads; `ui_draw` 128-byte instance `DrawList` (clips,
-  snapping, shapes/icons/glyphs); `ui_icons` procedural 8-tile RGBA8 atlas;
+  snapping, shapes/icons/glyphs); `ui_icons` procedural 256×512 / 32-tile RGBA8
+  atlas (8 UI icons + 20 sample item icons + fallback box/bag, `item_icon_for`);
   `ui_core` zones/last-frame hit test/focus trap/spatial nav/scroll/carry/
   TextEdit/Frame; `ui_widgets` button/toggle/slider/tabs/text_field/cell/
-  tooltip/context_menu; `ui_demo` Taffy-laid-out demo screen, GameUi wrapper,
-  capture scenarios. `vendor/blood-browser/{base,raster,fonts,unorm}` is the
+  tooltip/context_menu; `ui_demo` Taffy-laid-out demo screen, GameUi wrapper
+  (owns `inv: game.InvUi`), capture scenarios. Inventory modules:
+  `quickbar` (def-link quickbar/hands/actions/resolution), `inv_ops` (atomic
+  swap/equip/stow/use + snapshot-rollback cross-inventory moves),
+  `inv_world` (`WorldContainer`, `GroundMarker`, `WorldCtx` projection,
+  proximity/drop-point/tooltip helpers), `inv_ui` (`InvUi` state, demo seed,
+  rows/filter/sort/grid model), `inv_ui_ops` (wrappers, drag/drop validation,
+  context actions, layout), `inv_ui_draw` (immediate-mode inventory/quickbar/
+  container/ground/world-marker renderer), with `inv_ops_tests` +
+  `inv_ui_tests`. `vendor/blood-browser/{base,raster,fonts,unorm}` is the
   MIT Hematite v0.3.2 text stack (see its README); `taffy` v0.2.0 is a pinned
   Git dep in `package.blood`/`package.lock`; `brotli` locked for `fonts`.
   `tools/` none added; reference screenshots outside git under
-  `/mnt/torrents/Projects/blood/reference-shots/2026-12-31-uifound/`.
+  `/mnt/torrents/Projects/blood/reference-shots/2026-12-31-uifound/` and
+  `.../2026-12-31-invui2/`.
 - `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
 
 ## Ecosystem research
@@ -220,7 +245,7 @@ nothing links or calls them. The web/WASM target was dropped for now
   them to change; the snapshot already happened.
 - Workspace/testing: vendored bgpu packages are workspace members, so
   `$BLOOD test` runs their tests too; use `$BLOOD test bloodrc2` for this
-  project's 122 tests. `$BLOOD check` covers the whole workspace.
+  project's 149 tests. `$BLOOD check` covers the whole workspace.
 - Surface/resize: `bgpu_window.Window.next_event` emits `.Resized` and already
   updates window size; **never reconfigure the surface per event** (each
   `Surface.configure` waits device idle and rebuilds the Vulkan swapchain —
@@ -295,11 +320,12 @@ nothing links or calls them. The web/WASM target was dropped for now
   `props_block_vision 1`, `normal_strength 1.0`, `spec_gain 0.8`; UI-only
   `Tuning.fps_cap` (default 0, clamped 0..1000) is not in the uniform blob.
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
-  H/? help, F1 debug menu, F2 HUD, F3 world layers, F11/Alt+Enter fullscreen,
-  Esc closes menu else quits; window title shows current preset/grid/dirs.
-  Menu: Up/Down or W/S move, Left/Right/A/D/Enter/Space adjust/toggle,
-  digits 1..9 activate row, mouse hover highlights and click activates;
-  menu open suppresses gameplay input and click-sound spawning.
+  H/? help, I inventory, Q/E/Z/X quick slots, C/F main/off hand, F1 debug
+  menu, F2 HUD, F3 world layers, F4 UI demo, F11/Alt+Enter fullscreen, Esc
+  back/quit; window title shows current preset/grid/dirs. Menu: Up/Down or
+  W/S move, Left/Right/A/D/Enter/Space adjust/toggle, digits 1..9 activate
+  row, mouse hover highlights and click activates; menu open suppresses
+  gameplay input and click-sound spawning.
 - Physics is Box2D 3.2 C (`src/box2d.blood`, 29 raw bindings: capsule,
   force/torque/mass/rotation, query cast; no joints/CCD/contact-events yet)
   with greedy solid rectangles/platform boxes. Filter categories: 1 tile,
@@ -474,6 +500,45 @@ nothing links or calls them. The web/WASM target was dropped for now
   input priority; game UI pass renders after composite so it sits above debug
   overlay when both are open. `ui_*` module names live in `namespace ui`,
   separate from debug overlay `Canvas`/`UiRaster` in `namespace game`.
+- Inventory UI (`game.InvUi` via `ui.game_ui_*`): the panel is left-docked
+  (`invui_layout`: Taffy flex, 200 px character column + pack column, max
+  960×760 logical, width capped left of screen center so player/
+  markers stay visible; quickbar 382×86 bottom-center; container 356×480 max
+  at right, header-draggable and clamped above quickbar). Closed boot is
+  byte-identical because no game UI layer is drawn until `I`/quickbar
+  hotkey/env scenario activates `inv.hud_on`; HUD-only state draws quickbar
+  and passes world clicks not over quickbar slots. Inventory is non-blocking
+  Window (no dim); arrows are stripped from gameplay movement while the panel
+  is open and sent to UI focus, A/D/Space/V/R still play; `game_ui_text_focused`
+  (search field) or `inv.ctx_open` blocks gameplay keys (`game_ui_blocks_gameplay`);
+  Enter/Space activate UI only when keyboard focus is visible/context/text
+  field. Pressing `I` is ignored while typing/context/demo; `F4` demo and
+  inventory layers are mutually exclusive. Esc order: close ctx/drag in frame
+  → close container → close panel (HUD stays) → hide HUD → close F4 demo →
+  close debug menu → quit; `game_ui_escape` implements the non-frame steps.
+  Quickbar keys route to `invui_hotkey` in main's gameplay branch, so they also
+  work with HUD-only/closed (activating HUD); search focus/context suppress
+  them. Demo world items (crate + 4 ground stacks) are positioned on open tiles
+  relative to the player on the first UI activation (`invui_place_demo` guarded
+  by `world_placed`; headless scenarios call place before `invui_frame`), so
+  open tiles/cwd `assets/items/` are needed for demo content; closed gameplay
+  does not touch them. World items are placeholder `WorldContainer`/`GroundMarker`
+  records synced to `Inventory.ground`; drop point clamps to `DROP_MAX_RADIUS`
+  (110 px) around the player and UI drops pass empty tiles (no tile-solid clamp
+  yet). Zone IDs encode drop targets (quickbar/equip/pack/container/ground);
+  `invui_drop_valid` simulates on cloned inventories before highlight/apply;
+  all row/cell/equip/ground/container drags go through `invui_apply_drop` →
+  `inv_ops` rollback transactions. List rows (incl. group headers and nearby
+  ground rows, `space=2`) are fixed 28 px and virtualized; grid mode flattens
+  carried pack items as `INV_ID_ITEM_BASE` cells (ground stays list/markers);
+  group collapse keys use `invui_group_zone(space, owner, pocket)`. Item icon
+  mapping is by def ID in `ui_icons` (20 sample IDs → icons 8..27; undefined →
+  28 box / 29 bag if container/wearable); `DrawList.icon` clamps to
+  `ICON_TILES=32` not `ICON_COUNT=8`. `world_placed` resets per
+  `invui_load_demo` so main can place demo world items on first open;
+  `invui_sync` marks rows dirty after transactions while `invui_tick_sync` is
+  the per-frame quiet sync. Reference captures/live script notes in
+  `/mnt/torrents/Projects/blood/reference-shots/2026-12-31-invui2/`.
 - Item JSON loads from `assets/items/` relative to cwd like `gen_config.json`
   and `assets/tileset.png`; tests that load the real item data need the project
   root as cwd. Item recipe IDs are namespaced (`pack:snake_case`); tags,

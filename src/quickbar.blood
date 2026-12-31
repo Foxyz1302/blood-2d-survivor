@@ -1,0 +1,396 @@
+namespace game
+
+pub const QUICK_SLOT_COUNT: u32 = 4u32
+pub const HAND_SLOT_COUNT: u32 = 2u32
+pub const QUICKBAR_SLOTS: u32 = 6u32
+
+@derive(Copy, Eq)
+pub enum ItemAction {
+    Consume,
+    Read,
+    Wear,
+    Wield,
+}
+
+pub fn item_action_label(a: ItemAction) -> str {
+    if a == ItemAction.Consume { return "Use" }
+    if a == ItemAction.Read { return "Read" }
+    if a == ItemAction.Wear { return "Wear" }
+    "Wield"
+}
+
+pub fn item_action(data: ItemData, def_idx: u32) -> ItemAction {
+    if def_idx.to_u64() >= data.items.len() { return ItemAction.Wield }
+    let def = data.items[def_idx.to_u64()]
+    let mt = data.tag_index("medical")
+    if mt is .Some(t) && def.has_tag(t) { return ItemAction.Consume }
+    let bt = data.tag_index("blueprint")
+    if bt is .Some(t) && def.has_tag(t) { return ItemAction.Read }
+    if def.is_wearable() { return ItemAction.Wear }
+    ItemAction.Wield
+}
+
+@derive(Copy)
+pub struct QuickSlot {
+    pub def_idx: Option<u32>
+    pub pinned: Option<u32>
+    pub locked: bool
+}
+
+pub fn quick_slot_empty() -> QuickSlot {
+    QuickSlot { def_idx: .None, pinned: .None, locked: false }
+}
+
+pub struct QuickBar {
+    pub quick: [QuickSlot; 4]
+    pub hands: [QuickSlot; 2]
+    pub selected: Option<u32>
+}
+
+pub fn QuickBar.new() -> QuickBar {
+    let e = quick_slot_empty()
+    QuickBar {
+        quick: [e; 4]
+        hands: [e; 2]
+        selected: .None
+    }
+}
+
+pub fn QuickBar.slot(bar: QuickBar, index: u32) -> QuickSlot {
+    let e = quick_slot_empty()
+    if index < 4u32 { return bar.quick[index.to_u64()] }
+    if index < 6u32 { return bar.hands[(index - 4u32).to_u64()] }
+    e
+}
+
+pub fn QuickBar.set_slot(mut bar: QuickBar, index: u32, slot: QuickSlot) {
+    if index < 4u32 {
+        bar.quick[index.to_u64()] = slot
+    } else if index < 6u32 {
+        bar.hands[(index - 4u32).to_u64()] = slot
+    }
+}
+
+pub fn quick_slot_key_label(index: u32) -> str {
+    if index == 0u32 { return "Q" }
+    if index == 1u32 { return "E" }
+    if index == 2u32 { return "Z" }
+    if index == 3u32 { return "X" }
+    if index == 4u32 { return "C" }
+    "F"
+}
+
+pub fn quick_slot_key_char(index: u32) -> u8 {
+    if index == 0u32 { return 'Q' }
+    if index == 1u32 { return 'E' }
+    if index == 2u32 { return 'Z' }
+    if index == 3u32 { return 'X' }
+    if index == 4u32 { return 'C' }
+    'F'
+}
+
+pub fn quick_slot_key_index(c: u8) -> Option<u32> {
+    if c == 'Q' || c == 'q' { return .Some(0u32) }
+    if c == 'E' || c == 'e' { return .Some(1u32) }
+    if c == 'Z' || c == 'z' { return .Some(2u32) }
+    if c == 'X' || c == 'x' { return .Some(3u32) }
+    if c == 'C' || c == 'c' { return .Some(4u32) }
+    if c == 'F' || c == 'f' { return .Some(5u32) }
+    .None
+}
+
+pub fn quick_slot_kind_label(index: u32) -> str {
+    if index < 4u32 { return "Quick" }
+    if index == 4u32 { return "Main hand" }
+    "Off-hand"
+}
+
+priv fn quick_subtree(inv: Inventory, id: u32, mut out: Vec<u32>) {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return }
+    out.push(id)
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        let ci = 0u64
+        while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+            quick_subtree(inv, inv.items[id.to_u64()].pocket_contents[pk][ci], mut out)
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+}
+
+priv fn quick_order_ids(inv: Inventory) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if inv.wielded is .Some(id) { quick_subtree(inv, id, mut out) }
+    let hi = 0u64
+    while hi < inv.hands.len() {
+        quick_subtree(inv, inv.hands[hi], mut out)
+        hi += 1u64
+    }
+    if inv.body is .Some(id) { quick_subtree(inv, id, mut out) }
+    if inv.belt is .Some(id) { quick_subtree(inv, id, mut out) }
+    if inv.back is .Some(id) { quick_subtree(inv, id, mut out) }
+    out
+}
+
+pub fn quickbar_resolve_item(inv: Inventory, def_idx: u32, pinned: Option<u32>) -> Option<u32> {
+    if pinned is .Some(pid) {
+        if pid.to_u64() < inv.items.len() && inv.items[pid.to_u64()].alive
+            && inv.items[pid.to_u64()].def == def_idx && inv.is_carried(pid)
+        {
+            return .Some(pid)
+        }
+    }
+    let ids = quick_order_ids(inv)
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if inv.items[id.to_u64()].alive && inv.items[id.to_u64()].def == def_idx {
+            return .Some(id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn quickbar_count_def(inv: Inventory, def_idx: u32) -> u64 {
+    let ids = inv.collect_carried_ids()
+    let total = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        if inv.items[ids[i].to_u64()].def == def_idx {
+            total += inv.items[ids[i].to_u64()].count
+        }
+        i += 1u64
+    }
+    total
+}
+
+pub fn quickbar_item_in_hands(inv: Inventory, id: u32) -> bool {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return false }
+    let cur = id
+    let hops = 0u64
+    let more = true
+    while more && hops < inv.items.len() {
+        let loc = inv.items[cur.to_u64()].loc
+        if loc is ItemLoc.Pocket(owner, _) {
+            cur = owner
+            hops += 1u64
+        } else {
+            more = false
+        }
+    }
+    inv.items[cur.to_u64()].loc == ItemLoc.Hands
+}
+
+pub fn quickbar_item_in_wielded(inv: Inventory, id: u32) -> bool {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return false }
+    let cur = id
+    let hops = 0u64
+    let more = true
+    while more && hops < inv.items.len() {
+        let loc = inv.items[cur.to_u64()].loc
+        if loc is ItemLoc.Pocket(owner, _) {
+            cur = owner
+            hops += 1u64
+        } else {
+            more = false
+        }
+    }
+    inv.items[cur.to_u64()].loc == ItemLoc.Wielded
+}
+
+@derive(Copy)
+pub struct QuickSlotView {
+    pub index: u32
+    pub bound: bool
+    pub def_idx: Option<u32>
+    pub item: Option<u32>
+    pub count: u64
+    pub available: bool
+    pub action: ItemAction
+    pub is_held: bool
+    pub selected: bool
+    pub slot: QuickSlot
+}
+
+pub fn QuickBar.view(bar: QuickBar, inv: Inventory, data: ItemData, index: u32) -> QuickSlotView {
+    let slot = bar.slot(index)
+    let bound = slot.def_idx is .Some(d) && d.to_u64() < data.items.len()
+    let def_opt: Option<u32> = if bound { slot.def_idx } else { .None }
+    let item_opt: Option<u32> = if bound { quickbar_resolve_item(inv, slot.def_idx ?? 0u32, slot.pinned) } else { .None }
+    let count = if bound { quickbar_count_def(inv, slot.def_idx ?? 0u32) } else { 0u64 }
+    let action = if bound { item_action(data, slot.def_idx ?? 0u32) } else { ItemAction.Wield }
+    let is_held = if item_opt is .Some(id) {
+        if index == 4u32 { quickbar_item_in_wielded(inv, id) }
+        else if index == 5u32 { quickbar_item_in_hands(inv, id) }
+        else { quickbar_item_in_wielded(inv, id) }
+    } else {
+        false
+    }
+    let selected = bar.selected is .Some(s) && s == index && index < 4u32
+    QuickSlotView {
+        index: index
+        bound: bound
+        def_idx: def_opt
+        item: item_opt
+        count: count
+        available: item_opt is .Some(_)
+        action: action
+        is_held: is_held
+        selected: selected
+        slot: slot
+    }
+}
+
+pub fn quickbar_bind_item(mut bar: QuickBar, inv: Inventory, data: ItemData, index: u32, item_id: u32) -> bool {
+    if index >= QUICKBAR_SLOTS { return false }
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive { return false }
+    if !inv.is_carried(item_id) { return false }
+    let def_idx = inv.items[item_id.to_u64()].def
+    if def_idx.to_u64() >= data.items.len() { return false }
+    let def = data.items[def_idx.to_u64()]
+    let pinned: Option<u32> = if def.is_stackable() { .None } else { .Some(item_id) }
+    bar.set_slot(index, QuickSlot { def_idx: .Some(def_idx), pinned: pinned, locked: false })
+    true
+}
+
+pub fn quickbar_bind_def(mut bar: QuickBar, data: ItemData, index: u32, def_idx: u32) -> bool {
+    if index >= QUICKBAR_SLOTS || def_idx.to_u64() >= data.items.len() { return false }
+    bar.set_slot(index, QuickSlot { def_idx: .Some(def_idx), pinned: .None, locked: false })
+    true
+}
+
+pub fn quickbar_unbind(mut bar: QuickBar, index: u32) {
+    if index >= QUICKBAR_SLOTS { return }
+    bar.set_slot(index, quick_slot_empty())
+    if bar.selected is .Some(s) && s == index { bar.selected = .None }
+}
+
+pub fn quickbar_clear(mut bar: QuickBar) {
+    let i: u32 = 0u32
+    while i < QUICKBAR_SLOTS {
+        bar.set_slot(i, quick_slot_empty())
+        i += 1u32
+    }
+    bar.selected = .None
+}
+
+pub fn quickbar_sync(mut bar: QuickBar, inv: Inventory, data: ItemData) {
+    let i: u32 = 0u32
+    while i < QUICKBAR_SLOTS {
+        let s = bar.slot(i)
+        if s.def_idx is .Some(d) {
+            if d.to_u64() >= data.items.len() {
+                bar.set_slot(i, quick_slot_empty())
+            } else if s.pinned is .Some(pid) {
+                let valid = pid.to_u64() < inv.items.len() && inv.items[pid.to_u64()].alive
+                    && inv.items[pid.to_u64()].def == d && inv.is_carried(pid)
+                if !valid {
+                    bar.set_slot(i, QuickSlot { def_idx: s.def_idx, pinned: .None, locked: s.locked })
+                }
+            }
+        }
+        i += 1u32
+    }
+}
+
+pub struct UseResult {
+    pub ok: bool
+    pub action: ItemAction
+    pub msg: str
+    pub slot_index: u32
+}
+
+pub fn quickbar_use(mut bar: QuickBar, mut inv: Inventory, data: ItemData, mut known: KnownRecipes, index: u32) -> UseResult {
+    if index >= QUICKBAR_SLOTS {
+        return UseResult { ok: false, action: ItemAction.Wield, msg: "No such slot", slot_index: index }
+    }
+    let view = bar.view(inv, data, index)
+    if !view.bound || view.def_idx is .None {
+        return UseResult { ok: false, action: ItemAction.Wield, msg: "Quick slot empty", slot_index: index }
+    }
+    let def_idx = view.def_idx ?? 0u32
+    let name = data.items[def_idx.to_u64()].name.clone()
+    if view.item is .None {
+        let msg = "Not carried: ${name}"
+        return UseResult { ok: false, action: view.action, msg: msg, slot_index: index }
+    }
+    let item = view.item ?? 0u32
+    if index == 4u32 || index == 5u32 {
+        if index == 4u32 {
+            if quickbar_item_in_wielded(inv, item) {
+                let done = try { let _ = inv.unwield(data)?; true } catch { e => { let _ = e; false } }
+                if !done {
+                    return UseResult { ok: false, action: ItemAction.Wield, msg: "No space to stow", slot_index: index }
+                }
+                return UseResult { ok: true, action: ItemAction.Wield, msg: "Stowed ${name}", slot_index: index }
+            }
+            let err: Option<InvError> = .None
+            let done = try {
+                inv_swap_wield(mut inv, data, item)?
+                true
+            } catch {
+                e => {
+                    err = .Some(e)
+                    false
+                }
+            }
+            if !done {
+                let e = err ?? InvError.NoSpace
+                return UseResult { ok: false, action: ItemAction.Wield, msg: InvError.text(e), slot_index: index }
+            }
+            return UseResult { ok: true, action: ItemAction.Wield, msg: "Wielded ${name}", slot_index: index }
+        }
+        if quickbar_item_in_hands(inv, item) {
+            let err: Option<InvError> = .None
+            let done = try {
+                inv_stow(mut inv, data, item)?
+                true
+            } catch {
+                e => {
+                    err = .Some(e)
+                    false
+                }
+            }
+            if !done {
+                let e = err ?? InvError.NoSpace
+                return UseResult { ok: false, action: ItemAction.Wield, msg: InvError.text(e), slot_index: index }
+            }
+            return UseResult { ok: true, action: ItemAction.Wield, msg: "Stowed ${name}", slot_index: index }
+        }
+        let count = inv.items[item.to_u64()].count
+        let err: Option<InvError> = .None
+        let done = try {
+            inv_player_to_hands(mut inv, data, item, count)?
+            true
+        } catch {
+            e => {
+                err = .Some(e)
+                false
+            }
+        }
+        if !done {
+            let e = err ?? InvError.NoSpace
+            return UseResult { ok: false, action: ItemAction.Wield, msg: InvError.text(e), slot_index: index }
+        }
+        return UseResult { ok: true, action: ItemAction.Wield, msg: "Held in off-hand: ${name}", slot_index: index }
+    }
+    let err: Option<InvError> = .None
+    let mut_msg = ""
+    let done = try {
+        mut_msg = inv_use_item(mut inv, data, item, mut known)?
+        true
+    } catch {
+        e => {
+            err = .Some(e)
+            false
+        }
+    }
+    if !done {
+        let e = err ?? InvError.NoSpace
+        return UseResult { ok: false, action: view.action, msg: InvError.text(e), slot_index: index }
+    }
+    bar.selected = .Some(index)
+    UseResult { ok: true, action: view.action, msg: mut_msg, slot_index: index }
+}

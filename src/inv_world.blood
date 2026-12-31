@@ -1,0 +1,317 @@
+namespace game
+
+// World-facing item/container glue: proximity-gated world container, ground
+// markers and world<->UI projection. Placeholder world items; physics bodies
+// will replace this layer later while keeping these structures/APIs.
+
+pub const CONTAINER_OPEN_RADIUS: f32 = 190.0
+pub const CONTAINER_KEEP_RADIUS: f32 = 280.0
+pub const CONTAINER_SHOW_RADIUS: f32 = 620.0
+pub const DROP_MAX_RADIUS: f32 = 110.0
+pub const GROUND_SHOW_RADIUS: f32 = 520.0
+pub const GROUND_MARKER_RADIUS: f32 = 16.0
+
+@derive(Copy)
+pub struct GroundMarker {
+    pub item_id: u32
+    pub x: f32
+    pub y: f32
+}
+
+pub struct WorldContainer {
+    pub inv: Inventory
+    pub anchor: u32
+    pub def_idx: u32
+    pub x: f32
+    pub y: f32
+    pub opened: bool
+    pub panel_x: f32
+    pub panel_y: f32
+    pub panel_placed: bool
+    pub panel_dragging: bool
+    pub drag_ox: f32
+    pub drag_oy: f32
+}
+
+pub fn world_container_empty() -> WorldContainer {
+    WorldContainer {
+        inv: Inventory.new()
+        anchor: 0u32
+        def_idx: 0u32
+        x: 0.0
+        y: 0.0
+        opened: false
+        panel_x: 0.0
+        panel_y: 0.0
+        panel_placed: false
+        panel_dragging: false
+        drag_ox: 0.0
+        drag_oy: 0.0
+    }
+}
+
+@derive(Copy)
+pub struct WorldCtx {
+    pub player_x: f32
+    pub player_y: f32
+    pub view_x: f32
+    pub view_y: f32
+    pub view_w: f32
+    pub view_h: f32
+    pub out_w: u32
+    pub out_h: u32
+}
+
+pub fn world_ctx_default() -> WorldCtx {
+    WorldCtx {
+        player_x: 0.0
+        player_y: 0.0
+        view_x: 0.0
+        view_y: 0.0
+        view_w: 1280.0
+        view_h: 544.0
+        out_w: 1280u32
+        out_h: 544u32
+    }
+}
+
+pub fn world_to_ui(ctx: WorldCtx, scale: f32, wx: f32, wy: f32) -> (f32, f32) {
+    let sc = std.num.max(scale, 0.01)
+    let vw = std.num.max(ctx.view_w, 0.001)
+    let vh = std.num.max(ctx.view_h, 0.001)
+    let sx = ((wx - ctx.view_x) / vw * ctx.out_w.to_f32()) / sc
+    let sy = ((wy - ctx.view_y) / vh * ctx.out_h.to_f32()) / sc
+    (sx, sy)
+}
+
+pub fn ui_to_world(ctx: WorldCtx, scale: f32, lx: f32, ly: f32) -> (f32, f32) {
+    let sc = std.num.max(scale, 0.01)
+    let ow = std.num.max(ctx.out_w.to_f32(), 1.0)
+    let oh = std.num.max(ctx.out_h.to_f32(), 1.0)
+    let wx = ctx.view_x + (lx * sc / ow) * ctx.view_w
+    let wy = ctx.view_y + (ly * sc / oh) * ctx.view_h
+    (wx, wy)
+}
+
+pub fn inv_dist(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+pub fn inv_point_open(tiles: [u8], wx: f32, wy: f32) -> bool {
+    if tiles.len() == 0u64 { return true }
+    if wx < 0.0 || wy < 0.0 || wx >= SCENE_W.to_f32() || wy >= SCENE_H.to_f32() { return false }
+    let tx = std.f32.floor(wx / TILE_PX.to_f32()).to_u64()
+    let ty = std.f32.floor(wy / TILE_PX.to_f32()).to_u64()
+    if tx >= COLS || ty >= ROWS { return false }
+    tiles[ty * COLS + tx] != TILE_SOLID
+}
+
+pub fn inv_find_open_near(tiles: [u8], px: f32, py: f32, tx: f32, ty: f32) -> (f32, f32) {
+    if inv_point_open(tiles, tx, ty) { return (tx, ty) }
+    let dirs: [f32; 16] = [1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0, 0.7071, 0.7071, -0.7071, 0.7071, 0.7071, -0.7071, -0.7071, -0.7071]
+    let rad: f32 = 16.0
+    let ring: u32 = 0u32
+    while ring < 12u32 {
+        let d: u32 = 0u32
+        while d < 8u32 {
+            let cx = tx + dirs[(d * 2u32).to_u64()] * rad
+            let cy = ty + dirs[(d * 2u32 + 1u32).to_u64()] * rad
+            if inv_point_open(tiles, cx, cy) { return (cx, cy) }
+            d += 1u32
+        }
+        rad += 16.0
+        ring += 1u32
+    }
+    if inv_point_open(tiles, px, py) { return (px, py) }
+    (px, py)
+}
+
+pub fn inv_drop_point(px: f32, py: f32, want_x: f32, want_y: f32, markers: [GroundMarker], exclude_id: u32, tiles: [u8]) -> (f32, f32) {
+    let dx = want_x - px
+    let dy = want_y - py
+    let d = std.f32.sqrt(dx * dx + dy * dy)
+    let tx = want_x
+    let ty = want_y
+    if d > DROP_MAX_RADIUS && d > 0.001 {
+        tx = px + dx * (DROP_MAX_RADIUS / d)
+        ty = py + dy * (DROP_MAX_RADIUS / d)
+    }
+    let (fx0, fy0) = inv_find_open_near(tiles, px, py, tx, ty)
+    let fx = fx0
+    let fy = fy0
+    let perp_x = 0.0
+    let perp_y = 1.0
+    if d > 0.001 {
+        perp_x = -dy / d
+        perp_y = dx / d
+    }
+    let attempt: u32 = 0u32
+    while attempt < 6u32 {
+        let close = false
+        let i = 0u64
+        while i < markers.len() {
+            let m = markers[i]
+            if m.item_id != exclude_id && inv_dist(fx, fy, m.x, m.y) < 17.0 { close = true }
+            i += 1u64
+        }
+        if !close { break }
+        let sign = if (attempt % 2u32) == 0u32 { 1.0 } else { -1.0 }
+        let step = (attempt / 2u32 + 1u32).to_f32() * 16.0 * sign
+        let (nx, ny) = inv_find_open_near(tiles, px, py, fx + perp_x * step, fy + perp_y * step)
+        fx = nx
+        fy = ny
+        attempt += 1u32
+    }
+    (fx, fy)
+}
+
+pub fn ground_marker_find(markers: [GroundMarker], item_id: u32) -> Option<u64> {
+    let i = 0u64
+    while i < markers.len() {
+        if markers[i].item_id == item_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ground_markers_add(mut markers: Vec<GroundMarker>, item_id: u32, x: f32, y: f32) {
+    let e = ground_marker_find(markers.view_of(), item_id)
+    if e is .Some(i) {
+        markers[i].x = x
+        markers[i].y = y
+    } else {
+        markers.push(GroundMarker { item_id: item_id, x: x, y: y })
+    }
+}
+
+pub fn ground_markers_remove(mut markers: Vec<GroundMarker>, item_id: u32) {
+    let i = 0u64
+    while i < markers.len() {
+        if markers[i].item_id == item_id {
+            let last = markers.len() - 1u64
+            if i != last { markers[i] = markers[last] }
+            markers.truncate(last)
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn ground_markers_cleanup(mut markers: Vec<GroundMarker>, inv: Inventory) {
+    let i = 0u64
+    while i < markers.len() {
+        let id = markers[i].item_id
+        let ok = id.to_u64() < inv.items.len() && inv.items[id.to_u64()].alive && inv.items[id.to_u64()].loc == ItemLoc.Ground
+        if !ok {
+            let last = markers.len() - 1u64
+            if i != last { markers[i] = markers[last] }
+            markers.truncate(last)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn ground_markers_ensure(mut markers: Vec<GroundMarker>, inv: Inventory, px: f32, py: f32) {
+    let k = 0u64
+    while k < inv.ground.len() {
+        let id = inv.ground[k]
+        if ground_marker_find(markers.view_of(), id) is .None {
+            let ang = k.to_f32() * 1.1
+            markers.push(GroundMarker { item_id: id, x: px + std.f32.cos(ang) * 34.0, y: py + std.f32.sin(ang) * 30.0 })
+        }
+        k += 1u64
+    }
+}
+
+pub struct ItemTip {
+    pub title: str
+    pub body: str
+}
+
+pub fn inv_tooltip(data: ItemData, inv: Inventory, item_id: u32) -> ItemTip {
+    if item_id.to_u64() >= inv.items.len() || !inv.items[item_id.to_u64()].alive {
+        return ItemTip { title: "", body: "" }
+    }
+    let inst = inv.items[item_id.to_u64()]
+    let def_idx = inst.def
+    if def_idx.to_u64() >= data.items.len() {
+        return ItemTip { title: "Unknown item", body: "Undefined item definition" }
+    }
+    let def = data.items[def_idx.to_u64()]
+    let act = item_action(data, def_idx)
+    let title = def.name.clone()
+    if def.is_stackable() { title = "${title} ×${inst.count}" }
+    let body = ""
+    let kind_line = "${item_action_label(act)}"
+    let stack_line = if def.is_stackable() { "Stack ${inst.count}/${def.max_stack} · " } else { "" }
+    let wt = inv.effective_weight(data, item_id)
+    let vol = inv.effective_volume(data, item_id)
+    body = "${body}${stack_line}${def.weight_g * inst.count} g · ${def.volume_ml * inst.count} mL · ${def.length_mm} mm"
+    if wt != def.weight_g * inst.count || vol != def.volume_ml * inst.count {
+        body = "${body} (effective ${wt} g · ${vol} mL)"
+    }
+    body = "${body}\n"
+    if def.durability_max > 0u64 {
+        body = "${body}Durability ${inst.durability}/${def.durability_max}"
+        if inst.durability == 0u64 { body = "${body} (broken)" }
+        body = "${body} · "
+    }
+    if def.charges_max > 0u64 {
+        body = "${body}Charges ${inst.charges}/${def.charges_max} · "
+    }
+    body = "${body}${kind_line}"
+    if def.tags.len() > 0u64 {
+        body = "${body}\nTags: "
+        let i = 0u64
+        while i < def.tags.len() {
+            let t = def.tags[i]
+            if t.to_u64() < data.tags.len() {
+                if i > 0u64 { body = "${body}, " }
+                body = "${body}${data.tags[t.to_u64()].id}"
+            }
+            i += 1u64
+        }
+    }
+    if def.qualities.len() > 0u64 {
+        body = "${body}\nQualities: "
+        let i = 0u64
+        while i < def.qualities.len() {
+            let q = def.qualities[i]
+            if i > 0u64 { body = "${body} · " }
+            let qname = if q.quality.to_u64() < data.qualities.len() { data.qualities[q.quality.to_u64()].id } else { "?" }
+            let lvl = inv.tool_level(data, item_id, q.quality)
+            body = "${body}${qname} ${lvl}"
+            i += 1u64
+        }
+    }
+    if def.materials.len() > 0u64 {
+        body = "${body}\nMaterials: "
+        let i = 0u64
+        while i < def.materials.len() {
+            let m = def.materials[i]
+            if m.to_u64() < data.materials.len() {
+                if i > 0u64 { body = "${body}, " }
+                body = "${body}${data.materials[m.to_u64()].id}"
+            }
+            i += 1u64
+        }
+    }
+    let pk = 0u64
+    while pk < def.pockets.len() {
+        let p = def.pockets[pk]
+        let used_v = inv.pocket_used_volume_ml(data, item_id, pk.to_u32())
+        let used_w = inv.pocket_used_weight_g(data, item_id, pk.to_u32())
+        body = "${body}\nPocket ${p.id}: ${used_v}/${p.max_volume_ml} mL · ${used_w}/${p.max_weight_g} g"
+        if p.max_item_volume_ml > 0u64 { body = "${body} · max item ${p.max_item_volume_ml} mL" }
+        if p.rigid { body = "${body} · rigid" }
+        pk += 1u64
+    }
+    if def.description.len() > 0u64 {
+        body = "${body}\n${def.description}"
+    }
+    body = "${body}\nQuick: ${item_action_label(act)} · Ctrl+click / double-click"
+    ItemTip { title: title, body: body }
+}

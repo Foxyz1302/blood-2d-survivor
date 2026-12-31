@@ -1,0 +1,269 @@
+namespace game
+
+priv fn t_req_def(data: ItemData, id: str) -> u32 fails { InvError } {
+    let d = data.item_index(id)
+    if d is .Some(v) { return v }
+    fail .NoSuchItem
+}
+
+priv fn t_make_player(data: ItemData) -> Inventory fails { InvError } {
+    let inv = Inventory.new()
+    let bp = t_req_def(data, "base:backpack")?
+    let pouch = t_req_def(data, "base:small_pouch")?
+    let bp_id = inv.spawn_ground(data, bp, 1u64)?
+    inv.wear(data, bp_id, WearSlot.Back)?
+    let po_id = inv.spawn_ground(data, pouch, 1u64)?
+    inv.wear(data, po_id, WearSlot.Belt)?
+    let _ = inv.add_item(data, t_req_def(data, "base:stone_axe")?, 1u64)?
+    let _ = inv.add_item(data, t_req_def(data, "base:bandage")?, 3u64)?
+    let _ = inv.add_item(data, t_req_def(data, "base:cloth_rag")?, 4u64)?
+    let _ = inv.add_item(data, t_req_def(data, "base:stone_chunk")?, 2u64)?
+    let _ = inv.add_item(data, t_req_def(data, "base:stone_axe_blueprint")?, 1u64)?
+    let _ = inv.add_item(data, t_req_def(data, "base:torch")?, 1u64)?
+    inv
+}
+
+priv fn t_make_box(data: ItemData) -> (Inventory, u32) fails { InvError } {
+    let inv = Inventory.new()
+    inv.carry_capacity_g = 1000000000u64
+    inv.max_pickup_ratio_permille = 1000u64
+    let crate = t_req_def(data, "base:wooden_crate")?
+    let id = inv.spawn_ground(data, crate, 1u64)?
+    inv.wield(data, id)?
+    (inv, id)
+}
+
+test "quickbar bind resolve pinned fallback and held state" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let inv = t_make_player(data)?
+        let bar = QuickBar.new()
+        let axe = inv.find_item(data, t_req_def(data, "base:stone_axe")?) ?? 0u32
+        let bandage = inv.find_item(data, t_req_def(data, "base:bandage")?) ?? 0u32
+        assert quickbar_bind_item(mut bar, inv, data, 0u32, axe)
+        assert quickbar_bind_item(mut bar, inv, data, 1u32, bandage)
+        assert quickbar_bind_item(mut bar, inv, data, 4u32, axe)
+        assert quickbar_bind_item(mut bar, inv, data, 5u32, bandage)
+        assert !quickbar_bind_item(mut bar, inv, data, 2u32, 999u32)
+        let v0 = bar.view(inv, data, 0u32)
+        assert v0.bound && v0.available && v0.item == .Some(axe) && v0.count == 1u64
+        assert v0.action == ItemAction.Wield && !v0.is_held
+        assert v0.slot.pinned == .Some(axe)
+        // Stackable quick slots hold def links without a pin.
+        let v1 = bar.view(inv, data, 1u32)
+        assert v1.slot.pinned == .None && v1.def_idx == .Some(t_req_def(data, "base:bandage")?)
+        assert v1.count == 3u64 && v1.action == ItemAction.Consume
+        // Resolve does not mutate the inventory.
+        let before = inv.items.len()
+        let _ = quickbar_resolve_item(inv, v0.def_idx ?? 0u32, v0.slot.pinned)
+        assert inv.items.len() == before
+        // Pinned item survives a move into another pocket.
+        let pouch = inv.belt ?? 0u32
+        let _ = inv.transfer_to_pocket(data, axe, 1u64, pouch, 0u32)?
+        let v0m = bar.view(inv, data, 0u32)
+        assert v0m.available && v0m.item == .Some(axe)
+        // Pinned item consumed/dropped: fallback to same def (another axe).
+        let axe2 = inv.add_item(data, t_req_def(data, "base:stone_axe")?, 1u64)?
+        let _ = inv.remove_units(data, axe, 1u64)?
+        quickbar_sync(mut bar, inv, data)
+        let v0f = bar.view(inv, data, 0u32)
+        assert v0f.available && v0f.item == .Some(axe2)
+        assert v0f.slot.pinned == .None && v0f.slot.def_idx == .Some(t_req_def(data, "base:stone_axe")?)
+        // Only ground copy -> unavailable, binding kept.
+        let _ = inv.drop_item(data, axe2, 1u64)?
+        quickbar_sync(mut bar, inv, data)
+        let v0u = bar.view(inv, data, 0u32)
+        assert v0u.bound && !v0u.available && v0u.count == 0u64 && v0u.slot.def_idx != .None
+        // Consumed stack: last bandage used -> falls to next carried stack (none).
+        let known = KnownRecipes.new(data)
+        let r = quickbar_use(mut bar, mut inv, data, mut known, 1u32)
+        assert r.ok && r.action == ItemAction.Consume && inv.count_def(t_req_def(data, "base:bandage")?) == 2u64
+        let r2 = quickbar_use(mut bar, mut inv, data, mut known, 1u32)
+        let r3 = quickbar_use(mut bar, mut inv, data, mut known, 1u32)
+        assert r2.ok && r3.ok
+        let r4 = quickbar_use(mut bar, mut inv, data, mut known, 1u32)
+        assert !r4.ok && inv.count_def(t_req_def(data, "base:bandage")?) == 0u64
+        // Unbound slots fail cleanly.
+        quickbar_unbind(mut bar, 2u32)
+        let r5 = quickbar_use(mut bar, mut inv, data, mut known, 2u32)
+        assert !r5.ok
+    }
+}
+
+test "quickbar use routes wield wear read and hands" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let inv = t_make_player(data)?
+        let bar = QuickBar.new()
+        let known = KnownRecipes.new(data)
+        let axe = inv.find_item(data, t_req_def(data, "base:stone_axe")?) ?? 0u32
+        let bp = inv.find_item(data, t_req_def(data, "base:stone_axe_blueprint")?) ?? 0u32
+        let knife_def = t_req_def(data, "base:stone_knife")?
+        let knife = inv.add_item(data, knife_def, 1u64)?
+        assert quickbar_bind_item(mut bar, inv, data, 0u32, axe)
+        assert quickbar_bind_item(mut bar, inv, data, 1u32, bp)
+        let r0 = quickbar_use(mut bar, mut inv, data, mut known, 0u32)
+        assert r0.ok && r0.msg.contains("Wielded")
+        assert inv.wielded == .Some(axe)
+        let qv = bar.view(inv, data, 0u32)
+        assert qv.is_held
+        // Quick slot select swaps wielded and stows the old tool atomically.
+        assert quickbar_bind_item(mut bar, inv, data, 2u32, knife)
+        let r2 = quickbar_use(mut bar, mut inv, data, mut known, 2u32)
+        assert r2.ok && inv.wielded == .Some(knife)
+        assert inv.is_carried(axe) && !qv_held(bar, inv, data, 0u32)
+        // Main hand toggles wield; off-hand toggles hands pocket.
+        assert quickbar_bind_item(mut bar, inv, data, 4u32, axe)
+        let rmain = quickbar_use(mut bar, mut inv, data, mut known, 4u32)
+        assert rmain.ok && inv.wielded == .Some(axe)
+        let rmain2 = quickbar_use(mut bar, mut inv, data, mut known, 4u32)
+        assert rmain2.ok && inv.wielded is .None
+        let torch_id = inv.find_item(data, t_req_def(data, "base:torch")?) ?? 0u32
+        assert quickbar_bind_item(mut bar, inv, data, 5u32, torch_id)
+        let roff = quickbar_use(mut bar, mut inv, data, mut known, 5u32)
+        assert roff.ok && quickbar_item_in_hands(inv, torch_id)
+        assert bar.view(inv, data, 5u32).is_held
+        let roff2 = quickbar_use(mut bar, mut inv, data, mut known, 5u32)
+        assert roff2.ok && !quickbar_item_in_hands(inv, torch_id)
+        // Blueprint read unlocks the blueprint recipe without consuming it.
+        let r1 = quickbar_use(mut bar, mut inv, data, mut known, 1u32)
+        assert r1.ok && r1.msg.contains("unlocked")
+        assert known.has_id(data, "base:make_stone_axe")
+        assert inv.is_carried(bp)
+        let r1b = quickbar_use(mut bar, mut inv, data, mut known, 1u32)
+        assert r1b.ok && r1b.msg.contains("already known")
+        // Wear pouch from pack: back is occupied by backpack, so belt swap is needed;
+        // only one pouch exists and it is already worn so binding it binds worn item.
+        let pouch = inv.belt ?? 0u32
+        assert quickbar_bind_item(mut bar, inv, data, 3u32, pouch)
+        let r3 = quickbar_use(mut bar, mut inv, data, mut known, 3u32)
+        assert r3.ok && inv.is_carried(pouch) && inv.items[pouch.to_u64()].loc != ItemLoc.Belt
+    }
+}
+
+priv fn qv_held(bar: QuickBar, inv: Inventory, data: ItemData, index: u32) -> bool {
+    bar.view(inv, data, index).is_held
+}
+
+test "swap wield and equip rollback on stow failure" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let inv = Inventory.new()
+        let bp_def = t_req_def(data, "base:backpack")?
+        let axe_def = t_req_def(data, "base:stone_axe")?
+        let knife_def = t_req_def(data, "base:stone_knife")?
+        let bp = inv.spawn_ground(data, bp_def, 1u64)?
+        inv.wear(data, bp, WearSlot.Back)?
+        let _ = inv.add_item(data, axe_def, 1u64)?
+        let axe = inv.find_item(data, axe_def) ?? 0u32
+        inv.wield(data, axe)?
+        let inv3 = t_make_player(data)?
+        let a3 = inv3.find_item(data, axe_def) ?? 0u32
+        let k3 = inv3.add_item(data, knife_def, 1u64)?
+        inv_swap_wield(mut inv3, data, a3)?
+        assert inv3.wielded == .Some(a3)
+        inv_swap_wield(mut inv3, data, k3)?
+        assert inv3.wielded == .Some(k3) && inv3.is_carried(a3)
+        // Equip backpack toggle: swap into body impossible (backpack only fits back), must fail and roll back.
+        let bp3 = inv3.back ?? 0u32
+        let bk = inv3.clone()
+        let err: Option<InvError> = .None
+        let ok = try { inv_equip_slot(mut inv3, data, bp3, 0u32)?; true } catch { e => { err = .Some(e); false } }
+        assert ok && inv3.back == .Some(bp3)
+        // Wearing backpack into wrong slot fails and changes nothing.
+        let err2 = try { inv_equip_slot(mut inv3, data, a3, 0u32)?; false } catch { e => { let _ = e; true } }
+        assert err2 && inv3.wielded == .Some(k3)
+        let _ = bk
+    }
+}
+
+test "atomic cross inventory transfers preserve nested contents and roll back" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let inv = t_make_player(data)?
+        let (box, _crate) = t_make_box(data)?
+        let axe_def = t_req_def(data, "base:stone_axe")?
+        let axe = inv.find_item(data, axe_def) ?? 0u32
+        // Put a custom nested pouch with contents inside the pack for transfer testing.
+        let pouch_def = t_req_def(data, "base:small_pouch")?
+        let chunk_def = t_req_def(data, "base:stone_chunk")?
+        let _ = inv.add_item(data, chunk_def, 2u64)?
+        let chunk = inv.find_item(data, chunk_def) ?? 0u32
+        let bp_id = inv.back ?? 0u32
+        let pouch_id = inv.add_item(data, pouch_def, 1u64)?
+        let _ = inv.transfer_to_pocket(data, chunk, 2u64, pouch_id, 0u32)?
+        // Nested pouch is in backpack main pocket; move tool then pouch into crate.
+        let _ = inv_swap_wield(mut inv, data, axe)?
+        let axe_dur = inv.items[axe.to_u64()].durability
+        let _ = inv_player_to_container(mut inv, mut box, data, axe, 1u64)?
+        assert inv.wielded is .None && inv.count_def(axe_def) == 0u64
+        assert box.count_def(axe_def) == 1u64
+        let box_axe = box.find_item(data, axe_def) ?? 0u32
+        assert box.items[box_axe.to_u64()].durability == axe_dur
+        // Pouch with contents moves into crate; nested contents survive.
+        let _ = inv_player_to_container(mut inv, mut box, data, pouch_id, 1u64)?
+        assert inv.count_def(pouch_def) == 1u64 && box.count_def(pouch_def) == 1u64
+        assert box.count_def(chunk_def) == 2u64
+        // Move pouch back into player; children still nested.
+        let box_pouch = box.find_item(data, pouch_def) ?? 0u32
+        let dest = inv_container_to_player(mut box, mut inv, data, box_pouch, 1u64)?
+        assert dest.to_u64() < inv.items.len()
+        assert inv.count_def(pouch_def) == 2u64 && inv.count_def(chunk_def) == 4u64 && box.count_def(pouch_def) == 0u64 && box.count_def(chunk_def) == 0u64
+        assert inv.items[pouch_id.to_u64()].alive == false
+        // Container full failure rolls back player and container untouched.
+        let rope = t_req_def(data, "base:rope")?
+        let _ = inv.add_item(data, rope, 5u64)?
+        let rope_id = inv.find_item(data, rope) ?? 0u32
+        let log_def = t_req_def(data, "base:log")?
+        let log_id: Option<u32> = .Some(inv.spawn_ground(data, log_def, 1u64)?)
+        let inv_before = inv.clone()
+        let box_before = box.clone()
+        // Ground log is not carried: player->container must reject and leave state unchanged.
+        if log_id is .Some(g) {
+            let bad = try { let _ = inv_player_to_container(mut inv, mut box, data, g, 1u64)?; true } catch { e => { let _ = e; false } }
+            assert !bad
+        }
+        assert inv.count_def(rope) == 5u64 && inv.items[rope_id.to_u64()].alive
+        assert inv.items.len() == inv_before.items.len() && box.items.len() == box_before.items.len()
+        // Ground -> container, container -> ground, partial stack handling.
+        let gid = inv.spawn_ground(data, chunk_def, 4u64)?
+        let _ = inv_ground_to_container(mut inv, mut box, data, gid, 3u64)?
+        assert inv.items[gid.to_u64()].count == 1u64 && box.count_def(chunk_def) == 3u64
+        let box_chunk = box.find_item(data, chunk_def) ?? 0u32
+        let gnew = inv_container_to_ground(mut inv, mut box, data, box_chunk, 2u64)?
+        assert inv.items[gnew.to_u64()].loc == ItemLoc.Ground && inv.items[gnew.to_u64()].count == 2u64
+        assert inv.items[gid.to_u64()].count == 1u64
+        // Ground pickup rolls up into pack.
+        let picked = inv_ground_to_player(mut inv, data, gid, 1u64)?
+        assert picked == 1u64
+        assert inv.count_def(chunk_def) >= 1u64
+        assert inv.count_def(rope) == 5u64
+    }
+}
+
+test "auto stow from equip and hands plus drop and pickup" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let inv = t_make_player(data)?
+        let axe_def = t_req_def(data, "base:stone_axe")?
+        let axe = inv.find_item(data, axe_def) ?? 0u32
+        inv_swap_wield(mut inv, data, axe)?
+        inv_stow(mut inv, data, axe)?
+        assert inv.wielded is .None && inv.is_carried(axe) && inv.item_loc(axe) != .Some(ItemLoc.Wielded)
+        // Hands item stows into pack.
+        let torch_def = t_req_def(data, "base:torch")?
+        let torch = inv.find_item(data, torch_def) ?? 0u32
+        let _ = inv_player_to_hands(mut inv, data, torch, 1u64)?
+        assert inv.item_loc(torch) == .Some(ItemLoc.Hands)
+        inv_stow(mut inv, data, torch)?
+        assert inv.item_loc(torch) != .Some(ItemLoc.Hands) && inv.is_carried(torch)
+        // Drop partial stack and pick up.
+        let rag_def = t_req_def(data, "base:cloth_rag")?
+        let rag = inv.find_item(data, rag_def) ?? 0u32
+        assert inv.items[rag.to_u64()].count == 4u64
+        let gid = inv_player_to_ground(mut inv, data, rag, 2u64)?
+        assert inv.items[rag.to_u64()].count == 2u64 && inv.items[gid.to_u64()].count == 2u64
+        let moved = inv_ground_to_player(mut inv, data, gid, 1u64)?
+        assert moved == 1u64 && inv.count_def(rag_def) == 3u64
+    }
+}

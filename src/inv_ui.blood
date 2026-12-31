@@ -1,0 +1,971 @@
+namespace game
+
+// Inventory screen state, pure row/filter/sort model, atomic interaction wrappers,
+// drag/drop validation, context actions and Taffy layout. All item state changes
+// go through Inventory APIs (inv_ops wrappers roll back on InvError).
+
+pub const INV_ROW_H: f32 = 28.0
+pub const QUICKBAR_W: f32 = 382.0
+pub const QUICKBAR_H: f32 = 86.0
+pub const CONTAINER_W: f32 = 356.0
+pub const HANDS_GROUP_OWNER: u32 = 0xFFFFFFF0u32
+
+pub const INV_ID_FILTER: u64 = 5000u64
+pub const INV_ID_MODE: u64 = 5001u64
+pub const INV_ID_SORT: u64 = 5002u64
+pub const INV_ID_CHIP_BASE: u64 = 5010u64
+pub const INV_ID_CLOSE: u64 = 5020u64
+pub const INV_ID_PACK_AREA: u64 = 5021u64
+pub const INV_ID_PACK_LIST: u64 = 5022u64
+pub const INV_ID_PACK_BAR: u64 = 5023u64
+pub const INV_ID_EQUIP_BASE: u64 = 5030u64
+pub const INV_ID_QUICK_BASE: u64 = 5040u64
+pub const INV_ID_PANEL_BG: u64 = 5050u64
+pub const INV_ID_QUICKBAR_BG: u64 = 5051u64
+pub const INV_ID_CTX_BASE: u64 = 5060u64
+pub const INV_ID_RIGHT_GROUND_AREA: u64 = 5070u64
+pub const INV_ID_GROUND_BAR: u64 = 5071u64
+pub const INV_ID_CONT_CLOSE: u64 = 5200u64
+pub const INV_ID_CONT_HEADER: u64 = 5201u64
+pub const INV_ID_CONT_PANEL: u64 = 5202u64
+pub const INV_ID_CONT_AREA: u64 = 5203u64
+pub const INV_ID_CONT_BAR: u64 = 5204u64
+pub const INV_ID_ITEM_BASE: u64 = 100000u64
+pub const INV_ID_CONT_ITEM_BASE: u64 = 200000u64
+pub const INV_ID_GROUND_ROW_BASE: u64 = 300000u64
+pub const INV_ID_GROUND_MARK_BASE: u64 = 400000u64
+pub const INV_ID_CRATE_MARK: u64 = 450000u64
+
+pub const ACT_NONE: u32 = 0u32
+pub const ACT_USE: u32 = 1u32
+pub const ACT_STOW: u32 = 2u32
+pub const ACT_HANDS: u32 = 3u32
+pub const ACT_DROP: u32 = 4u32
+pub const ACT_TO_CRATE: u32 = 5u32
+pub const ACT_TAKE: u32 = 6u32
+pub const ACT_TAKE_HANDS: u32 = 7u32
+pub const ACT_UNBIND: u32 = 8u32
+pub const ACT_BIND_QUICK_BASE: u32 = 100u32
+
+pub const CTX_PLAYER_ITEM: u32 = 1u32
+pub const CTX_CONTAINER_ITEM: u32 = 2u32
+pub const CTX_GROUND_ITEM: u32 = 3u32
+pub const CTX_QUICK_SLOT: u32 = 4u32
+
+@derive(Copy, Eq)
+pub enum InvFilter {
+    All,
+    Tools,
+    Gear,
+    Use,
+    Mats,
+}
+
+pub fn inv_filter_label(f: InvFilter) -> str {
+    if f == InvFilter.All { return "All" }
+    if f == InvFilter.Tools { return "Tools" }
+    if f == InvFilter.Gear { return "Gear" }
+    if f == InvFilter.Use { return "Use" }
+    "Mats"
+}
+
+pub fn inv_filter_from_u32(i: u32) -> InvFilter {
+    if i == 1u32 { return InvFilter.Tools }
+    if i == 2u32 { return InvFilter.Gear }
+    if i == 3u32 { return InvFilter.Use }
+    if i == 4u32 { return InvFilter.Mats }
+    InvFilter.All
+}
+
+@derive(Copy, Eq)
+pub enum InvSort {
+    Name,
+    Weight,
+    Type,
+}
+
+pub fn inv_sort_label(s: InvSort) -> str {
+    if s == InvSort.Name { return "Name" }
+    if s == InvSort.Weight { return "Weight" }
+    "Type"
+}
+
+pub fn InvSort.next(s: InvSort) -> InvSort {
+    if s == InvSort.Name { return InvSort.Weight }
+    if s == InvSort.Weight { return InvSort.Type }
+    InvSort.Name
+}
+
+@derive(Copy, Eq)
+pub enum InvViewMode {
+    List,
+    Grid,
+}
+
+@derive(Copy, Eq)
+pub enum DragOrigin {
+    Player,
+    Container,
+    Ground,
+}
+
+@derive(Copy)
+pub struct DragState {
+    pub active: bool
+    pub origin: DragOrigin
+    pub item_id: u32
+    pub def_idx: u32
+    pub count: u64
+    pub total: u64
+    pub half: bool
+    pub via_pointer: bool
+}
+
+pub fn drag_empty() -> DragState {
+    DragState {
+        active: false
+        origin: DragOrigin.Player
+        item_id: 0u32
+        def_idx: 0u32
+        count: 0u64
+        total: 0u64
+        half: false
+        via_pointer: true
+    }
+}
+
+pub struct InvRow {
+    pub kind: u32
+    pub space: u32
+    pub item_id: u32
+    pub def_idx: u32
+    pub count: u64
+    pub depth: u32
+    pub owner: u32
+    pub pocket: u32
+    pub collapsed: bool
+    pub used_v: u64
+    pub max_v: u64
+    pub used_w: u64
+    pub max_w: u64
+    pub label: str
+    pub zone_id: u64
+}
+
+pub struct InvUi {
+    pub loaded: bool
+    pub world_placed: bool
+    pub data: ItemData
+    pub inv: Inventory
+    pub box: WorldContainer
+    pub ground: Vec<GroundMarker>
+    pub quickbar: QuickBar
+    pub known: KnownRecipes
+    pub filter: ui.TextEdit
+    pub last_filter: str
+    pub filter_kind: InvFilter
+    pub sort: InvSort
+    pub view_mode: InvViewMode
+    pub panel_open: bool
+    pub hud_on: bool
+    pub collapsed: Map<u64, bool>
+    pub drag: DragState
+    pub ctx_open: bool
+    pub ctx_kind: u32
+    pub ctx_item: u32
+    pub ctx_slot: u32
+    pub ctx_x: f32
+    pub ctx_y: f32
+    pub ctx_labels: Vec<str>
+    pub ctx_actions: Vec<u32>
+    pub rows: Vec<InvRow>
+    pub cont_rows: Vec<InvRow>
+    pub grid_items: Vec<u32>
+    pub rows_dirty: bool
+    pub rows_drawn: u32
+    pub cont_rows_drawn: u32
+    pub status: str
+    pub status_bad: bool
+    pub status_ticks: u32
+    pub last_click_id: u64
+    pub last_click_time: f32
+    pub has_last_click: bool
+    pub world: WorldCtx
+    pub eff_scale: f32
+    pub time: f32
+    pub tick: u64
+    pub log_w: f32
+    pub log_h: f32
+    pub ground_scroll_dirty: bool
+}
+
+pub fn invui_empty() -> InvUi {
+    InvUi {
+        loaded: false
+        world_placed: false
+        data: ItemData { tags: [], qualities: [], materials: [], items: [], recipes: [] }
+        inv: Inventory.new()
+        box: world_container_empty()
+        ground: []
+        quickbar: QuickBar.new()
+        known: KnownRecipes { ids: [] }
+        filter: ui.text_edit_new("")
+        last_filter: ""
+        filter_kind: InvFilter.All
+        sort: InvSort.Name
+        view_mode: InvViewMode.List
+        panel_open: false
+        hud_on: false
+        collapsed: Map.new()
+        drag: drag_empty()
+        ctx_open: false
+        ctx_kind: 0u32
+        ctx_item: 0u32
+        ctx_slot: 0u32
+        ctx_x: 0.0
+        ctx_y: 0.0
+        ctx_labels: []
+        ctx_actions: []
+        rows: []
+        cont_rows: []
+        grid_items: []
+        rows_dirty: true
+        rows_drawn: 0u32
+        cont_rows_drawn: 0u32
+        status: ""
+        status_bad: false
+        status_ticks: 0u32
+        last_click_id: 0u64
+        last_click_time: 0.0
+        has_last_click: false
+        world: world_ctx_default()
+        eff_scale: 1.0
+        time: 0.0
+        tick: 0u64
+        log_w: 1280.0
+        log_h: 544.0
+        ground_scroll_dirty: true
+    }
+}
+
+pub fn invui_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn invui_contains_ci(hay: str, needle: str) -> bool {
+    let qn = needle.len()
+    if qn == 0u64 { return true }
+    if qn > hay.len() { return false }
+    let i = 0u64
+    while i + qn <= hay.len() {
+        let ok = true
+        let j = 0u64
+        while j < qn {
+            if invui_ascii_lower(hay.byte(i + j)) != invui_ascii_lower(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn invui_ascii_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    let i = 0u64
+    while i < n {
+        let ca = invui_ascii_lower(a.byte(i))
+        let cb = invui_ascii_lower(b.byte(i))
+        if ca != cb { return ca < cb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+pub fn invui_def_has_tag(data: ItemData, def: ItemDef, id: str) -> bool {
+    let t = data.tag_index(id)
+    if t is .Some(v) { return def.has_tag(v) }
+    false
+}
+
+pub fn invui_sort_category(data: ItemData, def_idx: u32) -> u32 {
+    if def_idx.to_u64() >= data.items.len() { return 9u32 }
+    let def = data.items[def_idx.to_u64()]
+    let tools = invui_def_has_tag(data, def, "tool") || invui_def_has_tag(data, def, "weapon") || def.qualities.len() > 0u64
+    if tools { return 0u32 }
+    if def.is_wearable() || def.is_container() { return 1u32 }
+    let act = item_action(data, def_idx)
+    if act != ItemAction.Wield { return 2u32 }
+    3u32
+}
+
+pub fn invui_def_matches_filter(data: ItemData, def_idx: u32, kind: InvFilter, query: str) -> bool {
+    if def_idx.to_u64() >= data.items.len() { return false }
+    let def = data.items[def_idx.to_u64()]
+    let ok = true
+    if kind == InvFilter.Tools {
+        ok = invui_def_has_tag(data, def, "tool") || invui_def_has_tag(data, def, "weapon")
+            || invui_def_has_tag(data, def, "axe") || invui_def_has_tag(data, def, "knife")
+            || invui_def_has_tag(data, def, "hammer") || def.qualities.len() > 0u64
+    } else if kind == InvFilter.Gear {
+        ok = def.is_wearable() || def.is_container()
+    } else if kind == InvFilter.Use {
+        let act = item_action(data, def_idx)
+        ok = act == ItemAction.Consume || act == ItemAction.Read
+    } else if kind == InvFilter.Mats {
+        ok = invui_def_has_tag(data, def, "wood") || invui_def_has_tag(data, def, "stone")
+            || invui_def_has_tag(data, def, "fiber") || invui_def_has_tag(data, def, "cloth")
+            || invui_def_has_tag(data, def, "cordage") || invui_def_has_tag(data, def, "rope")
+            || invui_def_has_tag(data, def, "resin") || invui_def_has_tag(data, def, "plank")
+    }
+    if !ok { return false }
+    if query.len() == 0u64 { return true }
+    if invui_contains_ci(def.name, query) || invui_contains_ci(def.id, query) || invui_contains_ci(def.description, query) {
+        return true
+    }
+    let i = 0u64
+    while i < def.tags.len() {
+        let t = def.tags[i]
+        if t.to_u64() < data.tags.len() && invui_contains_ci(data.tags[t.to_u64()].id, query) { return true }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < def.materials.len() {
+        let m = def.materials[j]
+        if m.to_u64() < data.materials.len() && invui_contains_ci(data.materials[m.to_u64()].id, query) { return true }
+        j += 1u64
+    }
+    false
+}
+
+pub fn invui_filter_active(kind: InvFilter, query: str) -> bool {
+    query.len() > 0u64 || kind != InvFilter.All
+}
+
+pub fn invui_item_less(data: ItemData, inv: Inventory, sort: InvSort, a: u32, b: u32) -> bool {
+    if a == b { return false }
+    let ad = inv.items[a.to_u64()].def
+    let bd = inv.items[b.to_u64()].def
+    let an = data.items[ad.to_u64()].name
+    let bn = data.items[bd.to_u64()].name
+    if sort == InvSort.Name {
+        if invui_ascii_less(an, bn) { return true }
+        if invui_ascii_less(bn, an) { return false }
+        return a < b
+    }
+    if sort == InvSort.Weight {
+        let aw = inv.effective_weight(data, a)
+        let bw = inv.effective_weight(data, b)
+        if aw != bw { return aw > bw }
+        if invui_ascii_less(an, bn) { return true }
+        if invui_ascii_less(bn, an) { return false }
+        return a < b
+    }
+    let ac = invui_sort_category(data, ad)
+    let bc = invui_sort_category(data, bd)
+    if ac != bc { return ac < bc }
+    if invui_ascii_less(an, bn) { return true }
+    if invui_ascii_less(bn, an) { return false }
+    a < b
+}
+
+pub fn invui_sort_ids(data: ItemData, inv: Inventory, ids: Vec<u32>, sort: InvSort) -> Vec<u32> {
+    let arr = ids.clone()
+    let n = arr.len()
+    let i = 1u64
+    while i < n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && invui_item_less(data, inv, sort, key, arr[j - 1u64]) {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+        i += 1u64
+    }
+    arr
+}
+
+pub fn invui_subtree_matches(data: ItemData, inv: Inventory, id: u32, kind: InvFilter, query: str) -> bool {
+    if id.to_u64() >= inv.items.len() || !inv.items[id.to_u64()].alive { return false }
+    let def_idx = inv.items[id.to_u64()].def
+    if invui_def_matches_filter(data, def_idx, kind, query) { return true }
+    let pk = 0u64
+    while pk < inv.items[id.to_u64()].pocket_contents.len() {
+        let ci = 0u64
+        while ci < inv.items[id.to_u64()].pocket_contents[pk].len() {
+            let child = inv.items[id.to_u64()].pocket_contents[pk][ci]
+            if invui_subtree_matches(data, inv, child, kind, query) { return true }
+            ci += 1u64
+        }
+        pk += 1u64
+    }
+    false
+}
+
+pub fn invui_group_zone(space: u32, owner: u32, pocket: u32) -> u64 {
+    0x1000000000000000u64 + (space.to_u64() << 44u32) + (owner.to_u64() << 10u32) + pocket.to_u64()
+}
+
+pub fn invui_group_children(inv: Inventory, owner: u32, pocket: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if owner == HANDS_GROUP_OWNER {
+        let i = 0u64
+        while i < inv.hands.len() {
+            out.push(inv.hands[i])
+            i += 1u64
+        }
+        return out
+    }
+    if owner.to_u64() >= inv.items.len() || !inv.items[owner.to_u64()].alive { return out }
+    if pocket.to_u64() >= inv.items[owner.to_u64()].pocket_contents.len() { return out }
+    let src = inv.items[owner.to_u64()].pocket_contents[pocket.to_u64()]
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn invui_push_group(
+    mut out: Vec<InvRow>,
+    data: ItemData,
+    inv: Inventory,
+    space: u32,
+    owner: u32,
+    pocket: u32,
+    depth: u32,
+    kind: InvFilter,
+    query: str,
+    sort: InvSort,
+    collapsed: Map<u64, bool>,
+    zone_item_base: u64
+) -> bool {
+    let raw = invui_group_children(inv, owner, pocket)
+    let keep: Vec<u32> = []
+    let filtering = invui_filter_active(kind, query)
+    let i = 0u64
+    while i < raw.len() {
+        let cid = raw[i]
+        if cid.to_u64() < inv.items.len() && inv.items[cid.to_u64()].alive {
+            if invui_subtree_matches(data, inv, cid, kind, query) { keep.push(cid) }
+        }
+        i += 1u64
+    }
+    keep = invui_sort_ids(data, inv, keep, sort)
+    if filtering && keep.len() == 0u64 { return false }
+    let gzone = invui_group_zone(space, owner, pocket)
+    let label = ""
+    let used_v = 0u64
+    let max_v = 0u64
+    let used_w = 0u64
+    let max_w = 0u64
+    if owner == HANDS_GROUP_OWNER {
+        label = "Hands pocket"
+        used_v = inv.hands_used_volume_ml(data)
+        used_w = inv.hands_used_weight_g(data)
+        max_v = HANDS_MAX_VOLUME_ML
+        max_w = HANDS_MAX_WEIGHT_G
+    } else {
+        let odef_idx = inv.items[owner.to_u64()].def
+        if odef_idx.to_u64() < data.items.len() && pocket.to_u64() < data.items[odef_idx.to_u64()].pockets.len() {
+            let odef = data.items[odef_idx.to_u64()]
+            let pdef = odef.pockets[pocket.to_u64()]
+            label = "${odef.name} · ${pdef.id}"
+            used_v = inv.pocket_used_volume_ml(data, owner, pocket)
+            used_w = inv.pocket_used_weight_g(data, owner, pocket)
+            max_v = pdef.max_volume_ml
+            max_w = pdef.max_weight_g
+        }
+    }
+    let is_collapsed = collapsed.lookup(gzone) ?? false
+    out.push(InvRow {
+        kind: 1u32
+        space: space
+        item_id: 0u32
+        def_idx: 0u32
+        count: 0u64
+        depth: depth
+        owner: owner
+        pocket: pocket
+        collapsed: is_collapsed
+        used_v: used_v
+        max_v: max_v
+        used_w: used_w
+        max_w: max_w
+        label: label
+        zone_id: gzone
+    })
+    if is_collapsed { return true }
+    let j = 0u64
+    while j < keep.len() {
+        let cid = keep[j]
+        let cdef_idx = inv.items[cid.to_u64()].def
+        out.push(InvRow {
+            kind: 0u32
+            space: space
+            item_id: cid
+            def_idx: cdef_idx
+            count: inv.items[cid.to_u64()].count
+            depth: depth + 1u32
+            owner: owner
+            pocket: pocket
+            collapsed: false
+            used_v: 0u64
+            max_v: 0u64
+            used_w: 0u64
+            max_w: 0u64
+            label: ""
+            zone_id: zone_item_base + cid.to_u64()
+        })
+        let cdef = data.items[cdef_idx.to_u64()]
+        if cdef.pockets.len() > 0u64 {
+            let cpk = 0u64
+            while cpk < cdef.pockets.len() {
+                let _ = invui_push_group(mut out, data, inv, space, cid, cpk.to_u32(), depth + 1u32, kind, query, sort, collapsed, zone_item_base)
+                cpk += 1u64
+            }
+        }
+        j += 1u64
+    }
+    true
+}
+
+pub fn invui_player_rows(data: ItemData, inv: Inventory, kind: InvFilter, query: str, sort: InvSort, collapsed: Map<u64, bool>) -> Vec<InvRow> {
+    let out: Vec<InvRow> = []
+    let owners: Vec<u32> = []
+    if inv.back is .Some(o) { owners.push(o) }
+    if inv.belt is .Some(o) { owners.push(o) }
+    if inv.body is .Some(o) { owners.push(o) }
+    if inv.wielded is .Some(o) { owners.push(o) }
+    let i = 0u64
+    while i < owners.len() {
+        let owner = owners[i]
+        if owner.to_u64() < inv.items.len() && inv.items[owner.to_u64()].alive {
+            let d = data.items[inv.items[owner.to_u64()].def.to_u64()]
+            let pk = 0u64
+            while pk < d.pockets.len() {
+                let _ = invui_push_group(mut out, data, inv, 0u32, owner, pk.to_u32(), 0u32, kind, query, sort, collapsed, INV_ID_ITEM_BASE)
+                pk += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let _ = invui_push_group(mut out, data, inv, 0u32, HANDS_GROUP_OWNER, 0u32, 0u32, kind, query, sort, collapsed, INV_ID_ITEM_BASE)
+    out
+}
+
+pub fn invui_container_rows(data: ItemData, box: WorldContainer, kind: InvFilter, query: str, sort: InvSort, collapsed: Map<u64, bool>) -> Vec<InvRow> {
+    let out: Vec<InvRow> = []
+    if box.anchor.to_u64() >= box.inv.items.len() { return out }
+    let d = data.items[box.inv.items[box.anchor.to_u64()].def.to_u64()]
+    let pk = 0u64
+    while pk < d.pockets.len() {
+        let _ = invui_push_group(mut out, data, box.inv, 1u32, box.anchor, pk.to_u32(), 0u32, kind, query, sort, collapsed, INV_ID_CONT_ITEM_BASE)
+        pk += 1u64
+    }
+    out
+}
+
+priv fn invui_collect_items(inv: Inventory, owner: u32, pocket: u32, kind: InvFilter, query: str, data: ItemData, mut out: Vec<u32>) {
+    let kids = invui_group_children(inv, owner, pocket)
+    let i = 0u64
+    while i < kids.len() {
+        let cid = kids[i]
+        if cid.to_u64() < inv.items.len() && inv.items[cid.to_u64()].alive {
+            let def_idx = inv.items[cid.to_u64()].def
+            if invui_def_matches_filter(data, def_idx, kind, query) { out.push(cid) }
+            let d = data.items[def_idx.to_u64()]
+            let pk = 0u64
+            while pk < d.pockets.len() {
+                invui_collect_items(inv, cid, pk.to_u32(), kind, query, data, mut out)
+                pk += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn invui_grid_items(data: ItemData, inv: Inventory, kind: InvFilter, query: str, sort: InvSort) -> Vec<u32> {
+    let raw: Vec<u32> = []
+    let owners: Vec<u32> = []
+    if inv.back is .Some(o) { owners.push(o) }
+    if inv.belt is .Some(o) { owners.push(o) }
+    if inv.body is .Some(o) { owners.push(o) }
+    if inv.wielded is .Some(o) { owners.push(o) }
+    let i = 0u64
+    while i < owners.len() {
+        let owner = owners[i]
+        if owner.to_u64() < inv.items.len() && inv.items[owner.to_u64()].alive {
+            let d = data.items[inv.items[owner.to_u64()].def.to_u64()]
+            let pk = 0u64
+            while pk < d.pockets.len() {
+                invui_collect_items(inv, owner, pk.to_u32(), kind, query, data, mut raw)
+                pk += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let hk = invui_group_children(inv, HANDS_GROUP_OWNER, 0u32)
+    let hi = 0u64
+    while hi < hk.len() {
+        let cid = hk[hi]
+        if cid.to_u64() < inv.items.len() && inv.items[cid.to_u64()].alive {
+            let def_idx = inv.items[cid.to_u64()].def
+            if invui_def_matches_filter(data, def_idx, kind, query) { raw.push(cid) }
+            let d = data.items[def_idx.to_u64()]
+            let pk = 0u64
+            while pk < d.pockets.len() {
+                invui_collect_items(inv, cid, pk.to_u32(), kind, query, data, mut raw)
+                pk += 1u64
+            }
+        }
+        hi += 1u64
+    }
+    invui_sort_ids(data, inv, raw, sort)
+}
+
+pub fn invui_refresh_rows(mut ui: InvUi) {
+    ui.rows = invui_player_rows(ui.data, ui.inv, ui.filter_kind, ui.filter.text, ui.sort, ui.collapsed)
+    // Nearby ground group at the bottom of the list (drag/pickup works there too).
+    let gzone = invui_group_zone(2u32, 0u32, 0u32)
+    let gids: Vec<u32> = []
+    let gi = 0u64
+    while gi < ui.inv.ground.len() {
+        let gid = ui.inv.ground[gi]
+        if gid.to_u64() < ui.inv.items.len() && ui.inv.items[gid.to_u64()].alive
+            && ui.inv.items[gid.to_u64()].loc == ItemLoc.Ground
+        {
+            let gdef = ui.inv.items[gid.to_u64()].def
+            if invui_subtree_matches(ui.data, ui.inv, gid, ui.filter_kind, ui.filter.text) { gids.push(gid) }
+        }
+        gi += 1u64
+    }
+    gids = invui_sort_ids(ui.data, ui.inv, gids, ui.sort)
+    let gfilter = invui_filter_active(ui.filter_kind, ui.filter.text)
+    if !(gfilter && gids.len() == 0u64) {
+        let gcol = ui.collapsed.lookup(gzone) ?? false
+        ui.rows.push(InvRow {
+            kind: 1u32
+            space: 2u32
+            item_id: 0u32
+            def_idx: 0u32
+            count: 0u64
+            depth: 0u32
+            owner: 0u32
+            pocket: 0u32
+            collapsed: gcol
+            used_v: 0u64
+            max_v: 0u64
+            used_w: 0u64
+            max_w: 0u64
+            label: "Nearby ground · ${gids.len().to_u32()}"
+            zone_id: gzone
+        })
+        if !gcol {
+            let gj = 0u64
+            while gj < gids.len() {
+                let gid = gids[gj]
+                ui.rows.push(InvRow {
+                    kind: 0u32
+                    space: 2u32
+                    item_id: gid
+                    def_idx: ui.inv.items[gid.to_u64()].def
+                    count: ui.inv.items[gid.to_u64()].count
+                    depth: 1u32
+                    owner: 0u32
+                    pocket: 0u32
+                    collapsed: false
+                    used_v: 0u64
+                    max_v: 0u64
+                    used_w: 0u64
+                    max_w: 0u64
+                    label: ""
+                    zone_id: INV_ID_GROUND_ROW_BASE + gid.to_u64()
+                })
+                gj += 1u64
+            }
+        }
+    }
+    ui.grid_items = invui_grid_items(ui.data, ui.inv, ui.filter_kind, ui.filter.text, ui.sort)
+    if ui.box.opened {
+        ui.cont_rows = invui_container_rows(ui.data, ui.box, ui.filter_kind, ui.filter.text, ui.sort, ui.collapsed)
+    } else {
+        ui.cont_rows = []
+    }
+    ui.rows_dirty = false
+}
+
+pub fn invui_sync_filter(mut ui: InvUi) {
+    if ui.filter.text != ui.last_filter {
+        ui.last_filter = "${ui.filter.text}"
+        ui.rows_dirty = true
+    }
+}
+
+pub fn invui_toggle_collapse(mut ui: InvUi, zone_id: u64) {
+    let cur = ui.collapsed.lookup(zone_id) ?? false
+    ui.collapsed.insert(zone_id, !cur)
+    ui.rows_dirty = true
+}
+
+pub fn invui_set_status(mut ui: InvUi, msg: str, bad: bool) {
+    ui.status = msg.clone()
+    ui.status_ticks = 240u32
+    ui.status_bad = bad
+}
+
+pub fn invui_fail_err(mut ui: InvUi, e: InvError) {
+    let m = InvError.text(e)
+    ui.status = m.clone()
+    ui.status_ticks = 240u32
+    ui.status_bad = true
+}
+
+pub fn invui_good(mut ui: InvUi, msg: str) {
+    ui.status = msg.clone()
+    ui.status_ticks = 240u32
+    ui.status_bad = false
+}
+
+pub fn invui_sync(mut ui: InvUi) {
+    quickbar_sync(mut ui.quickbar, ui.inv, ui.data)
+    ground_markers_cleanup(mut ui.ground, ui.inv)
+    ground_markers_ensure(mut ui.ground, ui.inv, ui.world.player_x, ui.world.player_y)
+    ui.rows_dirty = true
+}
+
+// ---- demo seeding ----
+
+priv fn invui_req_def(data: ItemData, id: str) -> u32 fails { InvError } {
+    let d = data.item_index(id)
+    if d is .Some(v) { return v }
+    fail .NoSuchItem
+}
+
+priv fn invui_req_item(inv: Inventory, data: ItemData, def: u32) -> u32 fails { InvError } {
+    let d = inv.find_item(data, def)
+    if d is .Some(v) { return v }
+    fail .NoSuchItem
+}
+
+priv fn invui_seed(
+    data: ItemData,
+    px: f32,
+    py: f32,
+    tiles: [u8]
+) -> (Inventory, WorldContainer, Vec<GroundMarker>, QuickBar, KnownRecipes) fails { InvError } {
+    let inv = Inventory.new()
+    let bp_def = invui_req_def(data, "base:backpack")?
+    let pouch_def = invui_req_def(data, "base:small_pouch")?
+    let bp_id = inv.spawn_ground(data, bp_def, 1u64)?
+    inv.wear(data, bp_id, WearSlot.Back)?
+    let pouch_id = inv.spawn_ground(data, pouch_def, 1u64)?
+    inv.wear(data, pouch_id, WearSlot.Belt)?
+
+    let branch = invui_req_def(data, "base:branch")?
+    let stick = invui_req_def(data, "base:stick")?
+    let fiber = invui_req_def(data, "base:plant_fiber")?
+    let rag = invui_req_def(data, "base:cloth_rag")?
+    let bandage = invui_req_def(data, "base:bandage")?
+    let resin = invui_req_def(data, "base:resin")?
+    let chunk = invui_req_def(data, "base:stone_chunk")?
+    let flake = invui_req_def(data, "base:stone_flake")?
+    let knife = invui_req_def(data, "base:stone_knife")?
+    let hammer = invui_req_def(data, "base:stone_hammer")?
+    let axe = invui_req_def(data, "base:stone_axe")?
+    let torch = invui_req_def(data, "base:torch")?
+    let rope = invui_req_def(data, "base:rope")?
+    let blueprint = invui_req_def(data, "base:stone_axe_blueprint")?
+
+    let _ = inv.add_item(data, branch, 3u64)?
+    let _ = inv.add_item(data, stick, 5u64)?
+    let _ = inv.add_item(data, fiber, 12u64)?
+    let _ = inv.add_item(data, rag, 4u64)?
+    let _ = inv.add_item(data, bandage, 2u64)?
+    let _ = inv.add_item(data, resin, 6u64)?
+    let _ = inv.add_item(data, chunk, 3u64)?
+    let _ = inv.add_item(data, flake, 1u64)?
+    let _ = inv.add_item(data, knife, 1u64)?
+    let _ = inv.add_item(data, hammer, 1u64)?
+    let _ = inv.add_item(data, axe, 1u64)?
+    let _ = inv.add_item(data, torch, 1u64)?
+    let _ = inv.add_item(data, rope, 1u64)?
+    let _ = inv.add_item(data, blueprint, 1u64)?
+
+    let bandage_id = invui_req_item(inv, data, bandage)?
+    let _ = inv.transfer_to_pocket(data, bandage_id, 2u64, pouch_id, 0u32)?
+    let bp_blue = invui_req_item(inv, data, blueprint)?
+    let _ = inv.transfer_to_pocket(data, bp_blue, 1u64, bp_id, 1u32)?
+    let torch_id = invui_req_item(inv, data, torch)?
+    let _ = inv.transfer_to_hands(data, torch_id, 1u64)?
+
+    let bar = QuickBar.new()
+    let axe_id = invui_req_item(inv, data, axe)?
+    let bandage_now = invui_req_item(inv, data, bandage)?
+    let torch_now = invui_req_item(inv, data, torch)?
+    let _ = quickbar_bind_item(mut bar, inv, data, 0u32, axe_id)
+    let _ = quickbar_bind_item(mut bar, inv, data, 1u32, bandage_now)
+    let _ = quickbar_bind_item(mut bar, inv, data, 2u32, torch_now)
+    let _ = quickbar_bind_item(mut bar, inv, data, 3u32, invui_req_item(inv, data, blueprint)?)
+    let _ = quickbar_bind_item(mut bar, inv, data, 4u32, axe_id)
+    let _ = quickbar_bind_item(mut bar, inv, data, 5u32, torch_now)
+
+    let ground: Vec<GroundMarker> = []
+    let g_branch = inv.spawn_ground(data, branch, 2u64)?
+    ground.push(GroundMarker { item_id: g_branch, x: 0.0, y: 0.0 })
+    let g_chunk = inv.spawn_ground(data, chunk, 2u64)?
+    ground.push(GroundMarker { item_id: g_chunk, x: 0.0, y: 0.0 })
+    let g_fiber = inv.spawn_ground(data, fiber, 5u64)?
+    ground.push(GroundMarker { item_id: g_fiber, x: 0.0, y: 0.0 })
+    let g_rag = inv.spawn_ground(data, rag, 1u64)?
+    ground.push(GroundMarker { item_id: g_rag, x: 0.0, y: 0.0 })
+    let ox: [f32; 8] = [38.0, -30.0, 62.0, 12.0, 86.0, -22.0, 54.0, 44.0]
+    let gi = 0u64
+    while gi < ground.len() {
+        let id = ground[gi].item_id
+        let (gx, gy) = inv_find_open_near(tiles, px, py, px + ox[gi * 2u64], py + ox[gi * 2u64 + 1u64])
+        ground[gi].x = gx
+        ground[gi].y = gy
+        gi += 1u64
+    }
+
+    let box_inv = Inventory.new()
+    box_inv.carry_capacity_g = 1000000000u64
+    box_inv.max_pickup_ratio_permille = 1000u64
+    let crate_def = invui_req_def(data, "base:wooden_crate")?
+    let crate_id = box_inv.spawn_ground(data, crate_def, 1u64)?
+    box_inv.wield(data, crate_id)?
+    let _ = box_inv.add_item(data, chunk, 4u64)?
+    let _ = box_inv.add_item(data, fiber, 20u64)?
+    let _ = box_inv.add_item(data, rag, 3u64)?
+    let _ = box_inv.add_item(data, stick, 6u64)?
+    let _ = box_inv.add_item(data, hammer, 1u64)?
+    let _ = box_inv.add_item(data, rope, 1u64)?
+    let _ = box_inv.add_item(data, bandage, 3u64)?
+    let (cx, cy) = inv_find_open_near(tiles, px, py, px + 104.0, py + 6.0)
+    let box = WorldContainer {
+        inv: box_inv
+        anchor: crate_id
+        def_idx: crate_def
+        x: cx
+        y: cy
+        opened: false
+        panel_x: 0.0
+        panel_y: 0.0
+        panel_placed: false
+        panel_dragging: false
+        drag_ox: 0.0
+        drag_oy: 0.0
+    }
+    let known = KnownRecipes.new(data)
+    (inv, box, ground, bar, known)
+}
+
+pub fn invui_load_demo(px: f32, py: f32, tiles: [u8]) -> InvUi needs { std.sys.Fs } {
+    let data = try { load_item_data_default()? } catch { e => { let _ = e; return invui_empty() } }
+    let res: Option<(Inventory, WorldContainer, Vec<GroundMarker>, QuickBar, KnownRecipes)> = try { .Some(invui_seed(data, px, py, tiles)?) } catch { e => { let _ = e; .None } }
+    if res is .None { return invui_empty() }
+    let (inv, box, ground, bar, known) = res ?? (Inventory.new(), world_container_empty(), [], QuickBar.new(), KnownRecipes { ids: [] })
+    let ui = invui_empty()
+    ui.loaded = true
+    ui.world_placed = false
+    ui.data = data
+    ui.inv = inv
+    ui.box = box
+    ui.ground = ground
+    ui.quickbar = bar
+    ui.known = known
+    ui.world.player_x = px
+    ui.world.player_y = py
+    ui.rows_dirty = true
+    ui
+}
+
+pub fn invui_place_demo(mut ui: InvUi, px: f32, py: f32, tiles: [u8]) {
+    if !ui.loaded || ui.world_placed { return }
+    ui.world.player_x = px
+    ui.world.player_y = py
+    let ox: [f32; 8] = [38.0, -30.0, 62.0, 12.0, 86.0, -22.0, 54.0, 44.0]
+    let i = 0u64
+    while i < ui.ground.len() {
+        let id = ui.ground[i].item_id
+        let (gx, gy) = inv_find_open_near(tiles, px, py, px + ox[(i % 4u64) * 2u64], py + ox[(i % 4u64) * 2u64 + 1u64])
+        ui.ground[i].x = gx
+        ui.ground[i].y = gy
+        i += 1u64
+    }
+    let (cx, cy) = inv_find_open_near(tiles, px, py, px + 104.0, py + 6.0)
+    ui.box.x = cx
+    ui.box.y = cy
+    ui.world_placed = true
+}
+
+pub fn invui_add_unknown_demo(mut ui: InvUi) {
+    if !ui.loaded { return }
+    let box_idx = ui.data.items.len().to_u32()
+    let box_def = ItemDef {
+        id: "mod:mystery_box"
+        name: "Unlabeled parcel"
+        description: "A sealed bundle with no catalog entry. Shown with the fallback box icon."
+        tags: []
+        materials: []
+        weight_g: 220u64
+        volume_ml: 400u64
+        length_mm: 180u64
+        max_stack: 5u64
+        durability_max: 0u64
+        charges_max: 0u64
+        wear_slots: 0u8
+        qualities: []
+        pockets: []
+        teaches_recipe: .None
+    }
+    ui.data.items.push(box_def)
+    let bag_idx = ui.data.items.len().to_u32()
+    let pocket = PocketDef {
+        id: "main"
+        max_volume_ml: 1200u64
+        max_weight_g: 1500u64
+        max_item_volume_ml: 600u64
+        max_item_length_mm: 300u64
+        rigid: false
+        watertight: false
+        allowed_tags: []
+        denied_tags: []
+    }
+    let bag_def = ItemDef {
+        id: "mod:mystery_satchel"
+        name: "Unmarked satchel"
+        description: "An unidentified soft pouch. Shown with the fallback bag icon."
+        tags: []
+        materials: []
+        weight_g: 180u64
+        volume_ml: 300u64
+        length_mm: 220u64
+        max_stack: 1u64
+        durability_max: 0u64
+        charges_max: 0u64
+        wear_slots: 0u8
+        qualities: []
+        pockets: [pocket]
+        teaches_recipe: .None
+    }
+    ui.data.items.push(bag_def)
+    let _ = try {
+        let _ = ui.inv.add_item(ui.data, box_idx, 3u64)?
+        let _ = ui.inv.add_item(ui.data, bag_idx, 1u64)?
+        let gid = ui.inv.spawn_ground(ui.data, box_idx, 2u64)?
+        ground_markers_add(mut ui.ground, gid, ui.world.player_x + 26.0, ui.world.player_y - 30.0)
+        true
+    } catch { e => { let _ = e; false } }
+    ui.rows_dirty = true
+}
+
+pub fn invui_place_world_context(mut ui: InvUi, px: f32, py: f32, vx: f32, vy: f32, vw: f32, vh: f32, out_w: u32, out_h: u32) {
+    ui.world = WorldCtx { player_x: px, player_y: py, view_x: vx, view_y: vy, view_w: vw, view_h: vh, out_w: out_w, out_h: out_h }
+}

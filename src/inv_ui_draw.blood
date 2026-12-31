@@ -1,0 +1,1195 @@
+namespace game
+
+// Immediate-mode inventory/quickbar/container/ground screen on the GPU UI Frame.
+// DrawList records + Frame zones; logic lives in inv_ui/inv_ui_ops (pure tests).
+
+pub fn fmt_weight_g(g: u64) -> str {
+    if g >= 1000u64 {
+        let kg = g.to_f32() / 1000.0
+        return "${ui.ui_fmt_f32(kg, 1)} kg"
+    }
+    "${g} g"
+}
+
+pub fn fmt_volume_ml(ml: u64) -> str {
+    if ml >= 1000u64 {
+        let l = ml.to_f32() / 1000.0
+        return "${ui.ui_fmt_f32(l, 1)} L"
+    }
+    "${ml} mL"
+}
+
+priv fn fit_text(mut f: ui.Frame, text: str, size: f32, bold: bool, max_w: f32) -> str {
+    if max_w <= 4.0 { return "" }
+    if f.fonts.measure(text, size, bold) <= max_w { return text.clone() }
+    let ell = "..."
+    let ew = f.fonts.measure(ell, size, bold)
+    if ew >= max_w { return ell }
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let n = ui.utf8_next(text, i)
+        let cand = "${out}${text[i..n]}"
+        if f.fonts.measure(cand, size, bold) + ew > max_w { break }
+        out = "${cand}"
+        i = n
+    }
+    "${out}${ell}"
+}
+
+priv fn slide_line(mut f: ui.Frame, r: ui.Rect, text: str, size: f32, bold: bool, color: ui.Rgba) {
+    let lh = f.fonts.line_height(size, bold)
+    let _ = f.text(r.x, r.y + (r.h - lh) * 0.5, text, size, bold, color)
+}
+
+priv fn mini_button(mut f: ui.Frame, id: u64, r: ui.Rect, label: str, active: bool) -> bool {
+    f.zone(id, id, r, ui.ZF_FOCUSABLE, 0u64)
+    let hot = f.rt.hot(id)
+    let focused = f.rt.focus_ring(id)
+    let clicked = f.rt.clicked(id) || f.rt.activated(id)
+    if focused { f.focus_ring(r, 6.0) }
+    let c1 = if active { ui.ACCENT_DIM.mix(ui.ACCENT, 0.18) } else if hot { ui.BUTTON_HOVER } else { ui.BUTTON_BG }
+    f.dl.box(r, ui.radii_all(6.0), c1, c1, 0u32, if active { ui.ACCENT } else { ui.BORDER_SOFT }, 1.0)
+    f.text_centered(r, label, ui.THEME.font_caption, active, if active { ui.TEXT } else { ui.TEXT_MUTED })
+    clicked
+}
+
+priv fn draw_bar(mut f: ui.Frame, r: ui.Rect, frac: f32, color: ui.Rgba) {
+    f.dl.box(r, ui.radii_all(r.h * 0.5), ui.TRACK_BG, ui.TRACK_BG, 0u32, ui.BORDER_SOFT.mul_alpha(0.6), 1.0)
+    let t = std.num.clamp(frac, 0.0, 1.0)
+    if t > 0.001 {
+        let fr = ui.Rect { x: r.x, y: r.y, w: std.num.max(r.w * t, 2.0), h: r.h }
+        let c2 = color.mix(ui.TEXT, 0.18)
+        f.dl.box(fr, ui.radii_all(r.h * 0.5), color, c2, 1u32, ui.rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+    }
+}
+
+priv fn fmt_slot_cap_text(mut f: ui.Frame, ui_inv: Inventory, data: ItemData, item_id: u32, max_w: f32) -> str {
+    let _ = max_w
+    if item_id.to_u64() >= ui_inv.items.len() || !ui_inv.items[item_id.to_u64()].alive { return "" }
+    let def_idx = ui_inv.items[item_id.to_u64()].def
+    if def_idx.to_u64() >= data.items.len() { return "" }
+    let def = data.items[def_idx.to_u64()]
+    if !def.is_container() { return "" }
+    let uv = 0u64
+    let mv = 0u64
+    let pk = 0u64
+    while pk < def.pockets.len() {
+        uv += ui_inv.pocket_used_volume_ml(data, item_id, pk.to_u32())
+        mv += def.pockets[pk].max_volume_ml
+        pk += 1u64
+    }
+    let _ = f
+    "${fmt_volume_ml(uv)}/${fmt_volume_ml(mv)}"
+}
+
+pub fn invui_ground_drop_point_for_zone(st: InvUi, zone_id: u64) -> (f32, f32) {
+    let exclude = if st.drag.origin == DragOrigin.Ground { st.drag.item_id } else { 0xFFFFFFFFu32 }
+    if zone_id >= INV_ID_GROUND_ROW_BASE && zone_id < INV_ID_GROUND_MARK_BASE {
+        let id = (zone_id - INV_ID_GROUND_ROW_BASE).to_u32()
+        let mi = ground_marker_find(st.ground.view_of(), id)
+        if mi is .Some(k) {
+            let m = st.ground[k]
+            return (m.x, m.y)
+        }
+    }
+    if zone_id >= INV_ID_GROUND_MARK_BASE && zone_id < INV_ID_CRATE_MARK {
+        let id = (zone_id - INV_ID_GROUND_MARK_BASE).to_u32()
+        let mi = ground_marker_find(st.ground.view_of(), id)
+        if mi is .Some(k) {
+            let m = st.ground[k]
+            return (m.x, m.y)
+        }
+    }
+    inv_drop_point(st.world.player_x, st.world.player_y, st.world.player_x + 44.0, st.world.player_y + 8.0, st.ground.view_of(), exclude, [])
+}
+
+priv fn invui_drop_zone(zone_id: u64) -> bool {
+    if zone_id == 0u64 { return true }
+    if zone_id >= INV_ID_QUICK_BASE && zone_id < INV_ID_QUICK_BASE + QUICKBAR_SLOTS.to_u64() { return true }
+    if zone_id >= INV_ID_EQUIP_BASE && zone_id < INV_ID_EQUIP_BASE + 5u64 { return true }
+    if zone_id == INV_ID_PACK_AREA || zone_id == INV_ID_PACK_LIST { return true }
+    if zone_id >= INV_ID_ITEM_BASE && zone_id < INV_ID_CONT_ITEM_BASE { return true }
+    if zone_id == INV_ID_CONT_PANEL || zone_id == INV_ID_CONT_AREA || zone_id == INV_ID_CONT_HEADER || zone_id == INV_ID_CONT_BAR { return true }
+    if zone_id >= INV_ID_CONT_ITEM_BASE && zone_id < INV_ID_CRATE_MARK { return true }
+    false
+}
+
+pub fn invui_keyboard_activate(mut st: InvUi, zone_id: u64) -> bool {
+    if st.drag.active && !st.drag.via_pointer {
+        if !invui_drop_zone(zone_id) { return false }
+        let (gx, gy) = invui_ground_drop_point_for_zone(st, zone_id)
+        let _ = invui_apply_drop(mut st, zone_id, gx, gy)
+        return true
+    }
+    let idopt = invui_zone_item_id(st, zone_id)
+    if idopt is .Some(item_id) {
+        let origin = invui_zone_origin(st, zone_id)
+        return invui_drag_start(mut st, origin, item_id, false, false)
+    }
+    false
+}
+
+priv fn open_ctx_with_focus(mut f: ui.Frame, mut st: InvUi, kind: u32, item_id: u32, slot: u32) {
+    invui_open_ctx(mut st, kind, item_id, slot, f.input.pointer_x, f.input.pointer_y)
+    if st.ctx_open {
+        f.rt.focus_id = INV_ID_CTX_BASE
+        f.rt.focus_tag = INV_ID_CTX_BASE
+        f.rt.focus_visible = true
+        f.rt.text_focus = 0u64
+    }
+}
+
+// ---- world markers ----
+
+priv fn draw_world_markers(mut f: ui.Frame, mut st: InvUi) {
+    f.layer = ui.LAYER_WINDOW
+    let drag_active = st.drag.active
+    // Ground markers.
+    let gi = 0u64
+    while gi < st.ground.len() {
+        let m = st.ground[gi]
+        let id = m.item_id
+        let alive = id.to_u64() < st.inv.items.len() && st.inv.items[id.to_u64()].alive && st.inv.items[id.to_u64()].loc == ItemLoc.Ground
+        if alive && inv_dist(st.world.player_x, st.world.player_y, m.x, m.y) <= GROUND_SHOW_RADIUS {
+            let (sx, sy) = world_to_ui(st.world, st.eff_scale, m.x, m.y)
+            if sx > -40.0 && sx < f.log_w + 40.0 && sy > -40.0 && sy < f.log_h + 40.0 {
+                let r = ui.rect(sx - 17.0, sy - 17.0, 34.0, 34.0)
+                let zid = INV_ID_GROUND_MARK_BASE + id.to_u64()
+                f.zone(zid, zid, r, ui.ZF_FOCUSABLE | ui.ZF_DRAG, 0u64)
+                let hot = f.rt.hot(zid)
+                let focused = f.rt.focus_ring(zid)
+                let dim = drag_active && st.drag.origin == DragOrigin.Ground && st.drag.item_id == id
+                let drop_hot = drag_active && f.rt.hover_id == zid
+                let drop_ok = drop_hot && invui_drop_valid(st, zid)
+                let def_idx = st.inv.items[id.to_u64()].def
+                let c1 = if drop_hot { if drop_ok { ui.SLOT_HOVER.mix(ui.ACCENT_DIM, 0.35) } else { ui.SLOT_HOVER.mix(ui.BAD, 0.30) } } else if hot { ui.SLOT_HOVER } else { ui.SLOT_BG }
+                let brd = if drop_hot { if drop_ok { ui.ACCENT } else { ui.BAD } } else if focused { ui.FOCUS } else if hot { ui.ACCENT } else { ui.BORDER_SOFT }
+                let bw = if drop_hot || focused { 2.0 } else { 1.0 }
+                f.dl.shadow(ui.rect(r.x, r.y + 2.0, r.w, r.h), ui.radii_all(9.0), 10.0, ui.SHADOW)
+                f.dl.box(r, ui.radii_all(9.0), c1, c1.mix(ui.rgba(0.0, 0.0, 0.0, 1.0), 0.2), 2u32, brd, bw)
+                let alpha = if dim { 0.35 } else { 1.0 }
+                f.dl.icon(r.inset(4.0), ui.item_icon_for(st.data, def_idx), ui.rgba(1.0, 1.0, 1.0, alpha))
+                let cnt = st.inv.items[id.to_u64()].count
+                if cnt > 1u64 {
+                    let ct = ui.ui_fmt_u64(cnt)
+                    let lh = f.fonts.line_height(ui.THEME.font_caption, true)
+                    let cw = f.fonts.measure(ct, ui.THEME.font_caption, true)
+                    let badge = ui.rect(r.right() - cw - 9.0, r.bottom() - lh - 3.0, cw + 6.0, lh + 1.0)
+                    f.dl.box(badge, ui.radii_all(4.0), ui.PANEL_BG, ui.PANEL_BG, 0u32, ui.BORDER_SOFT.mul_alpha(0.6), 1.0)
+                    let _ = f.text(badge.x + 3.0, badge.y, ct, ui.THEME.font_caption, true, ui.TEXT.alpha(alpha))
+                }
+                let clicked = f.rt.clicked(zid) || f.rt.activated(zid)
+                if clicked && !drag_active {
+                    let _ = invui_ground_pickup(mut st, id, st.inv.items[id.to_u64()].count, false)
+                } else if f.rt.activated(zid) && drag_active && !st.drag.via_pointer {
+                    let _ = invui_keyboard_activate(mut st, zid)
+                }
+                if f.rt.active_id == zid && f.input.pointer_down && f.rt.drag_started && !drag_active {
+                    let _ = invui_drag_start(mut st, DragOrigin.Ground, id, true, f.input.mod_ctrl)
+                }
+                if hot && f.input.right_pressed && !drag_active {
+                    open_ctx_with_focus(mut f, mut st, CTX_GROUND_ITEM, id, 0u32)
+                }
+            }
+        }
+        gi += 1u64
+    }
+    // Crate marker.
+    if st.box.anchor.to_u64() < st.box.inv.items.len() {
+        let d = inv_dist(st.world.player_x, st.world.player_y, st.box.x, st.box.y)
+        if d <= CONTAINER_SHOW_RADIUS {
+            let (sx, sy) = world_to_ui(st.world, st.eff_scale, st.box.x, st.box.y)
+            if sx > -60.0 && sx < f.log_w + 60.0 && sy > -60.0 && sy < f.log_h + 60.0 {
+                let near = d <= CONTAINER_OPEN_RADIUS
+                let icon_r = ui.rect(sx - 19.0, sy - 20.0, 38.0, 38.0)
+                let zid = INV_ID_CRATE_MARK
+                f.zone(zid, zid, icon_r, ui.ZF_FOCUSABLE, 0u64)
+                let hot = f.rt.hot(zid)
+                let focused = f.rt.focus_ring(zid)
+                let c1 = if st.box.opened { ui.SLOT_HOVER.mix(ui.ACCENT_DIM, 0.35) } else if hot && near { ui.SLOT_HOVER } else { ui.SLOT_BG }
+                let brd = if st.box.opened || focused { ui.ACCENT } else if near { ui.BORDER } else { ui.BORDER_SOFT.mul_alpha(0.5) }
+                f.dl.shadow(ui.rect(icon_r.x, icon_r.y + 2.0, icon_r.w, icon_r.h), ui.radii_all(9.0), 10.0, ui.SHADOW)
+                f.dl.box(icon_r, ui.radii_all(9.0), c1, c1.mix(ui.rgba(0.0, 0.0, 0.0, 1.0), 0.2), 2u32, brd, if st.box.opened || focused { 2.0 } else { 1.0 })
+                f.dl.icon(icon_r.inset(4.0), ui.item_icon_for(st.data, st.box.def_idx), ui.rgba(1.0, 1.0, 1.0, if near { 1.0 } else { 0.45 }))
+                // Label pill.
+                let title = st.data.items[st.box.def_idx.to_u64()].name
+                let sub = if !near { "Too far — move closer" } else if st.box.opened { "Container open · click to close" } else { "Nearby container · click to open" }
+                let tw = f.fonts.measure(title, ui.THEME.font_small, true)
+                let sw = f.fonts.measure(sub, ui.THEME.font_caption, false)
+                let lw = std.num.min(std.num.max(tw, sw) + 16.0, 190.0)
+                let lr = ui.rect(icon_r.cx() - lw * 0.5, icon_r.bottom() + 6.0, lw, 34.0)
+                f.dl.box(lr, ui.radii_all(7.0), ui.TOOLTIP_BG, ui.TOOLTIP_BG, 0u32, if near { ui.BORDER } else { ui.BORDER_SOFT }, 1.0)
+                let _ = f.text(lr.x + 8.0, lr.y + 3.0, fit_text(mut f, title, ui.THEME.font_small, true, lw - 16.0), ui.THEME.font_small, true, ui.TEXT.alpha(if near { 1.0 } else { 0.6 }))
+                let _ = f.text(lr.x + 8.0, lr.y + 18.0, fit_text(mut f, sub, ui.THEME.font_caption, false, lw - 16.0), ui.THEME.font_caption, false, if near { ui.ACCENT } else { ui.TEXT_DIM })
+                let clicked = f.rt.clicked(zid) || f.rt.activated(zid)
+                if clicked && !drag_active {
+                    if st.box.opened {
+                        invui_close_container(mut st)
+                    } else {
+                        let _ = invui_open_container(mut st, f.log_w, f.log_h)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- quickbar ----
+
+priv fn draw_quickbar(mut f: ui.Frame, mut st: InvUi, lay: InvLayout) {
+    f.layer = ui.LAYER_WINDOW
+    let qb = lay.quickbar
+    f.zone(INV_ID_QUICKBAR_BG, INV_ID_QUICKBAR_BG, ui.rect(qb.x, qb.y, qb.w, qb.h), 0u32, 0u64)
+    f.dl.shadow(ui.rect(qb.x, qb.y + 4.0, qb.w, qb.h), ui.radii_all(12.0), 18.0, ui.SHADOW)
+    f.dl.box(qb, ui.radii_all(12.0), ui.PANEL_BG2, ui.PANEL_BG, 2u32, ui.BORDER, 1.2)
+    let _ = f.text(qb.x + 14.0, qb.y + 5.0, "QUICK", ui.THEME.font_caption, true, ui.TEXT_DIM)
+    let _ = f.text(qb.x + 262.0, qb.y + 5.0, "HANDS", ui.THEME.font_caption, true, ui.TEXT_DIM)
+    let drag_active = st.drag.active
+    let qi = 0u32
+    while qi < QUICKBAR_SLOTS {
+        let sr = lay.quick_slots[qi.to_u64()]
+        let id = INV_ID_QUICK_BASE + qi.to_u64()
+        let view = st.quickbar.view(st.inv, st.data, qi)
+        f.zone(id, id, sr, ui.ZF_FOCUSABLE, 0u64)
+        let hot = f.rt.hot(id)
+        let focused = f.rt.focus_ring(id)
+        let drop_hot = drag_active && f.rt.hover_id == id
+        let drop_ok = drop_hot && invui_drop_valid(st, id)
+        let c1 = ui.SLOT_BG
+        if !view.bound { c1 = ui.SLOT_EMPTY }
+        if hot && !drag_active { c1 = ui.SLOT_HOVER }
+        if drop_hot { c1 = if drop_ok { ui.SLOT_HOVER.mix(ui.ACCENT_DIM, 0.35) } else { ui.SLOT_HOVER.mix(ui.BAD, 0.30) } }
+        let c2 = c1.mix(ui.rgba(0.0, 0.0, 0.0, 1.0), 0.22)
+        let brd = if drop_hot { if drop_ok { ui.ACCENT } else { ui.BAD } } else if view.is_held { ui.OK } else if view.selected { ui.ACCENT } else if focused { ui.FOCUS } else if view.bound { ui.BORDER_SOFT } else { ui.BORDER_SOFT.mul_alpha(0.5) }
+        let bw = if drop_hot || focused || view.is_held || view.selected { 2.0 } else { 1.0 }
+        f.dl.box(sr, ui.radii_all(8.0), c1, c2, 2u32, brd, bw)
+        if view.bound && view.def_idx is .Some(didx) {
+            let dim = if !view.available { 0.30 } else { 1.0 }
+            f.dl.icon(sr.inset(11.0), ui.item_icon_for(st.data, didx), ui.rgba(1.0, 1.0, 1.0, dim))
+            let ct = ui.ui_fmt_u64(view.count)
+            let cw = f.fonts.measure(ct, ui.THEME.font_caption, true)
+            let clh = f.fonts.line_height(ui.THEME.font_caption, true)
+            let _ = f.text(sr.right() - cw - 4.0, sr.bottom() - clh - 2.0, ct, ui.THEME.font_caption, true, if view.available { ui.TEXT } else { ui.TEXT_DIM })
+        }
+        // Key badge.
+        let kb = ui.rect(sr.x + 3.0, sr.y + 3.0, 15.0, 14.0)
+        f.dl.box(kb, ui.radii_all(4.0), ui.PANEL_BG, ui.PANEL_BG, 0u32, ui.BORDER_SOFT.mul_alpha(0.7), 1.0)
+        f.text_centered(kb, quick_slot_key_label(qi), ui.THEME.font_caption, true, ui.ACCENT)
+        if view.is_held {
+            let hb = ui.rect(sr.right() - 15.0, sr.y + 3.0, 12.0, 12.0)
+            f.dl.box(hb, ui.radii_all(6.0), ui.OK, ui.OK, 0u32, ui.rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+        }
+        let clicked = f.rt.clicked(id)
+        let activated = f.rt.activated(id)
+        if clicked && !drag_active {
+            let _ = invui_quick_use(mut st, qi)
+        } else if activated {
+            if !invui_keyboard_activate(mut st, id) {
+                let _ = invui_quick_use(mut st, qi)
+            }
+        }
+        if hot && f.input.right_pressed && !drag_active && view.bound {
+            open_ctx_with_focus(mut f, mut st, CTX_QUICK_SLOT, 0u32, qi)
+        }
+        qi += 1u32
+    }
+    // HUD-only status toast above quickbar.
+    if !st.panel_open && st.status.len() > 0u64 && st.status_ticks > 0u32 {
+        let msg = fit_text(mut f, st.status, ui.THEME.font_small, false, 420.0)
+        let tw = f.fonts.measure(msg, ui.THEME.font_small, false)
+        let lh = f.fonts.line_height(ui.THEME.font_small, false)
+        let tr = ui.rect((f.log_w - tw) * 0.5 - 12.0, qb.y - lh - 14.0, tw + 24.0, lh + 8.0)
+        f.dl.box(tr, ui.radii_all(7.0), ui.TOOLTIP_BG, ui.TOOLTIP_BG, 0u32, if st.status_bad { ui.BAD } else { ui.BORDER }, 1.0)
+        slide_line(mut f, tr, msg, ui.THEME.font_small, false, if st.status_bad { ui.BAD } else { ui.TEXT })
+    }
+}
+
+// ---- left character card ----
+
+priv fn equip_occupant(st: InvUi, k: u32) -> Option<u32> {
+    if k == 0u32 { return st.inv.back }
+    if k == 1u32 { return st.inv.belt }
+    if k == 2u32 { return st.inv.body }
+    if k == 3u32 { return st.inv.wielded }
+    if st.inv.hands.len() > 0u64 { return .Some(st.inv.hands[0u64]) }
+    .None
+}
+
+priv fn equip_slot_name(k: u32) -> str {
+    if k == 0u32 { return "Back" }
+    if k == 1u32 { return "Belt" }
+    if k == 2u32 { return "Body" }
+    if k == 3u32 { return "Main hand" }
+    "Off-hand"
+}
+
+priv fn draw_equip_card(mut f: ui.Frame, mut st: InvUi, r: ui.Rect) {
+    f.dl.box(r, ui.radii_all(10.0), ui.CARD_BG2, ui.CARD_BG, 0u32, ui.CARD_BORDER, 1.0)
+    let inner = r.inset(10.0)
+    let th = f.fonts.line_height(ui.THEME.font_small, true)
+    let _ = f.text(inner.x, inner.y, "Character", ui.THEME.font_small, true, ui.TEXT)
+    let wt = fmt_weight_g(st.inv.carried_weight_g(st.data))
+    let cap = fmt_weight_g(st.inv.carry_capacity_g)
+    let wsum = "${wt} / ${cap}"
+    let ww = f.fonts.measure(wsum, ui.THEME.font_caption, false)
+    let _ = f.text(inner.right() - ww, inner.y + 2.0, wsum, ui.THEME.font_caption, false, if st.inv.overweight(st.data) { ui.BAD } else { ui.TEXT_MUTED })
+    let _ = th
+    let drag_active = st.drag.active
+    let row_y0 = inner.y + 20.0
+    let row_h = 35.0
+    let k: u32 = 0u32
+    while k < 5u32 {
+        let rr = ui.rect(inner.x, row_y0 + k.to_f32() * row_h, inner.w, row_h - 3.0)
+        let zid = INV_ID_EQUIP_BASE + k.to_u64()
+        let occ = equip_occupant(st, k)
+        f.zone(zid, zid, rr, if occ is .Some(_) { ui.ZF_FOCUSABLE | ui.ZF_DRAG } else { ui.ZF_FOCUSABLE }, 0u64)
+        let hot = f.rt.hot(zid)
+        let focused = f.rt.focus_ring(zid)
+        let drop_hot = drag_active && f.rt.hover_id == zid
+        let drop_ok = drop_hot && invui_drop_valid(st, zid)
+        let bg = ui.rgba(0.0, 0.0, 0.0, 0.0)
+        if hot && !drag_active { bg = ui.ROW_HOVER.mul_alpha(0.45) }
+        if drop_hot { bg = if drop_ok { ui.ROW_HOVER.mul_alpha(0.8) } else { ui.BAD.mul_alpha(0.20) } }
+        if bg.a > 0.0 { f.dl.round_box(rr, 6.0, bg) }
+        if drop_hot || focused {
+            let t = ui.rgba(0.0, 0.0, 0.0, 0.0)
+            f.dl.box(rr, ui.radii_all(6.0), t, t, 0u32, if drop_hot { if drop_ok { ui.ACCENT } else { ui.BAD } } else { ui.FOCUS }, if drop_hot { 2.0 } else { 1.5 })
+        }
+        let cell = ui.rect(rr.x + 2.0, rr.y + 2.0, 28.0, 28.0)
+        let has = occ is .Some(_)
+        f.dl.box(cell, ui.radii_all(6.0), if has { ui.SLOT_BG } else { ui.SLOT_EMPTY }, if has { ui.SLOT_BG } else { ui.SLOT_EMPTY }, 0u32, if has { ui.BORDER_SOFT } else { ui.BORDER_SOFT.mul_alpha(0.5) }, 1.0)
+        let dim = if drag_active && occ is .Some(oid) && st.drag.origin == DragOrigin.Player && st.drag.item_id == oid { 0.35 } else { 1.0 }
+        if occ is .Some(oid) {
+            if oid.to_u64() < st.inv.items.len() && st.inv.items[oid.to_u64()].alive {
+                let def_idx = st.inv.items[oid.to_u64()].def
+                f.dl.icon(cell.inset(3.0), ui.item_icon_for(st.data, def_idx), ui.rgba(1.0, 1.0, 1.0, dim))
+                let cap_txt = fmt_slot_cap_text(mut f, st.inv, st.data, oid, 90.0)
+                let lbl = equip_slot_name(k)
+                let caption = if cap_txt.len() > 0u64 { "${lbl} · ${cap_txt}" } else { lbl }
+                let _ = f.text(rr.x + 36.0, rr.y + 2.0, fit_text(mut f, caption, ui.THEME.font_caption, false, rr.w - 40.0), ui.THEME.font_caption, false, ui.TEXT_DIM)
+                let d = st.data.items[def_idx.to_u64()]
+                let nm = if st.inv.items[oid.to_u64()].count > 1u64 { "${d.name} ×${st.inv.items[oid.to_u64()].count}" } else { d.name }
+                let _ = f.text(rr.x + 36.0, rr.y + 15.0, fit_text(mut f, nm, ui.THEME.font_small, true, rr.w - 40.0), ui.THEME.font_small, true, ui.TEXT.alpha(dim))
+            }
+        } else {
+            let _ = f.text(rr.x + 36.0, rr.y + 2.0, equip_slot_name(k), ui.THEME.font_caption, false, ui.TEXT_DIM)
+            let _ = f.text(rr.x + 36.0, rr.y + 15.0, "— empty —", ui.THEME.font_caption, false, ui.TEXT_DIM.mul_alpha(0.7))
+        }
+        let clicked = f.rt.clicked(zid)
+        let activated = f.rt.activated(zid)
+        if clicked && !drag_active && occ is .Some(oid) {
+            let dbl = st.has_last_click && st.last_click_id == zid && (f.time - st.last_click_time) <= 0.35
+            st.last_click_id = zid
+            st.last_click_time = f.time
+            st.has_last_click = true
+            if f.input.mod_shift || f.input.mod_ctrl || dbl {
+                let _ = invui_stow_item(mut st, oid)
+            }
+        }
+        if activated {
+            if !invui_keyboard_activate(mut st, zid) {
+                if occ is .Some(oid) {
+                    let _ = invui_stow_item(mut st, oid)
+                }
+            }
+        }
+        if f.rt.active_id == zid && f.input.pointer_down && f.rt.drag_started && !drag_active && occ is .Some(oid) {
+            let _ = invui_drag_start(mut st, DragOrigin.Player, oid, true, false)
+        }
+        if hot && f.input.right_pressed && !drag_active && occ is .Some(oid) {
+            open_ctx_with_focus(mut f, mut st, CTX_PLAYER_ITEM, oid, 0u32)
+        }
+        k += 1u32
+    }
+    // Capacity bars.
+    let by = row_y0 + 5.0 * row_h + 2.0
+    let used = st.inv.carried_weight_g(st.data)
+    let cap = std.num.max(st.inv.carry_capacity_g, 1u64)
+    let frac = used.to_f32() / cap.to_f32()
+    let over = st.inv.overweight(st.data)
+    let lh = f.fonts.line_height(ui.THEME.font_caption, false)
+    let _ = f.text(inner.x, by, "Encumbrance", ui.THEME.font_caption, false, ui.TEXT_MUTED)
+    let pct = st.inv.encumbrance_permille(st.data)
+    let enc_txt = "${pct / 10u64}%"
+    let ew = f.fonts.measure(enc_txt, ui.THEME.font_caption, true)
+    let _ = f.text(inner.right() - ew, by, enc_txt, ui.THEME.font_caption, true, if over { ui.BAD } else if pct > 900u64 { ui.WARN } else { ui.OK })
+    draw_bar(mut f, ui.rect(inner.x, by + lh + 2.0, inner.w, 6.0), frac, if over { ui.BAD } else if frac > 0.9 { ui.WARN } else { ui.ACCENT })
+    let by2 = by + lh + 14.0
+    let speed = st.inv.speed_factor_permille(st.data)
+    let _ = f.text(inner.x, by2, "Speed / pickup", ui.THEME.font_caption, false, ui.TEXT_MUTED)
+    let sp_txt = "${(speed / 10u64)}%"
+    let sw = f.fonts.measure(sp_txt, ui.THEME.font_caption, true)
+    let _ = f.text(inner.right() - sw, by2, sp_txt, ui.THEME.font_caption, true, if speed < 1000u64 { ui.WARN } else { ui.OK })
+    draw_bar(mut f, ui.rect(inner.x, by2 + lh + 2.0, inner.w, 5.0), speed.to_f32() / 1000.0, if speed < 1000u64 { ui.WARN } else { ui.ACCENT_DIM })
+    let by3 = by2 + lh + 12.0
+    let vol = fmt_volume_ml(st.inv.carried_volume_ml(st.data))
+    let pick = fmt_weight_g(st.inv.max_pickup_weight_g())
+    let _ = f.text(inner.x, by3, "Volume ${vol} · pickup cap ${pick}", ui.THEME.font_caption, false, ui.TEXT_DIM)
+    let hy = by3 + lh + 8.0
+    if hy + lh * 3.0 <= inner.bottom() {
+        let hints: [str; 3] = ["Shift-click: quick transfer", "Ctrl-drag: split · Ctrl/dbl: use", "Right-click: actions · Q/E/Z/X quick"]
+        let hi = 0u32
+        while hi < 3u32 {
+            let _ = f.text(inner.x, hy + hi.to_f32() * (lh + 1.0), fit_text(mut f, hints[hi.to_u64()], ui.THEME.font_caption, false, inner.w), ui.THEME.font_caption, false, ui.TEXT_DIM.mul_alpha(0.85))
+            hi += 1u32
+        }
+    }
+}
+
+// ---- row/cell views ----
+
+priv fn draw_group_row(mut f: ui.Frame, mut st: InvUi, row: InvRow, rr: ui.Rect, scroll_id: u64) {
+    let zid = row.zone_id
+    f.zone(zid, zid, rr, ui.ZF_FOCUSABLE | ui.ZF_LIST, scroll_id)
+    let hot = f.rt.hot(zid)
+    let focused = f.rt.focus_ring(zid)
+    let bg = ui.rgba(0.04, 0.055, 0.078, 0.90)
+    if hot { bg = ui.rgba(0.08, 0.11, 0.15, 0.95) }
+    f.dl.round_box(rr.inset(1.0), 5.0, bg)
+    if focused { f.focus_ring(rr.inset(1.0), 5.0) }
+    let ix = rr.x + 4.0 + row.depth.to_f32() * 10.0
+    let sb = ui.rect(ix, rr.y + (rr.h - 14.0) * 0.5, 14.0, 14.0)
+    f.dl.box(sb, ui.radii_all(3.5), ui.PANEL_BG, ui.PANEL_BG, 0u32, ui.BORDER_SOFT, 1.0)
+    let sign = if row.collapsed { "+" } else { "-" }
+    f.text_centered(sb, sign, ui.THEME.font_caption, true, ui.ACCENT)
+    let cap = "${fmt_volume_ml(row.used_v)}/${fmt_volume_ml(row.max_v)} · ${fmt_weight_g(row.used_w)}/${fmt_weight_g(row.max_w)}"
+    if row.max_v == 0u64 && row.max_w == 0u64 { cap = "drag to pick up · drop here" }
+    let cw = f.fonts.measure(cap, ui.THEME.font_caption, false)
+    let lh = f.fonts.line_height(ui.THEME.font_caption, false)
+    let _ = f.text(rr.right() - cw - 6.0, rr.y + (rr.h - lh) * 0.5, cap, ui.THEME.font_caption, false, ui.TEXT_DIM)
+    let lx = ix + 20.0
+    let lw = std.num.max(rr.right() - cw - 12.0 - lx, 20.0)
+    let lbl = fit_text(mut f, row.label, ui.THEME.font_small, true, lw)
+    let slh = f.fonts.line_height(ui.THEME.font_small, true)
+    let _ = f.text(lx, rr.y + (rr.h - slh) * 0.5, lbl, ui.THEME.font_small, true, ui.TEXT_MUTED.mix(ui.TEXT, 0.4))
+    let clicked = f.rt.clicked(zid)
+    let activated = f.rt.activated(zid)
+    if (clicked || activated) && !st.drag.active {
+        invui_toggle_collapse(mut st, zid)
+    }
+}
+
+priv fn row_click_action(mut st: InvUi, space: u32, item_id: u32, shift: bool, ctrl: bool, dbl: bool) -> bool {
+    if space == 0u32 {
+        if shift {
+            return invui_player_shift(mut st, item_id)
+        }
+        if ctrl || dbl {
+            return invui_use_item_at(mut st, item_id)
+        }
+        return false
+    }
+    if shift || ctrl || dbl {
+        return invui_container_shift(mut st, item_id)
+    }
+    false
+}
+
+priv fn draw_item_row(mut f: ui.Frame, mut st: InvUi, row: InvRow, rr: ui.Rect, scroll_id: u64) {
+    let zid = row.zone_id
+    f.zone(zid, zid, rr, ui.ZF_FOCUSABLE | ui.ZF_LIST | ui.ZF_DRAG, scroll_id)
+    let hot = f.rt.hot(zid)
+    let focused = f.rt.focus_ring(zid)
+    let drag_active = st.drag.active
+    let origin = if row.space == 0u32 { DragOrigin.Player } else if row.space == 1u32 { DragOrigin.Container } else { DragOrigin.Ground }
+    let is_source = drag_active && st.drag.origin == origin && st.drag.item_id == row.item_id
+    let drop_hot = drag_active && f.rt.hover_id == zid
+    let drop_ok = drop_hot && invui_drop_valid(st, zid)
+    let bg = if hot { ui.ROW_HOVER.mul_alpha(0.65) } else if (row.depth % 2u32) == 0u32 { ui.ROW_ALT } else { ui.rgba(0.0, 0.0, 0.0, 0.0) }
+    if drop_hot { bg = if drop_ok { ui.ROW_HOVER.mul_alpha(0.85) } else { ui.BAD.mul_alpha(0.22) } }
+    if bg.a > 0.0 { f.dl.round_box(rr.inset(1.0), 5.0, bg) }
+    if drop_hot || focused {
+        let t = ui.rgba(0.0, 0.0, 0.0, 0.0)
+        f.dl.box(rr.inset(1.0), ui.radii_all(5.0), t, t, 0u32, if drop_hot { if drop_ok { ui.ACCENT } else { ui.BAD } } else { ui.FOCUS }, if drop_hot { 2.0 } else { 1.5 })
+    }
+    let dim: f32 = if is_source { 0.35 } else { 1.0 }
+    let ix = rr.x + 6.0 + row.depth.to_f32() * 12.0
+    let cell = ui.rect(ix, rr.y + 3.0, 22.0, 22.0)
+    f.dl.icon(cell, ui.item_icon_for(st.data, row.def_idx), ui.rgba(1.0, 1.0, 1.0, dim))
+    let wt = fmt_weight_g(invui_row_weight(st, row))
+    let meta = if row.count > 1u64 { "${row.count}× · ${wt}" } else { wt }
+    if row.space == 2u32 {
+        let ds = ""
+        let gi = ground_marker_find(st.ground.view_of(), row.item_id)
+        if gi is .Some(gidx) {
+            let dist = inv_dist(st.world.player_x, st.world.player_y, st.ground[gidx].x, st.ground[gidx].y)
+            ds = "${std.f32.round(dist).to_i32()}px"
+        }
+        meta = if row.count > 1u64 { "${row.count}× · ${ds}" } else { ds }
+    }
+    let mw = f.fonts.measure(meta, ui.THEME.font_caption, false)
+    let mlh = f.fonts.line_height(ui.THEME.font_caption, false)
+    let _ = f.text(rr.right() - mw - 8.0, rr.y + (rr.h - mlh) * 0.5, meta, ui.THEME.font_caption, false, ui.TEXT_DIM.alpha(dim))
+    let name_x = ix + 27.0
+    let name_w = std.num.max(rr.right() - mw - 14.0 - name_x, 20.0)
+    let nm = fit_text(mut f, st.data.items[row.def_idx.to_u64()].name, ui.THEME.font_small, false, name_w)
+    let nlh = f.fonts.line_height(ui.THEME.font_small, false)
+    let _ = f.text(name_x, rr.y + (rr.h - nlh) * 0.5, nm, ui.THEME.font_small, false, ui.TEXT.alpha(if is_source { 0.45 } else { 0.96 }))
+    // Pointer interactions.
+    if f.rt.clicked(zid) && !drag_active {
+        let dbl = st.has_last_click && st.last_click_id == zid && (f.time - st.last_click_time) <= 0.35
+        st.last_click_id = zid
+        st.last_click_time = f.time
+        st.has_last_click = true
+        if row.space == 2u32 {
+            let cnt = st.inv.items[row.item_id.to_u64()].count
+            let _ = invui_ground_pickup(mut st, row.item_id, cnt, false)
+        } else {
+            let _ = row_click_action(mut st, row.space, row.item_id, f.input.mod_shift, f.input.mod_ctrl, dbl)
+        }
+    }
+    if f.rt.activated(zid) {
+        if !invui_keyboard_activate(mut st, zid) {
+            if row.space == 2u32 {
+                let cnt = st.inv.items[row.item_id.to_u64()].count
+                let _ = invui_ground_pickup(mut st, row.item_id, cnt, false)
+            } else {
+                let _ = invui_use_item_at(mut st, row.item_id)
+            }
+        }
+    }
+    if f.rt.active_id == zid && f.input.pointer_down && f.rt.drag_started && !drag_active {
+        let _ = invui_drag_start(mut st, origin, row.item_id, true, f.input.mod_ctrl)
+    }
+    if hot && f.input.right_pressed && !drag_active && !(st.ctx_open) {
+        let kind = if row.space == 0u32 { CTX_PLAYER_ITEM } else if row.space == 1u32 { CTX_CONTAINER_ITEM } else { CTX_GROUND_ITEM }
+        open_ctx_with_focus(mut f, mut st, kind, row.item_id, 0u32)
+    }
+}
+
+priv fn draw_item_cell(mut f: ui.Frame, mut st: InvUi, item_id: u32, r: ui.Rect) {
+    let zid = INV_ID_ITEM_BASE + item_id.to_u64()
+    f.zone(zid, zid, r, ui.ZF_FOCUSABLE | ui.ZF_DRAG, INV_ID_PACK_LIST)
+    let hot = f.rt.hot(zid)
+    let focused = f.rt.focus_ring(zid)
+    let drag_active = st.drag.active
+    let is_source = drag_active && st.drag.origin == DragOrigin.Player && st.drag.item_id == item_id
+    let drop_hot = drag_active && f.rt.hover_id == zid
+    let drop_ok = drop_hot && invui_drop_valid(st, zid)
+    let c1 = if drop_hot { if drop_ok { ui.SLOT_HOVER.mix(ui.ACCENT_DIM, 0.35) } else { ui.SLOT_HOVER.mix(ui.BAD, 0.30) } } else if hot && !drag_active { ui.SLOT_HOVER } else { ui.SLOT_BG }
+    let brd = if drop_hot { if drop_ok { ui.ACCENT } else { ui.BAD } } else if focused { ui.FOCUS } else if hot { ui.ACCENT } else { ui.BORDER_SOFT }
+    f.dl.box(r, ui.radii_all(8.0), c1, c1.mix(ui.rgba(0.0, 0.0, 0.0, 1.0), 0.22), 2u32, brd, if drop_hot || focused { 2.0 } else { 1.0 })
+    let def_idx = st.inv.items[item_id.to_u64()].def
+    let dim: f32 = if is_source { 0.35 } else { 1.0 }
+    f.dl.icon(r.inset(6.0), ui.item_icon_for(st.data, def_idx), ui.rgba(1.0, 1.0, 1.0, dim))
+    let cnt = st.inv.items[item_id.to_u64()].count
+    if cnt > 1u64 {
+        let ct = ui.ui_fmt_u64(cnt)
+        let cw = f.fonts.measure(ct, ui.THEME.font_caption, true)
+        let lh = f.fonts.line_height(ui.THEME.font_caption, true)
+        let _ = f.text(r.right() - cw - 4.0, r.bottom() - lh - 2.0, ct, ui.THEME.font_caption, true, ui.TEXT.alpha(dim))
+    }
+    if f.rt.clicked(zid) && !drag_active {
+        let dbl = st.has_last_click && st.last_click_id == zid && (f.time - st.last_click_time) <= 0.35
+        st.last_click_id = zid
+        st.last_click_time = f.time
+        st.has_last_click = true
+        let _ = row_click_action(mut st, 0u32, item_id, f.input.mod_shift, f.input.mod_ctrl, dbl)
+    }
+    if f.rt.activated(zid) {
+        if !invui_keyboard_activate(mut st, zid) {
+            let _ = invui_use_item_at(mut st, item_id)
+        }
+    }
+    if f.rt.active_id == zid && f.input.pointer_down && f.rt.drag_started && !drag_active {
+        let _ = invui_drag_start(mut st, DragOrigin.Player, item_id, true, f.input.mod_ctrl)
+    }
+    if hot && f.input.right_pressed && !drag_active && !st.ctx_open {
+        open_ctx_with_focus(mut f, mut st, CTX_PLAYER_ITEM, item_id, 0u32)
+    }
+}
+
+priv fn draw_scrollbar(mut f: ui.Frame, mut st: InvUi, scroll_id: u64, bar_id: u64, view: ui.Rect, bar_r: ui.Rect, scroll: ui.Scroll, content_h: f32) {
+    let _ = st
+    f.zone(bar_id, bar_id, bar_r, ui.ZF_DRAG, scroll_id)
+    let (thumb_off0, thumb_h) = ui.scroll_thumb_geom(scroll)
+    let sc = scroll
+    let thumb_off = thumb_off0
+    if f.rt.active_id == bar_id && f.input.pointer_down && ui.scroll_max(sc) > 0.0 {
+        let travel = std.num.max(view.h - thumb_h, 1.0)
+        let t = std.num.clamp((f.input.pointer_y - view.y - thumb_h * 0.5) / travel, 0.0, 1.0)
+        f.scroll_jump(scroll_id, t * ui.scroll_max(sc))
+        sc = f.rt.scroll_get(scroll_id)
+        sc.view_h = view.h
+        sc.content_h = content_h
+        let (to2, _) = ui.scroll_thumb_geom(sc)
+        thumb_off = to2
+    }
+    f.dl.box(bar_r, ui.radii_all(bar_r.w * 0.5), ui.TRACK_BG, ui.TRACK_BG, 0u32, ui.rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+    if content_h > view.h {
+        let thumb = ui.rect(bar_r.x, view.y + thumb_off, bar_r.w, thumb_h)
+        let bhot = f.rt.hot(bar_id) || f.rt.active_id == bar_id
+        let tc = if bhot { ui.ACCENT } else { ui.BORDER }
+        f.dl.box(thumb, ui.radii_all(bar_r.w * 0.5), tc, tc, 0u32, ui.rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+    }
+}
+
+priv fn draw_rows_list(mut f: ui.Frame, mut st: InvUi, view: ui.Rect, scroll_id: u64, bar_id: u64, rows: Vec<InvRow>, space: u32) -> u32 {
+    f.dl.box(view, ui.radii_all(4.0), ui.rgba(0.02, 0.03, 0.045, 0.60), ui.rgba(0.02, 0.03, 0.045, 0.60), 0u32, ui.BORDER_SOFT.mul_alpha(0.35), 1.0)
+    f.zone(scroll_id, scroll_id, view, ui.ZF_SCROLL, 0u64)
+    let bar_r = ui.rect(view.right() + 4.0, view.y, ui.THEME.scrollbar_w, view.h)
+    let inner_view = ui.rect(view.x, view.y, std.num.max(view.w - 10.0, 10.0), view.h)
+    let content_h = rows.len().to_f32() * INV_ROW_H
+    let scroll = f.scroll_area(scroll_id, inner_view, content_h)
+    draw_scrollbar(mut f, mut st, scroll_id, bar_id, inner_view, bar_r, scroll, content_h)
+    let (first, last) = ui.ui_visible_range(scroll.offset, inner_view.h, INV_ROW_H, rows.len().to_u32())
+    f.dl.push_clip(inner_view, 4.0)
+    let pos = first
+    while pos < last {
+        let row = rows[pos.to_u64()].clone()
+        let ry = inner_view.y - scroll.offset + pos.to_f32() * INV_ROW_H
+        let rr = ui.rect(inner_view.x + 2.0, ry, inner_view.w - 4.0, INV_ROW_H)
+        let hit = ui.rect_intersect(rr, inner_view)
+        if hit.h > 1.0 {
+            if row.kind == 1u32 {
+                draw_group_row(mut f, mut st, row, rr, scroll_id)
+            } else {
+                draw_item_row(mut f, mut st, row, rr, scroll_id)
+            }
+        }
+        pos += 1u32
+    }
+    f.dl.pop_clip()
+    last - first
+}
+
+priv fn invui_row_weight(st: InvUi, row: InvRow) -> u64 {
+    if row.space == 1u32 { return st.box.inv.effective_weight(st.data, row.item_id) }
+    st.inv.effective_weight(st.data, row.item_id)
+}
+
+priv fn draw_pack_card(mut f: ui.Frame, mut st: InvUi, r: ui.Rect, lay: InvLayout) -> bool {
+    f.dl.box(r, ui.radii_all(10.0), ui.CARD_BG2, ui.CARD_BG, 0u32, ui.CARD_BORDER, 1.0)
+    let inner = r.inset(10.0)
+    let title_row = ui.rect(inner.x, inner.y, inner.w, 24.0)
+    let slh = f.fonts.line_height(ui.THEME.font_small, true)
+    let _ = f.text(title_row.x, title_row.y + (title_row.h - slh) * 0.5, "Pack", ui.THEME.font_small, true, ui.TEXT)
+    let count = st.rows.len().to_u32()
+    let sub = "${count} rows · ${st.grid_items.len()} carried"
+    let sw = f.fonts.measure(sub, ui.THEME.font_caption, false)
+    let _ = f.text(title_row.x + 42.0, title_row.y + 5.0, fit_text(mut f, sub, ui.THEME.font_caption, false, std.num.max(title_row.w - 150.0, 20.0)), ui.THEME.font_caption, false, ui.TEXT_DIM)
+    let _ = sw
+    let sort_r = ui.rect(title_row.right() - 84.0, title_row.y, 84.0, 22.0)
+    let mode_r = ui.rect(sort_r.x - 54.0, title_row.y, 48.0, 22.0)
+    let mode_lbl = if st.view_mode == InvViewMode.List { "List" } else { "Grid" }
+    let sort_lbl = "Sort: ${inv_sort_label(st.sort)}"
+    if mini_button(mut f, INV_ID_MODE, mode_r, mode_lbl, false) {
+        st.view_mode = if st.view_mode == InvViewMode.List { InvViewMode.Grid } else { InvViewMode.List }
+        f.scroll_jump(INV_ID_PACK_LIST, 0.0)
+    }
+    if mini_button(mut f, INV_ID_SORT, sort_r, sort_lbl, false) {
+        st.sort = st.sort.next()
+        st.rows_dirty = true
+    }
+    // Filter field + chips.
+    let fy = inner.y + 28.0
+    let fw = std.num.min(136.0, std.num.max(inner.w * 0.36, 80.0))
+    let fr = ui.rect(inner.x, fy, fw, 26.0)
+    let old_text = "${st.filter.text}"
+    st.filter = f.text_field(INV_ID_FILTER, INV_ID_FILTER, fr, st.filter, "Search items...")
+    if st.filter.text != old_text {
+        st.rows_dirty = true
+        f.scroll_jump(INV_ID_PACK_LIST, 0.0)
+    }
+    let chips_x = fr.right() + 6.0
+    let chips_w = std.num.max(inner.right() - chips_x, 20.0)
+    let chip_w = (chips_w - 4.0 * 4.0) / 5.0
+    let kind_i: u32 = 0u32
+    while kind_i < 5u32 {
+        let cr = ui.rect(chips_x + kind_i.to_f32() * (chip_w + 4.0), fy, chip_w, 26.0)
+        let fk = inv_filter_from_u32(kind_i)
+        let active = st.filter_kind == fk
+        if mini_button(mut f, INV_ID_CHIP_BASE + kind_i.to_u64(), cr, inv_filter_label(fk), active) {
+            st.filter_kind = fk
+            st.rows_dirty = true
+            f.scroll_jump(INV_ID_PACK_LIST, 0.0)
+        }
+        kind_i += 1u32
+    }
+    // View area.
+    let view = ui.rect(inner.x, fy + 32.0, inner.w - 10.0, std.num.max(inner.h - 60.0, 20.0))
+    f.zone(INV_ID_PACK_AREA, INV_ID_PACK_AREA, view, 0u32, 0u64)
+    if st.view_mode == InvViewMode.List {
+        let rows = st.rows.clone()
+        let drawn = draw_rows_list(mut f, mut st, view, INV_ID_PACK_LIST, INV_ID_PACK_BAR, rows, 0u32)
+        st.rows_drawn = drawn
+        if st.rows.len() == 0u64 {
+            let msg = "No items match your filter"
+            let mw = f.fonts.measure(msg, ui.THEME.font_small, false)
+            let _ = f.text(view.cx() - mw * 0.5, view.cy() - 8.0, msg, ui.THEME.font_small, false, ui.TEXT_DIM)
+        }
+    } else {
+        st.rows_drawn = 0u32
+        f.dl.box(view, ui.radii_all(4.0), ui.rgba(0.02, 0.03, 0.045, 0.60), ui.rgba(0.02, 0.03, 0.045, 0.60), 0u32, ui.BORDER_SOFT.mul_alpha(0.35), 1.0)
+        f.zone(INV_ID_PACK_LIST, INV_ID_PACK_LIST, view, ui.ZF_SCROLL, 0u64)
+        let inner_view = ui.rect(view.x, view.y, std.num.max(view.w - 10.0, 10.0), view.h)
+        let cell = 44.0
+        let gap = 6.0
+        let cols = std.num.max(std.f32.floor((inner_view.w + gap) / (cell + gap)).to_i32(), 1i32).to_u32()
+        let items = st.grid_items.clone()
+        let nrows = (items.len().to_u32() + cols - 1u32) / cols
+        let step = cell + gap
+        let content_h = nrows.to_f32() * step
+        let scroll = f.scroll_area(INV_ID_PACK_LIST, inner_view, content_h)
+        let bar_r = ui.rect(view.right() + 4.0, view.y, ui.THEME.scrollbar_w, view.h)
+        draw_scrollbar(mut f, mut st, INV_ID_PACK_LIST, INV_ID_PACK_BAR, inner_view, bar_r, scroll, content_h)
+        let (first_r, last_r) = ui.ui_visible_range(scroll.offset, inner_view.h, step, nrows)
+        f.dl.push_clip(inner_view, 4.0)
+        let ri = first_r
+        while ri < last_r {
+            let ci = 0u32
+            while ci < cols {
+                let idx = ri * cols + ci
+                if idx.to_u64() < items.len() {
+                    let cr = ui.rect(inner_view.x + 2.0 + ci.to_f32() * step, inner_view.y - scroll.offset + ri.to_f32() * step, cell, cell)
+                    if ui.rect_intersect(cr, inner_view).h > 1.0 {
+                        draw_item_cell(mut f, mut st, items[idx.to_u64()], cr)
+                    }
+                }
+                ci += 1u32
+            }
+            ri += 1u32
+        }
+        f.dl.pop_clip()
+        if items.len() == 0u64 {
+            let msg = "No items match your filter"
+            let mw = f.fonts.measure(msg, ui.THEME.font_small, false)
+            let _ = f.text(view.cx() - mw * 0.5, view.cy() - 8.0, msg, ui.THEME.font_small, false, ui.TEXT_DIM)
+        }
+    }
+    let _ = lay
+    false
+}
+
+// ---- right card: ground + help ----
+
+priv fn draw_ground_card(mut f: ui.Frame, mut st: InvUi, r: ui.Rect) {
+    f.dl.box(r, ui.radii_all(10.0), ui.CARD_BG2, ui.CARD_BG, 0u32, ui.CARD_BORDER, 1.0)
+    let inner = r.inset(10.0)
+    let slh = f.fonts.line_height(ui.THEME.font_small, true)
+    let _ = f.text(inner.x, inner.y, "Ground · Nearby", ui.THEME.font_small, true, ui.TEXT)
+    let gn = st.ground.len().to_u32()
+    let cnt = "${gn}"
+    let cw = f.fonts.measure(cnt, ui.THEME.font_caption, true)
+    let _ = f.text(inner.right() - cw, inner.y + 2.0, cnt, ui.THEME.font_caption, true, ui.ACCENT)
+    // Help lines at bottom.
+    let help_lines: [str; 6] = ["Drag: move / bind / drop", "Shift-click: quick transfer", "Ctrl-drag: split half stack", "Ctrl / dbl-click: use / equip", "Right-click: context menu", "Q E Z X quick · C/F hands"]
+    let hclh = f.fonts.line_height(ui.THEME.font_caption, false)
+    let help_h = 6.0 * (hclh + 1.0) + 10.0
+    let gy = inner.y + 22.0
+    let gv_h = std.num.max(inner.h - 22.0 - help_h, 40.0)
+    let gview = ui.rect(inner.x, gy, inner.w - 10.0, gv_h)
+    f.dl.box(gview, ui.radii_all(4.0), ui.rgba(0.02, 0.03, 0.045, 0.60), ui.rgba(0.02, 0.03, 0.045, 0.60), 0u32, ui.BORDER_SOFT.mul_alpha(0.35), 1.0)
+    f.zone(INV_ID_RIGHT_GROUND_AREA, INV_ID_RIGHT_GROUND_AREA, gview, ui.ZF_SCROLL, 0u64)
+    let row_h = 26.0
+    let content_h = st.ground.len().to_f32() * row_h
+    let scroll = f.scroll_area(INV_ID_RIGHT_GROUND_AREA, gview, content_h)
+    let bar_r = ui.rect(gview.right() + 3.0, gview.y, ui.THEME.scrollbar_w - 1.0, gview.h)
+    draw_scrollbar(mut f, mut st, INV_ID_RIGHT_GROUND_AREA, INV_ID_GROUND_BAR, gview, bar_r, scroll, content_h)
+    let (first, last) = ui.ui_visible_range(scroll.offset, gview.h, row_h, st.ground.len().to_u32())
+    f.dl.push_clip(gview, 4.0)
+    let drag_active = st.drag.active
+    let pos = first
+    while pos < last {
+        let m = st.ground[pos.to_u64()]
+        let id = m.item_id
+        let alive = id.to_u64() < st.inv.items.len() && st.inv.items[id.to_u64()].alive && st.inv.items[id.to_u64()].loc == ItemLoc.Ground
+        if alive {
+            let rr = ui.rect(gview.x + 2.0, gview.y - scroll.offset + pos.to_f32() * row_h, gview.w - 4.0, row_h - 2.0)
+            let zid = INV_ID_GROUND_ROW_BASE + id.to_u64()
+            f.zone(zid, zid, rr, ui.ZF_FOCUSABLE | ui.ZF_DRAG, INV_ID_RIGHT_GROUND_AREA)
+            let hot = f.rt.hot(zid)
+            let focused = f.rt.focus_ring(zid)
+            let is_source = drag_active && st.drag.origin == DragOrigin.Ground && st.drag.item_id == id
+            let drop_hot = drag_active && f.rt.hover_id == zid
+            let drop_ok = drop_hot && invui_drop_valid(st, zid)
+            let bg = if drop_hot { if drop_ok { ui.ROW_HOVER.mul_alpha(0.85) } else { ui.BAD.mul_alpha(0.22) } } else if hot && !drag_active { ui.ROW_HOVER.mul_alpha(0.65) } else if (pos % 2u32) == 0u32 { ui.ROW_ALT } else { ui.rgba(0.0, 0.0, 0.0, 0.0) }
+            if bg.a > 0.0 { f.dl.round_box(rr, 4.5, bg) }
+            if drop_hot || focused {
+                let t = ui.rgba(0.0, 0.0, 0.0, 0.0)
+                f.dl.box(rr, ui.radii_all(4.5), t, t, 0u32, if drop_hot { if drop_ok { ui.ACCENT } else { ui.BAD } } else { ui.FOCUS }, 1.5)
+            }
+            let def_idx = st.inv.items[id.to_u64()].def
+            let dim: f32 = if is_source { 0.35 } else { 1.0 }
+            f.dl.icon(ui.rect(rr.x + 4.0, rr.y + 2.0, 20.0, 20.0), ui.item_icon_for(st.data, def_idx), ui.rgba(1.0, 1.0, 1.0, dim))
+            let nm = st.data.items[def_idx.to_u64()].name
+            let cntv = st.inv.items[id.to_u64()].count
+            let nm_txt = if cntv > 1u64 { "${nm} ×${cntv}" } else { nm }
+            let mlh = f.fonts.line_height(ui.THEME.font_caption, false)
+            let dist = inv_dist(st.world.player_x, st.world.player_y, m.x, m.y)
+            let ds = "${std.f32.round(dist).to_i32()}px"
+            let dw = f.fonts.measure(ds, ui.THEME.font_caption, false)
+            let _ = f.text(rr.right() - dw - 4.0, rr.y + (rr.h - mlh) * 0.5, ds, ui.THEME.font_caption, false, ui.TEXT_DIM)
+            let nw = std.num.max(rr.w - dw - 34.0, 20.0)
+            let nlh = f.fonts.line_height(ui.THEME.font_small, false)
+            let _ = f.text(rr.x + 28.0, rr.y + (rr.h - nlh) * 0.5, fit_text(mut f, nm_txt, ui.THEME.font_small, false, nw), ui.THEME.font_small, false, ui.TEXT.alpha(if is_source { 0.45 } else { 0.96 }))
+            let clicked = f.rt.clicked(zid)
+            let activated = f.rt.activated(zid)
+            if clicked && !drag_active {
+                let _ = invui_ground_pickup(mut st, id, cntv, false)
+            } else if activated {
+                if !invui_keyboard_activate(mut st, zid) {
+                    let _ = invui_ground_pickup(mut st, id, cntv, false)
+                }
+            }
+            if f.rt.active_id == zid && f.input.pointer_down && f.rt.drag_started && !drag_active {
+                let _ = invui_drag_start(mut st, DragOrigin.Ground, id, true, f.input.mod_ctrl)
+            }
+            if hot && f.input.right_pressed && !drag_active && !st.ctx_open {
+                open_ctx_with_focus(mut f, mut st, CTX_GROUND_ITEM, id, 0u32)
+            }
+        }
+        pos += 1u32
+    }
+    f.dl.pop_clip()
+    if st.ground.len() == 0u64 {
+        let msg = "Nothing nearby"
+        let mw = f.fonts.measure(msg, ui.THEME.font_caption, false)
+        let _ = f.text(gview.cx() - mw * 0.5, gview.cy() - 6.0, msg, ui.THEME.font_caption, false, ui.TEXT_DIM)
+    }
+    let hy0 = gy + gv_h + 8.0
+    let hi = 0u32
+    while hi < 6u32 {
+        let _ = f.text(inner.x, hy0 + hi.to_f32() * (hclh + 1.0), help_lines[hi.to_u64()], ui.THEME.font_caption, false, ui.TEXT_DIM)
+        hi += 1u32
+    }
+    let _ = slh
+}
+
+// ---- container panel ----
+
+priv fn draw_container_panel(mut f: ui.Frame, mut st: InvUi, lay: InvLayout) -> bool {
+    let cr = lay.container
+    if cr.w <= 1.0 { return false }
+    let zid = INV_ID_CONT_PANEL
+    f.zone(zid, zid, cr, 0u32, 0u64)
+    f.dl.shadow(ui.rect(cr.x, cr.y + 5.0, cr.w, cr.h), ui.radii_all(12.0), 22.0, ui.SHADOW)
+    f.dl.box(cr, ui.radii_all(12.0), ui.PANEL_BG2, ui.PANEL_BG, 2u32, ui.BORDER, 1.2)
+    let def_idx = st.box.def_idx
+    let cdef = st.data.items[def_idx.to_u64()]
+    let title = cdef.name
+    let hx = cr.x + 10.0
+    let hy = cr.y + 8.0
+    let hdr = ui.rect(hx, hy, cr.w - 20.0, 34.0)
+    f.zone(INV_ID_CONT_HEADER, INV_ID_CONT_HEADER, hdr, ui.ZF_FOCUSABLE, 0u64)
+    let hhot = f.rt.hot(INV_ID_CONT_HEADER) || f.rt.active_id == INV_ID_CONT_HEADER
+    if hhot || st.box.panel_dragging { f.dl.round_box(hdr.inset(1.0), 6.0, ui.ROW_HOVER.mul_alpha(0.35)) }
+    let _ = f.text(hdr.x + 2.0, hdr.y, fit_text(mut f, title, ui.THEME.font_body, true, hdr.w - 40.0), ui.THEME.font_body, true, ui.TEXT)
+    let used_v = 0u64
+    let max_v = 0u64
+    let used_w = 0u64
+    let max_w = 0u64
+    let pk = 0u64
+    while pk < cdef.pockets.len() {
+        used_v += st.box.inv.pocket_used_volume_ml(st.data, st.box.anchor, pk.to_u32())
+        used_w += st.box.inv.pocket_used_weight_g(st.data, st.box.anchor, pk.to_u32())
+        max_v += cdef.pockets[pk].max_volume_ml
+        max_w += cdef.pockets[pk].max_weight_g
+        pk += 1u64
+    }
+    let sub = "${fmt_volume_ml(used_v)}/${fmt_volume_ml(max_v)} · ${fmt_weight_g(used_w)}/${fmt_weight_g(max_w)}"
+    let _ = f.text(hdr.x + 2.0, hdr.y + 18.0, fit_text(mut f, sub, ui.THEME.font_caption, false, hdr.w - 40.0), ui.THEME.font_caption, false, ui.TEXT_MUTED)
+    // Close button.
+    let cl = ui.rect(hdr.right() - 24.0, hdr.y + 1.0, 24.0, 24.0)
+    f.zone(INV_ID_CONT_CLOSE, INV_ID_CONT_CLOSE, cl, ui.ZF_FOCUSABLE, 0u64)
+    let chot = f.rt.hot(INV_ID_CONT_CLOSE)
+    let cfoc = f.rt.focus_ring(INV_ID_CONT_CLOSE)
+    f.dl.box(cl, ui.radii_all(6.0), if chot { ui.BUTTON_HOVER } else { ui.BUTTON_BG }, if chot { ui.BUTTON_HOVER } else { ui.BUTTON_BG }, 0u32, if cfoc { ui.FOCUS } else { ui.BORDER_SOFT }, 1.0)
+    f.text_centered(cl, "x", ui.THEME.font_body, true, ui.TEXT_MUTED)
+    if f.rt.clicked(INV_ID_CONT_CLOSE) || f.rt.activated(INV_ID_CONT_CLOSE) {
+        invui_close_container(mut st)
+        return true
+    }
+    let _ = hhot
+    // Capacity bars.
+    let lh = f.fonts.line_height(ui.THEME.font_caption, false)
+    let by1 = cr.y + 44.0
+    let _ = f.text(cr.x + 12.0, by1, "Volume", ui.THEME.font_caption, false, ui.TEXT_MUTED)
+    let vt = "${fmt_volume_ml(used_v)} / ${fmt_volume_ml(max_v)}"
+    let vw = f.fonts.measure(vt, ui.THEME.font_caption, false)
+    let _ = f.text(cr.right() - 12.0 - vw, by1, vt, ui.THEME.font_caption, false, ui.TEXT)
+    draw_bar(mut f, ui.rect(cr.x + 12.0, by1 + lh, cr.w - 24.0, 5.0), if max_v > 0u64 { used_v.to_f32() / max_v.to_f32() } else { 0.0 }, ui.ACCENT)
+    let by2 = by1 + lh + 10.0
+    let _ = f.text(cr.x + 12.0, by2, "Weight", ui.THEME.font_caption, false, ui.TEXT_MUTED)
+    let wt = "${fmt_weight_g(used_w)} / ${fmt_weight_g(max_w)}"
+    let ww = f.fonts.measure(wt, ui.THEME.font_caption, false)
+    let _ = f.text(cr.right() - 12.0 - ww, by2, wt, ui.THEME.font_caption, false, ui.TEXT)
+    draw_bar(mut f, ui.rect(cr.x + 12.0, by2 + lh, cr.w - 24.0, 5.0), if max_w > 0u64 { used_w.to_f32() / max_w.to_f32() } else { 0.0 }, ui.ACCENT_DIM)
+    // Contents list.
+    let view = ui.rect(cr.x + 10.0, by2 + lh + 10.0, cr.w - 20.0 - 10.0, std.num.max(cr.bottom() - 10.0 - (by2 + lh + 10.0), 30.0))
+    f.zone(INV_ID_CONT_AREA, INV_ID_CONT_AREA, view, 0u32, 0u64)
+    let rows = st.cont_rows.clone()
+    let drawn = draw_rows_list(mut f, mut st, view, INV_ID_CONT_AREA, INV_ID_CONT_BAR, rows, 1u32)
+    st.cont_rows_drawn = drawn
+    if st.cont_rows.len() == 0u64 {
+        let msg = "Container is empty"
+        let mw = f.fonts.measure(msg, ui.THEME.font_small, false)
+        let _ = f.text(view.cx() - mw * 0.5, view.cy() - 8.0, msg, ui.THEME.font_small, false, ui.TEXT_DIM)
+    }
+    false
+}
+
+// ---- tooltip/target resolution ----
+
+priv fn tooltip_for(st: InvUi, zone_id: u64) -> (bool, str, str) {
+    let _ = st
+    if zone_id == INV_ID_CRATE_MARK {
+        let def_idx = st.box.def_idx
+        if def_idx.to_u64() >= st.data.items.len() { return (false, "", "") }
+        let name = st.data.items[def_idx.to_u64()].name.clone()
+        let d = invui_box_proximity(st)
+        let near = d <= CONTAINER_OPEN_RADIUS
+        let body = "World container · ${std.f32.round(d).to_i32()} px away"
+        if !near {
+            body = "${body}\nToo far — move within ${CONTAINER_OPEN_RADIUS.to_i32()} px to open."
+        } else if st.box.opened {
+            body = "${body}\nOpen. Drag the header to move the panel; drop items here to store them."
+        } else {
+            body = "${body}\nClick the marker to open its panel."
+        }
+        if st.data.items[def_idx.to_u64()].is_container() {
+            let cdef = st.data.items[def_idx.to_u64()]
+            let mv = 0u64
+            let mw = 0u64
+            let pk = 0u64
+            while pk < cdef.pockets.len() {
+                mv += cdef.pockets[pk].max_volume_ml
+                mw += cdef.pockets[pk].max_weight_g
+                pk += 1u64
+            }
+            body = "${body}\nCapacity ${fmt_volume_ml(mv)} · ${fmt_weight_g(mw)}"
+        }
+        return (true, name, body)
+    }
+    if zone_id >= INV_ID_QUICK_BASE && zone_id < INV_ID_QUICK_BASE + QUICKBAR_SLOTS.to_u64() {
+        let idx = (zone_id - INV_ID_QUICK_BASE).to_u32()
+        let v = st.quickbar.view(st.inv, st.data, idx)
+        if !v.bound || v.def_idx is .None {
+            return (true, "Empty quick slot", "Key ${quick_slot_key_label(idx)} · drag a carried item here or right-click a pack item to bind it. Quick slots are links — items stay in the pack.")
+        }
+        let def = st.data.items[(v.def_idx ?? 0u32).to_u64()]
+        let name = if v.count > 1u64 { "${def.name} ×${v.count}" } else { def.name.clone() }
+        let body = "Key ${quick_slot_key_label(idx)} · ${quick_slot_kind_label(idx)} · ${item_action_label(v.action)}"
+        if v.available {
+            if idx < 4u32 {
+                body = "${body}\nPress ${quick_slot_key_label(idx)} or click to use (${item_action_label(v.action)})"
+            } else if idx == 4u32 {
+                body = "${body}\nPress C or click to wield / stow in main hand"
+            } else {
+                body = "${body}\nPress F or click to hold / stow in off-hand pocket"
+            }
+        } else {
+            body = "${body}\nNot carried — binding kept and will reactivate when you carry it again"
+        }
+        body = "${body}\nRight-click to unbind. Drag a carried item onto this slot to rebind."
+        return (true, name, body)
+    }
+    let item_opt = invui_zone_item_id(st, zone_id)
+    if item_opt is .Some(item_id) {
+        if zone_id >= INV_ID_CONT_ITEM_BASE && zone_id < INV_ID_GROUND_ROW_BASE {
+            let tip = inv_tooltip(st.data, st.box.inv, item_id)
+            return (tip.title.len() > 0u64, tip.title, tip.body)
+        }
+        let tip = inv_tooltip(st.data, st.inv, item_id)
+        return (tip.title.len() > 0u64, tip.title, tip.body)
+    }
+    (false, "", "")
+}
+
+pub fn invui_frame(mut f: ui.Frame, mut st: InvUi) {
+    if !st.loaded || !st.hud_on { return }
+    st.log_w = f.log_w
+    st.log_h = f.log_h
+    st.eff_scale = f.scale
+    st.time = f.time
+    st.tick += 1u64
+    if st.status_ticks > 0u32 {
+        let d = if f.dt > 0.0 { (f.dt * 60.0).to_u32() } else { 1u32 }
+        if d + 1u32 < st.status_ticks { st.status_ticks -= d } else { st.status_ticks = 0u32 }
+    }
+    if !st.panel_open && f.rt.text_focus == INV_ID_FILTER {
+        f.rt.text_focus = 0u64
+    }
+    invui_sync_filter(mut st)
+    invui_tick_sync(mut st)
+    if !st.panel_open && !st.ctx_open && !st.drag.active {
+        st.status_ticks = st.status_ticks
+    }
+    // Container proximity gate.
+    if st.box.opened && invui_box_proximity(st) > CONTAINER_KEEP_RADIUS {
+        invui_close_container(mut st)
+        invui_set_status(mut st, "Container out of reach", true)
+    }
+    // Context/carry cancel keys.
+    if st.ctx_open && f.input.key_escape {
+        invui_close_ctx(mut st)
+        f.rt.focus_visible = false
+    }
+    if st.drag.active && !st.ctx_open && (f.input.key_escape || f.input.right_pressed) {
+        invui_cancel_drag(mut st)
+        f.rt.clear_active_pointer()
+    }
+    // Clear keyboard focus ring when clicking empty world.
+    if f.input.pointer_pressed && f.rt.hover_id == 0u64 {
+        f.rt.focus_visible = false
+        f.rt.text_focus = 0u64
+    }
+    // Container header drag.
+    if st.box.opened {
+        if f.rt.active_id == INV_ID_CONT_HEADER {
+            if f.input.pointer_down {
+                if !st.box.panel_dragging && (f.rt.drag_started || f.rt.drag_active) {
+                    st.box.panel_dragging = true
+                    st.box.drag_ox = f.input.pointer_x - st.box.panel_x
+                    st.box.drag_oy = f.input.pointer_y - st.box.panel_y
+                }
+                if st.box.panel_dragging {
+                    st.box.panel_x = f.input.pointer_x - st.box.drag_ox
+                    st.box.panel_y = f.input.pointer_y - st.box.drag_oy
+                    invui_clamp_container_panel(mut st, f.log_w, f.log_h)
+                }
+            } else {
+                st.box.panel_dragging = false
+            }
+        } else if st.box.panel_dragging {
+            st.box.panel_dragging = false
+        }
+    }
+    if st.rows_dirty { invui_refresh_rows(mut st) }
+    let lay = invui_layout(f.log_w, f.log_h, st.box.opened, st.box.panel_x, st.box.panel_y)
+    // World markers first (panel open only).
+    if st.panel_open {
+        draw_world_markers(mut f, mut st)
+    }
+    // Quickbar dock (always while Hud layer active).
+    draw_quickbar(mut f, mut st, lay)
+    // Inventory panel.
+    if st.panel_open {
+        f.layer = ui.LAYER_WINDOW
+        let p = lay.panel
+        f.zone(INV_ID_PANEL_BG, INV_ID_PANEL_BG, p, 0u32, 0u64)
+        f.dl.shadow(ui.rect(p.x, p.y + 6.0, p.w, p.h), ui.radii_all(14.0), 26.0, ui.SHADOW)
+        f.dl.box(p, ui.radii_all(14.0), ui.PANEL_BG2, ui.PANEL_BG, 2u32, ui.BORDER, 1.2)
+        let hdr = lay.header
+        f.dl.box(hdr, ui.radii4(14.0, 14.0, 0.0, 0.0), ui.PANEL_HEAD, ui.PANEL_BG2, 2u32, ui.rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+        let hy = hdr.y + (hdr.h - f.fonts.line_height(ui.THEME.font_title, true)) * 0.5
+        let tw = f.text(hdr.x + 16.0, hy, "Inventory", ui.THEME.font_title, true, ui.TEXT)
+        let slh = f.fonts.line_height(ui.THEME.font_small, false)
+        let _ = f.text(hdr.x + 16.0 + tw + 12.0, hdr.y + (hdr.h - slh) * 0.5, "Drag items · Shift quick transfer · Right-click actions", ui.THEME.font_small, false, ui.TEXT_MUTED)
+        let close_r = ui.rect(hdr.right() - 12.0 - 28.0, hdr.y + (hdr.h - 28.0) * 0.5, 28.0, 28.0)
+        f.zone(INV_ID_CLOSE, INV_ID_CLOSE, close_r, ui.ZF_FOCUSABLE, 0u64)
+        let chot = f.rt.hot(INV_ID_CLOSE)
+        let cfoc = f.rt.focus_ring(INV_ID_CLOSE)
+        f.dl.box(close_r, ui.radii_all(8.0), if chot { ui.BUTTON_HOVER } else { ui.BUTTON_BG }, if chot { ui.BUTTON_HOVER } else { ui.BUTTON_BG }, 0u32, if cfoc { ui.FOCUS } else { ui.BORDER_SOFT }, 1.0)
+        f.text_centered(close_r, "x", ui.THEME.font_body, true, ui.TEXT_MUTED)
+        if f.rt.clicked(INV_ID_CLOSE) || f.rt.activated(INV_ID_CLOSE) {
+            invui_close_panel(mut st)
+            f.rt.text_focus = 0u64
+            f.rt.focus_visible = false
+            return
+        }
+        draw_equip_card(mut f, mut st, lay.left)
+        draw_pack_card(mut f, mut st, lay.pack, lay)
+        // Footer.
+        let ftr = lay.footer
+        let fclh = f.fonts.line_height(ui.THEME.font_caption, false)
+        let fy = ftr.y + (ftr.h - fclh) * 0.5
+        let shown = if st.view_mode == InvViewMode.Grid { st.grid_items.len().to_u32() } else { st.rows_drawn }
+        let total = if st.view_mode == InvViewMode.Grid { st.grid_items.len().to_u32() } else { st.rows.len().to_u32() }
+        let stats = "instances ${f.dl.count} · rows ${shown}/${total} · scale ${ui.ui_fmt_f32(f.scale, 2)}×"
+        let sw = f.fonts.measure(stats, ui.THEME.font_caption, false)
+        let avail = std.num.max(ftr.w - sw - 34.0, 40.0)
+        if st.status.len() > 0u64 && st.status_ticks > 0u32 {
+            let col = if st.status_bad { ui.BAD } else { ui.OK }
+            let _ = f.text(ftr.x + 14.0, fy, fit_text(mut f, st.status, ui.THEME.font_caption, true, avail), ui.THEME.font_caption, true, col)
+        } else {
+            let _ = f.text(ftr.x + 14.0, fy, fit_text(mut f, "Non-blocking · I close · Esc back · Q E Z X quick · C/F hands", ui.THEME.font_caption, false, avail), ui.THEME.font_caption, false, ui.TEXT_DIM)
+        }
+        let _ = f.text(ftr.right() - sw - 14.0, fy, stats, ui.THEME.font_caption, false, ui.TEXT_MUTED)
+        // Container panel.
+        if st.box.opened {
+            let closed = draw_container_panel(mut f, mut st, lay)
+            if closed { return }
+        }
+    }
+    // Context menu.
+    if st.ctx_open {
+        let n = st.ctx_actions.len().to_u32()
+        if n > 0u32 {
+            let old_focus = f.rt.focus_visible
+            let picked = f.context_menu(INV_ID_CTX_BASE, st.ctx_x, st.ctx_y, st.ctx_labels.view_of(), n)
+            if picked >= 0i32 {
+                let _ = invui_ctx_pick(mut st, picked)
+                f.rt.focus_visible = old_focus
+                f.rt.text_focus = 0u64
+            } else if f.input.pointer_pressed && !(f.rt.hover_id >= INV_ID_CTX_BASE && f.rt.hover_id < INV_ID_CTX_BASE + n.to_u64()) {
+                invui_close_ctx(mut st)
+            }
+        } else {
+            invui_close_ctx(mut st)
+        }
+    }
+    // Tooltip.
+    if !st.drag.active && !st.ctx_open && f.rt.hover_id != 0u64 && f.rt.hover_time > 0.15 {
+        let tip = tooltip_for(st, f.rt.hover_id)
+        if tip.0 {
+            let anchor = ui.Rect.zero()
+            if f.rt.zone_rect_prev(f.rt.hover_id) is .Some(ar) { anchor = ar }
+            f.tooltip(anchor, f.input.pointer_x, f.input.pointer_y, tip.1, tip.2)
+        }
+    }
+    // Drag ghost + world drop reticle.
+    if st.drag.active {
+        let d = st.drag
+        let px = f.input.pointer_x
+        let py = f.input.pointer_y
+        let hovered = f.rt.hover_id
+        if d.via_pointer {
+            if hovered == 0u64 || (hovered >= INV_ID_GROUND_ROW_BASE && hovered < INV_ID_CRATE_MARK) {
+                let (wx, wy) = ui_to_world(st.world, st.eff_scale, px, py)
+                let exclude = if d.origin == DragOrigin.Ground { d.item_id } else { 0xFFFFFFFFu32 }
+                let (dx, dy) = inv_drop_point(st.world.player_x, st.world.player_y, wx, wy, st.ground.view_of(), exclude, [])
+                let (sx, sy) = world_to_ui(st.world, st.eff_scale, dx, dy)
+                let rr = ui.rect(sx - 22.0, sy - 22.0, 44.0, 44.0)
+                let t = ui.rgba(0.0, 0.0, 0.0, 0.0)
+                f.dl.box(rr, ui.radii_all(10.0), ui.ACCENT_SOFT, ui.ACCENT_SOFT, 0u32, ui.ACCENT, 2.0)
+                f.dl.box(rr.inset(5.0), ui.radii_all(8.0), t, t, 0u32, ui.ACCENT.mul_alpha(0.6), 1.0)
+                let lbl = "Drop here"
+                let lw = f.fonts.measure(lbl, ui.THEME.font_caption, true)
+                let lr = ui.rect(sx - lw * 0.5 - 8.0, rr.bottom() + 4.0, lw + 16.0, 18.0)
+                if lr.bottom() > f.log_h - 4.0 { lr.y = rr.y - 22.0 }
+                f.dl.box(lr, ui.radii_all(5.0), ui.TOOLTIP_BG, ui.TOOLTIP_BG, 0u32, ui.ACCENT, 1.0)
+                f.text_centered(lr, lbl, ui.THEME.font_caption, true, ui.ACCENT)
+            }
+        }
+        let gr = ui.rect(px - 23.0, py - 23.0, 46.0, 46.0)
+        if !d.via_pointer {
+            if f.rt.zone_rect_prev(f.rt.focus_id) is .Some(fr0) {
+                gr = ui.rect(fr0.x + fr0.w + 8.0, fr0.y - 6.0, 46.0, 46.0)
+            }
+        }
+        let valid_here = if hovered == 0u64 { true } else { invui_drop_valid(st, hovered) }
+        let border = if hovered == 0u64 || (hovered >= INV_ID_GROUND_ROW_BASE && hovered < INV_ID_CRATE_MARK) { ui.ACCENT } else if valid_here { ui.ACCENT } else { ui.BAD }
+        f.dl.shadow(ui.rect(gr.x, gr.y + 3.0, gr.w, gr.h), ui.radii_all(9.0), 12.0, ui.SHADOW)
+        f.dl.box(gr, ui.radii_all(9.0), ui.SLOT_BG, ui.SLOT_HOVER, 2u32, border, 2.0)
+        f.dl.icon(gr.inset(6.0), ui.item_icon_for(st.data, d.def_idx), ui.rgba(1.0, 1.0, 1.0, 1.0))
+        let ct = ui.ui_fmt_u64(d.count)
+        let cw = f.fonts.measure(ct, ui.THEME.font_small, true)
+        let clh = f.fonts.line_height(ui.THEME.font_small, true)
+        let _ = f.text(gr.right() - cw - 5.0, gr.bottom() - clh - 2.0, ct, ui.THEME.font_small, true, ui.TEXT)
+        if d.half {
+            let hb = ui.rect(gr.x - 2.0, gr.y - 8.0, 26.0, 14.0)
+            f.dl.box(hb, ui.radii_all(4.0), ui.WARN, ui.WARN, 0u32, ui.rgba(0.0, 0.0, 0.0, 0.0), 0.0)
+            f.text_centered(hb, "1/2", ui.THEME.font_caption, true, ui.PANEL_BG)
+        }
+        // Pointer release -> apply drop.
+        if d.via_pointer && f.input.pointer_released {
+            let target = f.rt.drop_id
+            let (wx, wy) = ui_to_world(st.world, st.eff_scale, px, py)
+            let exclude = if d.origin == DragOrigin.Ground { d.item_id } else { 0xFFFFFFFFu32 }
+            let (dx, dy) = inv_drop_point(st.world.player_x, st.world.player_y, wx, wy, st.ground.view_of(), exclude, [])
+            let _ = invui_apply_drop(mut st, target, dx, dy)
+        }
+    }
+}

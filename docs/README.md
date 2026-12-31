@@ -54,6 +54,7 @@ the old one superseded. One note per branch/experiment or topic per date.
 | `notes/2026-12-31-bgpu-host-fullscreen-debugui.md` | current | Fullscreen toggle, debug UI/logo port onto bgpu host |
 | `notes/2026-12-31-bgpufix2-resize-present.md` | current | Smooth live resize, Fifo default present mode, FPS cap |
 | `notes/2026-12-31-ui-foundation.md` | current | Global game UI foundation: bgpu UI pass, fonts/atlas, DPI scaling, widgets/virtual list/cells, demo |
+| `notes/2026-12-31-inventory-ui.md` | current | Inventory/container/ground/quickbar UI on GPU foundation + item/inventory logic: controls, env, tests, perf, caveats |
 
 ### Archived notes (`docs/notes/archive/`)
 

@@ -1,7 +1,8 @@
 # 2026-12-31 — Game UI foundation (`exp/uifound`)
 
 **Status:** current — global game-UI foundation and bounded demo screen on the
-bgpu host; inventory/crafting screens not built yet.
+bgpu host; inventory/container/quickbar screen built on it (see
+`2026-12-31-inventory-ui.md`); crafting screens not built yet.
 
 Branch `exp/uifound` (worktree `/mnt/torrents/Projects/blood/exp-uifound`)
 from `main` @ `f3147d5` (Blood 0.0.28). The old CPU-canvas inventory

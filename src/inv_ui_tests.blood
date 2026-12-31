@@ -1,0 +1,551 @@
+namespace game
+
+priv fn uit_load() -> InvUi needs { std.sys.Fs } {
+    invui_load_demo(1000.0, 1000.0, [])
+}
+
+priv fn uit_item(st: InvUi, id: str) -> u32 {
+    let d = st.data.item_index(id)
+    if d is .None { return 0u32 }
+    st.inv.find_item(st.data, d ?? 0u32) ?? 0u32
+}
+
+priv fn uit_get(st: InvUi, id: str) -> Option<u32> {
+    let d = st.data.item_index(id)
+    if d is .None { return .None }
+    st.inv.find_item(st.data, d ?? 0u32)
+}
+
+test "item icon atlas maps all sample defs distinctly and falls back" {
+    let px = ui.icons_build()
+    assert px.len() == (ui.ICON_ATLAS_W.to_u64() * ui.ICON_ATLAS_H.to_u64() * 4u64)
+    assert ui.ICON_ATLAS_W == 256u32 && ui.ICON_ATLAS_H == 512u32
+    // Every tile slot has visible pixels.
+    let id: u32 = 0u32
+    while id < ui.ICON_TILES {
+        let tx = ui.icon_tile_x(id)
+        let ty = ui.icon_tile_y(id)
+        let sum: u64 = 0u64
+        let py: u32 = 0u32
+        while py < ui.ICON_TILE {
+            let pxi: u32 = 0u32
+            while pxi < ui.ICON_TILE {
+                sum += px[(((ty + py) * ui.ICON_ATLAS_W + tx + pxi) * 4u32 + 3u32).to_u64()].to_u64()
+                pxi += 1u32
+            }
+            py += 1u32
+        }
+        assert sum > 500u64
+        id += 1u32
+    }
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let ids: [str; 20] = ["base:branch", "base:stick", "base:plank", "base:log", "base:plant_fiber", "base:cordage", "base:cloth_rag", "base:bandage", "base:rope", "base:resin", "base:stone_chunk", "base:stone_flake", "base:stone_knife", "base:stone_hammer", "base:stone_axe", "base:torch", "base:small_pouch", "base:backpack", "base:wooden_crate", "base:stone_axe_blueprint"]
+        let seen = Map.new<u32, bool>()
+        let i = 0u64
+        while i < 20u64 {
+            let di = data.item_index(ids[i]) ?? 999u32
+            let ic = ui.item_icon_for(data, di)
+            assert ic >= ui.ITEM_ICON_BASE && ic < ui.ITEM_ICON_FALLBACK_BOX
+            assert !seen.contains(ic)
+            seen.insert(ic, true)
+            i += 1u64
+        }
+        assert seen.len() == 20u64
+        // Unknown defs fall back to box or bag icons.
+        let unknown_box = ItemDef { id: "mod:nope", name: "X", description: "", tags: [], materials: [], weight_g: 1u64, volume_ml: 1u64, length_mm: 1u64, max_stack: 1u64, durability_max: 0u64, charges_max: 0u64, wear_slots: 0u8, qualities: [], pockets: [], teaches_recipe: .None }
+        assert ui.item_icon_for_def(unknown_box) == ui.ITEM_ICON_FALLBACK_BOX
+        let p = PocketDef { id: "main", max_volume_ml: 100u64, max_weight_g: 100u64, max_item_volume_ml: 100u64, max_item_length_mm: 100u64, rigid: false, watertight: false, allowed_tags: [], denied_tags: [] }
+        let unknown_bag = ItemDef { id: "mod:nope_bag", name: "Y", description: "", tags: [], materials: [], weight_g: 1u64, volume_ml: 1u64, length_mm: 1u64, max_stack: 1u64, durability_max: 0u64, charges_max: 0u64, wear_slots: 0u8, qualities: [], pockets: [p], teaches_recipe: .None }
+        assert ui.item_icon_for_def(unknown_bag) == ui.ITEM_ICON_FALLBACK_BAG
+        assert ui.item_icon_for(data, 9999u32) == ui.ITEM_ICON_FALLBACK_BOX
+    }
+}
+
+test "inventory filter sort collapse and grid row model" {
+    provide { std.sys.Host } {
+        let st = uit_load()
+        assert st.loaded
+        invui_refresh_rows(mut st)
+        // Groups + items + nearby ground group.
+        assert st.rows.len() > 18u64
+        let headers: u32 = 0u32
+        let items: u32 = 0u32
+        let ground_rows: u32 = 0u32
+        for r in st.rows {
+            if r.kind == 1u32 { headers += 1u32 }
+            if r.kind == 0u32 { items += 1u32 }
+            if r.kind == 0u32 && r.space == 2u32 { ground_rows += 1u32 }
+        }
+        assert headers >= 4u32
+        assert ground_rows == 4u32
+        assert st.grid_items.len() == 14u64
+        let total_rows = st.rows.len()
+        // Collapse backpack main group hides its items.
+        let gzone = invui_group_zone(0u32, st.inv.back ?? 0u32, 0u32)
+        invui_toggle_collapse(mut st, gzone)
+        invui_refresh_rows(mut st)
+        assert st.rows.len() < total_rows
+        let found_collapsed = false
+        for r in st.rows {
+            if r.kind == 1u32 && r.zone_id == gzone && r.collapsed { found_collapsed = true }
+        }
+        assert found_collapsed
+        invui_toggle_collapse(mut st, gzone)
+        invui_refresh_rows(mut st)
+        assert st.rows.len() == total_rows
+        // Search filter.
+        invui_set_search(mut st, "stone")
+        invui_refresh_rows(mut st)
+        let saw_axe = false
+        let saw_bandage = false
+        for r in st.rows {
+            if r.kind == 0u32 {
+                let nm = st.data.items[r.def_idx.to_u64()].name
+                if nm.contains("Stone axe") { saw_axe = true }
+                if nm.contains("Bandage") { saw_bandage = true }
+            }
+        }
+        assert saw_axe && !saw_bandage
+        // Filter kinds.
+        invui_set_search(mut st, "")
+        st.filter_kind = InvFilter.Tools
+        invui_refresh_rows(mut st)
+        for r in st.rows {
+            if r.kind == 0u32 {
+                let m = invui_def_matches_filter(st.data, r.def_idx, InvFilter.Tools, "")
+                assert m
+            }
+        }
+        st.filter_kind = InvFilter.Use
+        invui_refresh_rows(mut st)
+        let use_names: Vec<str> = []
+        for r in st.rows {
+            if r.kind == 0u32 { use_names.push(st.data.items[r.def_idx.to_u64()].name.clone()) }
+        }
+        assert use_names.contains("Bandage") && use_names.contains("Stone axe sketch")
+        assert !use_names.contains("Stone axe")
+        st.filter_kind = InvFilter.Gear
+        invui_refresh_rows(mut st)
+        st.filter_kind = InvFilter.Mats
+        invui_refresh_rows(mut st)
+        assert st.rows.len() > 0u64
+        st.filter_kind = InvFilter.All
+        // Sort orders.
+        let ids = invui_grid_items(st.data, st.inv, InvFilter.All, "", InvSort.Name)
+        let ids_w = invui_grid_items(st.data, st.inv, InvFilter.All, "", InvSort.Weight)
+        let ids_t = invui_grid_items(st.data, st.inv, InvFilter.All, "", InvSort.Type)
+        assert ids.len() == 14u64 && ids_w.len() == 14u64 && ids_t.len() == 14u64
+        let i = 1u64
+        while i < ids_w.len() {
+            let wa = st.inv.effective_weight(st.data, ids_w[i - 1u64])
+            let wb = st.inv.effective_weight(st.data, ids_w[i])
+            assert wa >= wb
+            i += 1u64
+        }
+        let j = 1u64
+        while j < ids.len() {
+            let na = st.data.items[st.inv.items[ids[j - 1u64].to_u64()].def.to_u64()].name
+            let nb = st.data.items[st.inv.items[ids[j].to_u64()].def.to_u64()].name
+            assert invui_ascii_less(na, nb) || na == nb
+            j += 1u64
+        }
+        let k = 1u64
+        while k < ids_t.len() {
+            let ca = invui_sort_category(st.data, st.inv.items[ids_t[k - 1u64].to_u64()].def)
+            let cb = invui_sort_category(st.data, st.inv.items[ids_t[k].to_u64()].def)
+            assert ca <= cb
+            k += 1u64
+        }
+        invui_refresh_rows(mut st)
+    }
+}
+
+test "layout holds at logical resolutions and scales" {
+    let sizes: [[f32; 2]; 6] = [[1280.0, 544.0], [1706.6667, 720.0], [2048.0, 896.0], [2560.0, 1080.0], [3440.0, 1440.0], [1280.0, 960.0]]
+    let si = 0u64
+    while si < 6u64 {
+        let w = sizes[si][0u64]
+        let h = sizes[si][1u64]
+        let lay = invui_layout(w, h, true, invui_container_default_x(w), invui_container_default_y())
+        assert lay.ok
+        let p = lay.panel
+        assert p.x >= 0.0 && p.y >= 0.0 && p.right() <= w && p.bottom() <= h
+        assert p.w <= 960.0 && p.w >= 520.0
+        assert lay.header.h == 42.0 && lay.footer.h == 26.0
+        assert lay.left.w == 200.0 && lay.left.x > p.x && lay.left.right() < lay.pack.x
+        assert lay.pack.right() <= p.right() && lay.pack.w > 250.0
+        assert lay.body.h > 100.0 && lay.footer.y >= lay.body.bottom() - 1.0
+        assert lay.quickbar.y >= p.bottom() + 8.0 && lay.quickbar.right() <= w && lay.quickbar.bottom() <= h + 0.01
+        assert lay.quick_slots[0u64].x >= lay.quickbar.x && lay.quick_slots[5u64].right() <= lay.quickbar.right()
+        assert lay.quick_slots[0u64].y >= lay.quickbar.y && lay.quick_slots[0u64].bottom() <= lay.quickbar.bottom()
+        let c = lay.container
+        assert c.x >= 0.0 && c.right() <= w && c.y >= 0.0 && c.bottom() <= lay.quickbar.y
+        // Inventory panel leaves the screen center (player) visible.
+        assert p.right() < w * 0.52
+        assert c.x > p.right()
+        si += 1u64
+    }
+    let lay2 = invui_layout(1280.0, 544.0, false, 0.0, 0.0)
+    assert lay2.ok && lay2.container.w == 0.0
+    // Small logical viewport still fits without exceeding the viewport.
+    let lay3 = invui_layout(640.0, 272.0, false, 0.0, 0.0)
+    assert lay3.ok && lay3.panel.bottom() <= 272.0 && lay3.quickbar.bottom() <= 272.01
+}
+
+test "drag drop valid invalid container ground split and rollback" {
+    provide { std.sys.Host } {
+        let st = uit_load()
+        invui_open_panel(mut st)
+        invui_refresh_rows(mut st)
+        let axe = uit_item(st, "base:stone_axe")
+        assert axe != 0u32
+        assert invui_open_container(mut st, 1280.0, 544.0)
+        assert st.box.opened
+        invui_refresh_rows(mut st)
+        // Drag axe to container panel: valid and applies.
+        assert invui_drag_start(mut st, DragOrigin.Player, axe, true, false)
+        assert invui_drop_valid(st, INV_ID_CONT_PANEL)
+        assert invui_drop_valid(st, INV_ID_CONT_AREA)
+        let moved = invui_apply_drop(mut st, INV_ID_CONT_AREA, 1000.0, 1000.0)
+        assert moved && !st.drag.active
+        assert st.box.inv.count_def(uit_def_axe(st)) == 1u64
+        assert st.inv.count_def(uit_def_axe(st)) == 0u64
+        // Pinned quickbar axe becomes unavailable (def link kept).
+        let qv = st.quickbar.view(st.inv, st.data, 0u32)
+        assert qv.bound && !qv.available
+        // Drag it back to pack area.
+        let box_axe = st.box.inv.find_item(st.data, uit_def_axe(st)) ?? 999u32
+        assert box_axe != 999u32
+        assert invui_drag_start(mut st, DragOrigin.Container, box_axe, true, false)
+        assert invui_drop_valid(st, INV_ID_PACK_AREA)
+        assert invui_apply_drop(mut st, INV_ID_PACK_AREA, 1000.0, 1000.0)
+        assert st.inv.count_def(uit_def_axe(st)) == 1u64 && st.box.inv.count_def(uit_def_axe(st)) == 0u64
+        // Invalid: container item to quickbar, ground item to quickbar, pack item to panel bg.
+        let box_chunk = st.box.inv.find_item(st.data, st.data.item_index("base:stone_chunk") ?? 0u32) ?? 999u32
+        assert invui_drag_start(mut st, DragOrigin.Container, box_chunk, true, false)
+        assert !invui_drop_valid(st, INV_ID_QUICK_BASE + 1u64)
+        assert !invui_apply_drop(mut st, INV_ID_QUICK_BASE + 1u64, 0.0, 0.0)
+        assert st.status_bad && !st.drag.active
+        let rag = uit_item(st, "base:cloth_rag")
+        assert invui_drag_start(mut st, DragOrigin.Player, rag, true, false)
+        assert !invui_drop_valid(st, INV_ID_PANEL_BG)
+        // Apply invalid clears drag and reports bad.
+        assert !invui_apply_drop(mut st, INV_ID_PANEL_BG, 1000.0, 1000.0)
+        assert !st.drag.active && st.status_bad
+        // Drop cloth rag to ground at 1044,1008 -> marker + pickup back.
+        let markers_before = st.ground.len()
+        assert invui_drag_start(mut st, DragOrigin.Player, rag, true, false)
+        assert invui_drop_valid(st, 0u64)
+        assert invui_apply_drop(mut st, 0u64, 1044.0, 1008.0)
+        assert st.ground.len() == markers_before + 1u64
+        let gid = st.inv.ground[st.inv.ground.len() - 1u64]
+        assert st.inv.items[gid.to_u64()].count == 4u64
+        // Ground stack -> quickbar invalid, -> container valid, -> pack valid.
+        assert invui_drag_start(mut st, DragOrigin.Ground, gid, true, false)
+        assert !invui_drop_valid(st, INV_ID_QUICK_BASE)
+        assert invui_drop_valid(st, INV_ID_CONT_PANEL)
+        invui_cancel_drag(mut st)
+        assert invui_drag_start(mut st, DragOrigin.Ground, gid, true, false)
+        assert invui_apply_drop(mut st, INV_ID_CONT_PANEL, 0.0, 0.0)
+        assert st.ground.len() == markers_before
+        assert st.box.inv.count_def(uit_def_rag(st)) == 7u64
+        // Ctrl-drag split from container: 7 rag -> half (4) to pack.
+        let box_rag = st.box.inv.find_item(st.data, uit_def_rag(st)) ?? 999u32
+        assert invui_drag_start(mut st, DragOrigin.Container, box_rag, true, true)
+        assert st.drag.half && st.drag.count == 4u64 && st.drag.total == 7u64
+        assert invui_apply_drop(mut st, INV_ID_PACK_AREA, 0.0, 0.0)
+        assert st.inv.count_def(uit_def_rag(st)) == 4u64
+        assert st.box.inv.count_def(uit_def_rag(st)) == 3u64
+        // Equip slot drop: torch to main hand slot -> valid & wields.
+        let torch = uit_item(st, "base:torch")
+        assert invui_drag_start(mut st, DragOrigin.Player, torch, true, false)
+        assert invui_drop_valid(st, INV_ID_EQUIP_BASE + 3u64)
+        assert invui_apply_drop(mut st, INV_ID_EQUIP_BASE + 3u64, 0.0, 0.0)
+        assert st.inv.wielded == .Some(torch)
+        // Worn backpack to belt slot invalid (slot mismatch); to ground valid.
+        let bp = st.inv.back ?? 999u32
+        assert invui_drag_start(mut st, DragOrigin.Player, bp, true, false)
+        assert !invui_drop_valid(st, INV_ID_EQUIP_BASE + 1u64)
+        invui_cancel_drag(mut st)
+        // Quickbar bind via drop.
+        let knife = uit_item(st, "base:stone_knife")
+        assert invui_drag_start(mut st, DragOrigin.Player, knife, true, false)
+        assert invui_drop_valid(st, INV_ID_QUICK_BASE + 2u64)
+        assert invui_apply_drop(mut st, INV_ID_QUICK_BASE + 2u64, 0.0, 0.0)
+        let v2 = st.quickbar.view(st.inv, st.data, 2u32)
+        assert v2.available && v2.item == .Some(knife)
+        // Container full failure rolled back: fill crate impossible with tiny item? Use log from ground.
+        let log_def = st.data.item_index("base:log") ?? 0u32
+        let log_id = st.inv.spawn_ground(st.data, log_def, 1u64)?
+        let _ = ground_markers_add(mut st.ground, log_id, 1000.0, 1010.0)
+        let p_bak = st.inv.clone()
+        let c_bak = st.box.inv.clone()
+        assert invui_drag_start(mut st, DragOrigin.Ground, log_id, true, false)
+        // Log 12 L > crate max item volume 8 L -> invalid.
+        assert !invui_drop_valid(st, INV_ID_CONT_PANEL)
+        assert !invui_apply_drop(mut st, INV_ID_CONT_PANEL, 0.0, 0.0)
+        assert st.inv.items.len() == p_bak.items.len() && st.box.inv.items.len() == c_bak.items.len()
+        assert st.inv.items[log_id.to_u64()].loc == ItemLoc.Ground
+    }
+}
+
+priv fn uit_def_axe(st: InvUi) -> u32 {
+    st.data.item_index("base:stone_axe") ?? 0u32
+}
+
+priv fn uit_def_rag(st: InvUi) -> u32 {
+    st.data.item_index("base:cloth_rag") ?? 0u32
+}
+
+test "click shortcuts quickbar context chain and proximity" {
+    provide { std.sys.Host } {
+        let st = uit_load()
+        invui_open_panel(mut st)
+        invui_sync(mut st)
+        invui_refresh_rows(mut st)
+        // Quickbar hotkeys: Q wields axe, E consumes bandage, X reads blueprint.
+        let axe = uit_item(st, "base:stone_axe")
+        assert invui_hotkey(mut st, 'Q')
+        assert st.inv.wielded == .Some(axe)
+        assert st.status.contains("Wielded")
+        assert st.quickbar.view(st.inv, st.data, 0u32).is_held
+        assert st.inv.count_def(st.data.item_index("base:bandage") ?? 0u32) == 2u64
+        assert invui_hotkey(mut st, 'E')
+        assert st.inv.count_def(st.data.item_index("base:bandage") ?? 0u32) == 1u64
+        assert invui_hotkey(mut st, 'X')
+        assert st.known.has_id(st.data, "base:make_stone_axe")
+        // C main hand toggles axe unbind/wield; F off-hand holds torch (already in hands -> stows).
+        assert invui_hotkey(mut st, 'C')
+        assert st.inv.wielded is .None
+        assert invui_hotkey(mut st, 'C')
+        assert st.inv.wielded == .Some(axe)
+        let torch = uit_item(st, "base:torch")
+        assert invui_hotkey(mut st, 'F')
+        assert !quickbar_item_in_hands(st.inv, torch)
+        assert invui_hotkey(mut st, 'F')
+        assert quickbar_item_in_hands(st.inv, torch)
+        // Shift-click pack item without container open drops to ground.
+        let g0 = st.ground.len()
+        let rag = uit_item(st, "base:cloth_rag")
+        assert invui_player_shift(mut st, rag)
+        assert st.ground.len() == g0 + 1u64
+        // With container open shift-click sends to crate.
+        assert invui_open_container(mut st, 1280.0, 544.0)
+        let stick = uit_item(st, "base:stick")
+        assert invui_player_shift(mut st, stick)
+        assert st.box.inv.count_def(st.data.item_index("base:stick") ?? 0u32) >= 6u64
+        // Context menu: bind knife to quick 3 via action.
+        let knife = uit_item(st, "base:stone_knife")
+        invui_open_ctx(mut st, CTX_PLAYER_ITEM, knife, 0u32, 400.0, 300.0)
+        assert st.ctx_open && st.ctx_actions.len() >= 7u64
+        let idx = 0u64
+        let bind_a = ACT_BIND_QUICK_BASE + 3u32
+        let found = st.ctx_actions[idx..]
+        let pick: i32 = -1i32
+        let ai = 0u64
+        while ai < st.ctx_actions.len() {
+            if st.ctx_actions[ai] == bind_a { pick = ai.to_i32() }
+            ai += 1u64
+        }
+        assert pick >= 0i32
+        assert invui_ctx_pick(mut st, pick)
+        assert !st.ctx_open
+        let v3 = st.quickbar.view(st.inv, st.data, 3u32)
+        assert v3.available && v3.def_idx == st.data.item_index("base:stone_knife")
+        // Context menu: container item take to pack.
+        let box_hammer = st.box.inv.find_item(st.data, st.data.item_index("base:stone_hammer") ?? 0u32) ?? 999u32
+        assert box_hammer != 999u32
+        invui_open_ctx(mut st, CTX_CONTAINER_ITEM, box_hammer, 0u32, 500.0, 300.0)
+        let take_pick: i32 = -1i32
+        let ti = 0u64
+        while ti < st.ctx_actions.len() {
+            if st.ctx_actions[ti] == ACT_TAKE { take_pick = ti.to_i32() }
+            ti += 1u64
+        }
+        assert invui_ctx_pick(mut st, take_pick)
+        assert st.inv.count_def(st.data.item_index("base:stone_hammer") ?? 0u32) >= 2u64
+        // Context menu: quick slot unbind.
+        invui_open_ctx(mut st, CTX_QUICK_SLOT, 0u32, 1u32, 600.0, 300.0)
+        let ub: i32 = -1i32
+        let ui2 = 0u64
+        while ui2 < st.ctx_actions.len() {
+            if st.ctx_actions[ui2] == ACT_UNBIND { ub = ui2.to_i32() }
+            ui2 += 1u64
+        }
+        assert invui_ctx_pick(mut st, ub)
+        assert !st.quickbar.view(st.inv, st.data, 1u32).bound
+        // Use item direct: blueprint read already done, bandage remaining 1 -> 0.
+        let bandage = uit_item(st, "base:bandage")
+        assert invui_use_item_at(mut st, bandage)
+        assert st.inv.count_def(st.data.item_index("base:bandage") ?? 0u32) == 0u64
+        // Proximity: move player far -> open fails; opened then far auto-closes in frame.
+        st.world.player_x = 1900.0
+        assert !invui_open_container(mut st, 1280.0, 544.0)
+        assert st.status_bad
+        st.world.player_x = 1000.0
+        assert invui_open_container(mut st, 1280.0, 544.0)
+        // Clamp dragged panel.
+        st.box.panel_x = 5000.0
+        st.box.panel_y = -100.0
+        invui_clamp_container_panel(mut st, 1280.0, 544.0)
+        assert st.box.panel_x <= 1280.0 - CONTAINER_W - 8.0 + 0.01 && st.box.panel_y >= 8.0
+        // Frames: auto-close when player walks away.
+        let ctx = world_ctx_default()
+        st.world = ctx
+        st.world.player_x = 1000.0
+        st.world.player_y = 1000.0
+        let fr = ui.Frame.new()
+        fr.fonts.load_default()
+        let off = ui.Input { pointer_x: -1000.0, pointer_y: -1000.0 }
+        ui.Frame.begin(mut fr, off, 1280u32, 544u32, 1.0, 0.016, 0.016)
+        invui_frame(mut fr, mut st)
+        ui.Frame.end(mut fr)
+        assert st.box.opened
+        st.world.player_x = 1400.0
+        ui.Frame.begin(mut fr, off, 1280u32, 544u32, 1.0, 0.016, 0.032)
+        invui_frame(mut fr, mut st)
+        ui.Frame.end(mut fr)
+        assert !st.box.opened
+    }
+}
+
+test "keyboard drag drop moves carried item to open container" {
+    provide { std.sys.Host } {
+        let st = uit_load()
+        invui_open_panel(mut st)
+        invui_sync(mut st)
+        invui_refresh_rows(mut st)
+        assert invui_open_container(mut st, 1280.0, 544.0)
+        let knife = uit_item(st, "base:stone_knife")
+        assert knife != 0u32
+        // Enter on item row zone starts keyboard carry (not pointer).
+        assert invui_keyboard_activate(mut st, INV_ID_ITEM_BASE + knife.to_u64())
+        assert st.drag.active && !st.drag.via_pointer && st.drag.item_id == knife
+        // Enter on container panel applies the drop.
+        assert invui_keyboard_activate(mut st, INV_ID_CONT_PANEL)
+        assert !st.drag.active
+        assert st.box.inv.count_def(st.data.item_index("base:stone_knife") ?? 0u32) == 1u64
+        assert st.inv.count_def(st.data.item_index("base:stone_knife") ?? 0u32) == 0u64
+        // Pick up ground item via keyboard carry from ground row zone to pack area.
+        let gid = st.inv.ground[0u64]
+        let def_g = st.inv.items[gid.to_u64()].def
+        let before = st.inv.count_def(def_g)
+        assert invui_keyboard_activate(mut st, INV_ID_GROUND_ROW_BASE + gid.to_u64())
+        assert st.drag.active && st.drag.origin == DragOrigin.Ground
+        assert invui_keyboard_activate(mut st, INV_ID_PACK_AREA)
+        assert st.inv.count_def(def_g) > before || gid.to_u64() < st.inv.items.len() && !st.inv.items[gid.to_u64()].alive
+        // Quick slot keyboard drop binds carried item.
+        let torch = uit_item(st, "base:torch")
+        assert invui_keyboard_activate(mut st, INV_ID_ITEM_BASE + torch.to_u64())
+        assert invui_keyboard_activate(mut st, INV_ID_QUICK_BASE + 1u64)
+        assert st.quickbar.view(st.inv, st.data, 1u32).def_idx == st.data.item_index("base:torch")
+    }
+}
+
+test "tooltip text covers stats tags qualities containers" {
+    provide { std.sys.Host } {
+        let data = load_item_data_default()?
+        let st = uit_load()
+        let axe = uit_item(st, "base:stone_axe")
+        let tip = inv_tooltip(st.data, st.inv, axe)
+        assert tip.title == "Stone axe"
+        assert tip.body.contains("Durability 120/120") && tip.body.contains("900 g") && tip.body.contains("650 mL")
+        assert tip.body.contains("Qualities: cut 2 · chop 3 · hammer 1")
+        assert tip.body.contains("Tags:") && tip.body.contains("axe") && tip.body.contains("Materials: wood, stone")
+        assert tip.body.contains("Quick: Wield")
+        let bandage = uit_item(st, "base:bandage")
+        let tb = inv_tooltip(st.data, st.inv, bandage)
+        assert tb.title.contains("Bandage ×2") && tb.body.contains("Stack 2/10") && tb.body.contains("Quick: Use")
+        let bp = st.inv.back ?? 0u32
+        let bp_item = st.inv.back ?? 0u32
+        let tp = inv_tooltip(st.data, st.inv, bp_item)
+        assert tp.title.contains("Canvas backpack")
+        assert tp.body.contains("Pocket main:") && tp.body.contains("Pocket side:") && tp.body.contains("rigid")
+        let _ = bp; let _ = data
+        // Unknown defs render a fallback tip, not a trap.
+        invui_add_unknown_demo(mut st)
+        let box_idx = st.data.items.len() - 2u64
+        assert ui.item_icon_for_def(st.data.items[box_idx]) == ui.ITEM_ICON_FALLBACK_BOX
+        let bag_idx = st.data.items.len() - 1u64
+        assert ui.item_icon_for_def(st.data.items[bag_idx]) == ui.ITEM_ICON_FALLBACK_BAG
+        let bid = st.inv.find_item(st.data, box_idx.to_u32()) ?? 0u32
+        let tu = inv_tooltip(st.data, st.inv, bid)
+        assert tu.title.contains("Unlabeled parcel")
+    }
+}
+
+test "inventory scenarios build headless and closed layer stays off" {
+    provide { std.sys.Host } {
+        let st = ui.game_ui_new()
+        assert !ui.game_ui_visible(st)
+        ui.game_ui_load(mut st)
+        assert st.loaded && st.inv.loaded
+        assert !ui.game_ui_visible(st)
+        ui.game_ui_set_scales(mut st, 1.0, 1.0)
+        ui.game_ui_inv_place_world(mut st, 1000.0, 1000.0, [])
+        ui.game_ui_inv_set_world(mut st, 1000.0, 1000.0, 1000.0, 1000.0, 1280.0, 544.0, 1280u32, 544u32)
+        ui.game_ui_inv_scenario(mut st, "open", 1280u32, 544u32)
+        assert ui.game_ui_visible(st) && st.inv.panel_open && st.inv.hud_on
+        assert st.last_instances > 250u32 && st.last_instances < ui.MAX_INSTANCES
+        assert st.inv.rows.len() > 18u64 && st.inv.rows_drawn >= 8u32 && st.inv.rows_drawn <= 12u32
+        assert st.last_dropped == 0u32
+        ui.game_ui_inv_scenario(mut st, "container", 1280u32, 544u32)
+        assert st.inv.box.opened && st.inv.cont_rows.len() > 4u64 && st.inv.cont_rows_drawn >= 4u32
+        ui.game_ui_inv_scenario(mut st, "grid", 1280u32, 544u32)
+        assert st.inv.view_mode == InvViewMode.Grid && st.inv.grid_items.len() == 14u64
+        ui.game_ui_inv_scenario(mut st, "tooltip", 1280u32, 544u32)
+        assert st.f.rt.hover_time > 0.15
+        ui.game_ui_inv_scenario(mut st, "context", 1280u32, 544u32)
+        assert st.inv.ctx_open && st.f.rt.focus_id == game.INV_ID_CTX_BASE && st.inv.ctx_actions.len() >= 6u64
+        ui.game_ui_inv_scenario(mut st, "drag", 1280u32, 544u32)
+        assert st.inv.drag.active && st.inv.drag.via_pointer
+        assert st.inv.drag.item_id == (uit_item(st.inv, "base:stone_axe"))
+        assert invui_drop_valid(st.inv, st.f.rt.hover_id)
+        ui.game_ui_inv_scenario(mut st, "draginvalid", 1280u32, 544u32)
+        assert st.inv.drag.active && st.f.rt.hover_id == game.INV_ID_QUICK_BASE + 2u64
+        assert !invui_drop_valid(st.inv, st.f.rt.hover_id)
+        ui.game_ui_inv_scenario(mut st, "dragsplit", 1280u32, 544u32)
+        assert st.inv.drag.active && st.inv.drag.half && st.inv.drag.count == 2u64
+        ui.game_ui_inv_scenario(mut st, "grounddrop", 1280u32, 544u32)
+        assert st.inv.drag.active && st.f.rt.hover_id == 0u64
+        ui.game_ui_inv_scenario(mut st, "search:stone,searchfocus", 1280u32, 544u32)
+        assert st.inv.filter.text == "stone" && st.f.rt.text_focus == game.INV_ID_FILTER
+        assert st.inv.rows.len() < 12u64
+        assert ui.game_ui_text_focused(st) && ui.game_ui_blocks_gameplay(st)
+        ui.game_ui_inv_scenario(mut st, "hud", 1280u32, 544u32)
+        assert st.inv.hud_on && !st.inv.panel_open && ui.game_ui_visible(st)
+        assert st.last_instances > 30u32 && st.last_instances < 120u32
+        ui.game_ui_inv_scenario(mut st, "unknown,grid", 1280u32, 544u32)
+        assert st.inv.grid_items.len() == 16u64
+        ui.game_ui_inv_scenario(mut st, "off", 1280u32, 544u32)
+        assert !ui.game_ui_visible(st) && !st.inv.hud_on
+    }
+}
+
+test "escape precedence and inventory toggles" {
+    provide { std.sys.Host } {
+        let st = ui.game_ui_new()
+        ui.game_ui_load(mut st)
+        ui.game_ui_set_scales(mut st, 1.0, 1.0)
+        ui.game_ui_inv_place_world(mut st, 1000.0, 1000.0, [])
+        ui.game_ui_inv_set_world(mut st, 1000.0, 1000.0, 1000.0, 1000.0, 1280.0, 544.0, 1280u32, 544u32)
+        // Toggle panel open then Esc chain.
+        ui.game_ui_inv_toggle(mut st)
+        assert st.inv.panel_open && st.inv.hud_on && ui.game_ui_visible(st)
+        ui.game_ui_inv_scenario(mut st, "container", 1280u32, 544u32)
+        assert st.inv.box.opened
+        assert ui.game_ui_escape(mut st) && !st.inv.box.opened && st.inv.panel_open
+        assert ui.game_ui_escape(mut st) && !st.inv.panel_open && st.inv.hud_on
+        assert ui.game_ui_escape(mut st) && !st.inv.hud_on && !ui.game_ui_visible(st)
+        assert !ui.game_ui_escape(mut st)
+        // Drag cancel via Esc.
+        ui.game_ui_inv_scenario(mut st, "drag", 1280u32, 544u32)
+        assert st.inv.drag.active
+        assert ui.game_ui_escape(mut st) && !st.inv.drag.active && st.inv.hud_on
+        // Ctrl opens? Context consumes Esc without closing panel.
+        ui.game_ui_inv_scenario(mut st, "context", 1280u32, 544u32)
+        assert st.inv.ctx_open
+        assert ui.game_ui_escape(mut st) && st.inv.ctx_open && st.inv.panel_open
+    }
+}
