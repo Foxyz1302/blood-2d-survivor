@@ -1,9 +1,10 @@
 # World expansion plan (plain-language consolidation, 2026-12-29)
 
-Sources combined: `docs/notes/2026-12-25-world-arch.md`,
-`research-2026-12-28/world-scale-architecture.md`,
-`research-2026-12-28/tiles-vs-smooth-terrain.md`.
-Status: design proposal; no world-streaming code written yet.
+**Status:** current design proposal — no world-streaming code written yet; consolidates archived `docs/notes/archive/2026-12-25-world-arch.md` and research reports.
+
+Sources combined: `docs/notes/archive/2026-12-25-world-arch.md`,
+`/mnt/torrents/Projects/blood/research-2026-12-28/reports/world-scale-architecture.md`,
+`/mnt/torrents/Projects/blood/research-2026-12-28/reports/archive/tiles-vs-smooth-terrain.md`.
 
 ## Current state (measured)
 - World is fixed `128×56` tiles (`4096×1792` px); `room_count` is clamped `1..24`
@@ -107,7 +108,7 @@ layer/region a reason to cross it, and keep the procedural world compatible
 with deterministic placement and chunk streaming.
 
 ## Exploration design findings (2026-12-29 research)
-Full report: `research-2026-12-28/procedural-exploration-fun.md`.
+Full report: `/mnt/torrents/Projects/blood/research-2026-12-28/reports/procedural-exploration-fun.md`.
 Key principle: on-demand generation only breaks goals chosen *during*
 generation; shipped games decide important places at world level (seeded
 grids/rings/arcs) and stamp them deterministically when chunks load. The

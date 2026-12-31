@@ -1,5 +1,7 @@
 # Tileset / terrain textures (2026-12-30, exp/textures)
 
+**Status:** current — implemented on main; normal maps live in a separate slot 9 map (`2026-12-30-normal-maps.md`), while `albedo.a` stays 255 here.
+
 Branch: `exp/textures` based on `main` @ `a44d3a2` (Blood 0.0.27, native Linux).
 Goal: replace the procedural checker/mortar terrain in `albedo` with a
 generated 32 px tile atlas + autotiling, variation, contact AO and biome

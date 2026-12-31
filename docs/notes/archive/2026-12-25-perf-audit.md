@@ -1,5 +1,7 @@
 # Blood Game V2 — performance audit (read-only, 2026-12-25)
 
+**Status:** historical — 2026-12-25 audit of the old pipeline; re-verify against current code/tooling before using any numbers. Archived; text below preserved.
+
 Scope: audit only. No changes were made to `/tmp/opencode/blood-game-v2/{src,shaders,web,package.blood,gen_config.json}`.
 All experiments ran in a disposable copy under `/tmp/opencode/perf-audit-scratch/`.
 

@@ -1,5 +1,7 @@
 # 2026-12-29 — analytic direct flashlight (exp/flashlight)
 
+**Status:** current — implemented on main; supersedes the in-sweep flashlight in archived `archive/2026-12-29-bounce-flashlight.md`; later refined by `2026-12-29-prop-vision-toggle.md`, `2026-12-29-mask-res.md`, `2026-12-29-circle-vision.md`, `2026-12-29-flash-bounce.md` and `2026-12-30-normal-maps.md`.
+
 Verified on Blood 0.0.26, GTX 1080 / bgpu-native v0.1.4, native default
 512×224 d16 preset, seed 42, compared against `exp/bounce` at `e9f2e5b`.
 

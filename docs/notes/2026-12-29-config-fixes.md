@@ -1,5 +1,7 @@
 # Config and live-tuning fixes (2026-12-29)
 
+**Status:** current — fixes implemented on main. Verification mentions the dropped web target; native behavior still applies.
+
 Three real bugs behind "tuning.json only affects light_atten" and lights
 vanishing with `lamp_density = 0`:
 1. `Passes.frame` overwrote uniform offsets 248/252 (`WALL_DEPTH`/`WALL_FADE`)

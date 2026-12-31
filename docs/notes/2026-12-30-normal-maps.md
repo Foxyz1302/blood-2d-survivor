@@ -1,5 +1,7 @@
 # 2026-12-30 — 2D normal mapping + swept-light direction field (exp/normals)
 
+**Status:** current — implemented on main.
+
 Blood 0.0.27, bgpu-native v0.1.4 (GTX 1080), native Linux, default Ultra
 512×224 d16 preset, seed 42, B2D_SETTLE=4 unless noted. Verified on branch
 `exp/normals` based on `main` @ `a44d3a2`.

@@ -1,5 +1,7 @@
 # Prop vision and light occlusion fix (2026-12-29)
 
+**Status:** superseded — refined by `../2026-12-29-prop-vision-toggle.md` (vision/light thresholds and 128/192 prop encoding); shared occ coverage/bisection facts are summarized in `../../../AGENTS.md`. Archived; text below preserved.
+
 - Root cause: `vis_raw.wgsl` and `material.wgsl` tested solidity at the 32 px
   tile center pixel (`occ.r > 0.5`), so a crate/ball blocked only when it
   covered that center (spawned props sit on tile centers; once displaced they

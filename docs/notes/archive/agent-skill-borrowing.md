@@ -1,5 +1,7 @@
 # Agent skill note — `skills/blood2d/SKILL.md`
 
+**Status:** historical — original skill-borrowing rationale; references the dropped web target and pre-0.0.28 API. Superseded by `../../../skills/blood2d/SKILL.md` + `../../../AGENTS.md`. Archived; text below preserved.
+
 `skills/blood2d/SKILL.md` follows the shape and tone of `b2d`'s
 `skills/b2d/SKILL.md` (MIT, `github.com/bjarneo/b2d` v0.12.0): short plain-language
 sections, a small code-shaped rules section, a capture/test recipe, a speed

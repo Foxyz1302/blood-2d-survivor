@@ -1,5 +1,7 @@
 # World architecture: units, streaming, destruction, layers
 
+**Status:** superseded — consolidated into `../2026-12-29-world-plan.md`. Archived; text below preserved.
+
 Proposal for the Blood 2D Survivor POC. Baseline: fixed 128×56 tiles at 32 px, Box2D metres via `SCALE=50`, whole-world textures and radiance sweep, light cells at 8–16 px.
 
 ## 1. Units and coordinate system
