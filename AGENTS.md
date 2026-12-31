@@ -94,6 +94,16 @@ target was dropped for now (preserved in git history before this commit).
   arena and pure helper unit tests.
 - `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
 
+## Ecosystem research
+- Discovery sources: https://blood.directory/ (static directory),
+  https://blood-watch.kit-langton.workers.dev/ (hourly repo/line tracker),
+  https://buildwithblood.com/ (showcase; check freshness).
+- Check existing Blood game engines/games too, not only new repos — notably
+  `bjarneo/b2d` (engine with menus/widgets/cells/virtual lists/gamepad/touch,
+  `docs/menus.md`, `src/menu.blood`, `src/widgets.blood`), `Joseluk/bgpu`,
+  `Blood-Libs/taffy`, `Morphexe/hematite`, `anveld-dev/bandage`.
+- Reports live in `/mnt/torrents/Projects/blood/research-2026-12-28/`.
+
 ## Gotchas
 - All six WGSL `Params` structs must stay byte-identical to the 256-byte
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
