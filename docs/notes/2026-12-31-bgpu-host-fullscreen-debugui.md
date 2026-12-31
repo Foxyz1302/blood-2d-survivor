@@ -1,5 +1,7 @@
 # 2026-12-31 — bgpu host follow-up: fullscreen + debug UI/logo port
 
+**Status:** current — implemented and merged on main; measurements are dated evidence.
+
 Branch `exp/bgpuhost` on top of the Blood-native bgpu host port. Covers two
 user follow-ups.
 

@@ -70,6 +70,10 @@ pub linear struct GpuHost {
     priv surface_latency: u32
     priv surf_w: u32
     priv surf_h: u32
+    priv desired_w: u32
+    priv desired_h: u32
+    priv last_resize_ns: u64
+    priv force_reconfig: bool
     priv bgl: bgpu.BindGroupLayout
     priv pl: bgpu.PipelineLayout
     priv arena: bgpu.Buffer
@@ -205,6 +209,10 @@ priv fn host_assemble(
         surface_latency: slatency,
         surf_w: sw,
         surf_h: sh,
+        desired_w: sw,
+        desired_h: sh,
+        last_resize_ns: 0u64,
+        force_reconfig: false,
         bgl: bgl,
         pl: pl,
         arena: arena,
@@ -240,7 +248,7 @@ priv fn host_assemble(
     }
 }
 
-pub fn gpu_host_create_window(win: bgpu_window.Window, width: u32, height: u32) -> GpuHost needs { WindowApi, std.sys.Env, std.sys.Stdio } fails { bgpu.Error } {
+pub fn gpu_host_create_window(win: bgpu_window.Window, width: u32, height: u32, want_present: bgpu_types.PresentMode) -> GpuHost needs { WindowApi, std.sys.Env, std.sys.Stdio } fails { bgpu.Error } {
     let handle = bgpu_window.Window.handle(win)
     let instance = bgpu.Instance.from_env(handle.display)
     let surface = match try { instance.create_surface(handle)? } {
@@ -280,10 +288,14 @@ pub fn gpu_host_create_window(win: bgpu_window.Window, width: u32, height: u32) 
         fail bgpu.Error { kind: .Unavailable, message: "surface has no formats" }
     }
     let sfmt = caps.formats[0]
-    let present: bgpu_types.PresentMode = .Fifo
-    let mut_present = present
+    let mut_present = want_present
+    let supported = false
     for pm in caps.present_modes {
-        if pm is .Mailbox { mut_present = .Mailbox }
+        if pm == want_present { supported = true }
+    }
+    if !supported {
+        std.sys.Stdio.eprintln("bgpu: present mode ${want_present} unsupported, falling back to Fifo")
+        mut_present = .Fifo
     }
     let sw = std.num.max(width, 1u32)
     let sh = std.num.max(height, 1u32)
@@ -329,22 +341,15 @@ pub fn gpu_host_close(move h: GpuHost) needs { GpuApi } {
     instance.close()
 }
 
+const RESIZE_SETTLE_NS: u64 = 50_000_000u64
+
 pub fn gpu_host_resize(mut h: GpuHost, width: u32, height: u32) needs { GpuApi } {
     let nw = std.num.max(width, 1u32)
     let nh = std.num.max(height, 1u32)
-    if h.surf_w == nw && h.surf_h == nh { return }
-    let usage = h.surface_usage
-    let sfmt = h.surface_format
-    let present = h.surface_present
-    let alpha = h.surface_alpha
-    let color = h.surface_color_space
-    let latency = h.surface_latency
-    let cfg = bgpu_types.SurfaceConfiguration { usage: usage, format: sfmt, color_space: color, width: nw, height: nh, present_mode: present, desired_maximum_frame_latency: latency, alpha_mode: alpha }
-    if h.surface is .Some(s) {
-        s.configure(h.device, cfg)
-        h.surf_w = nw
-        h.surf_h = nh
-    }
+    if h.desired_w == nw && h.desired_h == nh { return }
+    h.desired_w = nw
+    h.desired_h = nh
+    h.last_resize_ns = std.perf.now_ns()
 }
 
 pub fn gpu_shader(mut h: GpuHost, slot: u32, path: str) -> i32 needs { GpuApi, std.sys.Fs, std.sys.Stdio } {
@@ -647,10 +652,24 @@ priv fn encode_submit(mut h: GpuHost, target_view: bgpu.TextureView, target_fmt:
     0
 }
 
-priv fn configure_surface_again(h: GpuHost) needs { GpuApi } {
-    let cfg = bgpu_types.SurfaceConfiguration { usage: h.surface_usage, format: h.surface_format, color_space: h.surface_color_space, width: h.surf_w, height: h.surf_h, present_mode: h.surface_present, desired_maximum_frame_latency: h.surface_latency, alpha_mode: h.surface_alpha }
+priv fn configure_surface_to(mut h: GpuHost, s: bgpu.Surface) needs { GpuApi } {
+    let w = if h.desired_w > 0u32 { h.desired_w } else { h.surf_w }
+    let hgt = if h.desired_h > 0u32 { h.desired_h } else { h.surf_h }
+    let usage = h.surface_usage
+    let sfmt = h.surface_format
+    let present = h.surface_present
+    let alpha = h.surface_alpha
+    let color = h.surface_color_space
+    let latency = h.surface_latency
+    let cfg = bgpu_types.SurfaceConfiguration { usage: usage, format: sfmt, color_space: color, width: w, height: hgt, present_mode: present, desired_maximum_frame_latency: latency, alpha_mode: alpha }
+    s.configure(h.device, cfg)
+    h.surf_w = w
+    h.surf_h = hgt
+}
+
+priv fn configure_surface_again(mut h: GpuHost) needs { GpuApi } {
     if h.surface is .Some(s) {
-        s.configure(h.device, cfg)
+        configure_surface_to(mut h, s)
     }
 }
 
@@ -663,12 +682,17 @@ priv fn restore_surface(mut h: GpuHost, move surface: bgpu.Surface) needs { GpuA
 }
 
 priv fn draw_window(mut h: GpuHost, pipe: u32, bind: u32, render_dyn: u32) -> i32 needs { GpuApi } {
+    let need_size = h.desired_w != h.surf_w || h.desired_h != h.surf_h
+    if need_size && (h.force_reconfig || std.perf.now_ns() - h.last_resize_ns >= RESIZE_SETTLE_NS) {
+        configure_surface_again(mut h)
+        h.force_reconfig = false
+    }
     let surf_opt = std.mem.take(mut h.surface)
     match move surf_opt {
         .Some(surface) => {
             let got = try { surface.get_current_texture(h.device)? } catch { why => {
                 if why is .Outdated {
-                    configure_surface_again(h)
+                    configure_surface_to(mut h, surface)
                     let retry = try { surface.get_current_texture(h.device)? } catch { why2 => {
                         restore_surface(mut h, move surface)
                         if why2 is .Timeout || why2 is .Occluded { return 0 }
@@ -677,7 +701,8 @@ priv fn draw_window(mut h: GpuHost, pipe: u32, bind: u32, render_dyn: u32) -> i3
                     let view = h.device.create_view(retry.texture())
                     let rc = encode_submit(mut h, view, h.surface_format, pipe, bind, render_dyn)
                     if rc == 0 {
-                        let _ = retry.present_with_status(surface, h.device)
+                        let st = retry.present_with_status(surface, h.device)
+                        if st is .Outdated || st is .Lost { h.force_reconfig = true }
                     } else {
                         retry.discard(surface, h.device)
                     }
@@ -691,7 +716,8 @@ priv fn draw_window(mut h: GpuHost, pipe: u32, bind: u32, render_dyn: u32) -> i3
             let view = h.device.create_view(got.texture())
             let rc = encode_submit(mut h, view, h.surface_format, pipe, bind, render_dyn)
             if rc == 0 {
-                let _ = got.present_with_status(surface, h.device)
+                let st = got.present_with_status(surface, h.device)
+                if st is .Outdated || st is .Lost { h.force_reconfig = true }
             } else {
                 got.discard(surface, h.device)
             }
@@ -738,8 +764,17 @@ pub fn gpu_draw(mut h: GpuHost, pipe: u32, bind: u32, target_tex: u32, uniform: 
         }
         rc
     } else {
-        if target_tex != 0u32 { return -1 }
-        draw_window(mut h, pipe, bind, render_dyn)
+        if target_tex != 0u32 {
+            h.uniform_count = 0u32
+            h.pending.clear()
+            return -1
+        }
+        let rc = draw_window(mut h, pipe, bind, render_dyn)
+        if h.pending.len() > 0u64 || h.uniform_count > 0u32 {
+            h.uniform_count = 0u32
+            h.pending.clear()
+        }
+        rc
     }
 }
 

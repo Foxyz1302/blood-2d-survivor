@@ -50,6 +50,9 @@ the old one superseded. One note per branch/experiment or topic per date.
 | `notes/2026-12-29-world-plan.md` | design proposal | Consolidated world-expansion plan; no streaming code yet |
 | `notes/2026-12-30-normal-maps.md` | current | Normal map slot 9 + light-direction field slot 10 + specular |
 | `notes/2026-12-30-tileset-textures.md` | current | Generated 32 px tileset atlas, autotiling, AO, biome families |
+| `notes/2026-12-31-bgpu-host.md` | current | Blood-native bgpu v0.1.5 host/renderer port (headless/X11 parity, timestamps) |
+| `notes/2026-12-31-bgpu-host-fullscreen-debugui.md` | current | Fullscreen toggle, debug UI/logo port onto bgpu host |
+| `notes/2026-12-31-bgpufix2-resize-present.md` | current | Smooth live resize, Fifo default present mode, FPS cap |
 
 ### Archived notes (`docs/notes/archive/`)
 

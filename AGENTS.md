@@ -26,6 +26,10 @@ nothing links or calls them. The web/WASM target was dropped for now
   also runs the vendored bgpu workspace members' tests), `$BLOOD build --release -o v2`.
   Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`);
   the window opens fullscreen desktop by default (F11 or Alt+Enter toggles).
+  Presentation: default `B2D_PRESENT=fifo` (vsync); options `mailbox`,
+  `immediate`, `fifo_relaxed` (unsupported modes warn and fall back to Fifo).
+  Optional FPS cap: `B2D_FPS_CAP=0|N` (0/unset = no extra cap, 1..1000) or
+  live `tuning.json` field `fps_cap` (env overrides tuning; default 0).
 - Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
 - Tileset: `python3 tools/gen_tileset.py` regenerates `assets/tileset.png` + `assets/tileset.json` (~6 s, deterministic; `--preview` also writes raw/lit mock cave maps to `$TMPDIR/tileset_preview`, override `TILESET_PREVIEW_DIR`). The window hot-reloads the atlas when the PNG changes (polled every 30 frames, then `raster_world`); a missing/invalid atlas falls back to legacy procedural tiles.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
@@ -186,15 +190,29 @@ nothing links or calls them. The web/WASM target was dropped for now
   them to change; the snapshot already happened.
 - Workspace/testing: vendored bgpu packages are workspace members, so
   `$BLOOD test` runs their tests too; use `$BLOOD test bloodrc2` for this
-  project's 94 tests. `$BLOOD check` covers the whole workspace.
-- Surface/resize: `bgpu_window.Window.next_event` emits `.Resized`; call
-  `gpu_host_resize(mut h, w, h)` to reconfigure the surface. Window frames
-  acquire surface texture, render, submit and `present_with_status` inside
-  `gpu_draw` (window-mode present_mode prefers Mailbox if offered, else
-  Fifo); headless renders into an RGBA8 offscreen target sized to the largest
-  RGBA8 texture (4096×1792), and `gpu_readback` copies with 256-byte aligned
-  rows. `gpu_shader`/`gpu_pipeline` use a Validation error scope so bad WGSL
-  keeps the previous pipeline and logs the bgpu diagnostic.
+  project's 122 tests. `$BLOOD check` covers the whole workspace.
+- Surface/resize: `bgpu_window.Window.next_event` emits `.Resized` and already
+  updates window size; **never reconfigure the surface per event** (each
+  `Surface.configure` waits device idle and rebuilds the Vulkan swapchain —
+  per-ConfigureNotify calls caused seconds-long live-resize stalls). Main calls
+  `gpu_host_resize(mut h, win_w, win_h)` once per frame; the host only records
+  desired size/resize time, keeps presenting the old swapchain while actively
+  resizing, reconfigures immediately on acquire Outdated (using the local
+  surface, since `h.surface` is taken out) or `.Outdated`/`.Lost` present
+  status, and otherwise reconfigures once the size has been stable for
+  `RESIZE_SETTLE_NS` (50 ms). Failed/skipped window draws clear pending ops +
+  uniform arena so a resize storm can never fill the 4096-slot arena and wedge
+  drawing. Window frames acquire surface texture, render, submit and
+  `present_with_status` inside `gpu_draw`. Default present mode is Fifo
+  (monitor vsync); `B2D_PRESENT=mailbox|immediate|fifo_relaxed` opts out when
+  the surface supports it (fallback Fifo + warning otherwise). Window loop
+  pacing: env `B2D_FPS_CAP` overrides live `Passes.fps_cap` from tuning.json;
+  cap 0 leaves uncapped pacing (Fifo still vsyncs), >0 sleeps/spins to
+  `1e9/cap` ns per frame; no implicit `Sdl.delay(1)` when steps==0. Headless
+  renders into an RGBA8 offscreen target sized to the largest RGBA8 texture
+  (4096×1792), and `gpu_readback` copies with 256-byte aligned rows.
+  `gpu_shader`/`gpu_pipeline` use a Validation error scope so bad WGSL keeps
+  the previous pipeline and logs the bgpu diagnostic.
 - Timestamps: `GpuHost` requests `TIMESTAMP_QUERY` when the adapter supports
   it, writes compute pass timestamps (0,1) and render pass timestamps (2,3),
   resolves to a 32-byte buffer and starts `map_async(.Read)`; `gpu_time_ns`
@@ -217,8 +235,8 @@ nothing links or calls them. The web/WASM target was dropped for now
   and in Canvas tests (`provide { UiRaster }`).
 - Fullscreen: default window opens fullscreen desktop (bgpu `WindowOptions
   fullscreen: true`; no SDL video window); F11 or Alt+Enter calls
-  `Window.set_fullscreen`, then main re-queries `Window.size()` and calls
-  `gpu_host_resize`. X11 sends `_NET_WM_STATE_FULLSCREEN` and sets 0,0/screen
+  `Window.set_fullscreen`; the next frame's `gpu_host_resize` reconciles the
+  surface/size. X11 sends `_NET_WM_STATE_FULLSCREEN` and sets 0,0/screen
   size (works with/without a WM); Wayland requests xdg_toplevel set/unset
   fullscreen and relies on configure Resized; Win32 switches WS_POPUP style
   at monitor size; AppKit uses `toggleFullScreen:`.
@@ -244,7 +262,8 @@ nothing links or calls them. The web/WASM target was dropped for now
   `light_atten 0.00093`, `wall_depth 8`, `wall_fade 20`, `bounce_gain 0.6`,
   `beam_penumbra 14`, `direct_beam_gain 1.5`, `flash_bounce_gain 0.8`,
   `beam_fade 1350`, `beam_atten 0.00053`, `mask_aa_strength 0.75`,
-  `props_block_vision 1`, `normal_strength 1.0`, `spec_gain 0.8`.
+  `props_block_vision 1`, `normal_strength 1.0`, `spec_gain 0.8`; UI-only
+  `Tuning.fps_cap` (default 0, clamped 0..1000) is not in the uniform blob.
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
   H/? help, F1 debug menu, F2 HUD, F3 world layers, F11/Alt+Enter fullscreen,
   Esc closes menu else quits; window title shows current preset/grid/dirs.
