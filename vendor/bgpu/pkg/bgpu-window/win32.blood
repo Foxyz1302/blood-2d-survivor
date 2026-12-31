@@ -53,6 +53,8 @@ pub extern service User32 {
     @target(os: "windows") fn show_window(hwnd: u64, how: i32) -> i32 = "ShowWindow"
     @target(os: "windows") fn set_window_text(hwnd: u64, @ptr text: [u8]) -> i32 = "SetWindowTextA"
     @target(os: "windows") fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    @target(os: "windows") fn system_metrics(index: i32) -> i32 = "GetSystemMetrics"
+    @target(os: "windows") fn set_window_long(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrA"
     @target(os: "windows") fn adjust_rect(mut r: WindowRect, style: u32, has_menu: i32) -> i32 = "AdjustWindowRect"
     @target(os: "windows") fn client_rect(hwnd: u64, mut r: WindowRect) -> i32 = "GetClientRect"
     @target(os: "windows") fn peek_message(mut m: Message, hwnd: u64, first: u32, last: u32, how: u32) -> i32 = "PeekMessageA"
@@ -93,6 +95,32 @@ priv fn outer_size(width: u32, height: u32) -> (i32, i32) needs { User32 } {
     (r.right - r.left, r.bottom - r.top)
 }
 
+fn win32_screen_size() -> (u32, u32) needs { User32 } {
+    let sw = User32.system_metrics(0)
+    let sh = User32.system_metrics(1)
+    (if sw > 0 { sw.to_u32() } else { 1920u32 }, if sh > 0 { sh.to_u32() } else { 1080u32 })
+}
+
+fn set_win32_fullscreen(id: u64, on: bool, ww: u32, wh: u32) -> (u32, u32) needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        if on {
+            let (sw, sh) = win32_screen_size()
+            let _ = User32.set_window_long(id, -16i32, 0x9000_0000u64.to_i64())
+            let _ = User32.set_window_pos(id, 0u64, 0i32, 0i32, sw.to_i32(), sh.to_i32(), 0x24u32)
+            let r = WindowRect {}
+            let _ = User32.client_rect(id, mut r)
+            return ((r.right - r.left).to_u32(), (r.bottom - r.top).to_u32())
+        }
+        let _ = User32.set_window_long(id, -16i32, OVERLAPPED_WINDOW.to_i64())
+        let (ow, oh) = outer_size(ww, wh)
+        let _ = User32.set_window_pos(id, 0u64, 80i32, 80i32, ow, oh, 0x24u32)
+        let r = WindowRect {}
+        let _ = User32.client_rect(id, mut r)
+        return ((r.right - r.left).to_u32(), (r.bottom - r.top).to_u32())
+    }
+    (ww, wh)
+}
+
 fn open_win32(o: WindowOptions) -> Window needs { User32 } fails { Error } {
     if std.os.target() is std.os.Os.Windows {
         let instance = User32.module_handle(0)
@@ -101,16 +129,27 @@ fn open_win32(o: WindowOptions) -> Window needs { User32 } fails { Error } {
         let class = WindowClass { size: std.mem.size_of<WindowClass>().to_u32(), procedure: User32.procedure().raw(), instance, cursor: User32.load_cursor(0, 32512), name: name.as_ptr() }
         let _ = User32.register_class(class)
         let title = ended(o.title)
-        let (w, h) = outer_size(o.width, o.height)
-        // `CW_USEDEFAULT`.
-        let anywhere = (0x8000_0000u32).to_i32()
-        let id = User32.create_window(0, name, title, OVERLAPPED_WINDOW, anywhere, anywhere, w, h, 0, 0, instance, 0)
+        let (w, h, x, y, style): (i32, i32, i32, i32, u32) = if o.fullscreen {
+            let (sw, sh) = win32_screen_size()
+            (sw.to_i32(), sh.to_i32(), 0i32, 0i32, 0x9000_0000u32)
+        } else {
+            let (ow, oh) = outer_size(o.width, o.height)
+            let anywhere = (0x8000_0000u32).to_i32()
+            (ow, oh, anywhere, anywhere, OVERLAPPED_WINDOW)
+        }
+        let id = User32.create_window(0, name, title, style, x, y, w, h, 0, 0, instance, 0)
         if id == 0 { fail Error { message: "Windows did not open a window" } }
         // `SW_SHOW`, or `SW_SHOWNOACTIVATE`.
         let _ = User32.show_window(id, if o.takes_focus { 5 } else { 4 })
+        if o.fullscreen {
+            let (sw, sh) = win32_screen_size()
+            let _ = User32.set_window_pos(id, 0u64, 0i32, 0i32, sw.to_i32(), sh.to_i32(), 0x24u32)
+        }
         let r = WindowRect {}
         let _ = User32.client_rect(id, mut r)
-        return Window { kind: .Win32, id, instance, width: (r.right - r.left).to_u32(), height: (r.bottom - r.top).to_u32() }
+        let cw = (r.right - r.left).to_u32()
+        let ch = (r.bottom - r.top).to_u32()
+        return Window { kind: .Win32, id, instance, width: cw, height: ch, fullscreen: o.fullscreen, windowed_w: o.width, windowed_h: o.height }
     }
     fail Error { message: "this is not Windows" }
 }

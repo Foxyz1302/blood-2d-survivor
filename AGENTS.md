@@ -9,9 +9,10 @@ light-direction field driving normal-mapped diffuse + Blinn-Phong specular.
 Native host and renderer are Blood-native **bgpu v0.1.5** (`pkg/bgpu` +
 `pkg/bgpu-window`, vendored under `vendor/bgpu/` in a Blood workspace):
 `src/bgpu_host.blood` owns the GPU device/surface/resource tables and drives
-the same six WGSL shaders; `bgpu_window` handles the window, keys, mouse and
-title, while SDL3 is initialized only for audio + gamepad + timer (no SDL
-video window). C `gpu_exec.c`/`gpu_exec.h`, `include/webgpu/` and
+the same six WGSL shaders plus the native-pixel debug UI/logo overlay;
+`bgpu_window` handles the window, keys, mouse, title and default fullscreen,
+while SDL3 is initialized only for audio + gamepad + timer (no SDL video
+window). C `gpu_exec.c`/`gpu_exec.h`, `include/webgpu/` and
 `lib/libwgpu_native.so` remain in the tree as unused legacy fallback only;
 nothing links or calls them. The web/WASM target was dropped for now
 (preserved in git history before this commit).
@@ -21,9 +22,10 @@ nothing links or calls them. The web/WASM target was dropped for now
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (74 tests; plain `$BLOOD test`
+- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (94 tests; plain `$BLOOD test`
   also runs the vendored bgpu workspace members' tests), `$BLOOD build --release -o v2`.
-  Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`).
+  Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`);
+  the window opens fullscreen desktop by default (F11 or Alt+Enter toggles).
 - Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
 - Tileset: `python3 tools/gen_tileset.py` regenerates `assets/tileset.png` + `assets/tileset.json` (~6 s, deterministic; `--preview` also writes raw/lit mock cave maps to `$TMPDIR/tileset_preview`, override `TILESET_PREVIEW_DIR`). The window hot-reloads the atlas when the PNG changes (polled every 30 frames, then `raster_world`); a missing/invalid atlas falls back to legacy procedural tiles.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
@@ -32,6 +34,16 @@ nothing links or calls them. The web/WASM target was dropped for now
   bounce, fling/recovery, hover step), `./v2 --soundtest` (prints
   distance/pan/occlusion/mix peaks for click-source positions + click
   conversion; no window needed).
+- Debug UI / overlay: F1 debug menu, F2 HUD, F3 world layers (off ↔
+  tiles+physics+rays); Esc closes the menu when open else quits. Env:
+  `B2D_DEBUG_UI=1|menu|hud|all|none|<layer tokens>`,
+  `B2D_DEBUG_DRAW=tiles,physics,rays,lights,labels,all|none`,
+  `B2D_DEBUG_LOGO=0|off|...` (default on), `B2D_SIZE=WxH` (64..4096,
+  capture/headless output size; default 4096×1792). Overlay renders at native
+  output pixels (1× for height ≤1600, 2× above) with compact 280×223 menu
+  (11 rows incl. `Blood logo`), 280×72 HUD, procedural 66×19 logo/drips and
+  11×11 HUD mark; menu rows are clickable/keyboard-driven; `--bench` prints
+  overlay build/upload timing when visible.
 - Visual capture (b2d-style): `B2D_SHOT=90:out.png ./v2` (step 90 frames,
   render/readback, PNG), `B2D_FILM=120:prefix ./v2` with `B2D_EVERY` (default
   60) writes `prefix_NNN.png`; `tools/shot_sheet.py` tiles PNGs. Headless
@@ -94,20 +106,34 @@ nothing links or calls them. The web/WASM target was dropped for now
   `src/passes_core.blood`: shared `Passes` runtime pipeline
   (material/sweep/display/composite, full/region uploads including normal
   map slot 9 and light-direction field slot 10); `Passes` holds config,
-  shader byte cache, the 256-byte uniform shadow and `clear_needed`, while
-  GPU handles live in `GpuHost`.
+  shader byte cache, the 256-byte uniform shadow, `clear_needed`, overlay
+  on/dims and capture on/dims, while GPU handles live in `GpuHost`.
+  `src/ui_overlay.blood` + `ui_overlay_tests.blood` + `ui_raster.c`: reusable
+  premultiplied RGBA8 software canvas (8×8 bitmap font, panels/rects/lines/
+  arrows/circles/capsules/text, dirty rect lists, formatting, layout helpers);
+  `UiRaster` C clear/fill/text rasterizer (FFI `ui_*`, `ui_raster.c` in
+  `c_sources`). `src/debug_draw.blood` + `debug_draw_tests.blood`: debug
+  flag/layer registries, `ViewMap`, world primitives, `DebugRay`/`RayTrace`
+  and tile/physics/ray/light/label layers. `src/debug_ui.blood`: `DebugUi`,
+  120-frame perf ring, compact 1×/2× menu/HUD, overlay build.
+  `src/logo.blood` + `logo_tests.blood`: procedural pixel-art Blood wordmark,
+  drips, HUD drop mark and `B2D_DEBUG_LOGO` toggle.
   `src/bgpu_host.blood`: Blood-native bgpu renderer/host (linear `GpuHost`
-  owning Instance/Adapter/Device/Surface; fixed 9-entry bind layout, shader/
+  owning Instance/Adapter/Device/Surface; fixed 10-entry bind layout, shader/
   pipeline/texture/bind tables, 1 MiB uniform arena with 256-byte dynamic
-  offset snapshots, compute+composite submission, offscreen headless target,
+  offset snapshots, compute+composite submission, offscreen/capture targets,
   aligned readback, timestamp query set + async map readback, surface resize).
   `src/main.blood` + `src/passes.blood`: thin native shell (bgpu_window event
-  loop + SDL3 audio/gamepad, capture/headless/bench commands).
+  loop + SDL3 audio/gamepad, fullscreen toggle, F1–F3/menu input, debug env,
+  overlay build/upload, capture/headless/bench commands).
   `workspace.blood` + `vendor/bgpu/`: pinned bgpu v0.1.5 (MIT, commit
   `320d8dc0f6cac5428bd3a4b7a96ba4095af1cdbd`) packages bnaga, bgpu-types,
   bgpu-vk, bgpu-d3d12, bgpu-gl, bgpu-metal, bgpu-hal, bgpu-core, bgpu,
-  bgpu-window; only `bgpu-window` has a local patch (`Window.set_title` for
-  X11/Win32/AppKit/Wayland).
+  bgpu-window; `bgpu-window` has local patches `Window.set_title`,
+  `WindowOptions.fullscreen`/`Window.set_fullscreen`/`Window.is_fullscreen`
+  (X11 EWMH fullscreen + move/resize, Wayland xdg_toplevel opcodes 11/12,
+  Win32 borderless popup + SetWindowLongPtrA/SetWindowPos, AppKit
+  toggleFullScreen:).
   `src/phys_harness.blood` + `src/phys_tests.blood`: native `--phystest`
   arena and pure helper unit tests.
 - `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
@@ -133,7 +159,7 @@ nothing links or calls them. The web/WASM target was dropped for now
   them to change; the snapshot already happened.
 - Workspace/testing: vendored bgpu packages are workspace members, so
   `$BLOOD test` runs their tests too; use `$BLOOD test bloodrc2` for this
-  project's 74 tests. `$BLOOD check` covers the whole workspace.
+  project's 94 tests. `$BLOOD check` covers the whole workspace.
 - Surface/resize: `bgpu_window.Window.next_event` emits `.Resized`; call
   `gpu_host_resize(mut h, w, h)` to reconfigure the surface. Window frames
   acquire surface texture, render, submit and `present_with_status` inside
@@ -147,7 +173,28 @@ nothing links or calls them. The web/WASM target was dropped for now
   resolves to a 32-byte buffer and starts `map_async(.Read)`; `gpu_time_ns`
   polls non-stallingly (`poll(.Poll)`), reads/unmaps when `Mapped`, scales
   ticks by `device.get_timestamp_period()` and returns `[compute_ns, draw_ns]`.
-  Window `P` retains the latest delivered sample; `--bench` prints p50/max.
+  Window `P` and the debug HUD/menu retain the latest delivered sample;
+  `--bench` prints p50/max (plus overlay build/upload when debug UI visible).
+- Debug overlay architecture: native output-resolution RGBA8 canvas
+  (`out_w×out_h`, premultiplied) in texture slot 11 (10-entry bind group adds
+  binding 9 = overlay), sampled 1:1 nearest in `composite.wgsl` binding 9;
+  frame-uniform bit 31 enables it, so overlay-off skips canvas build/upload
+  and stays pixel-identical. `Canvas` dirty rects upload via
+  `Passes.set_overlay_rects`/`gpu_upload_tex_rect` using the full canvas row
+  stride (host validates needed bytes as `(h-1)*row_bytes + w*4`); texture
+  slot 12 is the optional `B2D_SIZE` capture target (`configure_capture`,
+  `gpu_draw` target slot 12 when headless+capture_on; readback supports
+  offscreen or slot targets). `Game.trace`/`PlayerDrive.trace` record 16
+  fixed raycasts in `game_core` (same Box2D calls, no physics change);
+  `debug_draw` layers consume them. `UiRaster` must be provided in `main`
+  and in Canvas tests (`provide { UiRaster }`).
+- Fullscreen: default window opens fullscreen desktop (bgpu `WindowOptions
+  fullscreen: true`; no SDL video window); F11 or Alt+Enter calls
+  `Window.set_fullscreen`, then main re-queries `Window.size()` and calls
+  `gpu_host_resize`. X11 sends `_NET_WM_STATE_FULLSCREEN` and sets 0,0/screen
+  size (works with/without a WM); Wayland requests xdg_toplevel set/unset
+  fullscreen and relies on configure Resized; Win32 switches WS_POPUP style
+  at monitor size; AppKit uses `toggleFullScreen:`.
 - Window/input: keys from `bgpu_window` are uppercase `Char(u8)` for letters/
   digits and `Other(u32)` for symbols (`[`/`]` 91/93 or 219/221 on Win32);
   left mouse is `.Left` on `.MouseButton`; click still spawns the spatial
@@ -166,7 +213,11 @@ nothing links or calls them. The web/WASM target was dropped for now
   (was unused `los_soft`), 244 = core_gain, 248/252 = wall depth/fade
   (keep wall_depth <= tile width to avoid see-through walls).
 - Native hotkeys: 1..5 quality presets, [ ] cycle, P frame-time summary,
-  H help; window title shows current preset/grid/dirs.
+  H/? help, F1 debug menu, F2 HUD, F3 world layers, F11/Alt+Enter fullscreen,
+  Esc closes menu else quits; window title shows current preset/grid/dirs.
+  Menu: Up/Down or W/S move, Left/Right/A/D/Enter/Space adjust/toggle,
+  digits 1..9 activate row, mouse hover highlights and click activates;
+  menu open suppresses gameplay input and click-sound spawning.
 - Physics is Box2D 3.2 C (`src/box2d.blood`, 29 raw bindings: capsule,
   force/torque/mass/rotation, query cast; no joints/CCD/contact-events yet)
   with greedy solid rectangles/platform boxes. Filter categories: 1 tile,
@@ -259,9 +310,10 @@ nothing links or calls them. The web/WASM target was dropped for now
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
   via binding 5. Mask textures are 1280×1280 RGBA16F slots 6/7/8, computed `(mw+7)/8 × (mh+7)/8`
   dispatch grid (5 mask dispatches). Visibility is purely multiplicative.
-  Fixed bind layout has 9 entries in `src/bgpu_host.blood` (0/1/2 sampled,
+  Fixed bind layout has 10 entries in `src/bgpu_host.blood` (0/1/2 sampled,
   3 dynamic uniform arena, 4 rgba16float storage, 5/6/7 sampled, 8 second
-  rgba16float storage; missing entries default 1×1 sample/storage). No exact emitter cone mask, no
+  rgba16float storage, 9 sampled overlay; missing entries default 1×1
+  sample/storage). No exact emitter cone mask, no
   memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
   subtle dark-gated radius 64/gain 0.28.
@@ -281,7 +333,7 @@ nothing links or calls them. The web/WASM target was dropped for now
   sweep bins, |v| = confidence; written by `project.wgsl` binding 8, sampled
   by `composite.wgsl` binding 7). `composite.wgsl` binds normal at binding 6;
   project `b2 = [2,3,1,0,4,6,7,8,10]`, composite
-  `b3 = [0,4,1,0,6,7,9,10]`. Composite multiplies swept/beam diffuse by
+  `b3 = [0,4,1,0,6,7,9,10,8,11]` (binding 9 = overlay slot 11). Composite multiplies swept/beam diffuse by
   `clamp(N.z + 0.85*dot(N.xy, dir)*conf, 0.05, 2)` (personal 0.55, beam dir
   toward player) and adds Blinn-Phong `pow(N·H, mix(10,52,spec_mask)) *
   spec_mask * spec_gain` (lamp term tinted by swept radiance * confidence;
@@ -311,7 +363,8 @@ nothing links or calls them. The web/WASM target was dropped for now
   bgpu is vendored source under `vendor/bgpu/`; Windows no longer needs a
   wgpu-native DLL, but still needs SDL3 + box2d link libraries (and Vulkan/
   D3D12 are loaded by bgpu at runtime); Windows build remains unverified.
-  Local vendor patch: `Window.set_title` in `bgpu-window`.
+  Local vendor patches: `Window.set_title` and fullscreen support in
+  `bgpu-window`.
 - Do not commit `.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
 - Tileset atlas layout constants are duplicated in `tools/gen_tileset.py` and

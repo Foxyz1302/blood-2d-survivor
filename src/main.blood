@@ -66,7 +66,7 @@ priv fn key_bit(key: bgpu_window.Key) -> u32 {
 const NATIVE_PRESET_COUNT: u32 = 5u32
 const FRAME_STATS_WINDOW: u64 = 300u64
 
-priv fn preset_label(idx: u32) -> str {
+pub fn preset_label(idx: u32) -> str {
     if idx == 0u32 { return "Minimal" }
     if idx == 1u32 { return "Low" }
     if idx == 2u32 { return "Medium" }
@@ -74,7 +74,7 @@ priv fn preset_label(idx: u32) -> str {
     "Ultra"
 }
 
-priv fn preset_dims(idx: u32) -> (u32, u32, u32) {
+pub fn preset_dims(idx: u32) -> (u32, u32, u32) {
     if idx == 0u32 { return (128u32, 56u32, 8u32) }
     if idx == 1u32 { return (256u32, 112u32, 8u32) }
     if idx == 2u32 { return (256u32, 112u32, 16u32) }
@@ -91,7 +91,8 @@ priv fn update_window_title(win: bgpu_window.Window, idx: u32) needs { WindowApi
 
 priv fn print_hotkeys() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("native presets: 1 Minimal 128x56 d8 | 2 Low 256x112 d8 | 3 Medium 256x112 d16 | 4 High 512x224 d8 | 5 Ultra 512x224 d16")
-    std.sys.Stdio.eprintln("hotkeys: [ / ] cycle quality | P frame-time summary | H or ? help | Esc quit")
+    std.sys.Stdio.eprintln("hotkeys: [ / ] cycle quality | P frame-time summary | H or ? help | F1 debug menu | F2 HUD | F3 debug draw | F11/Alt+Enter fullscreen | Esc quit/close menu")
+    std.sys.Stdio.eprintln("debug env: B2D_DEBUG_UI=1|hud|menu|all  B2D_DEBUG_DRAW=tiles,physics,rays,lights,labels,all|none  B2D_DEBUG_LOGO=0|1  B2D_SIZE=WxH (capture)")
 }
 
 priv fn print_frame_stats(samples: [u64], count: u64, total: u64) needs { std.sys.Stdio } {
@@ -139,7 +140,96 @@ priv fn close_input_audio(mut a: Audio, pad: u64) needs { SdlAudio, SdlPad } {
     if a.stream != 0u64 { audio_close(mut a) }
 }
 
-priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> u8 needs { WindowApi, Sdl, SdlAudio, SdlPad, Box2d, std.sys.Fs, std.sys.Stdio } {
+priv fn env_debug_ui() -> DebugUi needs { std.sys.Env } {
+    let ui_raw = std.sys.Env.var("B2D_DEBUG_UI")
+    let draw_raw = std.sys.Env.var("B2D_DEBUG_DRAW")
+    let ui_s = if ui_raw is .Some(v) { v } else { "" }
+    let draw_s = if draw_raw is .Some(v) { v } else { "" }
+    let d = debug_ui_new()
+    d.apply_flags(debug_flags_parse(ui_s, draw_s))
+    let logo_raw = std.sys.Env.var("B2D_DEBUG_LOGO")
+    if logo_raw is .Some(v) { d.logo_on = logo_flag_enabled(v) }
+    d
+}
+
+priv fn env_capture_size() -> (u32, u32) needs { std.sys.Env, std.sys.Stdio } {
+    let raw = std.sys.Env.var("B2D_SIZE")
+    if raw is .Some(v) {
+        let parts = v.split("x")
+        if parts.len() == 2u64 && parts[0].len() > 0u64 && parts[1].len() > 0u64 {
+            let w: Option<u64> = try { .Some(std.num.parse_u64(parts[0])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if w is .Some(wv) {
+                let h: Option<u64> = try { .Some(std.num.parse_u64(parts[1])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                if h is .Some(hv) {
+                    if wv >= 64u64 && hv >= 64u64 && wv <= 4096u64 && hv <= 4096u64 {
+                        return (wv.to_u32(), hv.to_u32())
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("v2: ignored bad B2D_SIZE (expected WxH in 64..4096)")
+    }
+    (SCENE_W.to_u32(), SCENE_H.to_u32())
+}
+
+priv fn key_is_f(key: bgpu_window.Key, n: u32) -> bool {
+    if key is .Other(code) {
+        if std.os.target() is .Windows {
+            if n == 1u32 { return code == 112u32 }
+            if n == 2u32 { return code == 113u32 }
+            if n == 3u32 { return code == 114u32 }
+            if n == 11u32 { return code == 122u32 }
+            return false
+        }
+        if std.os.target() is .Linux {
+            return code == 65470u32 + (n - 1u32)
+        }
+        if std.os.target() is .MacOs {
+            let mc: u32 = if n == 1u32 { 122u32 } else if n == 2u32 { 120u32 } else if n == 3u32 { 99u32 } else if n == 11u32 { 103u32 } else { 0u32 }
+            return mc != 0u32 && code == mc
+        }
+    }
+    false
+}
+
+priv fn toggle_fullscreen(mut h: GpuHost, mut win: bgpu_window.Window) needs { GpuApi, WindowApi } {
+    let on = !bgpu_window.Window.is_fullscreen(win)
+    bgpu_window.Window.set_fullscreen(mut win, on)
+    let (nw, nh) = bgpu_window.Window.size(win)
+    if nw > 0u32 && nh > 0u32 { gpu_host_resize(mut h, nw, nh) }
+}
+
+priv fn debug_activate_row(mut g: Game, mut d: DebugUi, mut h: GpuHost, win: bgpu_window.Window, row: u32, delta: i32, quality: u32) -> u32 needs { GpuApi, WindowApi, std.sys.Stdio } {
+    if row >= menu_row_count() { return quality }
+    let mut_q = quality
+    let act = menu_row_action(row)
+    if act == ACT_TOGGLE_LAYER {
+        d.layers = dbg_toggle(d.layers, menu_row_bit(row))
+    } else if act == ACT_TOGGLE_HUD {
+        d.hud_on = !d.hud_on
+    } else if act == ACT_TOGGLE_LOGO {
+        d.logo_on = !d.logo_on
+    } else if act == ACT_CYCLE_FLASH {
+        let step = if delta < 0i32 { 3i32 } else { 1i32 }
+        let raw = g.flash_mode.to_i32() + step
+        g.flash_mode = (((raw % 4i32) + 4i32) % 4i32).to_u32()
+    } else if act == ACT_CYCLE_HOVER {
+        g.hover_enabled = !g.hover_enabled
+    } else if act == ACT_CYCLE_QUALITY {
+        let nq = quality_cycle(mut_q, delta)
+        if nq != mut_q {
+            mut_q = nq
+            apply_native_quality(mut g, mut h, win, mut_q)
+        }
+    } else if act == ACT_CLOSE_MENU {
+        d.menu_open = false
+    }
+    d.quality = mut_q
+    d.sync_scene(g)
+    mut_q
+}
+
+priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> u8 needs { WindowApi, Sdl, SdlAudio, SdlPad, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let audio = audio_open()
     let pad = SdlPad.open_gamepad(0u32)
     let (init_w, init_h) = bgpu_window.Window.size(win)
@@ -150,6 +240,7 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
     let last_gpu = Vec.filled<u64>(2, 0u64)
     let have_gpu: bool = false
     let held: u32 = 0u32
+    let alt_down: bool = false
     let last = Sdl.ticks_ns()
     let audio_last = last
     let acc: u64 = 0u64
@@ -157,6 +248,9 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
     let frame_count: u64 = 0u64
     let quality: u32 = 4u32
     let quit: bool = false
+    let debug = env_debug_ui()
+    debug.live = true
+    debug.quality = quality
     update_window_title(win, quality)
     print_hotkeys()
     while !quit && bgpu_window.Window.is_open(win) {
@@ -170,89 +264,139 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
                 .Resized { width, height } => { gpu_host_resize(mut h, width, height) },
                 .Key { key, pressed } => {
                     let bit = key_bit(key)
-                    if pressed {
-                        let first_down = (held & bit) == 0u32
-                        if first_down && bit == IN_VISION { audio_tone(mut audio, 660.0, 0.05, 0.14) }
-                        if first_down && bit == IN_RESTART { audio_noise(mut audio, 0.09, 0.18) }
-                        if key is .Escape { quit = true }
-                        match key {
-                            .Char(80u8) => {
-                                print_frame_stats(frame_samples, frame_count, frame_total)
-                                if gpu_time_ns(mut h, mut GPU_TIMES.slice_mut(0, 2)) == 1 {
-                                    last_gpu[0] = GPU_TIMES[0]
-                                    last_gpu[1] = GPU_TIMES[1]
-                                    have_gpu = true
-                                }
-                                if have_gpu {
-                                    let r2: f64 = 100.0
-                                    let c_ms = last_gpu[0].to_f64() / 1000000.0
-                                    let d_ms = last_gpu[1].to_f64() / 1000000.0
-                                    std.sys.Stdio.eprintln("gpu-time: compute=${std.f64.round(c_ms * r2) / r2} ms draw=${std.f64.round(d_ms * r2) / r2} ms")
-                                } else {
-                                    std.sys.Stdio.eprintln("gpu-time: unavailable (timestamp query unsupported)")
-                                }
-                            },
-                            .Char(72u8) => print_hotkeys(),
-                            .Char(49u8) => {
-                                if quality != 0u32 {
-                                    quality = 0u32
+                    if key is .Alt { alt_down = pressed }
+                    if key_is_f(key, 11u32) && pressed {
+                        toggle_fullscreen(mut h, mut win)
+                    } else if pressed && key is .Enter && alt_down {
+                        toggle_fullscreen(mut h, mut win)
+                    } else if pressed && key_is_f(key, 1u32) {
+                        debug.menu_open = !debug.menu_open
+                        debug.hover_row = -1i32
+                    } else if pressed && key_is_f(key, 2u32) {
+                        debug.hud_on = !debug.hud_on
+                    } else if pressed && key_is_f(key, 3u32) {
+                        debug.layers = if debug.layers != 0u32 { 0u32 } else { DBG_TILES | DBG_PHYSICS | DBG_RAYS }
+                    } else if pressed && key is .Escape {
+                        if debug.menu_open {
+                            debug.menu_open = false
+                        } else {
+                            quit = true
+                        }
+                    } else if debug.menu_open {
+                        if pressed {
+                            if key is .Up || key is .Char(87u8) {
+                                debug.cursor = menu_cursor_step(debug.cursor, -1i32)
+                            } else if key is .Down || key is .Char(83u8) {
+                                debug.cursor = menu_cursor_step(debug.cursor, 1i32)
+                            } else if key is .Left || key is .Char(65u8) {
+                                quality = debug_activate_row(mut g, mut debug, mut h, win, debug.cursor, -1i32, quality)
+                            } else if key is .Right || key is .Char(68u8) || key is .Enter || key is .Space {
+                                quality = debug_activate_row(mut g, mut debug, mut h, win, debug.cursor, 1i32, quality)
+                            } else if key is .Char(49u8) || key is .Char(50u8) || key is .Char(51u8) || key is .Char(52u8) || key is .Char(53u8) || key is .Char(54u8) || key is .Char(55u8) || key is .Char(56u8) || key is .Char(57u8) {
+                                let .Char(dc) = key else { continue }
+                                let row = dc.to_u32() - 49u32
+                                debug.cursor = row
+                                quality = debug_activate_row(mut g, mut debug, mut h, win, row, 1i32, quality)
+                            }
+                        }
+                    } else {
+                        if pressed {
+                            let first_down = (held & bit) == 0u32
+                            if first_down && bit == IN_VISION { audio_tone(mut audio, 660.0, 0.05, 0.14) }
+                            if first_down && bit == IN_RESTART { audio_noise(mut audio, 0.09, 0.18) }
+                            match key {
+                                .Char(80u8) => {
+                                    print_frame_stats(frame_samples, frame_count, frame_total)
+                                    if gpu_time_ns(mut h, mut GPU_TIMES.slice_mut(0, 2)) == 1 {
+                                        last_gpu[0] = GPU_TIMES[0]
+                                        last_gpu[1] = GPU_TIMES[1]
+                                        have_gpu = true
+                                    }
+                                    if have_gpu {
+                                        let r2: f64 = 100.0
+                                        let c_ms = last_gpu[0].to_f64() / 1000000.0
+                                        let d_ms = last_gpu[1].to_f64() / 1000000.0
+                                        std.sys.Stdio.eprintln("gpu-time: compute=${std.f64.round(c_ms * r2) / r2} ms draw=${std.f64.round(d_ms * r2) / r2} ms")
+                                    } else {
+                                        std.sys.Stdio.eprintln("gpu-time: unavailable (timestamp query unsupported)")
+                                    }
+                                },
+                                .Char(72u8) => print_hotkeys(),
+                                .Other(63u32) => print_hotkeys(),
+                                .Char(49u8) => {
+                                    if quality != 0u32 {
+                                        quality = 0u32
+                                        debug.quality = quality
+                                        apply_native_quality(mut g, mut h, win, quality)
+                                    }
+                                },
+                                .Char(50u8) => {
+                                    if quality != 1u32 {
+                                        quality = 1u32
+                                        debug.quality = quality
+                                        apply_native_quality(mut g, mut h, win, quality)
+                                    }
+                                },
+                                .Char(51u8) => {
+                                    if quality != 2u32 {
+                                        quality = 2u32
+                                        debug.quality = quality
+                                        apply_native_quality(mut g, mut h, win, quality)
+                                    }
+                                },
+                                .Char(52u8) => {
+                                    if quality != 3u32 {
+                                        quality = 3u32
+                                        debug.quality = quality
+                                        apply_native_quality(mut g, mut h, win, quality)
+                                    }
+                                },
+                                .Char(53u8) => {
+                                    if quality != 4u32 {
+                                        quality = 4u32
+                                        debug.quality = quality
+                                        apply_native_quality(mut g, mut h, win, quality)
+                                    }
+                                },
+                                .Char(91u8) => {
+                                    quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
+                                    debug.quality = quality
                                     apply_native_quality(mut g, mut h, win, quality)
-                                }
-                            },
-                            .Char(50u8) => {
-                                if quality != 1u32 {
-                                    quality = 1u32
+                                },
+                                .Char(93u8) => {
+                                    quality = (quality + 1u32) % NATIVE_PRESET_COUNT
+                                    debug.quality = quality
                                     apply_native_quality(mut g, mut h, win, quality)
-                                }
-                            },
-                            .Char(51u8) => {
-                                if quality != 2u32 {
-                                    quality = 2u32
+                                },
+                                .Other(91u32) => {
+                                    quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
+                                    debug.quality = quality
                                     apply_native_quality(mut g, mut h, win, quality)
-                                }
-                            },
-                            .Char(52u8) => {
-                                if quality != 3u32 {
-                                    quality = 3u32
+                                },
+                                .Other(93u32) => {
+                                    quality = (quality + 1u32) % NATIVE_PRESET_COUNT
+                                    debug.quality = quality
                                     apply_native_quality(mut g, mut h, win, quality)
-                                }
-                            },
-                            .Char(53u8) => {
-                                if quality != 4u32 {
-                                    quality = 4u32
+                                },
+                                .Other(219u32) => {
+                                    quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
+                                    debug.quality = quality
                                     apply_native_quality(mut g, mut h, win, quality)
-                                }
-                            },
-                            .Char(91u8) => {
-                                quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
-                                apply_native_quality(mut g, mut h, win, quality)
-                            },
-                            .Char(93u8) => {
-                                quality = (quality + 1u32) % NATIVE_PRESET_COUNT
-                                apply_native_quality(mut g, mut h, win, quality)
-                            },
-                            .Other(91u32) => {
-                                quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
-                                apply_native_quality(mut g, mut h, win, quality)
-                            },
-                            .Other(93u32) => {
-                                quality = (quality + 1u32) % NATIVE_PRESET_COUNT
-                                apply_native_quality(mut g, mut h, win, quality)
-                            },
-                            .Other(219u32) => {
-                                quality = (quality + NATIVE_PRESET_COUNT - 1u32) % NATIVE_PRESET_COUNT
-                                apply_native_quality(mut g, mut h, win, quality)
-                            },
-                            .Other(221u32) => {
-                                quality = (quality + 1u32) % NATIVE_PRESET_COUNT
-                                apply_native_quality(mut g, mut h, win, quality)
-                            },
-                            .Other(63u32) => print_hotkeys(),
-                            _ => ()
+                                },
+                                .Other(221u32) => {
+                                    quality = (quality + 1u32) % NATIVE_PRESET_COUNT
+                                    debug.quality = quality
+                                    apply_native_quality(mut g, mut h, win, quality)
+                                },
+                                _ => ()
+                            }
+                        }
+                        if bit != 0u32 {
+                            if pressed { held = held | bit } else { held = held & (0xFFFFFFFFu32 ^ bit) }
                         }
                     }
-                    if bit != 0u32 {
-                        if pressed { held = held | bit } else { held = held & (0xFFFFFFFFu32 ^ bit) }
+                    if debug.menu_open && bit != 0u32 && !pressed {
+                        held = held & (0xFFFFFFFFu32 ^ bit)
                     }
                 },
                 .MouseMoved { x, y } => {
@@ -268,13 +412,20 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
         }
         if quit || !bgpu_window.Window.is_open(win) { break }
         let now = Sdl.ticks_ns()
+        let frame_ns = now - last
         let audio_frames = audio_frames_for_ns(now - audio_last)
         audio_last = now
-        let frame_dt = (now - last).to_f32() / 1000000000.0
-        acc += now - last
+        let frame_dt = frame_ns.to_f32() / 1000000000.0
+        acc += frame_ns
         last = now
+        let (win_w, win_h) = bgpu_window.Window.size(win)
+        let out_w = if win_w > 0u32 { win_w } else { SCENE_W.to_u32() }
+        let out_h = if win_h > 0u32 { win_h } else { SCENE_H.to_u32() }
+        let ui_sc = ui_scale(out_w, out_h)
+        debug.hover_row = if debug.menu_open { menu_mouse_row(mouse_x, mouse_y, out_w, out_h, ui_sc) } else { -1i32 }
         let pad_input = if pad != 0u64 { pad_read(pad) } else { 0u32 }
-        let frame_input = held | pad_input
+        let frame_input = if debug.menu_open { 0u32 } else { held | pad_input }
+        let step_t0 = std.perf.now_ns()
         let steps: u64 = 0u64
         while acc >= 16666667u64 && steps < 5u64 {
             step(mut g, frame_input, DT)
@@ -282,13 +433,11 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
             steps += 1u64
         }
         if steps == 5u64 { acc = 0u64 }
+        let step_ns = std.perf.now_ns() - step_t0
         if g.jump_fx > 0u32 {
             g.jump_fx = 0u32
             audio_tone(mut audio, 480.0, 0.035, 0.06)
         }
-        let (win_w, win_h) = bgpu_window.Window.size(win)
-        let out_w = if win_w > 0u32 { win_w } else { SCENE_W.to_u32() }
-        let out_h = if win_h > 0u32 { win_h } else { SCENE_H.to_u32() }
         reload_assets(mut g, mut h)
         let alpha = std.num.clamp(acc.to_f32() / 16666667.0, 0.0, 1.0)
         let ipx = g.prev_px + (g.px - g.prev_px) * alpha
@@ -297,21 +446,37 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
         let (vx, vy_cam, vw, vh) = camera_view(g.cam_x, g.cam_y, out_w, out_h)
         update_facing(mut g, mouse_x, mouse_y, true, ipx, ipy, vx, vy_cam, vw, vh, out_w, out_h)
         if click {
-            let (wx0, wy0) = window_to_world(mouse_x, mouse_y, out_w, out_h, vx, vy_cam, vw, vh)
-            let (wx, wy) = sound_clamp_to_scene(wx0, wy0)
-            let ev = SoundEvent {
-                x: wx,
-                y: wy,
-                freq: test_click_freq(wx, wy),
-                dur: 0.18,
-                gain: 0.5
+            if debug.menu_open {
+                if debug.hover_row >= 0i32 {
+                    quality = debug_activate_row(mut g, mut debug, mut h, win, debug.hover_row.to_u32(), 1i32, quality)
+                }
+            } else {
+                let (wx0, wy0) = window_to_world(mouse_x, mouse_y, out_w, out_h, vx, vy_cam, vw, vh)
+                let (wx, wy) = sound_clamp_to_scene(wx0, wy0)
+                let ev = SoundEvent {
+                    x: wx,
+                    y: wy,
+                    freq: test_click_freq(wx, wy),
+                    dur: 0.18,
+                    gain: 0.5
+                }
+                let mix = sound_propagate(g.tiles.view_of(), COLS, ROWS, ipx, ipy, wx, wy)
+                let _ = audio_play_sound(mut audio, ev, mix)
+                std.sys.Stdio.eprintln("click sound: src=(${f3(wx)},${f3(wy)}) listener=(${f3(ipx)},${f3(ipy)}) dist=${f3(mix.dist)} dist_gain=${f3(mix.dist_gain)} occl=${mix.occl_tiles} occl_gain=${f3(mix.occl_gain)} cutoff=${f3(mix.cutoff_hz)} pan=${f3(mix.pan)} L=${f3(mix.pan_l)} R=${f3(mix.pan_r)} total=${f3(mix.total_gain)} amp_l=${f3(ev.gain * mix.total_gain * mix.pan_l)} amp_r=${f3(ev.gain * mix.total_gain * mix.pan_r)}")
             }
-            let mix = sound_propagate(g.tiles.view_of(), COLS, ROWS, ipx, ipy, wx, wy)
-            let _ = audio_play_sound(mut audio, ev, mix)
-            std.sys.Stdio.eprintln("click sound: src=(${f3(wx)},${f3(wy)}) listener=(${f3(ipx)},${f3(ipy)}) dist=${f3(mix.dist)} dist_gain=${f3(mix.dist_gain)} occl=${mix.occl_tiles} occl_gain=${f3(mix.occl_gain)} cutoff=${f3(mix.cutoff_hz)} pan=${f3(mix.pan)} L=${f3(mix.pan_l)} R=${f3(mix.pan_r)} total=${f3(mix.total_gain)} amp_l=${f3(ev.gain * mix.total_gain * mix.pan_l)} amp_r=${f3(ev.gain * mix.total_gain * mix.pan_r)}")
         }
         let fx = std.f32.cos(g.facing)
         let fy = std.f32.sin(g.facing)
+        let ui_t0 = Sdl.ticks_ns()
+        if debug_ui_visible(debug) {
+            debug.sync_scene(g)
+            debug.quality = quality
+            debug.build_overlay(g, vx, vy_cam, vw, vh, out_w, out_h)
+            Passes.set_overlay_rects(mut g.passes, mut h, debug.canvas.px.view_of(), debug.out_w, debug.out_h, debug.canvas.up)
+        } else {
+            Passes.clear_overlay(mut g.passes)
+        }
+        let ui_ns = Sdl.ticks_ns() - ui_t0
         let ft0 = Sdl.ticks_ns()
         let _ = Passes.frame(mut g.passes, mut h, g.albedo, g.occ, g.normal, g.dirty, g.dirty_rects.view_of(), ipx, ipy, fx, fy, g.tilt, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, false)
         if gpu_time_ns(mut h, mut GPU_TIMES.slice_mut(0, 2)) == 1 {
@@ -327,6 +492,10 @@ priv fn run_window(mut g: Game, mut h: GpuHost, mut win: bgpu_window.Window) -> 
         if frame_total % FRAME_STATS_WINDOW == 0u64 {
             print_frame_stats(frame_samples, frame_count, frame_total)
         }
+        perf_ring_push(mut debug.perf, frame_ns)
+        debug.frame_ms = frame_ns.to_f32() / 1000000.0
+        debug.sync_perf(step_ns.to_f32() / 1000000.0, ft_ns.to_f32() / 1000000.0, ui_ns.to_f32() / 1000000.0, last_gpu[0].to_f32() / 1000000.0, last_gpu[1].to_f32() / 1000000.0, have_gpu)
+        debug.quality = quality
         g.dirty = false
         g.dirty_rects.clear()
         if audio.stream != 0u64 { let _ = audio_pump(mut audio, audio_frames) }
@@ -419,10 +588,10 @@ priv fn scripted_input(i: u64, dark: bool) -> u32 {
     input
 }
 
-priv fn render_readback(mut g: Game, mut h: GpuHost) -> u8 needs { GpuApi, Box2d, std.sys.Stdio, std.sys.Env } {
+priv fn render_readback(mut g: Game, mut h: GpuHost, mut d: DebugUi, out_w: u32, out_h: u32) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Stdio, std.sys.Env } {
     let fx = std.f32.cos(g.facing)
     let fy = std.f32.sin(g.facing)
-    let (vx, vy_cam, vw, vh) = camera_view(g.px, g.py, SCENE_W.to_u32(), SCENE_H.to_u32())
+    let (vx, vy_cam, vw, vh) = camera_view(g.px, g.py, out_w, out_h)
     let settle_raw = std.sys.Env.var("B2D_SETTLE")
     let settle: u64 = 4u64
     if settle_raw is .Some(v) {
@@ -432,30 +601,45 @@ priv fn render_readback(mut g: Game, mut h: GpuHost) -> u8 needs { GpuApi, Box2d
         }
         settle = if n == 0u64 { 1u64 } else { n }
     }
+    Passes.configure_capture(mut g.passes, mut h, out_w, out_h)
+    d.live = false
+    d.quality = 4u32
+    d.sync_scene(g)
+    if debug_ui_visible(d) {
+        d.build_overlay(g, vx, vy_cam, vw, vh, out_w, out_h)
+        Passes.set_overlay_rects(mut g.passes, mut h, d.canvas.px.view_of(), d.out_w, d.out_h, d.canvas.up)
+    } else {
+        Passes.clear_overlay(mut g.passes)
+    }
     let k: u64 = 0u64
     while k < settle {
         let up: bool = g.dirty && k == 0u64
-        let _ = Passes.frame(mut g.passes, mut h, g.albedo, g.occ, g.normal, up, g.dirty_rects.view_of(), g.px, g.py, fx, fy, g.tilt, g.flash_mode, g.time, vx, vy_cam, vw, vh, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
+        let _ = Passes.frame(mut g.passes, mut h, g.albedo, g.occ, g.normal, up, g.dirty_rects.view_of(), g.px, g.py, fx, fy, g.tilt, g.flash_mode, g.time, vx, vy_cam, vw, vh, out_w, out_h, true)
         if k == 0u64 {
             g.dirty = false
             g.dirty_rects.clear()
         }
         k += 1u64
     }
-    let img = gpu_readback(mut h)
-    if img.len() != SCENE_RGBA {
-        std.sys.Stdio.eprintln("v2: readback failed")
-        return 1
-    }
-    g.albedo = img
     0
 }
 
-priv fn write_ppm(out: str, rgba: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let ppm: Vec<u8> = Vec.with_capacity(SCENE_PIXELS * 3u64 + 32u64)
-    for b in std.bytes.of_str("P6\n${SCENE_W} ${SCENE_H}\n255\n") { ppm.push(b) }
+priv fn readback_capture(mut h: GpuHost, out_w: u32, out_h: u32) -> (u8, Vec<u8>) needs { GpuApi, std.sys.Stdio } {
+    let len = out_w.to_u64() * out_h.to_u64() * 4u64
+    let rgba = gpu_readback(mut h)
+    if rgba.len() != len {
+        std.sys.Stdio.eprintln("v2: readback failed")
+        return (1u8, Vec.filled(len, 0u8))
+    }
+    (0u8, move rgba)
+}
+
+priv fn write_ppm(out: str, rgba: [u8], w: u32, h: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pixels = w.to_u64() * h.to_u64()
+    let ppm: Vec<u8> = Vec.with_capacity(pixels * 3u64 + 32u64)
+    for b in std.bytes.of_str("P6\n${w} ${h}\n255\n") { ppm.push(b) }
     let p: u64 = 0u64
-    while p < SCENE_PIXELS {
+    while p < pixels {
         ppm.push(rgba[p * 4u64])
         ppm.push(rgba[p * 4u64 + 1u64])
         ppm.push(rgba[p * 4u64 + 2u64])
@@ -465,10 +649,10 @@ priv fn write_ppm(out: str, rgba: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     0
 }
 
-priv fn write_frame(out: str, move rgba: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn write_frame(out: str, move rgba: Vec<u8>, w: u32, h: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if out.ends_with(".png") {
         let png = try {
-            image.png_encode(image.Image { w: SCENE_W.to_u32(), h: SCENE_H.to_u32(), pixels: move rgba })?
+            image.png_encode(image.Image { w: w, h: h, pixels: move rgba })?
         } catch {
             image.Error.Malformed => {
                 std.sys.Stdio.eprintln("v2: png_encode failed for ${out}")
@@ -486,7 +670,7 @@ priv fn write_frame(out: str, move rgba: Vec<u8>) -> u8 needs { std.sys.Fs, std.
         try { std.sys.Fs.write(out, png)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("v2: cannot write PNG: ${out}"); return 1 } }
         return 0
     }
-    write_ppm(out, rgba.view_of())
+    write_ppm(out, rgba.view_of(), w, h)
 }
 
 priv fn pad3(i: u64) -> str {
@@ -496,17 +680,21 @@ priv fn pad3(i: u64) -> str {
     "${zeros}${s}"
 }
 
-priv fn run_headless(mut g: Game, mut h: GpuHost, frames: u64, out: str, dark: bool) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn run_headless(mut g: Game, mut h: GpuHost, frames: u64, out: str, dark: bool) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let i: u64 = 0u64
     while i < frames {
         step(mut g, scripted_input(i, dark), DT)
         if dark { g.flash_mode = 0u32 }
         i += 1u64
     }
-    if render_readback(mut g, mut h) != 0 { return 1 }
-    let rc = write_ppm(out, g.albedo.view_of())
+    let (out_w, out_h) = env_capture_size()
+    let debug = env_debug_ui()
+    if render_readback(mut g, mut h, mut debug, out_w, out_h) != 0 { return 1 }
+    let cap = readback_capture(mut h, out_w, out_h)
+    if cap.0 != 0u8 { return 1 }
+    let rc = write_ppm(out, cap.1.view_of(), out_w, out_h)
     if rc != 0 { return rc }
-    std.sys.Stdio.eprintln("tick=${g.tick} seed=${g.seed} player=(${g.px},${g.py}) grounded=${g.char.grounded} lamps=${g.emissives.len()} reloads=${g.reloads} flash=${g.flash_mode} jumps=${g.jump_fx}")
+    std.sys.Stdio.eprintln("tick=${g.tick} seed=${g.seed} player=(${g.px},${g.py}) grounded=${g.char.grounded} lamps=${g.emissives.len()} reloads=${g.reloads} flash=${g.flash_mode} jumps=${g.jump_fx} size=${out_w}x${out_h}")
     0
 }
 
@@ -522,7 +710,7 @@ priv fn env_fling_frame() -> Option<u64> needs { std.sys.Env } {
     .None
 }
 
-priv fn run_env_shot(mut g: Game, mut h: GpuHost, spec: str) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn run_env_shot(mut g: Game, mut h: GpuHost, spec: str) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let parts = spec.split(":")
     if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
         std.sys.Stdio.eprintln("v2: B2D_SHOT expects FRAME:path.png")
@@ -539,14 +727,18 @@ priv fn run_env_shot(mut g: Game, mut h: GpuHost, spec: str) -> u8 needs { GpuAp
         step(mut g, scripted_input(i, false), DT)
         i += 1u64
     }
-    if render_readback(mut g, mut h) != 0 { return 1 }
-    let rc = write_frame(parts[1], g.albedo.clone())
+    let (out_w, out_h) = env_capture_size()
+    let debug = env_debug_ui()
+    if render_readback(mut g, mut h, mut debug, out_w, out_h) != 0 { return 1 }
+    let cap = readback_capture(mut h, out_w, out_h)
+    if cap.0 != 0u8 { return 1 }
+    let rc = write_frame(parts[1], move cap.1, out_w, out_h)
     if rc != 0 { return rc }
-    std.sys.Stdio.eprintln("shot: frame=${frame} out=${parts[1]} tick=${g.tick} seed=${g.seed} player=(${g.px},${g.py}) grounded=${g.char.grounded} lamps=${g.emissives.len()} reloads=${g.reloads} flash=${g.flash_mode}")
+    std.sys.Stdio.eprintln("shot: frame=${frame} out=${parts[1]} size=${out_w}x${out_h} tick=${g.tick} seed=${g.seed} player=(${g.px},${g.py}) grounded=${g.char.grounded} lamps=${g.emissives.len()} reloads=${g.reloads} flash=${g.flash_mode}")
     0
 }
 
-priv fn run_env_film(mut g: Game, mut h: GpuHost, spec: str, every_raw: Option<str>) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn run_env_film(mut g: Game, mut h: GpuHost, spec: str, every_raw: Option<str>) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let parts = spec.split(":")
     if parts.len() < 2u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 {
         std.sys.Stdio.eprintln("v2: B2D_FILM expects FRAMES:prefix")
@@ -566,20 +758,24 @@ priv fn run_env_film(mut g: Game, mut h: GpuHost, spec: str, every_raw: Option<s
     }
     let prefix = parts[1]
     let fling = env_fling_frame()
+    let (out_w, out_h) = env_capture_size()
+    let debug = env_debug_ui()
     let i: u64 = 0u64
     while i < frames {
         if fling is .Some(ff) && i == ff { impulse_player(mut g, -700.0, 120.0, 8.5) }
         if (i % every) == 0u64 {
-            if render_readback(mut g, mut h) != 0 { return 1 }
+            if render_readback(mut g, mut h, mut debug, out_w, out_h) != 0 { return 1 }
+            let cap = readback_capture(mut h, out_w, out_h)
+            if cap.0 != 0u8 { return 1 }
             let out = "${prefix}_${pad3(i)}.png"
-            let rc = write_frame(out, g.albedo.clone())
+            let rc = write_frame(out, move cap.1, out_w, out_h)
             if rc != 0 { return rc }
             std.sys.Stdio.eprintln("film: frame=${i} out=${out} tick=${g.tick} player=(${g.px},${g.py})")
         }
         step(mut g, scripted_input(i, false), DT)
         i += 1u64
     }
-    std.sys.Stdio.eprintln("film: done frames=${frames} every=${every} prefix=${prefix}")
+    std.sys.Stdio.eprintln("film: done frames=${frames} every=${every} prefix=${prefix} size=${out_w}x${out_h}")
     0
 }
 
@@ -602,7 +798,26 @@ priv fn run_jump_test(mut g: Game) -> u8 needs { Box2d, std.sys.Stdio } {
     0
 }
 
-priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi, Sdl, Box2d, std.sys.Stdio } {
+priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi, Sdl, UiRaster, Box2d, std.sys.Stdio, std.sys.Env } {
+    let debug = env_debug_ui()
+    let debug_on = debug_ui_visible(debug)
+    debug.live = true
+    let ui_ns_total: u64 = 0u64
+    let ui_build_ns: u64 = 0u64
+    let ui_upload_ns: u64 = 0u64
+    if debug_on {
+        debug.sync_scene(g)
+        let vm_t0 = std.perf.now_ns()
+        debug.build_overlay(g, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32())
+        let vm_t1 = std.perf.now_ns()
+        Passes.set_overlay_rects(mut g.passes, mut h, debug.canvas.px.view_of(), debug.out_w, debug.out_h, debug.canvas.up)
+        let vm_t2 = std.perf.now_ns()
+        ui_build_ns += vm_t1 - vm_t0
+        ui_upload_ns += vm_t2 - vm_t1
+        ui_ns_total += vm_t2 - vm_t0
+    } else {
+        Passes.clear_overlay(mut g.passes)
+    }
     let t0 = std.perf.now_ns()
     let gts = Vec.filled<u64>(2, 0u64)
     let compute_samples = Vec.filled<u64>(frames, 0u64)
@@ -610,6 +825,17 @@ priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi
     let nsamples: u64 = 0u64
     let i: u64 = 0u64
     while i < frames {
+        if debug_on {
+            debug.sync_scene(g)
+            let ui_t0 = std.perf.now_ns()
+            debug.build_overlay(g, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32())
+            let ui_t1 = std.perf.now_ns()
+            Passes.set_overlay_rects(mut g.passes, mut h, debug.canvas.px.view_of(), debug.out_w, debug.out_h, debug.canvas.up)
+            let ui_t2 = std.perf.now_ns()
+            ui_build_ns += ui_t1 - ui_t0
+            ui_upload_ns += ui_t2 - ui_t1
+            ui_ns_total += ui_t2 - ui_t0
+        }
         let _ = Passes.frame(mut g.passes, mut h, g.albedo, g.occ, g.normal, g.dirty, g.dirty_rects.view_of(), g.px, g.py, 1.0, 0.0, g.tilt, g.flash_mode, g.time, 1280.0, 544.0, 1280.0, 544.0, SCENE_W.to_u32(), SCENE_H.to_u32(), true)
         if gpu_time_ns(mut h, mut gts.slice_mut(0, 2)) == 1 {
             compute_samples[nsamples] = gts[0]
@@ -621,7 +847,14 @@ priv fn run_bench(mut g: Game, mut h: GpuHost, frames: u64) -> u8 needs { GpuApi
         i += 1u64
     }
     let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0 / frames.to_f64()
-    std.sys.Stdio.eprintln("bench: ${dt} ms/frame (${frames} frames)")
+    if debug_on {
+        let ui_ms = ui_ns_total.to_f64() / 1000000.0 / frames.to_f64()
+        let ui_b_ms = ui_build_ns.to_f64() / 1000000.0 / frames.to_f64()
+        let ui_u_ms = ui_upload_ns.to_f64() / 1000000.0 / frames.to_f64()
+        std.sys.Stdio.eprintln("bench: ${dt} ms/frame (${frames} frames) overlay=${ui_ms} ms/frame (build=${ui_b_ms} upload=${ui_u_ms})")
+    } else {
+        std.sys.Stdio.eprintln("bench: ${dt} ms/frame (${frames} frames)")
+    }
     let drain: u64 = 0u64
     while nsamples == 0u64 && drain < 100u64 {
         Sdl.delay(1u32)
@@ -664,7 +897,7 @@ priv fn new_headless_game(mut host: GpuHost, seed: u64) -> Option<Game> needs { 
     .Some(move g)
 }
 
-priv fn cmd_shot(seed: u64, spec: str) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_shot(seed: u64, spec: str) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let host = new_headless_host() ?? return 1
     let g = new_headless_game(mut host, seed) ?? { gpu_host_close(move host); return 1 }
     let rc = run_env_shot(mut g, mut host, spec)
@@ -672,7 +905,7 @@ priv fn cmd_shot(seed: u64, spec: str) -> u8 needs { GpuApi, Box2d, std.sys.Fs, 
     rc
 }
 
-priv fn cmd_film(seed: u64, spec: str, every_raw: Option<str>) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_film(seed: u64, spec: str, every_raw: Option<str>) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let host = new_headless_host() ?? return 1
     let g = new_headless_game(mut host, seed) ?? { gpu_host_close(move host); return 1 }
     let rc = run_env_film(mut g, mut host, spec, every_raw)
@@ -696,7 +929,7 @@ priv fn cmd_jumptest(seed: u64) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys
     rc
 }
 
-priv fn cmd_bench(seed: u64, frames: u64) -> u8 needs { GpuApi, Sdl, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_bench(seed: u64, frames: u64) -> u8 needs { GpuApi, Sdl, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let host = new_headless_host() ?? return 1
     let g = new_headless_game(mut host, seed) ?? { gpu_host_close(move host); return 1 }
     let rc = run_bench(mut g, mut host, frames)
@@ -704,7 +937,7 @@ priv fn cmd_bench(seed: u64, frames: u64) -> u8 needs { GpuApi, Sdl, Box2d, std.
     rc
 }
 
-priv fn cmd_headless(seed: u64, frames: u64, out: str, dark: bool) -> u8 needs { GpuApi, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_headless(seed: u64, frames: u64, out: str, dark: bool) -> u8 needs { GpuApi, UiRaster, Box2d, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let host = new_headless_host() ?? return 1
     let g = new_headless_game(mut host, seed) ?? { gpu_host_close(move host); return 1 }
     let rc = run_headless(mut g, mut host, frames, out, dark)
@@ -726,7 +959,7 @@ priv fn window_display() -> bgpu_window.LinuxDisplay needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { bgpu.Gpu, bgpu_window.System, std.Log.Null, Sdl, SdlAudio, SdlPad, Box2d, std.sys.Host } {
+        provide { bgpu.Gpu, bgpu_window.System, std.Log.Null, Sdl, SdlAudio, SdlPad, UiRaster, Box2d, std.sys.Host } {
             let args = std.os.args()
             let seed: u64 = if args.len() > 0u64 { try { std.num.parse_u64(args[0])? } catch { std.Malformed { .. } => 42u64, std.Overflow { .. } => 42u64 } } else { 42u64 }
             let shot = std.sys.Env.var("B2D_SHOT")
@@ -769,7 +1002,7 @@ pub fn main() -> u8 {
                 return 1
             }
             defer { Sdl.quit() }
-            let win = try { bgpu_window.Window.open(title: initial_title(), width: 2560u32, height: 1080u32, display: window_display())? } catch { bgpu_window.Error { message } => {
+            let win = try { bgpu_window.Window.open(title: initial_title(), width: 2560u32, height: 1080u32, display: window_display(), fullscreen: true)? } catch { bgpu_window.Error { message } => {
                 std.sys.Stdio.eprintln("v2: window open failed: ${message}")
                 return 1
             } }

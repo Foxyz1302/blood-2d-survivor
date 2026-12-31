@@ -80,6 +80,7 @@ pub struct Game {
     pub fruit_start: u64,
     pub tileset: TileSet,
     pub asset_poll: u64,
+    pub trace: RayTrace,
 }
 
 pub fn default_config() -> GenConfig {
@@ -149,6 +150,7 @@ pub fn new_game_core(seed: u64, cfg: GenConfig, move passes: Passes, move last_c
         fruit_start: 0u64,
         tileset: tileset,
         asset_poll: 0u64,
+        trace: ray_trace_empty(),
     }
     build_physics(mut g)
     setup_fruits(mut g)
@@ -377,6 +379,7 @@ pub fn regenerate(mut g: Game) needs { Box2d } {
     g.balance = balance_new()
     g.tilt = 0.0
     g.omega = 0.0
+    g.trace = ray_trace_empty()
     build_physics(mut g)
     setup_fruits(mut g)
     raster_world(mut g)
@@ -456,10 +459,12 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
         let dir: f32 = if (input & IN_RIGHT) != 0u32 { 1.0 } else if (input & IN_LEFT) != 0u32 { -1.0 } else { 0.0 }
         let drive = PlayerDrive {
             world: g.world_id, body: g.player_body,
-            balance: g.balance, hover: g.hover_enabled
+            balance: g.balance, hover: g.hover_enabled,
+            trace: ray_trace_empty()
         }
         let rb = drive_step(mut drive, dir, do_jump, (eff & IN_JUMP) != 0u32, dt)
         g.balance = drive.balance
+        g.trace = drive.trace
         g.px = to_px(rb.x)
         g.py = to_py(rb.y)
         g.vx = to_px(rb.vx)
@@ -471,6 +476,8 @@ pub fn step(mut g: Game, input: u32, dt: f32) needs { Box2d } {
         if rb.jumped { g.jump_fx += 1u32 }
         let _ = g.ecs.set_velocity(0u32, g.vx, g.vy)
         sync_props(mut g)
+    } else {
+        g.trace = ray_trace_empty()
     }
     animate_fruits(mut g)
     g.prev_input = input
@@ -482,6 +489,7 @@ pub struct PlayerDrive {
     pub body: b2BodyId
     pub balance: BalanceState
     pub hover: bool
+    pub trace: RayTrace
 }
 
 @derive(Copy)
@@ -499,6 +507,11 @@ pub struct DriveReadback {
 }
 
 pub fn player_supported(world: b2WorldId, body: b2BodyId) -> bool needs { Box2d } {
+    let dummy = ray_trace_empty()
+    player_supported_trace(world, body, mut dummy)
+}
+
+pub fn player_supported_trace(world: b2WorldId, body: b2BodyId, mut trace: RayTrace) -> bool needs { Box2d } {
     let tr = Box2d.b2Body_GetTransform(body)
     let vel = Box2d.b2Body_GetLinearVelocity(body)
     if vel.y > 0.8 || vel.y < -2.5 { return false }
@@ -506,21 +519,25 @@ pub fn player_supported(world: b2WorldId, body: b2BodyId) -> bool needs { Box2d 
     let len_px = PLAYER_HALF_H + HOVER_RIDE_PX + 4.0
     let len_m = to_m(len_px)
     let offs: [f32; 3] = [-6.0, 0.0, 6.0]
+    let supported = false
     let i: u64 = 0
     while i < 3u64 {
         let origin = b2Vec2 { x: tr.p.x + to_m(offs[i]), y: tr.p.y }
         let hit = Box2d.b2World_CastRayClosest(world, origin, b2Vec2 { x: 0.0, y: -len_m }, filter)
-        if hit.hit && hit.normal.y > 0.45 { return true }
+        let accepted = hit.hit && hit.normal.y > 0.45
+        let end_y = if hit.hit { origin.y - len_m * hit.fraction } else { origin.y - len_m }
+        let _ = ray_trace_push(mut trace, debug_ray(to_px(origin.x), to_py(origin.y), to_px(origin.x), to_py(end_y), accepted, RAY_SUPPORT))
+        if accepted { supported = true }
         i += 1
     }
-    false
+    supported
 }
 
 priv fn rot_local(rot: b2Rot, lx_m: f32, ly_m: f32) -> b2Vec2 {
     b2Vec2 { x: rot.c * lx_m - rot.s * ly_m, y: rot.s * lx_m + rot.c * ly_m }
 }
 
-priv fn hover_ray_lift(world: b2WorldId, body: b2BodyId, rot: b2Rot, pos: b2Vec2, vel_y: f32, mass: f32) -> f32 needs { Box2d } {
+priv fn hover_ray_lift(world: b2WorldId, body: b2BodyId, rot: b2Rot, pos: b2Vec2, vel_y: f32, mass: f32, mut trace: RayTrace) -> f32 needs { Box2d } {
     let filter = b2QueryFilter { categoryBits: QUERY_CAT, maskBits: QUERY_MASK_SUPPORT }
     let offs: [f32; 3] = [-6.0, 0.0, 6.0]
     let ray_len = HOVER_RAY_PX + 1.5
@@ -535,7 +552,10 @@ priv fn hover_ray_lift(world: b2WorldId, body: b2BodyId, rot: b2Rot, pos: b2Vec2
         let w = rot_local(rot, to_m(ox), to_m(local_y))
         let origin = b2Vec2 { x: pos.x + w.x, y: pos.y + w.y }
         let hit = Box2d.b2World_CastRayClosest(world, origin, b2Vec2 { x: 0.0, y: -ray_m }, filter)
-        if hit.hit && hit.normal.y > 0.35 {
+        let accepted = hit.hit && hit.normal.y > 0.35
+        let end_y = if hit.hit { origin.y - ray_m * hit.fraction } else { origin.y - ray_m }
+        let _ = ray_trace_push(mut trace, debug_ray(to_px(origin.x), to_py(origin.y), to_px(origin.x), to_py(end_y), accepted, RAY_HOVER))
+        if accepted {
             let d = hit.fraction * ray_len - 1.5
             let gap = std.num.max(d, 0.0)
             if gap < best { best = gap }
@@ -549,13 +569,19 @@ priv fn hover_ray_lift(world: b2WorldId, body: b2BodyId, rot: b2Rot, pos: b2Vec2
     hover_force(best, v_down, HOVER_RIDE_PX, HOVER_RAY_PX, HOVER_HERTZ, HOVER_ZETA, mass, 30.0, cap)
 }
 
-priv fn step_assist_force(world: b2WorldId, pos: b2Vec2, dir: f32, cur_vy: f32, mass: f32, dt: f32) -> f32 needs { Box2d } {
+priv fn step_assist_force(world: b2WorldId, pos: b2Vec2, dir: f32, cur_vy: f32, mass: f32, dt: f32, mut trace: RayTrace) -> f32 needs { Box2d } {
     let filter = b2QueryFilter { categoryBits: QUERY_CAT, maskBits: QUERY_MASK_TILES }
     let origin_l = b2Vec2 { x: pos.x, y: pos.y - to_m(PLAYER_HALF_H - 2.0) }
-    let wall = Box2d.b2World_CastRayClosest(world, origin_l, b2Vec2 { x: dir * to_m(PLAYER_CAPSULE_R + 4.0), y: 0.0 }, filter)
+    let wall_len = PLAYER_CAPSULE_R + 4.0
+    let wall = Box2d.b2World_CastRayClosest(world, origin_l, b2Vec2 { x: dir * to_m(wall_len), y: 0.0 }, filter)
+    let wall_ex = if wall.hit { origin_l.x + dir * to_m(wall_len) * wall.fraction } else { origin_l.x + dir * to_m(wall_len) }
+    let _ = ray_trace_push(mut trace, debug_ray(to_px(origin_l.x), to_py(origin_l.y), to_px(wall_ex), to_py(origin_l.y), wall.hit, RAY_STEP_WALL))
     if !wall.hit { return 0.0 }
     let origin_c = b2Vec2 { x: pos.x, y: pos.y + to_m(PLAYER_HALF_H + 2.0) }
-    let clear = Box2d.b2World_CastRayClosest(world, origin_c, b2Vec2 { x: dir * to_m(PLAYER_CAPSULE_R + 24.0), y: 0.0 }, filter)
+    let clear_len = PLAYER_CAPSULE_R + 24.0
+    let clear = Box2d.b2World_CastRayClosest(world, origin_c, b2Vec2 { x: dir * to_m(clear_len), y: 0.0 }, filter)
+    let clear_ex = if clear.hit { origin_c.x + dir * to_m(clear_len) * clear.fraction } else { origin_c.x + dir * to_m(clear_len) }
+    let _ = ray_trace_push(mut trace, debug_ray(to_px(origin_c.x), to_py(origin_c.y), to_px(clear_ex), to_py(origin_c.y), !clear.hit, RAY_STEP_CLEAR))
     if clear.hit { return 0.0 }
     step_lift_force(cur_vy, mass, dt, STEP_CLIMB_VY, STEP_ASSIST_ACCEL)
 }
@@ -569,7 +595,8 @@ pub fn drive_step(mut d: PlayerDrive, dir: f32, do_jump: bool, jump_boost: bool,
     if mass < 0.001 { mass = 0.001 }
     let inertia = Box2d.b2Body_GetRotationalInertia(d.body)
     let angle0 = angle_from_rot(rot0)
-    let grounded = player_supported(d.world, d.body)
+    ray_trace_clear(mut d.trace)
+    let grounded = player_supported_trace(d.world, d.body, mut d.trace)
     let (auth, gain) = balance_authority(d.balance)
     let out = control_forces(
         dir, RUN_V, vel0.x, vel0.y, mass, inertia, dt, grounded,
@@ -587,14 +614,14 @@ pub fn drive_step(mut d: PlayerDrive, dir: f32, do_jump: bool, jump_boost: bool,
     let fy_total = out.fy
     if d.hover && auth > 0.0 {
         if out.jump_impulse <= 0.0 {
-            let lift = hover_ray_lift(d.world, d.body, rot0, tr0.p, vel0.y, mass)
+            let lift = hover_ray_lift(d.world, d.body, rot0, tr0.p, vel0.y, mass, mut d.trace)
             if lift > 0.0 {
                 Box2d.b2Body_ApplyForceToCenter(d.body, b2Vec2 { x: 0.0, y: lift }, true)
                 fy_total += lift
             }
         }
         if dir != 0.0 {
-            let sf = step_assist_force(d.world, tr0.p, dir, vel0.y, mass, dt)
+            let sf = step_assist_force(d.world, tr0.p, dir, vel0.y, mass, dt, mut d.trace)
             if sf > 0.0 {
                 Box2d.b2Body_ApplyForceToCenter(d.body, b2Vec2 { x: 0.0, y: sf }, true)
                 fy_total += sf

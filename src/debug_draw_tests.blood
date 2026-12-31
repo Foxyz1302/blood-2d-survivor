@@ -1,0 +1,269 @@
+namespace game
+
+test "debug env flags parse ui and draw tokens" {
+    let f0 = debug_flags_parse("", "")
+    assert !f0.hud && !f0.menu && f0.layers == 0u32
+    let f1 = debug_flags_parse("1", "")
+    assert f1.hud && f1.menu && f1.layers == 0u32
+    let f2 = debug_flags_parse("hud", "tiles,rays")
+    assert f2.hud && !f2.menu && f2.layers == (DBG_TILES | DBG_RAYS)
+    let f3 = debug_flags_parse("menu", "physics,lights,labels")
+    assert !f3.hud && f3.menu && f3.layers == (DBG_PHYSICS | DBG_LIGHTS | DBG_LABELS)
+    let f4 = debug_flags_parse("all", "")
+    assert f4.hud && f4.menu && f4.layers == DBG_WORLD_ALL
+    let f5 = debug_flags_parse("menu", "all")
+    assert f5.menu && f5.layers == DBG_WORLD_ALL
+    let f6 = debug_flags_parse("1", "none")
+    assert f6.hud && f6.menu && f6.layers == 0u32
+    let f7 = debug_flags_parse("menu", "unknown,tiles,bogus")
+    assert f7.menu && f7.layers == DBG_TILES
+    assert dbg_toggle(0u32, DBG_RAYS) == DBG_RAYS
+    assert dbg_toggle(DBG_RAYS | DBG_TILES, DBG_RAYS) == DBG_TILES
+    assert dbg_has(DBG_TILES | DBG_PHYSICS, DBG_PHYSICS)
+    assert !dbg_has(DBG_TILES, DBG_RAYS)
+}
+
+test "view map projects world points into logical canvas" {
+    let vm = view_map(100.0, 50.0, 1280.0, 544.0, 640.0, 272.0)
+    let p0 = vm.project(100.0, 50.0)
+    assert p0.0 == 0.0 && p0.1 == 0.0
+    let p1 = vm.project(100.0 + 1280.0, 50.0 + 544.0)
+    assert std.f32.abs(p1.0 - 640.0) < 0.001 && std.f32.abs(p1.1 - 272.0) < 0.001
+    let p2 = vm.project(740.0, 322.0)
+    assert std.f32.abs(p2.0 - 320.0) < 0.001 && std.f32.abs(p2.1 - 136.0) < 0.001
+    assert vm.scale() == 0.5
+    assert vm.visible(500.0, 300.0, 0.0)
+    assert vm.visible(90.0, 300.0, 16.0)
+    assert !vm.visible(80.0, 300.0, 16.0)
+    assert !vm.visible(2000.0, 300.0, 32.0)
+}
+
+test "ray trace records rays and finds smallest hover gap" {
+    let t = ray_trace_empty()
+    assert t.count == 0u32
+    assert ray_trace_min_hover_gap(t) == -1.0
+    assert ray_trace_push(mut t, debug_ray(10.0, 20.0, 10.0, 40.0, true, RAY_HOVER))
+    assert ray_trace_push(mut t, debug_ray(10.0, 20.0, 10.0, 30.0, true, RAY_HOVER))
+    assert ray_trace_push(mut t, debug_ray(10.0, 20.0, 10.0, 25.0, true, RAY_SUPPORT))
+    assert ray_trace_push(mut t, debug_ray(10.0, 20.0, 10.0, 30.0, false, RAY_HOVER))
+    assert t.count == 4u32
+    let gap = ray_trace_min_hover_gap(t)
+    assert std.f32.abs(gap - 8.5) < 0.001
+    ray_trace_clear(mut t)
+    assert t.count == 0u32
+    assert ray_trace_min_hover_gap(t) == -1.0
+    let i: u32 = 0u32
+    while i < RAY_MAX {
+        assert ray_trace_push(mut t, debug_ray(0.0, 0.0, 1.0, 0.0, false, RAY_STEP_WALL))
+        i += 1u32
+    }
+    assert t.count == RAY_MAX
+    assert !ray_trace_push(mut t, debug_ray(0.0, 0.0, 1.0, 0.0, false, RAY_STEP_CLEAR))
+}
+
+test "static box collector mirrors greedy solids and platforms" {
+    let tiles = Vec.filled<u8>(TILE_COUNT, TILE_EMPTY)
+    tiles[10u64 * COLS + 10u64] = TILE_SOLID
+    tiles[10u64 * COLS + 11u64] = TILE_SOLID
+    tiles[11u64 * COLS + 10u64] = TILE_SOLID
+    tiles[11u64 * COLS + 11u64] = TILE_SOLID
+    tiles[40u64 * COLS + 100u64] = TILE_SOLID
+    tiles[12u64 * COLS + 10u64] = TILE_PLATFORM
+    tiles[12u64 * COLS + 11u64] = TILE_PLATFORM
+    tiles[12u64 * COLS + 12u64] = TILE_PLATFORM
+    let all = collect_static_boxes(tiles.view_of(), 0.0, 0.0, SCENE_W.to_f32(), SCENE_H.to_f32())
+    assert all.len() == 3u64
+    let solid_ok = false
+    let far_ok = false
+    let plat_ok = false
+    for b in all {
+        if !b.platform && b.x0 == 320.0 && b.y0 == 320.0 && b.x1 == 384.0 && b.y1 == 384.0 { solid_ok = true }
+        if !b.platform && b.x0 == 3200.0 && b.y0 == 1280.0 && b.x1 == 3232.0 && b.y1 == 1312.0 { far_ok = true }
+        if b.platform && b.x0 == 320.0 && b.y0 == 408.0 && b.x1 == 416.0 && b.y1 == 416.0 { plat_ok = true }
+    }
+    assert solid_ok && far_ok && plat_ok
+    let near = collect_static_boxes(tiles.view_of(), 300.0, 300.0, 64.0, 64.0)
+    assert near.len() == 1u64
+    assert near[0].x0 == 320.0 && near[0].y0 == 320.0
+    assert !near[0].platform
+}
+
+test "debug menu rows, hit testing and cycles" {
+    assert menu_row_count() == 11u32
+    assert menu_row_kind(0u32) == ROW_TOGGLE
+    assert menu_row_kind(5u32) == ROW_TOGGLE
+    assert menu_row_kind(6u32) == ROW_TOGGLE
+    assert menu_row_kind(7u32) == ROW_CYCLE
+    assert menu_row_kind(9u32) == ROW_CYCLE
+    assert menu_row_kind(10u32) == ROW_ACTION
+    assert menu_row_label(0u32) == "Tile map"
+    assert menu_row_label(6u32) == "Blood logo"
+    assert menu_row_label(10u32) == "Close menu"
+    assert menu_row_action(0u32) == ACT_TOGGLE_LAYER
+    assert menu_row_action(5u32) == ACT_TOGGLE_HUD
+    assert menu_row_action(6u32) == ACT_TOGGLE_LOGO
+    assert menu_row_action(9u32) == ACT_CYCLE_QUALITY
+    assert menu_row_bit(0u32) == DBG_TILES
+    assert menu_row_bit(4u32) == DBG_LABELS
+    let ry0 = MENU_Y + MENU_ROWS_REL
+    assert menu_hit_test(20.0, ry0 + 1.0) == 0i32
+    assert menu_hit_test(20.0, ry0 + MENU_ROW_H + 0.5) == 1i32
+    assert menu_hit_test(20.0, ry0 + 10.0 * MENU_ROW_H + 1.0) == 10i32
+    assert menu_hit_test(3.0, ry0 + 1.0) == -1i32
+    assert menu_hit_test(20.0, ry0 - 1.0) == -1i32
+    assert menu_hit_test(20.0, ry0 + 11.0 * MENU_ROW_H + 1.0) == -1i32
+    assert menu_mouse_row(40.0, ry0 + 1.0, 1280u32, 544u32, 1u32) == 0i32
+    assert menu_mouse_row(2.0, 380.0, 1280u32, 544u32, 1u32) == -1i32
+    assert menu_cursor_step(0u32, -1i32) == 10u32
+    assert menu_cursor_step(10u32, 1i32) == 0u32
+    assert menu_cursor_step(3u32, 2i32) == 5u32
+    assert quality_cycle(0u32, -1i32) == 4u32
+    assert quality_cycle(4u32, 1i32) == 0u32
+    assert quality_cycle(2u32, 1i32) == 3u32
+    assert flash_label(0u32) == "off"
+    assert flash_label(1u32) == "full"
+    assert flash_label(2u32) == "half"
+    assert flash_label(3u32) == "strobe"
+    assert flash_label(7u32) == "strobe"
+    assert layers_text(0u32) == "off"
+    assert layers_text(DBG_TILES | DBG_RAYS) == "tile ray"
+    assert layers_text(DBG_WORLD_ALL) == "tile phys ray lamp label"
+    assert debug_layers_all() == DBG_WORLD_ALL
+    assert debug_layer_from_token("tiles") == DBG_TILES
+    assert debug_layer_from_token("physics") == DBG_PHYSICS
+    assert debug_layer_from_token("ray") == DBG_RAYS
+    assert debug_layer_from_token("lights") == DBG_LIGHTS
+    assert debug_layer_from_token("labels") == DBG_LABELS
+    assert debug_layer_from_token("bogus") == 0u32
+}
+
+test "perf ring averages fps and max frame time" {
+    let p = perf_ring_new()
+    assert perf_ring_fps(p) == 0.0
+    assert perf_ring_avg_ms(p) == 0.0
+    perf_ring_push(mut p, 10000000u64)
+    perf_ring_push(mut p, 20000000u64)
+    perf_ring_push(mut p, 30000000u64)
+    assert p.count == 3u32
+    assert std.f32.abs(perf_ring_avg_ms(p) - 20.0) < 0.001
+    assert std.f32.abs(perf_ring_max_ms(p) - 30.0) < 0.001
+    assert std.f32.abs(perf_ring_fps(p) - 50.0) < 0.01
+    let i: u32 = 0u32
+    while i < 200u32 {
+        perf_ring_push(mut p, 5000000u64)
+        i += 1u32
+    }
+    assert p.count == 120u32
+    assert std.f32.abs(perf_ring_avg_ms(p) - 5.0) < 0.001
+    assert std.f32.abs(perf_ring_fps(p) - 200.0) < 0.01
+}
+
+test "world debug helpers project primitives and prop tags" {
+    provide { UiRaster } {
+    let c = Canvas.new(200u32, 100u32)
+    let vm = view_map(0.0, 0.0, 1280.0, 544.0, 640.0, 272.0)
+    debug_world_line(mut c, vm, 0.0, 0.0, 1280.0, 0.0, 1.0, UI_WHITE)
+    debug_world_arrow(mut c, vm, 0.0, 100.0, 200.0, 100.0, 1.0, UI_RED)
+    debug_world_circle(mut c, vm, 640.0, 272.0, 20.0, 1.0, false, UI_CYAN)
+    debug_world_circle(mut c, vm, 100.0, 100.0, 10.0, 0.0, true, UI_GREEN)
+    debug_world_box(mut c, vm, 400.0, 200.0, 16.0, 16.0, 0.3, 1.0, UI_YELLOW)
+    debug_world_capsule(mut c, vm, 800.0, 300.0, 5.0, 12.0, 0.2, 1.0, false, UI_CYAN)
+    debug_world_point(mut c, vm, 1000.0, 400.0, 3.0, true, UI_ORANGE)
+    debug_world_label(mut c, vm, 600.0, 200.0, 0.0, 0.0, "hi", 1u32, UI_WHITE)
+    let lit_a: u32 = 0u32
+    let p: u64 = 0u64
+    while p < 200u64 * 100u64 {
+        if c.px[p * 4u64 + 3u64] > 0u8 { lit_a += 1u32 }
+        p += 1u64
+    }
+    assert lit_a > 40u32
+    assert prop_kind_tag(0u32) == "W"
+    assert prop_kind_tag(1u32) == "S"
+    assert prop_kind_tag(2u32) == "B"
+    assert prop_kind_tag(3u32) == "L"
+    assert prop_kind_tag(4u32) == "R"
+    assert prop_kind_name(0u32) == "wood"
+    assert prop_kind_name(4u32) == "rock"
+    }
+}
+
+test "drive_step records support hover and step-assist rays" {
+    provide { Box2d } {
+        let wd = Box2d.b2DefaultWorldDef()
+        wd.gravity = b2Vec2 { x: 0.0, y: -30.0 }
+        let w = Box2d.b2CreateWorld(wd)
+        let gd = Box2d.b2DefaultBodyDef()
+        gd.type = B2_STATIC_BODY
+        gd.position = b2Vec2 { x: 0.0, y: -0.1 }
+        let gb = Box2d.b2CreateBody(move w, gd)
+        let gsd = Box2d.b2DefaultShapeDef()
+        gsd.material.friction = 0.6
+        gsd.filter.categoryBits = TILE_CAT
+        gsd.filter.maskBits = 0xffffffffu64
+        let _gs = Box2d.b2CreatePolygonShape(move gb, gsd, Box2d.b2MakeBox(20.0, 0.1))
+        let wbd = Box2d.b2DefaultBodyDef()
+        wbd.type = B2_STATIC_BODY
+        wbd.position = b2Vec2 { x: 0.55, y: 0.5 }
+        let wb = Box2d.b2CreateBody(move w, wbd)
+        let wsd = Box2d.b2DefaultShapeDef()
+        wsd.material.friction = 0.6
+        wsd.filter.categoryBits = TILE_CAT
+        wsd.filter.maskBits = 0xffffffffu64
+        let _ws = Box2d.b2CreatePolygonShape(move wb, wsd, Box2d.b2MakeBox(0.08, 2.0))
+        let player = create_player_body(move w, 0.0, 0.5)
+        let drive = PlayerDrive { world: w, body: player, balance: balance_new(), hover: true, trace: ray_trace_empty() }
+        let saw_support = false
+        let saw_hover = false
+        let saw_wall = false
+        let saw_clear = false
+        let i: u64 = 0u64
+        while i < 40u64 {
+            let _ = drive_step(mut drive, 1.0, false, false, DT)
+            let k: u64 = 0u64
+            while k < drive.trace.count.to_u64() {
+                let r = drive.trace.rays[k]
+                if r.used && r.kind == RAY_SUPPORT { saw_support = true }
+                if r.used && r.kind == RAY_HOVER { saw_hover = true }
+                if r.used && r.kind == RAY_STEP_WALL { saw_wall = true }
+                if r.used && r.kind == RAY_STEP_CLEAR { saw_clear = true }
+                k += 1u64
+            }
+            i += 1u64
+        }
+        Box2d.b2DestroyWorld(move w)
+        assert saw_support && saw_hover && saw_wall && saw_clear
+    }
+}
+
+test "compact ui layout anchors stay 1x and unstretched on 16:9 and 21:9" {
+    let s16 = ui_scale(2560u32, 1080u32)
+    let s21 = ui_scale(3440u32, 1440u32)
+    let s21sameh = ui_scale(3440u32, 1080u32)
+    assert s16 == 1u32 && s21 == 1u32 && s21sameh == 1u32
+    let mr = menu_rect_px(s16)
+    assert mr.0 == 6.0 && mr.1 == 6.0 && mr.2 == 280.0
+    assert mr.3 == menu_height_units()
+    assert mr.3 == 223.0
+    let hr = hud_rect_px(2560u32, 1080u32, s16)
+    assert hr.2 == 280.0 && hr.3 == 72.0
+    assert hr.0 == 2560.0 - 6.0 - 280.0
+    assert hr.1 == 6.0
+    assert hr.0 > mr.0 + mr.2
+    let hrw = hud_rect_px(3440u32, 1440u32, s21)
+    let mrw = menu_rect_px(s21)
+    assert mrw.0 == 6.0 && mrw.2 == 280.0 && mrw.3 == 223.0
+    assert hrw.0 == 3440.0 - 6.0 - 280.0
+    assert hrw.0 > mrw.0 + mrw.2
+    let hit_y = MENU_Y + MENU_ROWS_REL + 1.0
+    assert menu_mouse_row(20.0, hit_y, 3440u32, 1440u32, s21) == 0i32
+    assert menu_mouse_row(2400.0, 440.0, 3440u32, 1440u32, s21) == -1i32
+    let (mlx, mly) = menu_logo_origin(mrw.0, mrw.1, mrw.2, s21)
+    assert mly + 19i32 <= mrw.1.to_i32() + 22i32
+    let f1_x = (mrw.0 + mrw.2 - 6.0 - 15.0).to_i32()
+    assert mlx + 64i32 <= f1_x
+    let (mlx2, _) = menu_logo_origin(12.0, 12.0, 560.0, 2u32)
+    assert mlx2 + 128i32 <= 530i32
+    let (hx, hy) = hud_logo_origin(hr.0, hr.1, hr.2, hr.3, s16)
+    assert hx >= hr.0.to_i32() && hx + 11i32 <= (hr.0 + hr.2).to_i32()
+    assert hy >= hr.1.to_i32() && hy + 11i32 <= (hr.1 + hr.3).to_i32()
+}

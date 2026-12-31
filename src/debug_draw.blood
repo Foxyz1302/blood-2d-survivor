@@ -1,0 +1,652 @@
+namespace game
+
+pub const DBG_TILES: u32 = 1u32
+pub const DBG_PHYSICS: u32 = 2u32
+pub const DBG_RAYS: u32 = 4u32
+pub const DBG_LIGHTS: u32 = 8u32
+pub const DBG_LABELS: u32 = 16u32
+pub const DBG_WORLD_ALL: u32 = 31u32
+
+pub const RAY_HOVER: u32 = 0u32
+pub const RAY_SUPPORT: u32 = 1u32
+pub const RAY_STEP_WALL: u32 = 2u32
+pub const RAY_STEP_CLEAR: u32 = 3u32
+pub const RAY_MAX: u32 = 16u32
+
+// Layer registry: add a layer by adding a bit constant, a descriptor entry,
+// its draw branch in draw_debug_layer(), and DBG_LAYER_COUNT. Menu rows and
+// layer toggles pick it up automatically.
+pub struct DebugLayerDef {
+    pub bit: u32
+    pub name: str
+    pub tag: str
+    pub env_key: str
+}
+
+pub const DBG_LAYER_COUNT: u32 = 5u32
+
+pub const DBG_LAYERS: [DebugLayerDef; 5] = [
+    DebugLayerDef { bit: DBG_TILES, name: "Tile map", tag: "tile", env_key: "tiles" },
+    DebugLayerDef { bit: DBG_PHYSICS, name: "Physics shapes", tag: "phys", env_key: "physics" },
+    DebugLayerDef { bit: DBG_RAYS, name: "Rays / probes", tag: "ray", env_key: "rays" },
+    DebugLayerDef { bit: DBG_LIGHTS, name: "Emissive lights", tag: "lamp", env_key: "lights" },
+    DebugLayerDef { bit: DBG_LABELS, name: "World labels", tag: "label", env_key: "labels" },
+]
+
+pub fn debug_layer_def(index: u32) -> DebugLayerDef {
+    if index >= DBG_LAYER_COUNT { return DBG_LAYERS[0] }
+    DBG_LAYERS[index.to_u64()]
+}
+
+pub fn debug_layer_bit(index: u32) -> u32 {
+    debug_layer_def(index).bit
+}
+
+pub fn debug_layers_all() -> u32 {
+    let out: u32 = 0u32
+    let i: u32 = 0u32
+    while i < DBG_LAYER_COUNT {
+        out = out | debug_layer_def(i).bit
+        i += 1u32
+    }
+    out
+}
+
+pub fn debug_layer_from_token(tok: str) -> u32 {
+    let i: u32 = 0u32
+    while i < DBG_LAYER_COUNT {
+        let def = debug_layer_def(i)
+        if tok == def.env_key || tok == def.tag { return def.bit }
+        i += 1u32
+    }
+    0u32
+}
+
+@derive(Copy)
+pub struct DebugFlags {
+    pub hud: bool
+    pub menu: bool
+    pub layers: u32
+}
+
+pub fn debug_flags_none() -> DebugFlags {
+    DebugFlags { hud: false, menu: false, layers: 0u32 }
+}
+
+pub fn debug_flags_parse(ui_s: str, draw_s: str) -> DebugFlags {
+    let f = debug_flags_none()
+    if ui_s.len() > 0u64 {
+        for tok in ui_s.split(",") {
+            if tok == "1" || tok == "menu+hud" {
+                f.hud = true
+                f.menu = true
+            } else if tok == "menu" {
+                f.menu = true
+            } else if tok == "hud" {
+                f.hud = true
+            } else if tok == "all" {
+                f.hud = true
+                f.menu = true
+                f.layers = debug_layers_all()
+            } else if tok == "none" || tok == "0" {
+                f.hud = false
+                f.menu = false
+                f.layers = 0u32
+            } else {
+                let bit = debug_layer_from_token(tok)
+                if bit != 0u32 { f.layers = f.layers | bit }
+            }
+        }
+    }
+    if draw_s.len() > 0u64 {
+        for tok in draw_s.split(",") {
+            if tok == "all" {
+                f.layers = debug_layers_all()
+            } else if tok == "none" || tok == "0" {
+                f.layers = 0u32
+            } else {
+                let bit = debug_layer_from_token(tok)
+                if bit != 0u32 { f.layers = f.layers | bit }
+            }
+        }
+    }
+    f
+}
+
+pub fn dbg_toggle(layers: u32, bit: u32) -> u32 {
+    layers ^ bit
+}
+
+pub fn dbg_has(layers: u32, bit: u32) -> bool {
+    (layers & bit) != 0u32
+}
+
+@derive(Copy)
+pub struct ViewMap {
+    pub view_x: f32
+    pub view_y: f32
+    pub view_w: f32
+    pub view_h: f32
+    pub log_w: f32
+    pub log_h: f32
+}
+
+pub fn view_map(view_x: f32, view_y: f32, view_w: f32, view_h: f32, log_w: f32, log_h: f32) -> ViewMap {
+    ViewMap {
+        view_x: view_x,
+        view_y: view_y,
+        view_w: std.num.max(view_w, 1.0),
+        view_h: std.num.max(view_h, 1.0),
+        log_w: std.num.max(log_w, 1.0),
+        log_h: std.num.max(log_h, 1.0),
+    }
+}
+
+pub fn ViewMap.project(v: ViewMap, wx: f32, wy: f32) -> (f32, f32) {
+    let sx = (wx - v.view_x) / v.view_w * v.log_w
+    let sy = (wy - v.view_y) / v.view_h * v.log_h
+    (sx, sy)
+}
+
+pub fn ViewMap.scale(v: ViewMap) -> f32 {
+    v.log_w / v.view_w
+}
+
+pub fn ViewMap.visible(v: ViewMap, wx: f32, wy: f32, pad_world: f32) -> bool {
+    wx >= v.view_x - pad_world && wy >= v.view_y - pad_world
+        && wx <= v.view_x + v.view_w + pad_world && wy <= v.view_y + v.view_h + pad_world
+}
+
+pub fn debug_world_line(mut c: Canvas, vm: ViewMap, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: UiColor) {
+    let (ax, ay) = ViewMap.project(vm, x0, y0)
+    let (bx, by) = ViewMap.project(vm, x1, y1)
+    Canvas.line(mut c, ax, ay, bx, by, thick, col)
+}
+
+pub fn debug_world_arrow(mut c: Canvas, vm: ViewMap, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: UiColor) {
+    let (ax, ay) = ViewMap.project(vm, x0, y0)
+    let (bx, by) = ViewMap.project(vm, x1, y1)
+    Canvas.arrow(mut c, ax, ay, bx, by, thick, col)
+}
+
+pub fn debug_world_circle(mut c: Canvas, vm: ViewMap, wx: f32, wy: f32, r_world: f32, thick: f32, filled: bool, col: UiColor) {
+    let (sx, sy) = ViewMap.project(vm, wx, wy)
+    let r = r_world * vm.scale()
+    if filled {
+        Canvas.circle_fill(mut c, sx, sy, r, col)
+    } else {
+        Canvas.circle(mut c, sx, sy, r, thick, col)
+    }
+}
+
+pub fn debug_world_box(mut c: Canvas, vm: ViewMap, cx: f32, cy: f32, hw: f32, hh: f32, angle: f32, thick: f32, col: UiColor) {
+    let (sx, sy) = ViewMap.project(vm, cx, cy)
+    let sc = vm.scale()
+    Canvas.obb(mut c, sx, sy, hw * sc, hh * sc, angle, thick, col)
+}
+
+pub fn debug_world_capsule(mut c: Canvas, vm: ViewMap, cx: f32, cy: f32, half_seg: f32, radius: f32, angle: f32, thick: f32, filled: bool, col: UiColor) {
+    let (sx, sy) = ViewMap.project(vm, cx, cy)
+    let sc = vm.scale()
+    Canvas.capsule(mut c, sx, sy, half_seg * sc, radius * sc, angle, thick, filled, col)
+}
+
+pub fn debug_world_point(mut c: Canvas, vm: ViewMap, wx: f32, wy: f32, size: f32, filled: bool, col: UiColor) {
+    let (sx, sy) = ViewMap.project(vm, wx, wy)
+    if filled {
+        Canvas.circle_fill(mut c, sx, sy, size, col)
+    } else {
+        Canvas.cross(mut c, sx, sy, size, 1.0, col)
+    }
+}
+
+pub fn debug_world_label(mut c: Canvas, vm: ViewMap, wx: f32, wy: f32, dx: f32, dy: f32, s: str, scale: u32, col: UiColor) needs { UiRaster } {
+    let (sx, sy) = ViewMap.project(vm, wx, wy)
+    Canvas.text_outlined(mut c, sx + dx, sy + dy, s, scale, col)
+}
+
+@derive(Copy)
+pub struct DebugRay {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub hit: bool
+    pub kind: u32
+    pub used: bool
+}
+
+pub fn debug_ray_empty() -> DebugRay {
+    DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false }
+}
+
+pub fn debug_ray(x0: f32, y0: f32, x1: f32, y1: f32, hit: bool, kind: u32) -> DebugRay {
+    DebugRay { x0: x0, y0: y0, x1: x1, y1: y1, hit: hit, kind: kind, used: true }
+}
+
+@derive(Copy)
+pub struct RayTrace {
+    pub rays: [DebugRay; 16],
+    pub count: u32
+}
+
+pub fn ray_trace_empty() -> RayTrace {
+    RayTrace {
+        rays: [
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+            DebugRay { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, hit: false, kind: 0u32, used: false },
+        ],
+        count: 0u32
+    }
+}
+
+pub fn ray_trace_clear(mut t: RayTrace) {
+    t.count = 0u32
+}
+
+pub fn ray_trace_push(mut t: RayTrace, r: DebugRay) -> bool {
+    if t.count >= RAY_MAX { return false }
+    t.rays[t.count.to_u64()] = r
+    t.count += 1u32
+    true
+}
+
+pub fn ray_trace_min_hover_gap(t: RayTrace) -> f32 {
+    let best: f32 = -1.0
+    let i: u64 = 0u64
+    let n = std.num.min(t.count.to_u64(), RAY_MAX.to_u64())
+    while i < n {
+        let r = t.rays[i]
+        if r.used && r.kind == RAY_HOVER && r.hit {
+            let dx = r.x1 - r.x0
+            let dy = r.y1 - r.y0
+            let len = std.f32.sqrt(dx * dx + dy * dy)
+            let gap = std.num.max(len - 1.5, 0.0)
+            if best < 0.0 || gap < best { best = gap }
+        }
+        i += 1u64
+    }
+    best
+}
+
+@derive(Copy)
+pub struct DebugBox {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub platform: bool
+}
+
+pub fn collect_static_boxes(tiles: [u8], vx: f32, vy: f32, vw: f32, vh: f32) -> Vec<DebugBox> {
+    let out: Vec<DebugBox> = []
+    let visited = Vec.filled<u8>(TILE_COUNT, 0u8)
+    let tx0 = std.num.clamp(std.f32.floor((vx - 32.0) / 32.0).to_i64(), 0i64, COLS.to_i64()).to_u64()
+    let ty0 = std.num.clamp(std.f32.floor((vy - 32.0) / 32.0).to_i64(), 0i64, ROWS.to_i64()).to_u64()
+    let tx1 = std.num.clamp(std.f32.ceil((vx + vw + 32.0) / 32.0).to_i64(), 0i64, COLS.to_i64()).to_u64()
+    let ty1 = std.num.clamp(std.f32.ceil((vy + vh + 32.0) / 32.0).to_i64(), 0i64, ROWS.to_i64()).to_u64()
+    let row = ty0
+    while row < ty1 {
+        let col = tx0
+        while col < tx1 {
+            let idx = row * COLS + col
+            let t = tiles[idx]
+            if t == TILE_SOLID && visited[idx] == 0u8 {
+                let w: u64 = 0u64
+                while col + w < COLS && tiles[row * COLS + col + w] == TILE_SOLID && visited[row * COLS + col + w] == 0u8 {
+                    w += 1u64
+                }
+                let h: u64 = 1u64
+                while row + h < ROWS {
+                    let ok = true
+                    let k: u64 = 0u64
+                    while k < w {
+                        let j = (row + h) * COLS + col + k
+                        if tiles[j] != TILE_SOLID || visited[j] != 0u8 { ok = false; break }
+                        k += 1u64
+                    }
+                    if !ok { break }
+                    h += 1u64
+                }
+                let rr = row
+                while rr < row + h {
+                    let cc = col
+                    while cc < col + w {
+                        visited[rr * COLS + cc] = 1u8
+                        cc += 1u64
+                    }
+                    rr += 1u64
+                }
+                let bx0 = col.to_f32() * 32.0
+                let by0 = row.to_f32() * 32.0
+                let bx1 = (col + w).to_f32() * 32.0
+                let by1 = (row + h).to_f32() * 32.0
+                if bx1 > vx - 32.0 && bx0 < vx + vw + 32.0 && by1 > vy - 32.0 && by0 < vy + vh + 32.0 {
+                    out.push(DebugBox { x0: bx0, y0: by0, x1: bx1, y1: by1, platform: false })
+                }
+                col += w
+                continue()
+            }
+            if t == TILE_PLATFORM {
+                let start_c = col
+                while col < tx1 && tiles[row * COLS + col] == TILE_PLATFORM {
+                    col += 1u64
+                }
+                let bx0 = start_c.to_f32() * 32.0
+                let bx1 = col.to_f32() * 32.0
+                let by0 = row.to_f32() * 32.0 + 24.0
+                let by1 = row.to_f32() * 32.0 + 32.0
+                if bx1 > vx - 32.0 && bx0 < vx + vw + 32.0 && by1 > vy - 32.0 && by0 < vy + vh + 32.0 {
+                    out.push(DebugBox { x0: bx0, y0: by0, x1: bx1, y1: by1, platform: true })
+                }
+                continue()
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+    out
+}
+
+priv fn dbg_col(r: f32, g: f32, b: f32, a: f32) -> UiColor {
+    ui_rgba(r, g, b, a)
+}
+
+priv fn dbg_line_t(ui_s: u32) -> f32 {
+    std.num.max(1.0, (ui_s.to_i32() - 1i32).to_f32())
+}
+
+priv fn dbg_ui(ui_s: u32, v: f32) -> f32 {
+    v * ui_s.to_f32()
+}
+
+priv fn layer_tiles(mut c: Canvas, g: Game, vm: ViewMap, ui_s: u32) needs { UiRaster } {
+    let vx = vm.view_x
+    let vy = vm.view_y
+    let vw = vm.view_w
+    let vh = vm.view_h
+    let line_t = dbg_line_t(ui_s)
+    let grid_t = std.num.max(1.0, (ui_s / 2u32).to_f32())
+    let grid_ct = grid_t + 1.0
+    let tx0 = std.num.max(std.f32.floor(vx / 32.0).to_i64(), 0i64).to_u64()
+    let ty0 = std.num.max(std.f32.floor(vy / 32.0).to_i64(), 0i64).to_u64()
+    let tx1 = std.num.min(std.f32.ceil((vx + vw) / 32.0).to_i64(), COLS.to_i64()).to_u64()
+    let ty1 = std.num.min(std.f32.ceil((vy + vh) / 32.0).to_i64(), ROWS.to_i64()).to_u64()
+    let ty = ty0
+    while ty < ty1 {
+        let tx = tx0
+        while tx < tx1 {
+            let t = g.tiles[ty * COLS + tx]
+            if t != TILE_EMPTY {
+                let wx0 = tx.to_f32() * 32.0
+                let wy0 = ty.to_f32() * 32.0
+                let (sx0, sy0) = ViewMap.project(vm, wx0, wy0)
+                let (sx1, sy1) = ViewMap.project(vm, wx0 + 32.0, wy0 + 32.0)
+                let rx0 = std.f32.round(sx0)
+                let ry0 = std.f32.round(sy0)
+                let rw = std.num.max(std.f32.round(sx1) - rx0, 1.0)
+                let rh = std.num.max(std.f32.round(sy1) - ry0, 1.0)
+                if t == TILE_SOLID {
+                    let dot = std.num.max(2.0, dbg_ui(ui_s, 1.0))
+                    Canvas.fill_rect(mut c, rx0 + (rw - dot) * 0.5, ry0 + (rh - dot) * 0.5, dot, dot, dbg_col(0.55, 0.70, 0.95, 0.55))
+                } else if t == TILE_PLATFORM {
+                    let py0 = std.f32.round(sy0 + rh * 0.75)
+                    Canvas.fill_rect(mut c, rx0, py0, rw, std.num.max(ry0 + rh - py0, 1.0), dbg_col(1.0, 0.62, 0.22, 0.32))
+                    Canvas.stroke_rect(mut c, rx0, ry0, rw, rh, line_t, dbg_col(1.0, 0.66, 0.26, 0.55))
+                } else if t == TILE_NEON {
+                    Canvas.stroke_rect(mut c, rx0, ry0, rw, rh, line_t, dbg_col(1.0, 0.86, 0.32, 0.75))
+                    Canvas.circle_fill(mut c, rx0 + rw * 0.5, ry0 + rh * 0.5, std.num.max(rw * 0.16, dbg_ui(ui_s, 1.5)), dbg_col(1.0, 0.86, 0.32, 0.8))
+                } else if t == TILE_CRYSTAL {
+                    Canvas.stroke_rect(mut c, rx0, ry0, rw, rh, line_t, dbg_col(1.0, 0.42, 0.90, 0.75))
+                    Canvas.cross(mut c, rx0 + rw * 0.5, ry0 + rh * 0.5, std.num.max(rw * 0.18, dbg_ui(ui_s, 2.0)), line_t, dbg_col(1.0, 0.42, 0.90, 0.8))
+                }
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    let gx = tx0
+    while gx <= tx1 {
+        let wx = gx.to_f32() * 32.0
+        let (sx, sy0) = ViewMap.project(vm, wx, vy)
+        let (_sx2, sy1) = ViewMap.project(vm, wx, vy + vh)
+        let chunk = (gx % 8u64) == 0u64
+        let col = if chunk { dbg_col(0.55, 0.72, 0.92, 0.32) } else { dbg_col(0.55, 0.72, 0.92, 0.14) }
+        let xi = std.f32.round(sx) - 0.5
+        Canvas.fill_rect(mut c, xi, sy0, if chunk { grid_ct } else { grid_t }, sy1 - sy0, col)
+        gx += 1u64
+    }
+    let gy = ty0
+    while gy <= ty1 {
+        let wy = gy.to_f32() * 32.0
+        let (sx0, sy) = ViewMap.project(vm, vx, wy)
+        let (sx1, _sy2) = ViewMap.project(vm, vx + vw, wy)
+        let chunk = (gy % 8u64) == 0u64
+        let col = if chunk { dbg_col(0.55, 0.72, 0.92, 0.32) } else { dbg_col(0.55, 0.72, 0.92, 0.14) }
+        let yi = std.f32.round(sy) - 0.5
+        Canvas.fill_rect(mut c, sx0, yi, sx1 - sx0, if chunk { grid_ct } else { grid_t }, col)
+        gy += 1u64
+    }
+    Canvas.stroke_rect(mut c, 0.0, 0.0, vm.log_w, vm.log_h, line_t, dbg_col(0.55, 0.72, 0.92, 0.45))
+}
+
+priv fn layer_lights(mut c: Canvas, g: Game, vm: ViewMap, ui_s: u32) {
+    let sc = ViewMap.scale(vm)
+    let line_t = dbg_line_t(ui_s)
+    let i: u64 = 0u64
+    while i < g.emissives.len() {
+        let e = g.emissives[i]
+        if ViewMap.visible(vm, e.x, e.y, std.num.max(e.r, 16.0)) {
+            let (sx, sy) = ViewMap.project(vm, e.x, e.y)
+            let col = dbg_col(std.num.clamp(e.cr, 0.0, 1.0), std.num.clamp(e.cg, 0.0, 1.0), std.num.clamp(e.cb, 0.0, 1.0), 0.95)
+            debug_world_circle(mut c, vm, e.x, e.y, e.r, line_t, false, dbg_col(col.r, col.g, col.b, 0.38))
+            debug_world_circle(mut c, vm, e.x, e.y, 8.0, line_t, false, col)
+            debug_world_circle(mut c, vm, e.x, e.y, 2.24, 0.0, true, col)
+            let core = std.num.max(8.0 * sc, 2.0)
+            Canvas.cross(mut c, sx, sy, std.num.max(core * 1.5, dbg_ui(ui_s, 4.0)), line_t, dbg_col(col.r, col.g, col.b, 0.55))
+        }
+        i += 1u64
+    }
+}
+
+priv fn layer_physics(mut c: Canvas, g: Game, vm: ViewMap, ui_s: u32) needs { UiRaster } {
+    let sc = ViewMap.scale(vm)
+    let line_t = dbg_line_t(ui_s)
+    let player_t = line_t + 1.0
+    let boxes = collect_static_boxes(g.tiles.view_of(), vm.view_x, vm.view_y, vm.view_w, vm.view_h)
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let b = boxes[bi]
+        let (sx0, sy0) = ViewMap.project(vm, b.x0, b.y0)
+        let (sx1, sy1) = ViewMap.project(vm, b.x1, b.y1)
+        let rx0 = std.f32.round(sx0)
+        let ry0 = std.f32.round(sy0)
+        let rw = std.num.max(std.f32.round(sx1) - rx0, 1.0)
+        let rh = std.num.max(std.f32.round(sy1) - ry0, 1.0)
+        if b.platform {
+            Canvas.fill_rect(mut c, rx0, ry0, rw, rh, dbg_col(1.0, 0.68, 0.25, 0.35))
+            Canvas.stroke_rect(mut c, rx0, ry0, rw, rh, line_t, dbg_col(1.0, 0.72, 0.28, 0.95))
+        } else {
+            Canvas.stroke_rect(mut c, rx0, ry0, rw, rh, line_t, dbg_col(0.32, 0.92, 0.56, 0.78))
+        }
+        bi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < g.props.len() {
+        let p = g.props[pi]
+        let rad = prop_bound(p.half_w, p.half_h, p.shape)
+        if ViewMap.visible(vm, p.x, p.y, rad + 8.0) {
+            let (sx, sy) = ViewMap.project(vm, p.x, p.y)
+            let col = if p.kind == PROP_KIND_STEEL_CRATE {
+                dbg_col(1.0, 0.62, 0.25, 0.95)
+            } else if p.kind == PROP_KIND_BALL {
+                dbg_col(1.0, 0.82, 0.30, 0.95)
+            } else if p.kind >= PROP_KIND_LOG {
+                dbg_col(0.88, 0.72, 0.48, 0.95)
+            } else {
+                dbg_col(1.0, 0.90, 0.35, 0.95)
+            }
+            let cross_sz = dbg_ui(ui_s, 2.5)
+            if p.shape == 1u32 {
+                debug_world_circle(mut c, vm, p.x, p.y, p.half_w, line_t, false, col)
+                let (ox, oy) = ui_rot_offset(std.num.max(p.half_w * sc, 1.5), 0.0, p.angle)
+                Canvas.line(mut c, sx, sy, sx + ox, sy + oy, line_t, col)
+                Canvas.cross(mut c, sx, sy, cross_sz, line_t, col)
+            } else {
+                debug_world_box(mut c, vm, p.x, p.y, p.half_w, p.half_h, p.angle, line_t, col)
+                let (ox, oy) = ui_rot_offset(p.half_w * sc, 0.0, p.angle)
+                Canvas.line(mut c, sx, sy, sx + ox, sy + oy, line_t, dbg_col(col.r, col.g, col.b, 0.75))
+                Canvas.cross(mut c, sx, sy, cross_sz, line_t, dbg_col(col.r, col.g, col.b, 0.8))
+            }
+        }
+        pi += 1u64
+    }
+    if g.player_ok {
+        let (sx, sy) = ViewMap.project(vm, g.px, g.py)
+        let col = dbg_col(0.35, 0.90, 1.0, 0.95)
+        let rlog = std.num.max(PLAYER_CAPSULE_R * sc, 2.0)
+        let seglog = std.num.max(PLAYER_CAPSULE_HALF_SEG * sc, 0.5)
+        Canvas.fill_rect(mut c, sx - rlog, sy - (seglog + rlog), rlog * 2.0, (seglog + rlog) * 2.0, dbg_col(0.35, 0.90, 1.0, 0.08))
+        Canvas.stroke_rect(mut c, sx - rlog, sy - (seglog + rlog), rlog * 2.0, (seglog + rlog) * 2.0, line_t, dbg_col(0.35, 0.90, 1.0, 0.42))
+        debug_world_capsule(mut c, vm, g.px, g.py, PLAYER_CAPSULE_HALF_SEG, PLAYER_CAPSULE_R, g.tilt, player_t, false, col)
+        let (rx, ry) = ui_rot_offset(0.0, PLAYER_CAPSULE_HALF_SEG * 1.6, g.tilt)
+        debug_world_line(mut c, vm, g.px, g.py, g.px + rx, g.py + ry, line_t, dbg_col(1.0, 1.0, 1.0, 0.75))
+        Canvas.cross(mut c, sx, sy, dbg_ui(ui_s, 3.0), line_t, col)
+        let vx_loc = g.vx * 0.12
+        let vy_loc = g.vy * 0.12
+        if vx_loc * vx_loc + vy_loc * vy_loc > 4.0 {
+            debug_world_arrow(mut c, vm, g.px, g.py, g.px + vx_loc, g.py + vy_loc, line_t + 0.5, dbg_col(1.0, 0.55, 0.95, 0.95))
+        }
+        let flen = rlog * 2.4 / std.num.max(sc, 0.0001)
+        debug_world_arrow(mut c, vm, g.px, g.py, g.px + std.f32.cos(g.facing) * flen, g.py + std.f32.sin(g.facing) * flen, line_t, dbg_col(1.0, 0.42, 0.40, 0.85))
+        let feet_y = sy + (seglog + rlog) + dbg_ui(ui_s, 2.0)
+        if g.char.grounded {
+            Canvas.line(mut c, sx - dbg_ui(ui_s, 4.0), feet_y, sx, feet_y + dbg_ui(ui_s, 3.0), line_t + 0.5, UI_GREEN)
+            Canvas.line(mut c, sx, feet_y + dbg_ui(ui_s, 3.0), sx + dbg_ui(ui_s, 5.0), feet_y - dbg_ui(ui_s, 3.0), line_t + 0.5, UI_GREEN)
+        } else {
+            Canvas.line(mut c, sx - dbg_ui(ui_s, 3.0), feet_y - dbg_ui(ui_s, 2.0), sx + dbg_ui(ui_s, 3.0), feet_y + dbg_ui(ui_s, 3.0), line_t + 0.5, UI_RED)
+            Canvas.line(mut c, sx - dbg_ui(ui_s, 3.0), feet_y + dbg_ui(ui_s, 3.0), sx + dbg_ui(ui_s, 3.0), feet_y - dbg_ui(ui_s, 2.0), line_t + 0.5, UI_RED)
+        }
+    }
+}
+
+priv fn ray_color(kind: u32) -> UiColor {
+    if kind == RAY_HOVER { return dbg_col(1.0, 0.56, 0.18, 0.95) }
+    if kind == RAY_SUPPORT { return dbg_col(0.30, 0.75, 1.0, 0.90) }
+    if kind == RAY_STEP_WALL { return dbg_col(1.0, 0.38, 0.85, 0.95) }
+    dbg_col(1.0, 0.86, 0.32, 0.90)
+}
+
+priv fn layer_rays(mut c: Canvas, g: Game, vm: ViewMap, ui_s: u32) {
+    let line_t = dbg_line_t(ui_s)
+    let feet_y = g.py + PLAYER_HALF_H
+    let probe_hit = ground_probe(g.tiles.view_of(), COLS, ROWS, g.px, feet_y, 32.0)
+    debug_world_line(mut c, vm, g.px, feet_y, g.px, feet_y + 32.0, line_t, dbg_col(0.55, 1.0, 0.45, 0.9))
+    debug_world_point(mut c, vm, g.px, feet_y + 31.9, dbg_ui(ui_s, 2.5), probe_hit, if probe_hit { UI_GREEN } else { dbg_col(0.55, 1.0, 0.45, 0.9) })
+    if !probe_hit {
+        debug_world_point(mut c, vm, g.px, feet_y + 31.9, dbg_ui(ui_s, 3.0), false, dbg_col(0.55, 1.0, 0.45, 0.9))
+    }
+    let i: u64 = 0u64
+    let n = std.num.min(g.trace.count.to_u64(), RAY_MAX.to_u64())
+    while i < n {
+        let r = g.trace.rays[i]
+        if r.used {
+            let (bx, by) = ViewMap.project(vm, r.x1, r.y1)
+            let col = ray_color(r.kind)
+            debug_world_line(mut c, vm, r.x0, r.y0, r.x1, r.y1, line_t, col)
+            debug_world_point(mut c, vm, r.x0, r.y0, dbg_ui(ui_s, 1.5), true, dbg_col(col.r, col.g, col.b, 0.85))
+            if r.hit {
+                Canvas.circle_fill(mut c, bx, by, dbg_ui(ui_s, 2.8), dbg_col(0.55, 1.0, 0.55, 1.0))
+                Canvas.circle(mut c, bx, by, dbg_ui(ui_s, 4.2), line_t, dbg_col(0.55, 1.0, 0.55, 0.65))
+            } else {
+                Canvas.cross(mut c, bx, by, dbg_ui(ui_s, 2.6), line_t, dbg_col(col.r, col.g, col.b, 0.80))
+            }
+        }
+        i += 1u64
+    }
+    let aim_len = 160.0
+    debug_world_arrow(mut c, vm, g.px, g.py, g.px + std.f32.cos(g.facing) * aim_len, g.py + std.f32.sin(g.facing) * aim_len, line_t, dbg_col(1.0, 0.30, 0.30, 0.90))
+}
+
+pub fn prop_kind_tag(kind: u32) -> str {
+    if kind == PROP_KIND_WOOD_CRATE { return "W" }
+    if kind == PROP_KIND_STEEL_CRATE { return "S" }
+    if kind == PROP_KIND_BALL { return "B" }
+    if kind == PROP_KIND_LOG { return "L" }
+    "R"
+}
+
+pub fn prop_kind_name(kind: u32) -> str {
+    if kind == PROP_KIND_WOOD_CRATE { return "wood" }
+    if kind == PROP_KIND_STEEL_CRATE { return "steel" }
+    if kind == PROP_KIND_BALL { return "ball" }
+    if kind == PROP_KIND_LOG { return "log" }
+    "rock"
+}
+
+priv fn layer_labels(mut c: Canvas, g: Game, vm: ViewMap, ui_s: u32) needs { UiRaster } {
+    let sc = ViewMap.scale(vm)
+    let pi: u64 = 0u64
+    while pi < g.props.len() {
+        let p = g.props[pi]
+        let rad = prop_bound(p.half_w, p.half_h, p.shape)
+        if ViewMap.visible(vm, p.x, p.y, rad + 8.0) {
+            let (sx, sy) = ViewMap.project(vm, p.x, p.y - rad - 4.0)
+            let tag = prop_kind_tag(p.kind)
+            Canvas.text_outlined(mut c, sx - canvas_text_width(tag, ui_s) * 0.5, sy - dbg_ui(ui_s, 9.0), tag, ui_s, UI_YELLOW)
+        }
+        pi += 1u64
+    }
+    let li: u64 = 0u64
+    while li < g.emissives.len() {
+        let e = g.emissives[li]
+        if ViewMap.visible(vm, e.x, e.y, std.num.max(e.r, 16.0)) {
+            let (sx, sy) = ViewMap.project(vm, e.x, e.y)
+            let core = std.num.max(8.0 * sc, 2.0)
+            Canvas.text_outlined(mut c, sx + core + dbg_ui(ui_s, 2.0), sy - dbg_ui(ui_s, 4.0), "lamp", ui_s, UI_YELLOW)
+        }
+        li += 1u64
+    }
+    if g.player_ok {
+        let (sx, sy) = ViewMap.project(vm, g.px, g.py)
+        let top = sy - (std.num.max(PLAYER_CAPSULE_R * sc, 2.0) + std.num.max(PLAYER_CAPSULE_HALF_SEG * sc, 0.5)) - dbg_ui(ui_s, 13.0)
+        let gap = ray_trace_min_hover_gap(g.trace)
+        let gtxt = if g.char.grounded { "gnd:Y" } else { "gnd:N" }
+        let htxt = if gap >= 0.0 { ui_fmt_fixed(gap, 1) } else { "--" }
+        let label = "P ${gtxt} gap:${htxt}"
+        Canvas.text_outlined(mut c, sx - canvas_text_width(label, ui_s) * 0.5, top, label, ui_s, UI_CYAN)
+    }
+}
+
+pub fn draw_debug_layer(mut c: Canvas, g: Game, vm: ViewMap, index: u32, ui_s: u32) needs { UiRaster } {
+    if index == 0u32 { layer_tiles(mut c, g, vm, ui_s) }
+    else if index == 1u32 { layer_physics(mut c, g, vm, ui_s) }
+    else if index == 2u32 { layer_rays(mut c, g, vm, ui_s) }
+    else if index == 3u32 { layer_lights(mut c, g, vm, ui_s) }
+    else if index == 4u32 { layer_labels(mut c, g, vm, ui_s) }
+}
+
+pub fn draw_debug_world(mut c: Canvas, g: Game, vm: ViewMap, layers: u32, ui_s: u32) needs { UiRaster } {
+    if layers == 0u32 { return }
+    let i: u32 = 0u32
+    while i < DBG_LAYER_COUNT {
+        if dbg_has(layers, debug_layer_bit(i)) {
+            draw_debug_layer(mut c, g, vm, i, ui_s)
+        }
+        i += 1u32
+    }
+}

@@ -26,6 +26,8 @@ pub struct WindowOptions {
     pub takes_focus: bool = true
     /// Which of the two that Linux has.
     pub display: LinuxDisplay = .Any
+    /// Start fullscreen (desktop/borderless); the window size follows the screen.
+    pub fullscreen: bool = false
 }
 
 /// The two systems of windows that Linux has.
@@ -78,6 +80,9 @@ pub linear struct Window {
     priv wayland: Wayland = Wayland {}
     priv width: u32
     priv height: u32
+    priv fullscreen: bool = false
+    priv windowed_w: u32 = 0
+    priv windowed_h: u32 = 0
     priv asked_to_close: bool = false
     priv mouse: Mouse = Mouse {}
     priv own: Own = Own {}
@@ -218,6 +223,10 @@ pub fn Window.next_event(mut w: Window) -> Option<Event> needs { System } {
         .Some(.Resized { width, height }) => {
             w.width = width
             w.height = height
+            if !w.fullscreen {
+                w.windowed_w = width
+                w.windowed_h = height
+            }
         }
         _ => (),
     }
@@ -233,6 +242,44 @@ priv fn Window.next_native_event(mut w: Window) -> Option<Event> needs { System 
         .Wayland => w.wayland.next_event(w.width, w.height),
         .AppKit => next_appkit_event(w.instance, w.id, w.width, w.height, mut w.mouse),
     }
+}
+
+/// Whether the window is fullscreen.
+pub fn Window.is_fullscreen(w: Window) -> bool { w.fullscreen }
+
+/// Enters or leaves desktop fullscreen (borderless, screen-sized).
+pub fn Window.set_fullscreen(mut w: Window, on: bool) needs { System } {
+    if w.fullscreen == on { return }
+    if on {
+        w.windowed_w = w.width
+        w.windowed_h = w.height
+    }
+    let ww = w.windowed_w
+    let wh = w.windowed_h
+    match w.kind {
+        .X11 => {
+            w.x11.set_fullscreen(w.display, w.id, on, ww, wh)
+            let (sw, sh) = w.x11.screen_size(w.display)
+            if on {
+                w.width = sw
+                w.height = sh
+            } else {
+                w.width = ww
+                w.height = wh
+            }
+        },
+        .Wayland => {
+            w.wayland.set_fullscreen(on)
+        },
+        .Win32 => {
+            let (nw, nh) = set_win32_fullscreen(w.id, on, ww, wh)
+            w.width = nw
+            w.height = nh
+        },
+        .AppKit => set_appkit_fullscreen(w.instance, w.id, on),
+        .Web => (),
+    }
+    w.fullscreen = on
 }
 
 /// Changes the title of the window.

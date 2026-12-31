@@ -28,6 +28,12 @@ pub struct Passes {
     pub shader_bytes: Vec<Vec<u8>>
     pub uniform: Vec<u8>
     pub clear_needed: bool
+    pub overlay_on: bool
+    pub ov_w: u32
+    pub ov_h: u32
+    pub capture_on: bool
+    pub capture_w: u32
+    pub capture_h: u32
 }
 
 pub fn set_u32(mut buf: Vec<u8>, offset: u32, val: u32) {
@@ -122,7 +128,7 @@ priv fn bind_all(mut h: GpuHost) needs { GpuApi } {
     let b0 = [2u32, 5u32, 1u32, 0u32, 3u32]
     let b1 = [3u32, 5u32, 1u32, 0u32, 2u32]
     let b2 = [2u32, 3u32, 1u32, 0u32, 4u32, 6u32, 7u32, 8u32, 10u32]
-    let b3 = [0u32, 4u32, 1u32, 0u32, 6u32, 7u32, 9u32, 10u32]
+    let b3 = [0u32, 4u32, 1u32, 0u32, 6u32, 7u32, 9u32, 10u32, 8u32, 11u32]
     let b4 = [1u32, 0u32, 1u32, 0u32, 5u32, 4u32]
     let b5 = [1u32, 1u32, 1u32, 0u32, 6u32]
     let b6 = [6u32, 6u32, 6u32, 0u32, 8u32]
@@ -132,7 +138,7 @@ priv fn bind_all(mut h: GpuHost) needs { GpuApi } {
     let _ = gpu_bind(mut h, 0u32, b0, 5u32)
     let _ = gpu_bind(mut h, 1u32, b1, 5u32)
     let _ = gpu_bind(mut h, 2u32, b2, 9u32)
-    let _ = gpu_bind(mut h, 3u32, b3, 8u32)
+    let _ = gpu_bind(mut h, 3u32, b3, 10u32)
     let _ = gpu_bind(mut h, 4u32, b4, 6u32)
     let _ = gpu_bind(mut h, 5u32, b5, 5u32)
     let _ = gpu_bind(mut h, 6u32, b6, 5u32)
@@ -156,11 +162,18 @@ pub fn Passes.init_core(mut h: GpuHost, light_w: u32, light_h: u32, dirs: u32, b
         blur: blur,
         shader_bytes: cache,
         uniform: Vec.filled(GPU_UNIFORM_SIZE.to_u64(), 0u8),
-        clear_needed: true
+        clear_needed: true,
+        overlay_on: false,
+        ov_w: 0u32,
+        ov_h: 0u32,
+        capture_on: false,
+        capture_w: 0u32,
+        capture_h: 0u32
     }
     let _ = gpu_texture(mut h, 0u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
     let _ = gpu_texture(mut h, 1u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
     let _ = gpu_texture(mut h, 9u32, SCENE_W.to_u32(), SCENE_H.to_u32(), 0u32, 17u32)
+    let _ = gpu_texture(mut h, 11u32, 1u32, 1u32, 0u32, 17u32)
     alloc_light_textures(mut h, p)
     alloc_mask_textures(mut h)
     set_defaults(mut p, light_w, light_h, dirs)
@@ -170,6 +183,55 @@ pub fn Passes.init_core(mut h: GpuHost, light_w: u32, light_h: u32, dirs: u32, b
 
 pub fn Passes.clear_history(mut p: Passes) {
     p.clear_needed = true
+}
+
+priv fn upload_overlay_region(mut h: GpuHost, rgba: [u8], full_w: u32, r: UiRect) needs { GpuApi } {
+    let w = full_w.to_i32()
+    let x0 = std.num.clamp(r.x0, 0i32, w)
+    let x1 = std.num.clamp(r.x1, 0i32, w)
+    let bh = (rgba.len() / (full_w.to_u64() * 4u64)).to_i32()
+    let y0 = std.num.clamp(r.y0, 0i32, bh)
+    let y1 = std.num.clamp(r.y1, 0i32, bh)
+    if x1 <= x0 || y1 <= y0 { return }
+    let off = (y0.to_u64() * full_w.to_u64() + x0.to_u64()) * 4u64
+    let _ = gpu_upload_tex_rect(mut h, 11u32, x0.to_u32(), y0.to_u32(), (x1 - x0).to_u32(), (y1 - y0).to_u32(), rgba[off..], full_w * 4u32)
+}
+
+pub fn Passes.set_overlay_rects(mut p: Passes, mut h: GpuHost, rgba: [u8], w: u32, hgt: u32, rects: RectList) needs { GpuApi } {
+    if w == 0u32 || hgt == 0u32 { p.overlay_on = false; return }
+    let need = w.to_u64() * hgt.to_u64() * 4u64
+    if rgba.len() < need { p.overlay_on = false; return }
+    if p.ov_w != w || p.ov_h != hgt {
+        let _ = gpu_texture(mut h, 11u32, w, hgt, 0u32, 17u32)
+        p.ov_w = w
+        p.ov_h = hgt
+        bind_all(mut h)
+        let _ = gpu_upload_tex(mut h, 11u32, rgba)
+        p.overlay_on = true
+        return
+    }
+    let i: u32 = 0u32
+    while i < rects.n {
+        upload_overlay_region(mut h, rgba, w, rects.items[i.to_u64()])
+        i += 1u32
+    }
+    p.overlay_on = true
+}
+
+pub fn Passes.clear_overlay(mut p: Passes) {
+    p.overlay_on = false
+}
+
+pub fn Passes.configure_capture(mut p: Passes, mut h: GpuHost, w: u32, hgt: u32) needs { GpuApi } {
+    if w == 0u32 || hgt == 0u32 {
+        p.capture_on = false
+        return
+    }
+    if p.capture_on && p.capture_w == w && p.capture_h == hgt { return }
+    let _ = gpu_texture(mut h, 12u32, w, hgt, 0u32, 12u32)
+    p.capture_w = w
+    p.capture_h = hgt
+    p.capture_on = true
 }
 
 priv fn clear_history_now(mut h: GpuHost, p: Passes) needs { GpuApi } {
@@ -269,7 +331,9 @@ pub fn Passes.frame(mut p: Passes, mut h: GpuHost, albedo: [u8], occ: [u8], norm
     set_f32(mut p.uniform, 228u32, view_h)
     set_u32(mut p.uniform, 232u32, out_w)
     set_u32(mut p.uniform, 236u32, out_h)
-    set_u32(mut p.uniform, 212u32, p.frame.to_u32())
+    let frame_val = (p.frame & 0x7FFFFFFFu64).to_u32()
+    let frame_flag = if p.overlay_on { frame_val | 0x80000000u32 } else { frame_val }
+    set_u32(mut p.uniform, 212u32, frame_flag)
     let _ = gpu_dispatch(mut h, 3u32, 4u32, (lw + 7u32) / 8u32, (lh + 7u32) / 8u32, 1u32, p.uniform.view_of())
     set_u32(mut p.uniform, 76u32, 0u32)
     sweep(mut h, mut p, 0u32, 0u32, 1u32, (lw + 3u32) / 4u32, (lh + 10u32) / 11u32, 1u32, BINS / 2u32, 208u32)
@@ -294,6 +358,7 @@ pub fn Passes.frame(mut p: Passes, mut h: GpuHost, albedo: [u8], occ: [u8], norm
     let _ = gpu_dispatch(mut h, 5u32, 8u32, mgx, mgy, 1u32, p.uniform.view_of())
     set_f32(mut p.uniform, 164u32, 0.0)
     let _ = gpu_dispatch(mut h, 5u32, 9u32, mgx, mgy, 1u32, p.uniform.view_of())
-    let _ = gpu_draw(mut h, 2u32, 3u32, p.uniform.view_of())
+    let target = if headless && p.capture_on { 12u32 } else { 0u32 }
+    let _ = gpu_draw(mut h, 2u32, 3u32, target, p.uniform.view_of())
     0
 }

@@ -9,6 +9,11 @@ pub extern service Unix {
     @indirect fn call2(f: u64, a: u64, b: u64) -> u64
     @indirect fn store_name(f: u64, display: u64, window: u64, @ptr name: [u8]) -> i32
     @indirect fn resize(f: u64, display: u64, window: u64, w: u32, h: u32) -> i32
+    @indirect fn move_resize(f: u64, display: u64, window: u64, x: i32, y: i32, w: u32, h: u32) -> i32
+    @indirect fn send_event(f: u64, display: u64, window: u64, propagate: i32, mask: i64, @ptr event: [u32]) -> i32
+    @indirect fn default_screen(f: u64, display: u64) -> i32
+    @indirect fn display_width(f: u64, display: u64, screen: i32) -> i32
+    @indirect fn display_height(f: u64, display: u64, screen: i32) -> i32
     @indirect fn select(f: u64, display: u64, window: u64, mask: i64) -> i32
     @indirect fn create_window(f: u64, display: u64, parent: u64, x: i32, y: i32, w: u32, h: u32, border_width: u32, border: u64, background: u64) -> u64
     @indirect fn atom(f: u64, display: u64, name: std.ffi.CStr, only_if_exists: i32) -> u64
@@ -54,9 +59,51 @@ fn connect_x11() -> Display needs { Unix, Memory } fails { Error } {
     Display { kind: .X11, library, id: display, grab }
 }
 
+fn X11.screen_size(x: X11, display: u64) -> (u32, u32) needs { Unix } {
+    let screen = Unix.default_screen(symbol(x.library, c"XDefaultScreen"), display)
+    let w = Unix.display_width(symbol(x.library, c"XDisplayWidth"), display, screen)
+    let h = Unix.display_height(symbol(x.library, c"XDisplayHeight"), display, screen)
+    (if w > 0 { w.to_u32() } else { 2560u32 }, if h > 0 { h.to_u32() } else { 1080u32 })
+}
+
+fn X11.set_fullscreen(x: X11, display: u64, id: u64, on: bool, ww: u32, wh: u32) needs { Unix } {
+    let root = Unix.call2(symbol(x.library, c"XDefaultRootWindow"), display, 0)
+    let state_atom = Unix.atom(symbol(x.library, c"XInternAtom"), display, c"_NET_WM_STATE", 0)
+    let full_atom = Unix.atom(symbol(x.library, c"XInternAtom"), display, c"_NET_WM_STATE_FULLSCREEN", 0)
+    let e: [u32; 48] = [0; 48]
+    if state_atom != 0 && full_atom != 0 {
+        e[0] = 33u32
+        e[6] = (display & 0xFFFF_FFFFu64).to_u32()
+        e[7] = (display >> 32u64).to_u32()
+        e[8] = (id & 0xFFFF_FFFFu64).to_u32()
+        e[9] = (id >> 32u64).to_u32()
+        e[10] = (state_atom & 0xFFFF_FFFFu64).to_u32()
+        e[11] = (state_atom >> 32u64).to_u32()
+        e[12] = 32u32
+        e[14] = if on { 1u32 } else { 0u32 }
+        e[16] = (full_atom & 0xFFFF_FFFFu64).to_u32()
+        e[17] = (full_atom >> 32u64).to_u32()
+        e[20] = 1u32
+        let _ = Unix.send_event(symbol(x.library, c"XSendEvent"), display, root, 0, 0x180000i64, e)
+    }
+    if on {
+        let (sw, sh) = x.screen_size(display)
+        let _ = Unix.move_resize(symbol(x.library, c"XMoveResizeWindow"), display, id, 0, 0, sw, sh)
+    } else {
+        let _ = Unix.move_resize(symbol(x.library, c"XMoveResizeWindow"), display, id, 80, 80, ww, wh)
+    }
+    let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+}
+
 fn open_x11(library: u64, display: u64, grab: u64, o: WindowOptions) -> Window needs { Unix } fails { Error } {
     let root = Unix.call(symbol(library, c"XDefaultRootWindow"), display)
-    let id = Unix.create_window(symbol(library, c"XCreateSimpleWindow"), display, root, 80, 80, o.width, o.height, 0, 0, 0)
+    let x11 = X11 { grab, library, next: symbol(library, c"XCheckWindowEvent"), next_typed: symbol(library, c"XCheckTypedWindowEvent"), keysym: symbol(library, c"XLookupKeysym"), delete_atom: 0 }
+    let (sw, sh) = x11.screen_size(display)
+    let pos_x = if o.fullscreen { 0i32 } else { 80i32 }
+    let pos_y = if o.fullscreen { 0i32 } else { 80i32 }
+    let width = if o.fullscreen { sw } else { o.width }
+    let height = if o.fullscreen { sh } else { o.height }
+    let id = Unix.create_window(symbol(library, c"XCreateSimpleWindow"), display, root, pos_x, pos_y, width, height, 0, 0, 0)
     if id == 0 { fail Error { message: "X11 did not open a window" } }
     let title = ended(o.title)
     let _ = Unix.store_name(symbol(library, c"XStoreName"), display, id, title)
@@ -65,9 +112,12 @@ fn open_x11(library: u64, display: u64, grab: u64, o: WindowOptions) -> Window n
     let atoms: [u64; 1] = [Unix.atom(symbol(library, c"XInternAtom"), display, c"WM_DELETE_WINDOW", 0)]
     let _ = Unix.set_protocols(symbol(library, c"XSetWMProtocols"), display, id, mut atoms, 1)
     let _ = Unix.call2(symbol(library, c"XMapWindow"), display, id)
+    let win = Window { kind: .X11, id, display, x11: X11 { grab, library, next: symbol(library, c"XCheckWindowEvent"), next_typed: symbol(library, c"XCheckTypedWindowEvent"), keysym: symbol(library, c"XLookupKeysym"), delete_atom: atoms[0] }, width: width, height: height, fullscreen: o.fullscreen, windowed_w: o.width, windowed_h: o.height }
+    if o.fullscreen {
+        win.x11.set_fullscreen(display, id, true, o.width, o.height)
+    }
     let _ = Unix.call(symbol(library, c"XFlush"), display)
-    let x11 = X11 { grab, library, next: symbol(library, c"XCheckWindowEvent"), next_typed: symbol(library, c"XCheckTypedWindowEvent"), keysym: symbol(library, c"XLookupKeysym"), delete_atom: atoms[0] }
-    Window { kind: .X11, id, display, x11, width: o.width, height: o.height }
+    win
 }
 
 fn X11.close(x: X11, display: u64, id: u64) needs { Unix } {

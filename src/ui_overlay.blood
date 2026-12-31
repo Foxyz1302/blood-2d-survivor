@@ -1,0 +1,750 @@
+namespace game
+
+pub extern service UiRaster {
+    fn clear_rect(@ptr mut buf: [u8], w: u32, h: u32, x0: i32, y0: i32, x1: i32, y1: i32) = "ui_clear_rect"
+    fn fill_rect(@ptr mut buf: [u8], w: u32, h: u32, x0: i32, y0: i32, x1: i32, y1: i32, r: u32, g: u32, b: u32, a: u32) = "ui_fill_rect"
+    fn draw_text(@ptr mut buf: [u8], w: u32, h: u32, x: i32, y: i32, @ptr text: [u8], text_len: u32, scale: u32, r: u32, g: u32, b: u32, a: u32, @ptr font: [u8]) = "ui_draw_text"
+}
+
+// Reusable software-drawn overlay canvas (premultiplied RGBA8, native output
+// pixels). ui_scale(out_w, out_h) is 1x native pixels for output height
+// <=1600 px and 2x only above that (4K/high-res captures); layout/anchors use
+// physical out_w/out_h and the composite samples the uploaded overlay 1:1.
+
+@derive(Copy)
+pub struct UiColor {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub fn ui_rgba(r: f32, g: f32, b: f32, a: f32) -> UiColor {
+    UiColor { r: r, g: g, b: b, a: a }
+}
+
+pub const UI_WHITE: UiColor = UiColor { r: 0.93, g: 0.97, b: 1.0, a: 1.0 }
+pub const UI_DIM: UiColor = UiColor { r: 0.62, g: 0.70, b: 0.80, a: 1.0 }
+pub const UI_FAINT: UiColor = UiColor { r: 0.42, g: 0.50, b: 0.60, a: 1.0 }
+pub const UI_CYAN: UiColor = UiColor { r: 0.35, g: 0.88, b: 1.0, a: 1.0 }
+pub const UI_GREEN: UiColor = UiColor { r: 0.42, g: 1.0, b: 0.55, a: 1.0 }
+pub const UI_YELLOW: UiColor = UiColor { r: 1.0, g: 0.86, b: 0.35, a: 1.0 }
+pub const UI_ORANGE: UiColor = UiColor { r: 1.0, g: 0.58, b: 0.22, a: 1.0 }
+pub const UI_RED: UiColor = UiColor { r: 1.0, g: 0.34, b: 0.30, a: 1.0 }
+pub const UI_MAGENTA: UiColor = UiColor { r: 1.0, g: 0.40, b: 0.90, a: 1.0 }
+pub const UI_PANEL: UiColor = UiColor { r: 0.025, g: 0.035, b: 0.055, a: 0.91 }
+pub const UI_PANEL_HEAD: UiColor = UiColor { r: 0.04, g: 0.06, b: 0.09, a: 0.92 }
+pub const UI_BORDER: UiColor = UiColor { r: 0.32, g: 0.48, b: 0.62, a: 0.95 }
+pub const UI_ROW_SEL: UiColor = UiColor { r: 0.16, g: 0.36, b: 0.48, a: 0.72 }
+pub const UI_SHADOW: UiColor = UiColor { r: 0.0, g: 0.0, b: 0.0, a: 0.85 }
+
+// 8x8 console cell font (7 rows used), ASCII 32..126, packed 8 bytes/glyph.
+// Extracted from the LPGL-licensed kbd console font cp850-8x8; ASCII range
+// matches the CP850 code points 32..126.
+pub const UI_FONT: [u8; 760] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 24u8, 60u8, 60u8, 24u8, 24u8, 0u8, 24u8, 0u8,
+    102u8, 102u8, 36u8, 0u8, 0u8, 0u8, 0u8, 0u8, 108u8, 108u8, 254u8, 108u8, 254u8, 108u8, 108u8, 0u8,
+    24u8, 62u8, 96u8, 60u8, 6u8, 124u8, 24u8, 0u8, 0u8, 198u8, 204u8, 24u8, 48u8, 102u8, 198u8, 0u8,
+    56u8, 108u8, 56u8, 118u8, 220u8, 204u8, 118u8, 0u8, 24u8, 24u8, 48u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    12u8, 24u8, 48u8, 48u8, 48u8, 24u8, 12u8, 0u8, 48u8, 24u8, 12u8, 12u8, 12u8, 24u8, 48u8, 0u8,
+    0u8, 102u8, 60u8, 255u8, 60u8, 102u8, 0u8, 0u8, 0u8, 24u8, 24u8, 126u8, 24u8, 24u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 24u8, 24u8, 48u8, 0u8, 0u8, 0u8, 126u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 24u8, 24u8, 0u8, 6u8, 12u8, 24u8, 48u8, 96u8, 192u8, 128u8, 0u8,
+    56u8, 108u8, 198u8, 214u8, 198u8, 108u8, 56u8, 0u8, 24u8, 56u8, 24u8, 24u8, 24u8, 24u8, 126u8, 0u8,
+    124u8, 198u8, 6u8, 28u8, 48u8, 102u8, 254u8, 0u8, 124u8, 198u8, 6u8, 60u8, 6u8, 198u8, 124u8, 0u8,
+    28u8, 60u8, 108u8, 204u8, 254u8, 12u8, 30u8, 0u8, 254u8, 192u8, 192u8, 252u8, 6u8, 198u8, 124u8, 0u8,
+    56u8, 96u8, 192u8, 252u8, 198u8, 198u8, 124u8, 0u8, 254u8, 198u8, 12u8, 24u8, 48u8, 48u8, 48u8, 0u8,
+    124u8, 198u8, 198u8, 124u8, 198u8, 198u8, 124u8, 0u8, 124u8, 198u8, 198u8, 126u8, 6u8, 12u8, 120u8, 0u8,
+    0u8, 24u8, 24u8, 0u8, 0u8, 24u8, 24u8, 0u8, 0u8, 24u8, 24u8, 0u8, 0u8, 24u8, 24u8, 48u8,
+    6u8, 12u8, 24u8, 48u8, 24u8, 12u8, 6u8, 0u8, 0u8, 0u8, 126u8, 0u8, 0u8, 126u8, 0u8, 0u8,
+    96u8, 48u8, 24u8, 12u8, 24u8, 48u8, 96u8, 0u8, 124u8, 198u8, 12u8, 24u8, 24u8, 0u8, 24u8, 0u8,
+    124u8, 198u8, 222u8, 222u8, 222u8, 192u8, 120u8, 0u8, 56u8, 108u8, 198u8, 254u8, 198u8, 198u8, 198u8, 0u8,
+    252u8, 102u8, 102u8, 124u8, 102u8, 102u8, 252u8, 0u8, 60u8, 102u8, 192u8, 192u8, 192u8, 102u8, 60u8, 0u8,
+    248u8, 108u8, 102u8, 102u8, 102u8, 108u8, 248u8, 0u8, 254u8, 98u8, 104u8, 120u8, 104u8, 98u8, 254u8, 0u8,
+    254u8, 98u8, 104u8, 120u8, 104u8, 96u8, 240u8, 0u8, 60u8, 102u8, 192u8, 192u8, 206u8, 102u8, 58u8, 0u8,
+    198u8, 198u8, 198u8, 254u8, 198u8, 198u8, 198u8, 0u8, 60u8, 24u8, 24u8, 24u8, 24u8, 24u8, 60u8, 0u8,
+    30u8, 12u8, 12u8, 12u8, 204u8, 204u8, 120u8, 0u8, 230u8, 102u8, 108u8, 120u8, 108u8, 102u8, 230u8, 0u8,
+    240u8, 96u8, 96u8, 96u8, 98u8, 102u8, 254u8, 0u8, 198u8, 238u8, 254u8, 254u8, 214u8, 198u8, 198u8, 0u8,
+    198u8, 230u8, 246u8, 222u8, 206u8, 198u8, 198u8, 0u8, 124u8, 198u8, 198u8, 198u8, 198u8, 198u8, 124u8, 0u8,
+    252u8, 102u8, 102u8, 124u8, 96u8, 96u8, 240u8, 0u8, 124u8, 198u8, 198u8, 198u8, 198u8, 206u8, 124u8, 14u8,
+    252u8, 102u8, 102u8, 124u8, 108u8, 102u8, 230u8, 0u8, 60u8, 102u8, 48u8, 24u8, 12u8, 102u8, 60u8, 0u8,
+    126u8, 126u8, 90u8, 24u8, 24u8, 24u8, 60u8, 0u8, 198u8, 198u8, 198u8, 198u8, 198u8, 198u8, 124u8, 0u8,
+    198u8, 198u8, 198u8, 198u8, 198u8, 108u8, 56u8, 0u8, 198u8, 198u8, 198u8, 214u8, 214u8, 254u8, 108u8, 0u8,
+    198u8, 198u8, 108u8, 56u8, 108u8, 198u8, 198u8, 0u8, 102u8, 102u8, 102u8, 60u8, 24u8, 24u8, 60u8, 0u8,
+    254u8, 198u8, 140u8, 24u8, 50u8, 102u8, 254u8, 0u8, 60u8, 48u8, 48u8, 48u8, 48u8, 48u8, 60u8, 0u8,
+    192u8, 96u8, 48u8, 24u8, 12u8, 6u8, 2u8, 0u8, 60u8, 12u8, 12u8, 12u8, 12u8, 12u8, 60u8, 0u8,
+    16u8, 56u8, 108u8, 198u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8,
+    48u8, 24u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 120u8, 12u8, 124u8, 204u8, 118u8, 0u8,
+    224u8, 96u8, 124u8, 102u8, 102u8, 102u8, 220u8, 0u8, 0u8, 0u8, 124u8, 198u8, 192u8, 198u8, 124u8, 0u8,
+    28u8, 12u8, 124u8, 204u8, 204u8, 204u8, 118u8, 0u8, 0u8, 0u8, 124u8, 198u8, 254u8, 192u8, 124u8, 0u8,
+    60u8, 102u8, 96u8, 248u8, 96u8, 96u8, 240u8, 0u8, 0u8, 0u8, 118u8, 204u8, 204u8, 124u8, 12u8, 248u8,
+    224u8, 96u8, 108u8, 118u8, 102u8, 102u8, 230u8, 0u8, 24u8, 0u8, 56u8, 24u8, 24u8, 24u8, 60u8, 0u8,
+    6u8, 0u8, 6u8, 6u8, 6u8, 102u8, 102u8, 60u8, 224u8, 96u8, 102u8, 108u8, 120u8, 108u8, 230u8, 0u8,
+    56u8, 24u8, 24u8, 24u8, 24u8, 24u8, 60u8, 0u8, 0u8, 0u8, 236u8, 254u8, 214u8, 214u8, 214u8, 0u8,
+    0u8, 0u8, 220u8, 102u8, 102u8, 102u8, 102u8, 0u8, 0u8, 0u8, 124u8, 198u8, 198u8, 198u8, 124u8, 0u8,
+    0u8, 0u8, 220u8, 102u8, 102u8, 124u8, 96u8, 240u8, 0u8, 0u8, 118u8, 204u8, 204u8, 124u8, 12u8, 30u8,
+    0u8, 0u8, 220u8, 118u8, 96u8, 96u8, 240u8, 0u8, 0u8, 0u8, 126u8, 192u8, 124u8, 6u8, 252u8, 0u8,
+    48u8, 48u8, 252u8, 48u8, 48u8, 54u8, 28u8, 0u8, 0u8, 0u8, 204u8, 204u8, 204u8, 204u8, 118u8, 0u8,
+    0u8, 0u8, 198u8, 198u8, 198u8, 108u8, 56u8, 0u8, 0u8, 0u8, 198u8, 214u8, 214u8, 254u8, 108u8, 0u8,
+    0u8, 0u8, 198u8, 108u8, 56u8, 108u8, 198u8, 0u8, 0u8, 0u8, 198u8, 198u8, 198u8, 126u8, 6u8, 252u8,
+    0u8, 0u8, 126u8, 76u8, 24u8, 50u8, 126u8, 0u8, 14u8, 24u8, 24u8, 112u8, 24u8, 24u8, 14u8, 0u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 0u8, 112u8, 24u8, 24u8, 14u8, 24u8, 24u8, 112u8, 0u8,
+    118u8, 220u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+
+]
+
+pub const UI_FONT_W: u32 = 8
+pub const UI_FONT_H: u32 = 8
+pub const UI_FONT_ADV: u32 = 8
+
+// 1x native pixels for normal displays (1080p, 1440p, 21:9); 2x only for very
+// tall (>1600 px) outputs such as 4K/high-res captures.
+pub fn ui_scale(out_w: u32, out_h: u32) -> u32 {
+    if out_w == 0u32 || out_h == 0u32 { return 1u32 }
+    if out_h > 1600u32 { return 2u32 }
+    1u32
+}
+
+pub fn ui_logical_dim(out: u32, scale: u32) -> u32 {
+    if out == 0u32 || scale == 0u32 { return 1u32 }
+    (out + scale - 1u32) / scale
+}
+
+pub fn ui_to_byte(v: f32) -> u8 {
+    (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+pub fn canvas_text_width(s: str, scale: u32) -> f32 {
+    let sc = std.num.max(scale, 1u32).to_f32()
+    let w = s.len().to_f32() * UI_FONT_ADV.to_f32() * sc
+    if w > 0.0 { w - sc } else { 0.0 }
+}
+
+pub const UI_DIRTY_MAX: u32 = 8u32
+
+@derive(Copy)
+pub struct UiRect {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+}
+
+pub fn ui_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> UiRect {
+    UiRect { x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+@derive(Copy)
+pub struct RectList {
+    pub items: [UiRect; 8],
+    pub n: u32,
+}
+
+pub fn rect_list_new() -> RectList {
+    RectList {
+        items: [
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+            UiRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 },
+        ],
+        n: 0u32,
+    }
+}
+
+pub fn rect_list_clear(mut l: RectList) {
+    l.n = 0u32
+}
+
+pub fn rect_list_contains_rect(l: RectList, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let i: u64 = 0u64
+    while i < l.n.to_u64() {
+        let r = l.items[i]
+        if x0 >= r.x0 && y0 >= r.y0 && x1 <= r.x1 && y1 <= r.y1 { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn rect_list_add(mut l: RectList, r: UiRect, cw: i32, ch: i32) {
+    let x0 = std.num.clamp(r.x0, 0i32, cw)
+    let y0 = std.num.clamp(r.y0, 0i32, ch)
+    let x1 = std.num.clamp(r.x1, 0i32, cw)
+    let y1 = std.num.clamp(r.y1, 0i32, ch)
+    if x1 <= x0 || y1 <= y0 { return }
+    let i: u32 = 0u32
+    while i < l.n {
+        let it = l.items[i.to_u64()]
+        if x0 <= it.x1 && x1 >= it.x0 && y0 <= it.y1 && y1 >= it.y0 {
+            l.items[i.to_u64()] = UiRect {
+                x0: std.num.min(it.x0, x0), y0: std.num.min(it.y0, y0),
+                x1: std.num.max(it.x1, x1), y1: std.num.max(it.y1, y1),
+            }
+            return
+        }
+        i += 1u32
+    }
+    if l.n < UI_DIRTY_MAX {
+        l.items[l.n.to_u64()] = UiRect { x0: x0, y0: y0, x1: x1, y1: y1 }
+        l.n += 1u32
+        return
+    }
+    let bx0 = x0
+    let by0 = y0
+    let bx1 = x1
+    let by1 = y1
+    let k: u32 = 0u32
+    while k < l.n {
+        let it = l.items[k.to_u64()]
+        bx0 = std.num.min(bx0, it.x0)
+        by0 = std.num.min(by0, it.y0)
+        bx1 = std.num.max(bx1, it.x1)
+        by1 = std.num.max(by1, it.y1)
+        k += 1u32
+    }
+    l.items[0] = UiRect { x0: bx0, y0: by0, x1: bx1, y1: by1 }
+    l.n = 1u32
+}
+
+pub struct Canvas {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u8>
+    pub prev: RectList
+    pub cur: RectList
+    pub up: RectList
+}
+
+pub fn Canvas.new(w: u32, h: u32) -> Canvas {
+    let ww = std.num.max(w, 1u32)
+    let hh = std.num.max(h, 1u32)
+    Canvas {
+        w: ww, h: hh,
+        px: Vec.filled<u8>(ww.to_u64() * hh.to_u64() * 4u64, 0u8),
+        prev: rect_list_new(),
+        cur: rect_list_new(),
+        up: rect_list_new(),
+    }
+}
+
+@inline
+priv fn canvas_mark_rect(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32) {
+    rect_list_add(mut c.cur, UiRect { x0: x0, y0: y0, x1: x1, y1: y1 }, c.w.to_i32(), c.h.to_i32())
+}
+
+priv fn canvas_zero_rect(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32) needs { UiRaster } {
+    UiRaster.clear_rect(mut c.px.view_of_mut(), c.w, c.h, x0, y0, x1, y1)
+}
+
+pub fn Canvas.clear(mut c: Canvas) needs { UiRaster } {
+    canvas_zero_rect(mut c, 0i32, 0i32, c.w.to_i32(), c.h.to_i32())
+    rect_list_clear(mut c.prev)
+    rect_list_clear(mut c.cur)
+    rect_list_clear(mut c.up)
+}
+
+pub fn Canvas.begin_frame(mut c: Canvas) needs { UiRaster } {
+    rect_list_clear(mut c.up)
+    let w = c.w.to_i32()
+    let h = c.h.to_i32()
+    let i: u32 = 0u32
+    while i < c.prev.n {
+        let r = c.prev.items[i.to_u64()]
+        canvas_zero_rect(mut c, r.x0, r.y0, r.x1, r.y1)
+        rect_list_add(mut c.up, r, w, h)
+        i += 1u32
+    }
+    rect_list_clear(mut c.prev)
+    rect_list_clear(mut c.cur)
+}
+
+pub fn Canvas.finish_frame(mut c: Canvas) {
+    let w = c.w.to_i32()
+    let h = c.h.to_i32()
+    let i: u32 = 0u32
+    while i < c.cur.n {
+        let r = c.cur.items[i.to_u64()]
+        rect_list_add(mut c.up, r, w, h)
+        c.prev.items[i.to_u64()] = r
+        i += 1u32
+    }
+    c.prev.n = c.cur.n
+    rect_list_clear(mut c.cur)
+}
+
+pub fn Canvas.resize(mut c: Canvas, w: u32, h: u32) {
+    let ww = std.num.max(w, 1u32)
+    let hh = std.num.max(h, 1u32)
+    if c.w == ww && c.h == hh { return }
+    c.w = ww
+    c.h = hh
+    c.px = Vec.filled<u8>(ww.to_u64() * hh.to_u64() * 4u64, 0u8)
+    rect_list_clear(mut c.prev)
+    rect_list_clear(mut c.cur)
+    rect_list_clear(mut c.up)
+}
+
+@inline
+priv fn ui_in_bounds(c: Canvas, x: i32, y: i32) -> bool {
+    x >= 0i32 && y >= 0i32 && x < c.w.to_i32() && y < c.h.to_i32()
+}
+
+@inline
+priv fn put_px(mut c: Canvas, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
+    if !ui_in_bounds(c, x, y) { return }
+    let aa = std.num.clamp(a, 0.0, 1.0)
+    if aa <= 0.002 { return }
+    let idx = (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4u64
+    if aa >= 0.999 {
+        c.px[idx] = ui_to_byte(r)
+        c.px[idx + 1u64] = ui_to_byte(g)
+        c.px[idx + 2u64] = ui_to_byte(b)
+        c.px[idx + 3u64] = 255u8
+        return
+    }
+    let sa = ui_to_byte(aa).to_u32()
+    let ia = 255u32 - sa
+    let sr = ui_to_byte(r * aa).to_u32()
+    let sg = ui_to_byte(g * aa).to_u32()
+    let sb = ui_to_byte(b * aa).to_u32()
+    let dr = c.px[idx].to_u32()
+    let dg = c.px[idx + 1u64].to_u32()
+    let db = c.px[idx + 2u64].to_u32()
+    let da = c.px[idx + 3u64].to_u32()
+    c.px[idx] = std.num.min(sr + (dr * ia + 127u32) / 255u32, 255u32).to_u8()
+    c.px[idx + 1u64] = std.num.min(sg + (dg * ia + 127u32) / 255u32, 255u32).to_u8()
+    c.px[idx + 2u64] = std.num.min(sb + (db * ia + 127u32) / 255u32, 255u32).to_u8()
+    c.px[idx + 3u64] = std.num.min(sa + (da * ia + 127u32) / 255u32, 255u32).to_u8()
+}
+
+@inline
+priv fn put_px_u8(mut c: Canvas, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if !ui_in_bounds(c, x, y) { return }
+    let idx = (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4u64
+    if a == 255u8 {
+        c.px[idx] = r
+        c.px[idx + 1u64] = g
+        c.px[idx + 2u64] = b
+        c.px[idx + 3u64] = 255u8
+        return
+    }
+    let sa = a.to_u32()
+    let ia = 255u32 - sa
+    let sr = (r.to_u32() * sa + 127u32) / 255u32
+    let sg = (g.to_u32() * sa + 127u32) / 255u32
+    let sb = (b.to_u32() * sa + 127u32) / 255u32
+    let dr = c.px[idx].to_u32()
+    let dg = c.px[idx + 1u64].to_u32()
+    let db = c.px[idx + 2u64].to_u32()
+    let da = c.px[idx + 3u64].to_u32()
+    c.px[idx] = std.num.min(sr + (dr * ia + 127u32) / 255u32, 255u32).to_u8()
+    c.px[idx + 1u64] = std.num.min(sg + (dg * ia + 127u32) / 255u32, 255u32).to_u8()
+    c.px[idx + 2u64] = std.num.min(sb + (db * ia + 127u32) / 255u32, 255u32).to_u8()
+    c.px[idx + 3u64] = std.num.min(sa + (da * ia + 127u32) / 255u32, 255u32).to_u8()
+}
+
+priv fn fill_block(mut c: Canvas, x0: i32, y0: i32, bw: i32, bh: i32, col: UiColor) {
+    let x1 = x0 + bw
+    let y1 = y0 + bh
+    let ax = std.num.max(x0, 0i32)
+    let ay = std.num.max(y0, 0i32)
+    let bx = std.num.min(x1, c.w.to_i32())
+    let by = std.num.min(y1, c.h.to_i32())
+    if bx <= ax || by <= ay || col.a <= 0.0 { return }
+    if col.a >= 0.999 {
+        let cr = ui_to_byte(col.r)
+        let cg = ui_to_byte(col.g)
+        let cb = ui_to_byte(col.b)
+        let yy = ay
+        while yy < by {
+            let mut_idx = (yy.to_u64() * c.w.to_u64() + ax.to_u64()) * 4u64
+            let xx = ax
+            while xx < bx {
+                c.px[mut_idx] = cr
+                c.px[mut_idx + 1u64] = cg
+                c.px[mut_idx + 2u64] = cb
+                c.px[mut_idx + 3u64] = 255u8
+                mut_idx += 4u64
+                xx += 1i32
+            }
+            yy += 1i32
+        }
+        return
+    }
+    let ca = ui_to_byte(col.a).to_u32()
+    if ca == 0u32 { return }
+    let ia = 255u32 - ca
+    let sr = ui_to_byte(col.r * col.a).to_u32()
+    let sg = ui_to_byte(col.g * col.a).to_u32()
+    let sb = ui_to_byte(col.b * col.a).to_u32()
+    let yy = ay
+    while yy < by {
+        let mut_idx = (yy.to_u64() * c.w.to_u64() + ax.to_u64()) * 4u64
+        let xx = ax
+        while xx < bx {
+            let dr = c.px[mut_idx].to_u32()
+            let dg = c.px[mut_idx + 1u64].to_u32()
+            let db = c.px[mut_idx + 2u64].to_u32()
+            let da = c.px[mut_idx + 3u64].to_u32()
+            c.px[mut_idx] = std.num.min(sr + (dr * ia + 127u32) / 255u32, 255u32).to_u8()
+            c.px[mut_idx + 1u64] = std.num.min(sg + (dg * ia + 127u32) / 255u32, 255u32).to_u8()
+            c.px[mut_idx + 2u64] = std.num.min(sb + (db * ia + 127u32) / 255u32, 255u32).to_u8()
+            c.px[mut_idx + 3u64] = std.num.min(ca + (da * ia + 127u32) / 255u32, 255u32).to_u8()
+            mut_idx += 4u64
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, col: UiColor) needs { UiRaster } {
+    if w <= 0.0 || h <= 0.0 || col.a <= 0.0 { return }
+    let x0 = std.num.max(std.f32.floor(x).to_i32(), 0i32)
+    let y0 = std.num.max(std.f32.floor(y).to_i32(), 0i32)
+    let x1 = std.num.min(std.f32.ceil(x + w).to_i32(), c.w.to_i32())
+    let y1 = std.num.min(std.f32.ceil(y + h).to_i32(), c.h.to_i32())
+    if x1 <= x0 || y1 <= y0 { return }
+    canvas_mark_rect(mut c, x0, y0, x1, y1)
+    UiRaster.fill_rect(mut c.px.view_of_mut(), c.w, c.h, x0, y0, x1, y1,
+        ui_to_byte(col.r).to_u32(), ui_to_byte(col.g).to_u32(), ui_to_byte(col.b).to_u32(), ui_to_byte(col.a).to_u32())
+}
+
+pub fn Canvas.stroke_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, thick: f32, col: UiColor) needs { UiRaster } {
+    let t = std.num.max(thick, 1.0)
+    Canvas.fill_rect(mut c, x, y, w, t, col)
+    Canvas.fill_rect(mut c, x, y + h - t, w, t, col)
+    Canvas.fill_rect(mut c, x, y + t, t, h - t * 2.0, col)
+    Canvas.fill_rect(mut c, x + w - t, y + t, t, h - t * 2.0, col)
+}
+
+pub fn Canvas.panel(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, thick: f32) needs { UiRaster } {
+    Canvas.fill_rect(mut c, x, y, w, h, UI_PANEL)
+    Canvas.stroke_rect(mut c, x, y, w, h, thick, UI_BORDER)
+}
+
+pub fn Canvas.bar(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, frac: f32, fill: UiColor) needs { UiRaster } {
+    Canvas.fill_rect(mut c, x, y, w, h, ui_rgba(0.05, 0.07, 0.10, 0.88))
+    let f = std.num.clamp(frac, 0.0, 1.0)
+    if f > 0.0 {
+        Canvas.fill_rect(mut c, x + 1.0, y + 1.0, (w - 2.0) * f, h - 2.0, fill)
+    }
+    Canvas.stroke_rect(mut c, x, y, w, h, 1.0, UI_BORDER)
+}
+
+pub fn Canvas.line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: UiColor) {
+    if col.a <= 0.002 { return }
+    let pad = std.num.max(thick, 0.5) * 0.5 + 1.5
+    canvas_mark_rect(mut c,
+        std.f32.floor(std.num.min(x0, x1) - pad).to_i32(),
+        std.f32.floor(std.num.min(y0, y1) - pad).to_i32(),
+        std.f32.ceil(std.num.max(x0, x1) + pad).to_i32(),
+        std.f32.ceil(std.num.max(y0, y1) + pad).to_i32())
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let ax = std.f32.abs(dx)
+    let ay = std.f32.abs(dy)
+    let half = std.num.max(thick, 0.5) * 0.5
+    if ax <= 0.0001 && ay <= 0.0001 {
+        put_px(mut c, std.f32.round(x0).to_i32() - 1i32, std.f32.round(y0).to_i32() - 1i32, col.r, col.g, col.b, col.a)
+        return
+    }
+    let cr = col.r
+    let cg = col.g
+    let cb = col.b
+    let ca = col.a
+    if ax >= ay {
+        let xs = std.num.max(std.f32.floor(std.num.min(x0, x1)).to_i32(), 0i32)
+        let xe = std.num.min(std.f32.ceil(std.num.max(x0, x1)).to_i32(), c.w.to_i32() - 1i32)
+        let inv = 1.0 / dx
+        let xi = xs
+        while xi <= xe {
+            let t = (xi.to_f32() + 0.5 - x0) * inv
+            if t >= -0.02 && t <= 1.02 {
+                let yc = y0 + dy * t
+                let ylo = std.num.max(std.f32.floor(yc - half - 0.5).to_i32(), 0i32)
+                let yhi = std.num.min(std.f32.ceil(yc + half + 0.5).to_i32(), c.h.to_i32() - 1i32)
+                let yi = ylo
+                while yi <= yhi {
+                    let cov = std.num.clamp(half + 0.5 - std.f32.abs(yi.to_f32() + 0.5 - yc), 0.0, 1.0)
+                    if cov > 0.0 { put_px(mut c, xi, yi, cr, cg, cb, ca * cov) }
+                    yi += 1i32
+                }
+            }
+            xi += 1i32
+        }
+    } else {
+        let ys = std.num.max(std.f32.floor(std.num.min(y0, y1)).to_i32(), 0i32)
+        let ye = std.num.min(std.f32.ceil(std.num.max(y0, y1)).to_i32(), c.h.to_i32() - 1i32)
+        let inv = 1.0 / dy
+        let yi = ys
+        while yi <= ye {
+            let t = (yi.to_f32() + 0.5 - y0) * inv
+            if t >= -0.02 && t <= 1.02 {
+                let xc = x0 + dx * t
+                let xlo = std.num.max(std.f32.floor(xc - half - 0.5).to_i32(), 0i32)
+                let xhi = std.num.min(std.f32.ceil(xc + half + 0.5).to_i32(), c.w.to_i32() - 1i32)
+                let xi = xlo
+                while xi <= xhi {
+                    let cov = std.num.clamp(half + 0.5 - std.f32.abs(xi.to_f32() + 0.5 - xc), 0.0, 1.0)
+                    if cov > 0.0 { put_px(mut c, xi, yi, cr, cg, cb, ca * cov) }
+                    xi += 1i32
+                }
+            }
+            yi += 1i32
+        }
+    }
+}
+
+pub fn Canvas.arrow(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: UiColor) {
+    Canvas.line(mut c, x0, y0, x1, y1, thick, col)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let head = std.num.min(std.num.max(5.0, thick * 5.0), len * 0.35)
+    let ang = std.f32.atan2(dy, dx)
+    let a1 = ang + 0.48
+    let a2 = ang - 0.48
+    Canvas.line(mut c, x1, y1, x1 - std.f32.cos(a1) * head, y1 - std.f32.sin(a1) * head, thick, col)
+    Canvas.line(mut c, x1, y1, x1 - std.f32.cos(a2) * head, y1 - std.f32.sin(a2) * head, thick, col)
+}
+
+pub fn Canvas.circle_fill(mut c: Canvas, cx: f32, cy: f32, r: f32, col: UiColor) {
+    if r <= 0.0 || col.a <= 0.0 { return }
+    let x0 = std.num.max(std.f32.floor(cx - r - 1.0).to_i32(), 0i32)
+    let x1 = std.num.min(std.f32.ceil(cx + r + 1.0).to_i32(), c.w.to_i32() - 1i32)
+    let y0 = std.num.max(std.f32.floor(cy - r - 1.0).to_i32(), 0i32)
+    let y1 = std.num.min(std.f32.ceil(cy + r + 1.0).to_i32(), c.h.to_i32() - 1i32)
+    canvas_mark_rect(mut c, x0, y0, x1 + 1i32, y1 + 1i32)
+    let yy = y0
+    while yy <= y1 {
+        let dy = yy.to_f32() + 0.5 - cy
+        let xx = x0
+        while xx <= x1 {
+            let dx = xx.to_f32() + 0.5 - cx
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let cov = std.num.clamp(r + 0.5 - d, 0.0, 1.0)
+            if cov > 0.0 { put_px(mut c, xx, yy, col.r, col.g, col.b, col.a * cov) }
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+pub fn Canvas.circle(mut c: Canvas, cx: f32, cy: f32, r: f32, thick: f32, col: UiColor) {
+    if r <= 0.0 || col.a <= 0.0 { return }
+    let half = std.num.max(thick, 0.5) * 0.5
+    let rad = r + half + 1.0
+    let x0 = std.num.max(std.f32.floor(cx - rad).to_i32(), 0i32)
+    let x1 = std.num.min(std.f32.ceil(cx + rad).to_i32(), c.w.to_i32() - 1i32)
+    let y0 = std.num.max(std.f32.floor(cy - rad).to_i32(), 0i32)
+    let y1 = std.num.min(std.f32.ceil(cy + rad).to_i32(), c.h.to_i32() - 1i32)
+    canvas_mark_rect(mut c, x0, y0, x1 + 1i32, y1 + 1i32)
+    let yy = y0
+    while yy <= y1 {
+        let dy = yy.to_f32() + 0.5 - cy
+        let xx = x0
+        while xx <= x1 {
+            let dx = xx.to_f32() + 0.5 - cx
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let cov = std.num.clamp(half + 0.5 - std.f32.abs(d - r), 0.0, 1.0)
+            if cov > 0.0 { put_px(mut c, xx, yy, col.r, col.g, col.b, col.a * cov) }
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+pub fn Canvas.cross(mut c: Canvas, x: f32, y: f32, size: f32, thick: f32, col: UiColor) {
+    Canvas.line(mut c, x - size, y, x + size, y, thick, col)
+    Canvas.line(mut c, x, y - size, x, y + size, thick, col)
+}
+
+// Box2D-style local->screen offset: local y is up, screen y is down.
+pub fn ui_rot_offset(lx: f32, ly: f32, angle: f32) -> (f32, f32) {
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    (lx * c - ly * s, -lx * s - ly * c)
+}
+
+pub fn Canvas.obb(mut c: Canvas, cx: f32, cy: f32, hw: f32, hh: f32, angle: f32, thick: f32, col: UiColor) {
+    let p0 = ui_rot_offset(-hw, -hh, angle)
+    let p1 = ui_rot_offset(hw, -hh, angle)
+    let p2 = ui_rot_offset(hw, hh, angle)
+    let p3 = ui_rot_offset(-hw, hh, angle)
+    Canvas.line(mut c, cx + p0.0, cy + p0.1, cx + p1.0, cy + p1.1, thick, col)
+    Canvas.line(mut c, cx + p1.0, cy + p1.1, cx + p2.0, cy + p2.1, thick, col)
+    Canvas.line(mut c, cx + p2.0, cy + p2.1, cx + p3.0, cy + p3.1, thick, col)
+    Canvas.line(mut c, cx + p3.0, cy + p3.1, cx + p0.0, cy + p0.1, thick, col)
+}
+
+// Capsule outline/fill via SDF matching composite.wgsl's local transform.
+pub fn Canvas.capsule(mut c: Canvas, cx: f32, cy: f32, half_seg: f32, radius: f32, angle: f32, thick: f32, fill: bool, col: UiColor) {
+    if col.a <= 0.002 { return }
+    let cs = std.f32.cos(angle)
+    let sn = std.f32.sin(angle)
+    let half = std.num.max(thick, 0.5) * 0.5
+    let bound = radius + half_seg + half + 1.5
+    let x0 = std.num.max(std.f32.floor(cx - bound).to_i32(), 0i32)
+    let x1 = std.num.min(std.f32.ceil(cx + bound).to_i32(), c.w.to_i32() - 1i32)
+    let y0 = std.num.max(std.f32.floor(cy - bound).to_i32(), 0i32)
+    let y1 = std.num.min(std.f32.ceil(cy + bound).to_i32(), c.h.to_i32() - 1i32)
+    canvas_mark_rect(mut c, x0, y0, x1 + 1i32, y1 + 1i32)
+    let yy = y0
+    while yy <= y1 {
+        let dy = yy.to_f32() + 0.5 - cy
+        let xx = x0
+        while xx <= x1 {
+            let dx = xx.to_f32() + 0.5 - cx
+            let lx = dx * cs - dy * sn
+            let ly = -dx * sn - dy * cs
+            let qy = std.num.max(std.f32.abs(ly) - half_seg, 0.0)
+            let sdf = std.f32.sqrt(lx * lx + qy * qy) - radius
+            let cov = if fill {
+                std.num.clamp(0.5 - sdf, 0.0, 1.0)
+            } else {
+                std.num.clamp(half + 0.5 - std.f32.abs(sdf), 0.0, 1.0)
+            }
+            if cov > 0.0 { put_px(mut c, xx, yy, col.r, col.g, col.b, col.a * cov) }
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, scale: u32, col: UiColor) needs { UiRaster } {
+    if col.a <= 0.002 || text.len() == 0u64 { return }
+    let sc = std.num.max(scale, 1u32)
+    let ox = std.f32.round(x).to_i32()
+    let oy = std.f32.round(y).to_i32()
+    let tw = text.len().to_i32() * (UI_FONT_ADV * sc).to_i32()
+    canvas_mark_rect(mut c, ox, oy, ox + tw, oy + (sc * UI_FONT_H).to_i32())
+    UiRaster.draw_text(mut c.px.view_of_mut(), c.w, c.h, ox, oy, text, text.len().to_u32(), sc,
+        ui_to_byte(col.r).to_u32(), ui_to_byte(col.g).to_u32(), ui_to_byte(col.b).to_u32(), ui_to_byte(col.a).to_u32(), UI_FONT)
+}
+
+pub fn Canvas.text_right(mut c: Canvas, x_right: f32, y: f32, s: str, scale: u32, col: UiColor) needs { UiRaster } {
+    Canvas.text(mut c, x_right - canvas_text_width(s, scale), y, s, scale, col)
+}
+
+pub fn Canvas.text_center(mut c: Canvas, cx: f32, y: f32, s: str, scale: u32, col: UiColor) needs { UiRaster } {
+    Canvas.text(mut c, cx - canvas_text_width(s, scale) * 0.5, y, s, scale, col)
+}
+
+pub fn Canvas.text_outlined(mut c: Canvas, x: f32, y: f32, s: str, scale: u32, col: UiColor) needs { UiRaster } {
+    Canvas.text(mut c, x + 1.0, y, s, scale, UI_SHADOW)
+    Canvas.text(mut c, x - 1.0, y, s, scale, UI_SHADOW)
+    Canvas.text(mut c, x, y + 1.0, s, scale, UI_SHADOW)
+    Canvas.text(mut c, x, y - 1.0, s, scale, UI_SHADOW)
+    Canvas.text(mut c, x, y, s, scale, col)
+}
+
+// ---- fixed-precision number formatting for HUD/menu readouts ----
+
+pub fn ui_fmt_u64(v: u64) -> str {
+    std.text.show(v)
+}
+
+pub fn ui_fmt_i64(v: i64) -> str {
+    std.text.show(v)
+}
+
+priv fn ui_pad_digits(v: i64, digits: u32) -> str {
+    let s = std.text.show(v)
+    let n = s.len()
+    if n >= digits.to_u64() { return s }
+    let pad = digits.to_u64() - n
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < pad {
+        out = "${out}0"
+        i += 1u64
+    }
+    "${out}${s}"
+}
+
+pub fn ui_fmt_fixed(v: f32, decimals: u32) -> str {
+    let d = std.num.min(decimals, 4u32)
+    let scale: i64 = if d == 0u32 { 1i64 } else if d == 1u32 { 10i64 } else if d == 2u32 { 100i64 } else if d == 3u32 { 1000i64 } else { 10000i64 }
+    let vf = if v == v { v } else { 0.0 }
+    let scaled = std.f32.round(vf * scale.to_f32()).to_i64()
+    let neg = scaled < 0i64
+    let mag = if neg { -scaled } else { scaled }
+    if d == 0u32 {
+        if neg { return "-${ui_fmt_i64(mag)}" }
+        return ui_fmt_i64(mag)
+    }
+    let whole = mag / scale
+    let frac = mag % scale
+    let sign = if neg { "-" } else { "" }
+    "${sign}${ui_fmt_i64(whole)}.${ui_pad_digits(frac, d)}"
+}
+
+pub fn ui_fmt_f32(v: f32, decimals: u32) -> str {
+    ui_fmt_fixed(v, decimals)
+}
+
+pub fn ui_fmt_percent(frac: f32) -> str {
+    let v = std.num.clamp(frac, 0.0, 1.0) * 100.0
+    "${ui_fmt_fixed(v, 0)}%"
+}
+
+// ---- layout helpers ----
+
+pub enum UiAnchor {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    TopCenter,
+    BottomCenter,
+    Center,
+}
+
+pub fn ui_anchor_pos(anchor: UiAnchor, canvas_w: f32, canvas_h: f32, w: f32, h: f32, margin: f32) -> (f32, f32) {
+    match anchor {
+        UiAnchor.TopLeft => (margin, margin),
+        UiAnchor.TopRight => (canvas_w - margin - w, margin),
+        UiAnchor.BottomLeft => (margin, canvas_h - margin - h),
+        UiAnchor.BottomRight => (canvas_w - margin - w, canvas_h - margin - h),
+        UiAnchor.TopCenter => ((canvas_w - w) * 0.5, margin),
+        UiAnchor.BottomCenter => ((canvas_w - w) * 0.5, canvas_h - margin - h),
+        UiAnchor.Center => ((canvas_w - w) * 0.5, (canvas_h - h) * 0.5),
+    }
+}
+
+pub fn ui_clip01(v: f32) -> f32 {
+    std.num.clamp(v, 0.0, 1.0)
+}
+
+@derive(Copy)
+pub struct UiList {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub row_h: f32
+    pub gap: f32
+    pub index: u32,
+}
+
+pub fn ui_list(x: f32, y: f32, w: f32, row_h: f32, gap: f32) -> UiList {
+    UiList { x: x, y: y, w: w, row_h: row_h, gap: gap, index: 0u32 }
+}
+
+pub fn UiList.next_rect(mut l: UiList) -> (f32, f32, f32, f32) {
+    let ry = l.y + l.index.to_f32() * (l.row_h + l.gap)
+    l.index += 1u32
+    (l.x, ry, l.w, l.row_h)
+}
+
+pub fn UiList.rect_at(l: UiList, index: u32) -> (f32, f32, f32, f32) {
+    (l.x, l.y + index.to_f32() * (l.row_h + l.gap), l.w, l.row_h)
+}
+
+pub fn ui_column_x(x: f32, col: u32, col_w: f32, gap: f32) -> f32 {
+    x + col.to_f32() * (col_w + gap)
+}

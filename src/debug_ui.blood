@@ -1,0 +1,473 @@
+namespace game
+
+pub const PERF_RING: u64 = 120u64
+
+// Compact panel geometry in UI units (1 unit = ui_scale pixels; 1x by default).
+pub const MENU_X: f32 = 6.0
+pub const MENU_Y: f32 = 6.0
+pub const MENU_W: f32 = 280.0
+pub const MENU_TITLE_REL: f32 = 4.0
+pub const MENU_DIAG_REL: f32 = 22.0
+pub const MENU_DIAG_LH: f32 = 9.0
+pub const MENU_DIAG_LINES: u32 = 6u32
+pub const MENU_ROWS_REL: f32 = 79.0
+pub const MENU_ROW_H: f32 = 11.0
+pub const MENU_FOOTER_REL: f32 = 23.0
+pub const HUD_W: f32 = 280.0
+pub const HUD_H: f32 = 72.0
+pub const HUD_MARGIN: f32 = 6.0
+pub const HUD_LINE_H: f32 = 9.0
+
+pub const ROW_TOGGLE: u32 = 0u32
+pub const ROW_CYCLE: u32 = 1u32
+pub const ROW_ACTION: u32 = 2u32
+
+pub const ACT_TOGGLE_LAYER: u32 = 0u32
+pub const ACT_TOGGLE_HUD: u32 = 1u32
+pub const ACT_CYCLE_FLASH: u32 = 2u32
+pub const ACT_CYCLE_HOVER: u32 = 3u32
+pub const ACT_CYCLE_QUALITY: u32 = 4u32
+pub const ACT_CLOSE_MENU: u32 = 5u32
+pub const ACT_TOGGLE_LOGO: u32 = 6u32
+
+pub struct DebugMenuRowDef {
+    pub kind: u32
+    pub action: u32
+    pub label: str
+}
+
+pub const MENU_EXTRA_COUNT: u32 = 6u32
+pub const MENU_EXTRA_ROWS: [DebugMenuRowDef; 6] = [
+    DebugMenuRowDef { kind: ROW_TOGGLE, action: ACT_TOGGLE_HUD, label: "HUD diagnostics" },
+    DebugMenuRowDef { kind: ROW_TOGGLE, action: ACT_TOGGLE_LOGO, label: "Blood logo" },
+    DebugMenuRowDef { kind: ROW_CYCLE, action: ACT_CYCLE_FLASH, label: "Flashlight" },
+    DebugMenuRowDef { kind: ROW_CYCLE, action: ACT_CYCLE_HOVER, label: "Hover spring" },
+    DebugMenuRowDef { kind: ROW_CYCLE, action: ACT_CYCLE_QUALITY, label: "Quality preset" },
+    DebugMenuRowDef { kind: ROW_ACTION, action: ACT_CLOSE_MENU, label: "Close menu" },
+]
+
+pub struct PerfRing {
+    pub samples: [u64; 120],
+    pub idx: u32,
+    pub count: u32,
+}
+
+pub fn perf_ring_new() -> PerfRing {
+    PerfRing { samples: [0u64; 120], idx: 0u32, count: 0u32 }
+}
+
+pub fn perf_ring_push(mut p: PerfRing, ns: u64) {
+    p.samples[p.idx.to_u64()] = ns
+    p.idx = (p.idx + 1u32) % PERF_RING.to_u32()
+    if p.count < PERF_RING.to_u32() { p.count += 1u32 }
+}
+
+pub fn perf_ring_avg_ms(p: PerfRing) -> f32 {
+    if p.count == 0u32 { return 0.0 }
+    let sum: u64 = 0u64
+    let i: u32 = 0u32
+    while i < p.count {
+        sum += p.samples[i.to_u64()]
+        i += 1u32
+    }
+    sum.to_f32() / p.count.to_f32() / 1000000.0
+}
+
+pub fn perf_ring_max_ms(p: PerfRing) -> f32 {
+    if p.count == 0u32 { return 0.0 }
+    let mx: u64 = 0u64
+    let i: u32 = 0u32
+    while i < p.count {
+        let v = p.samples[i.to_u64()]
+        if v > mx { mx = v }
+        i += 1u32
+    }
+    mx.to_f32() / 1000000.0
+}
+
+pub fn perf_ring_fps(p: PerfRing) -> f32 {
+    let avg = perf_ring_avg_ms(p)
+    if avg <= 0.0001 { return 0.0 }
+    1000.0 / avg
+}
+
+pub struct DebugUi {
+    pub menu_open: bool
+    pub hud_on: bool
+    pub layers: u32
+    pub cursor: u32
+    pub hover_row: i32
+    pub canvas: Canvas
+    pub perf: PerfRing
+    pub live: bool
+    pub fps: f32
+    pub frame_ms: f32
+    pub avg_ms: f32
+    pub max_ms: f32
+    pub step_ms: f32
+    pub submit_ms: f32
+    pub ui_ms: f32
+    pub gpu_compute_ms: f32
+    pub gpu_draw_ms: f32
+    pub gpu_valid: bool
+    pub quality: u32
+    pub flash_mode: u32
+    pub hover_on: bool
+    pub logo_on: bool
+    pub out_w: u32
+    pub out_h: u32
+    pub scale: u32
+    pub seed: u64
+    pub tick: u64
+    pub lamps: u32
+    pub props: u32
+    pub grounded: bool
+    pub hover_gap: f32
+}
+
+pub fn debug_ui_new() -> DebugUi {
+    DebugUi {
+        menu_open: false,
+        hud_on: false,
+        layers: 0u32,
+        cursor: 0u32,
+        hover_row: -1i32,
+        canvas: Canvas.new(1u32, 1u32),
+        perf: perf_ring_new(),
+        live: false,
+        fps: 0.0,
+        frame_ms: 0.0,
+        avg_ms: 0.0,
+        max_ms: 0.0,
+        step_ms: 0.0,
+        submit_ms: 0.0,
+        ui_ms: 0.0,
+        gpu_compute_ms: 0.0,
+        gpu_draw_ms: 0.0,
+        gpu_valid: false,
+        quality: 4u32,
+        flash_mode: 1u32,
+        hover_on: true,
+        logo_on: true,
+        out_w: SCENE_W.to_u32(),
+        out_h: SCENE_H.to_u32(),
+        scale: 1u32,
+        seed: 0u64,
+        tick: 0u64,
+        lamps: 0u32,
+        props: 0u32,
+        grounded: false,
+        hover_gap: -1.0,
+    }
+}
+
+pub fn DebugUi.apply_flags(mut d: DebugUi, f: DebugFlags) {
+    d.menu_open = f.menu
+    d.hud_on = f.hud
+    d.layers = f.layers
+}
+
+pub fn debug_ui_visible(d: DebugUi) -> bool {
+    d.menu_open || d.hud_on || d.layers != 0u32
+}
+
+pub fn DebugUi.sync_scene(mut d: DebugUi, g: Game) {
+    d.flash_mode = g.flash_mode
+    d.hover_on = g.hover_enabled
+    d.seed = g.seed
+    d.tick = g.tick
+    d.lamps = g.emissives.len().to_u32()
+    d.props = g.props.len().to_u32()
+    d.grounded = g.char.grounded
+    d.hover_gap = ray_trace_min_hover_gap(g.trace)
+}
+
+pub fn DebugUi.sync_perf(mut d: DebugUi, step_ms: f32, submit_ms: f32, ui_ms: f32, gpu_c: f32, gpu_d: f32, gpu_valid: bool) {
+    d.step_ms = step_ms
+    d.submit_ms = submit_ms
+    d.ui_ms = ui_ms
+    d.gpu_compute_ms = gpu_c
+    d.gpu_draw_ms = gpu_d
+    d.gpu_valid = gpu_valid
+    d.avg_ms = perf_ring_avg_ms(d.perf)
+    d.max_ms = perf_ring_max_ms(d.perf)
+    d.fps = perf_ring_fps(d.perf)
+}
+
+pub fn menu_row_count() -> u32 {
+    DBG_LAYER_COUNT + MENU_EXTRA_COUNT
+}
+
+pub fn menu_row_def(row: u32) -> DebugMenuRowDef {
+    if row < DBG_LAYER_COUNT {
+        return DebugMenuRowDef { kind: ROW_TOGGLE, action: ACT_TOGGLE_LAYER, label: debug_layer_def(row).name }
+    }
+    if row < DBG_LAYER_COUNT + MENU_EXTRA_COUNT {
+        return MENU_EXTRA_ROWS[(row - DBG_LAYER_COUNT).to_u64()]
+    }
+    DebugMenuRowDef { kind: ROW_ACTION, action: ACT_CLOSE_MENU, label: "Close menu" }
+}
+
+pub fn menu_row_kind(row: u32) -> u32 {
+    menu_row_def(row).kind
+}
+
+pub fn menu_row_label(row: u32) -> str {
+    menu_row_def(row).label
+}
+
+pub fn menu_row_action(row: u32) -> u32 {
+    menu_row_def(row).action
+}
+
+pub fn menu_row_bit(row: u32) -> u32 {
+    if row < DBG_LAYER_COUNT { return debug_layer_bit(row) }
+    0u32
+}
+
+pub fn menu_height_units() -> f32 {
+    MENU_ROWS_REL + menu_row_count().to_f32() * MENU_ROW_H + MENU_FOOTER_REL
+}
+
+pub fn menu_rect_px(scale: u32) -> (f32, f32, f32, f32) {
+    let sf = scale.to_f32()
+    (MENU_X * sf, MENU_Y * sf, MENU_W * sf, menu_height_units() * sf)
+}
+
+pub fn hud_rect_px(out_w: u32, out_h: u32, scale: u32) -> (f32, f32, f32, f32) {
+    let sf = scale.to_f32()
+    let hw = HUD_W * sf
+    let hh = HUD_H * sf
+    let margin = HUD_MARGIN * sf
+    (out_w.to_f32() - margin - hw, margin, hw, hh)
+}
+
+pub fn menu_logo_origin(x: f32, y: f32, w: f32, scale: u32) -> (i32, i32) {
+    let sf = scale.to_f32()
+    (std.f32.round(x + w - 91.0 * sf).to_i32(), std.f32.round(y + 3.0 * sf).to_i32())
+}
+
+pub fn hud_logo_origin(x: f32, y0: f32, hw: f32, hh: f32, scale: u32) -> (i32, i32) {
+    let sf = scale.to_f32()
+    (std.f32.round(x + hw - 17.0 * sf).to_i32(), std.f32.round(y0 + hh - 16.0 * sf).to_i32())
+}
+
+pub fn menu_hit_test(log_x: f32, log_y: f32) -> i32 {
+    if log_x < MENU_X + 2.0 || log_x > MENU_X + MENU_W - 2.0 { return -1i32 }
+    let y0 = MENU_Y + MENU_ROWS_REL
+    if log_y < y0 || log_y >= y0 + MENU_ROW_H * menu_row_count().to_f32() { return -1i32 }
+    std.f32.floor((log_y - y0) / MENU_ROW_H).to_i32()
+}
+
+pub fn menu_mouse_row(mx: f32, my: f32, out_w: u32, out_h: u32, scale: u32) -> i32 {
+    if out_w == 0u32 || out_h == 0u32 || scale == 0u32 { return -1i32 }
+    if mx < 0.0 || my < 0.0 || mx >= out_w.to_f32() || my >= out_h.to_f32() { return -1i32 }
+    let inv = 1.0 / scale.to_f32()
+    menu_hit_test(mx * inv, my * inv)
+}
+
+pub fn menu_cursor_step(cur: u32, delta: i32) -> u32 {
+    let n = menu_row_count().to_i32()
+    let c = cur.to_i32()
+    let raw = c + delta
+    let m = ((raw % n) + n) % n
+    m.to_u32()
+}
+
+pub fn quality_cycle(cur: u32, delta: i32) -> u32 {
+    let n: i32 = 5i32
+    let c = cur.to_i32()
+    let raw = c + delta
+    let m = ((raw % n) + n) % n
+    m.to_u32()
+}
+
+pub fn flash_label(mode: u32) -> str {
+    let m = mode % 4u32
+    if m == 0u32 { return "off" }
+    if m == 1u32 { return "full" }
+    if m == 2u32 { return "half" }
+    "strobe"
+}
+
+pub fn layers_text(layers: u32) -> str {
+    if layers == 0u32 { return "off" }
+    let out: str = ""
+    let i: u32 = 0u32
+    while i < DBG_LAYER_COUNT {
+        let def = debug_layer_def(i)
+        if dbg_has(layers, def.bit) {
+            out = if out.len() > 0u64 { "${out} ${def.tag}" } else { def.tag }
+        }
+        i += 1u32
+    }
+    out
+}
+
+priv fn onoff(v: bool) -> str {
+    if v { "on" } else { "off" }
+}
+
+priv fn dbg_border(ui_s: u32) -> f32 {
+    std.num.max(1.0, (ui_s.to_i32() - 1i32).to_f32())
+}
+
+priv fn dbg_hair(ui_s: u32) -> f32 {
+    std.num.max((ui_s / 2u32).to_f32(), 1.0)
+}
+
+priv fn dbg_ui_line(mut c: Canvas, x: f32, y: f32, s: str, ui_s: u32, col: UiColor) needs { UiRaster } {
+    Canvas.text(mut c, x, y, s, ui_s, col)
+}
+
+priv fn draw_hud(mut d: DebugUi) needs { UiRaster } {
+    let s = d.scale
+    let sf = s.to_f32()
+    let (x, y0, hw, hh) = hud_rect_px(d.out_w, d.out_h, s)
+    if d.menu_open && x < (MENU_X + MENU_W + 2.0) * sf { return }
+    let border = dbg_border(s)
+    let hair = dbg_hair(s)
+    Canvas.panel(mut d.canvas, x, y0, hw, hh, border)
+    Canvas.fill_rect(mut d.canvas, x + border, y0 + border, hw - border * 2.0, hair, UI_CYAN)
+    let tx = x + 6.0 * sf
+    let ty = y0 + 4.0 * sf
+    let lh = HUD_LINE_H * sf
+    if d.live {
+        let l1 = "FPS ${ui_fmt_fixed(d.fps, 1)} avg ${ui_fmt_fixed(d.avg_ms, 2)} max ${ui_fmt_fixed(d.max_ms, 2)} ms"
+        dbg_ui_line(mut d.canvas, tx, ty, l1, s, UI_WHITE)
+        let l2 = "CPU stp ${ui_fmt_fixed(d.step_ms, 2)} sub ${ui_fmt_fixed(d.submit_ms, 2)} ui ${ui_fmt_fixed(d.ui_ms, 2)} ms"
+        dbg_ui_line(mut d.canvas, tx, ty + lh, l2, s, UI_DIM)
+        let l3 = if d.gpu_valid {
+            "GPU cmp ${ui_fmt_fixed(d.gpu_compute_ms, 2)} drw ${ui_fmt_fixed(d.gpu_draw_ms, 2)} ms"
+        } else {
+            "GPU -- (timestamp unavailable)"
+        }
+        dbg_ui_line(mut d.canvas, tx, ty + lh * 2.0, l3, s, UI_DIM)
+    } else {
+        dbg_ui_line(mut d.canvas, tx, ty, "FPS -- avg -- max -- (capture)", s, UI_WHITE)
+        dbg_ui_line(mut d.canvas, tx, ty + lh, "CPU step -- submit -- ui --", s, UI_DIM)
+        dbg_ui_line(mut d.canvas, tx, ty + lh * 2.0, "GPU -- (capture mode)", s, UI_DIM)
+    }
+    let dims = preset_dims(d.quality)
+    let l4 = "${preset_label(d.quality)} ${dims.0}x${dims.1} d${dims.2} ${d.out_w}x${d.out_h} ${d.scale}x"
+    dbg_ui_line(mut d.canvas, tx, ty + lh * 3.0, l4, s, UI_YELLOW)
+    let l5 = "seed ${d.seed} tick ${d.tick} gnd:${if d.grounded { "Y" } else { "N" }} hov:${onoff(d.hover_on)}"
+    dbg_ui_line(mut d.canvas, tx, ty + lh * 4.0, l5, s, UI_DIM)
+    let l6 = "layers ${layers_text(d.layers)}"
+    let l6c = if d.layers != 0u32 { UI_GREEN } else { UI_FAINT }
+    dbg_ui_line(mut d.canvas, tx, ty + lh * 5.0, l6, s, l6c)
+    dbg_ui_line(mut d.canvas, tx, ty + lh * 6.0, "F1 menu  F2 hud  F3 layers", s, UI_FAINT)
+    if d.logo_on {
+        let (mx, my) = hud_logo_origin(x, y0, hw, hh, s)
+        logo_draw_mark(mut d.canvas, mx, my, s, 0.9)
+    }
+}
+
+priv fn menu_row_value(d: DebugUi, row: u32) -> str {
+    let def = menu_row_def(row)
+    if def.action == ACT_CYCLE_FLASH { return flash_label(d.flash_mode) }
+    if def.action == ACT_CYCLE_HOVER { return onoff(d.hover_on) }
+    if def.action == ACT_CYCLE_QUALITY { return preset_label(d.quality) }
+    ""
+}
+
+priv fn draw_menu(mut d: DebugUi) needs { UiRaster } {
+    let s = d.scale
+    let sf = s.to_f32()
+    let (x, y, w, h) = menu_rect_px(s)
+    let border = dbg_border(s)
+    let hair = dbg_hair(s)
+    Canvas.panel(mut d.canvas, x, y, w, h, border)
+    Canvas.fill_rect(mut d.canvas, x + border, y + border, w - border * 2.0, hair, UI_CYAN)
+    Canvas.text(mut d.canvas, x + 6.0 * sf, y + MENU_TITLE_REL * sf, "DEBUG MENU", s * 2u32, UI_WHITE)
+    Canvas.text_right(mut d.canvas, x + w - 6.0 * sf, y + 6.0 * sf, "F1", s, UI_CYAN)
+    if d.logo_on {
+        let (lx, ly) = menu_logo_origin(x, y, w, s)
+        logo_draw_wordmark(mut d.canvas, lx, ly, s, d.tick)
+    }
+    let dx = x + 6.0 * sf
+    let dy0 = y + MENU_DIAG_REL * sf
+    let dlh = MENU_DIAG_LH * sf
+    if d.live {
+        dbg_ui_line(mut d.canvas, dx, dy0, "FPS ${ui_fmt_fixed(d.fps, 1)} frame ${ui_fmt_fixed(d.frame_ms, 2)} avg ${ui_fmt_fixed(d.avg_ms, 2)}", s, UI_WHITE)
+        dbg_ui_line(mut d.canvas, dx, dy0 + dlh, "CPU stp ${ui_fmt_fixed(d.step_ms, 2)} sub ${ui_fmt_fixed(d.submit_ms, 2)} ui ${ui_fmt_fixed(d.ui_ms, 2)} ms", s, UI_DIM)
+        let gl = if d.gpu_valid {
+            "GPU cmp ${ui_fmt_fixed(d.gpu_compute_ms, 2)} drw ${ui_fmt_fixed(d.gpu_draw_ms, 2)} ms"
+        } else {
+            "GPU cmp -- drw -- (unavailable)"
+        }
+        dbg_ui_line(mut d.canvas, dx, dy0 + dlh * 2.0, gl, s, UI_DIM)
+    } else {
+        dbg_ui_line(mut d.canvas, dx, dy0, "FPS -- frame -- avg -- (capture)", s, UI_WHITE)
+        dbg_ui_line(mut d.canvas, dx, dy0 + dlh, "CPU step -- submit -- ui --", s, UI_DIM)
+        dbg_ui_line(mut d.canvas, dx, dy0 + dlh * 2.0, "GPU comp -- draw -- (capture)", s, UI_DIM)
+    }
+    let dims = preset_dims(d.quality)
+    dbg_ui_line(mut d.canvas, dx, dy0 + dlh * 3.0, "${preset_label(d.quality)} ${dims.0}x${dims.1} d${dims.2} ${d.out_w}x${d.out_h} ${d.scale}x", s, UI_YELLOW)
+    let gap_s = if d.hover_gap >= 0.0 { ui_fmt_fixed(d.hover_gap, 1) } else { "--" }
+    dbg_ui_line(mut d.canvas, dx, dy0 + dlh * 4.0, "seed ${d.seed} tick ${d.tick} gnd:${if d.grounded { "Y" } else { "N" }} hov:${onoff(d.hover_on)}", s, UI_DIM)
+    dbg_ui_line(mut d.canvas, dx, dy0 + dlh * 5.0, "gap ${gap_s} lamps ${d.lamps} props ${d.props}", s, UI_DIM)
+    let sep_y = y + 77.0 * sf
+    Canvas.fill_rect(mut d.canvas, x + 6.0 * sf, sep_y, w - 12.0 * sf, hair, dbg_line_col())
+    let rows_y = y + MENU_ROWS_REL * sf
+    let n = menu_row_count()
+    let row: u32 = 0u32
+    while row < n {
+        let ry = rows_y + row.to_f32() * MENU_ROW_H * sf
+        let sel = d.cursor == row
+        if sel {
+            Canvas.fill_rect(mut d.canvas, x + 3.0 * sf, ry, w - 6.0 * sf, (MENU_ROW_H - 1.0) * sf, UI_ROW_SEL)
+        } else if d.hover_row == row.to_i32() {
+            Canvas.fill_rect(mut d.canvas, x + 3.0 * sf, ry, w - 6.0 * sf, (MENU_ROW_H - 1.0) * sf, ui_rgba(0.20, 0.36, 0.46, 0.34))
+        }
+        let marker = if sel { ">" } else { " " }
+        let def = menu_row_def(row)
+        let lcol = if sel { UI_WHITE } else { UI_DIM }
+        let tx = x + 6.0 * sf
+        let ty = ry + 2.0 * sf
+        if def.kind == ROW_TOGGLE {
+            let on = if def.action == ACT_TOGGLE_HUD { d.hud_on } else if def.action == ACT_TOGGLE_LOGO { d.logo_on } else { dbg_has(d.layers, menu_row_bit(row)) }
+            let box = if on { "[x]" } else { "[ ]" }
+            dbg_ui_line(mut d.canvas, tx, ty, "${marker} ${box} ${def.label}", s, lcol)
+            Canvas.text_right(mut d.canvas, x + w - 6.0 * sf, ty, if on { "on" } else { "off" }, s, if on { UI_GREEN } else { UI_FAINT })
+        } else if def.kind == ROW_CYCLE {
+            dbg_ui_line(mut d.canvas, tx, ty, "${marker} ${def.label}", s, lcol)
+            let val = menu_row_value(d, row)
+            let vcol = if def.action == ACT_CYCLE_HOVER { if d.hover_on { UI_GREEN } else { UI_FAINT } } else { UI_YELLOW }
+            Canvas.text_right(mut d.canvas, x + w - 6.0 * sf, ty, "< ${val} >", s, vcol)
+        } else {
+            dbg_ui_line(mut d.canvas, tx, ty, "${marker} ${def.label}", s, lcol)
+        }
+        row += 1u32
+    }
+    let rows_end = rows_y + n.to_f32() * MENU_ROW_H * sf
+    let sep2_y = rows_end + 1.0 * sf
+    Canvas.fill_rect(mut d.canvas, x + 6.0 * sf, sep2_y, w - 12.0 * sf, hair, dbg_line_col())
+    dbg_ui_line(mut d.canvas, x + 6.0 * sf, rows_end + 3.0 * sf, "Up/Dn  Left/Right/Enter adjust", s, UI_FAINT)
+    dbg_ui_line(mut d.canvas, x + 6.0 * sf, rows_end + 12.0 * sf, "1..9 toggle  F1/Esc close", s, UI_FAINT)
+}
+
+priv fn dbg_line_col() -> UiColor {
+    ui_rgba(0.32, 0.48, 0.62, 0.55)
+}
+
+pub fn DebugUi.build_overlay(mut d: DebugUi, g: Game, view_x: f32, view_y: f32, view_w: f32, view_h: f32, out_w: u32, out_h: u32) needs { UiRaster } {
+    d.out_w = out_w
+    d.out_h = out_h
+    d.scale = ui_scale(out_w, out_h)
+    let ww = std.num.max(out_w, 1u32)
+    let hh = std.num.max(out_h, 1u32)
+    Canvas.resize(mut d.canvas, ww, hh)
+    Canvas.begin_frame(mut d.canvas)
+    let vm = view_map(view_x, view_y, view_w, view_h, ww.to_f32(), hh.to_f32())
+    if d.layers != 0u32 {
+        draw_debug_world(mut d.canvas, g, vm, d.layers, d.scale)
+    }
+    if d.hud_on {
+        draw_hud(mut d)
+    }
+    if d.menu_open {
+        draw_menu(mut d)
+    }
+    Canvas.finish_frame(mut d.canvas)
+}

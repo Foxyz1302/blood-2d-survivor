@@ -4,7 +4,8 @@
 // u = 256-byte Params, binding 5 = blurred visibility mask (slot 7),
 // binding 6 = world normal map (slot 9, RG = normal xy, A = spec mask),
 // binding 7 = light direction field (slot 10, RG = dominant light dir xy,
-// |v| = directional confidence).
+// |v| = directional confidence), binding 9 = CPU-rasterized debug UI overlay
+// (slot 11, premultiplied RGBA at native output resolution, nearest 1:1; frame bit 31 enables).
 // Composite = warm ambient + bilinear swept radiance (normal-mapped diffuse +
 // Blinn-Phong specular) with mask visibility base + inline smooth emission
 // bloom + direct emissive discs gated by visibility + analytic direct
@@ -86,6 +87,7 @@ struct Params {
 @group(0) @binding(5) var t3: texture_2d<f32>;
 @group(0) @binding(6) var t4: texture_2d<f32>;
 @group(0) @binding(7) var t5: texture_2d<f32>;
+@group(0) @binding(9) var t6: texture_2d<f32>;
 
 @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
   var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
@@ -277,6 +279,22 @@ fn bloom_emission(p: vec2f) -> vec3f {
   return (sum / max(wsum, 0.000001)) * u.emission_scale;
 }
 
+fn overlay_sample(pos: vec2f) -> vec4f {
+  let dims = vec2u(textureDimensions(t6));
+  let outdims = vec2f(f32(max(u.out_w, 1u)), f32(max(u.out_h, 1u)));
+  let f = (pos / outdims) * vec2f(f32(dims.x), f32(dims.y));
+  let mx = vec2i(max(i32(dims.x) - 1, 0), max(i32(dims.y) - 1, 0));
+  let c = clamp(vec2i(i32(floor(f.x)), i32(floor(f.y))), vec2i(0, 0), mx);
+  return textureLoad(t6, c, 0);
+}
+
+fn apply_overlay(col: vec3f, pos: vec2f) -> vec3f {
+  if ((u.frame & 0x80000000u) == 0u) { return col; }
+  let ov = overlay_sample(pos);
+  let a = clamp(ov.a, 0.0, 1.0);
+  return col * (1.0 - a) + ov.rgb;
+}
+
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let outdims = vec2f(f32(max(u.out_w, 1u)), f32(max(u.out_h, 1u)));
   let sp = vec2f(u.view_x, u.view_y) + pos.xy * vec2f(u.view_w, u.view_h) / outdims;
@@ -300,7 +318,7 @@ fn bloom_emission(p: vec2f) -> vec3f {
       let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), cap.edge);
       col = base * 0.20;
     }
-    return vec4f(col, 1.0);
+    return vec4f(apply_overlay(col, pos.xy), 1.0);
   }
   let alb = textureLoad(t0, pi, 0).rgb;
   let ntex = textureLoad(t4, pi, 0);
@@ -349,5 +367,5 @@ fn bloom_emission(p: vec2f) -> vec3f {
     let base = select(vec3f(0.86, 0.96, 1.08), vec3f(0.38, 0.50, 0.66), cap.edge);
     col = base * clamp(recv, vec3f(0.20), vec3f(1.8));
   }
-  return vec4f(col, 1.0);
+  return vec4f(apply_overlay(col, pos.xy), 1.0);
 }
