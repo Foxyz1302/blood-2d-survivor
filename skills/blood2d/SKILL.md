@@ -1,11 +1,11 @@
 ---
 name: blood2d
-description: Make, change, test and capture this Blood 0.0.28 2D survivor POC (native SDL3/wgpu-native, Box2D 3.2, WGSL radiance sweep). Use when working on src/*.blood, shaders/*.wgsl, tools/* or when asking about Game, Passes, Box2D, lighting, visibility, tileset, presets or headless capture in this project.
+description: Make, change, test and capture this Blood 0.0.29 2D survivor POC (native SDL3/bgpu, Box2D 3.2, WGSL radiance sweep). Use when working on src/*.blood, shaders/*.wgsl, tools/* or when asking about Game, Passes, Box2D, lighting, visibility, tileset, presets or headless capture in this project.
 ---
 
 # blood2d
 
-A 2D survivor-like POC in Blood 0.0.28: procedural 128×56-tile rooms, Box2D
+A 2D survivor-like POC in Blood 0.0.29: procedural 128×56-tile rooms, Box2D
 3.2 C physics, generated 32 px tileset atlas, and a per-frame radiance sweep
 (material → sweep → display → composite) with normal maps, an analytic
 shadowed flashlight, temporal bounce and a visibility mask. Native uses SDL3 +

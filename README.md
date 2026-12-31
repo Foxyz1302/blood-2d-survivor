@@ -1,7 +1,7 @@
 # Blood 2D Survivor — Proof of Concept
 
 Native Linux proof of concept for a 2D survivor-like built in
-[Blood](https://blood-lang.org) 0.0.28, with Box2D 3.2 C physics, procedural
+[Blood](https://blood-lang.org) 0.0.29, with Box2D 3.2 C physics, procedural
 128×56-tile rooms, a generated 4-family 32 px tileset atlas, and a runtime
 world-anchored radiance-sweep lightmap.
 
@@ -34,7 +34,7 @@ Windows build staging is prepared but unverified.
 
 ## Build and run
 
-Requirements: Blood 0.0.28 (pinned in `package.blood`), SDL3, Box2D 3.2, the
+Requirements: Blood 0.0.29 (pinned in `workspace.blood`), SDL3, Box2D 3.2, the
 vendored WebGPU headers in `include/`, and `lib/libwgpu_native.so` in `lib/`
 (not committed; `bgpu-native v0.1.4`, restore instructions in `AGENTS.md`).
 
