@@ -1,0 +1,441 @@
+/// Module-scope declarations and directives: https://www.w3.org/TR/WGSL/#declarations
+namespace bnaga.wgsl
+
+priv fn module(mut p: Parser) fails { Error } {
+    let docs: u32 = 0
+    while p.next_doc < p.docs.len() && p.docs[p.next_doc].before == 0 && p.docs[p.next_doc].module && !p.docs[p.next_doc].cut {
+        p.ast.docs.push(p.docs[p.next_doc].span)
+        p.next_doc += 1
+        docs += 1
+    }
+    p.ast.module_docs = bnaga.Run { start: 0, len: docs }
+    directives(mut p)?
+    declaration(mut p)?
+    while !(peek(p).kind is .End) { declaration(mut p)? }
+}
+
+// ---------------------------------------------------------------- directives
+
+priv fn is_directive(t: Token) -> bool {
+    t.kind is .Word && (t.aux == KW_DIAGNOSTIC || t.aux == KW_ENABLE || t.aux == KW_REQUIRES)
+}
+
+priv fn directives(mut p: Parser) fails { Error } {
+    let filters: Vec<Filter> = []
+    // `enable` takes effect after the last directive, so collect until then.
+    while is_directive(peek(p)) {
+        let t = next(mut p)
+        if t.aux == KW_DIAGNOSTIC {
+            let f = diagnostic_control(mut p, t.start)?
+            add_filter(mut filters, f, false)?
+            let _ = expect(mut p, ';')?
+            continue
+        }
+        loop {
+            let w = ident(mut p)?
+            if t.aux == KW_ENABLE { enable(mut p, w)? } else { check_requires(p, w)? }
+            let expected = "next argument, trailing comma, or end of list (`,` or `;`)"
+            if accept(mut p, ',') {
+                if peek(p).kind is .Word { continue }
+                expected = "next argument or end of list (`;`)"
+            }
+            if !accept(mut p, ';') {
+                let text = quoted(p.ast.text(w.span))
+                fail error_at(w.span, "expected $expected, found $text", "expected $expected")
+            }
+            break
+        }
+    }
+    p.ast.filter = write_filters(mut p, filters, .None)
+}
+
+priv fn enable(mut p: Parser, w: Word) fails { Error } {
+    let text = text_of(p, w.span)
+    if Extension.from_name(text) is .Some(e) {
+        if p.capabilities & e.capabilities() == 0 {
+            fail error_at(w.span, "the `$text` extension is not supported in the current environment", "unsupported enable-extension")
+        }
+        p.ast.extensions.add(e)
+        return
+    }
+    if text == "subgroups" {
+        fail error_at(w.span, "the `$text` enable-extension is not yet supported", "this enable-extension specifies standard functionality which is not yet implemented in bnaga")
+    }
+    let e = error_at(w.span, "unknown enable-extension `$text`", "")
+    e.notes.push("See available extensions at <https://www.w3.org/TR/WGSL/#enable-extension>.")
+    fail e
+}
+
+priv fn check_requires(p: Parser, w: Word) fails { Error } {
+    match bnaga.wgsl.LanguageExtension.from_ident(p.ast.text(w.span)) {
+        .Some(.Implemented(_)) => {}
+        .Some(.Unimplemented(x)) => fail error_at(w.span, "the `${x.to_ident()}` language extension is not yet supported", "")
+        .None => {
+            let e = error_at(w.span, "unknown language extension `${p.ast.text(w.span)}`", "")
+            e.notes.push("See available extensions at <https://www.w3.org/TR/WGSL/#language-extensions-sec>.")
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------- declarations
+
+/// The attributes in front of one declaration.
+priv struct DeclAttrs {
+    group: Option<ExprId> = .None
+    group_at: bnaga.Span = bnaga.Span { start: 0, end: 0 }
+    binding: Option<ExprId> = .None
+    binding_at: bnaga.Span = bnaga.Span { start: 0, end: 0 }
+    id: Option<ExprId> = .None
+    stage: Option<bnaga.ShaderStage> = .None
+    stage_at: bnaga.Span = bnaga.Span { start: 0, end: 0 }
+    workgroup_size: Option<WorkgroupSize> = .None
+    early_depth_test: Option<bnaga.EarlyDepthTest> = .None
+    mesh_output: Option<Word> = .None
+    task_payload: Option<Word> = .None
+    incoming_payload: Option<Word> = .None
+    must_use: Option<bnaga.Span> = .None
+    coherent: bool = false
+    volatile: bool = false
+    filters: Vec<Filter> = []
+}
+
+/// The stage an attribute names, and the extension it needs.
+@derive(Copy)
+priv struct StageName { stage: bnaga.ShaderStage, needs: Option<Extension> }
+
+priv fn stage_name(text: str) -> Option<StageName> {
+    match text {
+        "vertex" => .Some(StageName { stage: .Vertex, needs: .None })
+        "fragment" => .Some(StageName { stage: .Fragment, needs: .None })
+        "compute" => .Some(StageName { stage: .Compute, needs: .None })
+        "task" => .Some(StageName { stage: .Task, needs: .Some(.MeshShader) })
+        "mesh" => .Some(StageName { stage: .Mesh, needs: .Some(.MeshShader) })
+        "ray_generation" => .Some(StageName { stage: .RayGeneration, needs: .Some(.RayTracingPipeline) })
+        "any_hit" => .Some(StageName { stage: .AnyHit, needs: .Some(.RayTracingPipeline) })
+        "closest_hit" => .Some(StageName { stage: .ClosestHit, needs: .Some(.RayTracingPipeline) })
+        "miss" => .Some(StageName { stage: .Miss, needs: .Some(.RayTracingPipeline) })
+        _ => .None
+    }
+}
+
+priv fn decl_attribute(mut p: Parser, mut a: DeclAttrs, name: Word) fails { Error } {
+    let text = text_of(p, name.span)
+    if stage_name(text) is .Some(s) {
+        if s.needs is .Some(e) { require(p, e, name.span)? }
+        set_once(mut a.stage, s.stage, p, name)?
+        a.stage_at = name.span
+        if s.stage is .Mesh {
+            let w = strict_word(mut p)?
+            set_once(mut a.mesh_output, w, p, name)?
+        }
+        return
+    }
+    match text {
+        "binding" => {
+            let e = attribute_expr(mut p)?
+            set_once(mut a.binding, e, p, name)?
+            a.binding_at = name.span
+        }
+        "group" => {
+            let e = attribute_expr(mut p)?
+            set_once(mut a.group, e, p, name)?
+            a.group_at = name.span
+        }
+        "id" => {
+            let e = attribute_expr(mut p)?
+            set_once(mut a.id, e, p, name)?
+        }
+        "payload" => {
+            require(p, .MeshShader, name.span)?
+            let w = strict_word(mut p)?
+            set_once(mut a.task_payload, w, p, name)?
+        }
+        "incoming_payload" => {
+            require(p, .RayTracingPipeline, name.span)?
+            let w = strict_word(mut p)?
+            set_once(mut a.incoming_payload, w, p, name)?
+        }
+        "workgroup_size" => {
+            let size = workgroup_size(mut p)?
+            set_once(mut a.workgroup_size, size, p, name)?
+        }
+        "early_depth_test" => {
+            let when = early_depth_test(p, strict_word(mut p)?)?
+            set_once(mut a.early_depth_test, when, p, name)?
+        }
+        "must_use" => set_once(mut a.must_use, name.span, p, name)?
+        "coherent" => a.coherent = true
+        "volatile" => a.volatile = true
+        _ => fail unknown_attribute(p, name)
+    }
+}
+
+/// `(` word `)`, with no trailing comma.
+priv fn strict_word(mut p: Parser) -> Word fails { Error } {
+    let _ = expect(mut p, '(')?
+    let w = ident(mut p)?
+    let _ = expect(mut p, ')')?
+    w
+}
+
+priv fn early_depth_test(p: Parser, w: Word) -> bnaga.EarlyDepthTest fails { Error } {
+    match p.ast.text(w.span) {
+        "force" => .Force
+        "greater_equal" => .Allow(.GreaterEqual)
+        "less_equal" => .Allow(.LessEqual)
+        "unchanged" => .Allow(.Unchanged)
+        _ => fail naming(p, w.span, "unknown conservative depth", "unknown conservative depth")
+    }
+}
+
+/// `(x)`, `(x, y)` or `(x, y, z)`, with a trailing comma allowed.
+priv fn workgroup_size(mut p: Parser) -> WorkgroupSize fails { Error } {
+    let _ = expect(mut p, '(')?
+    let size = WorkgroupSize { x: expression(mut p)?, y: .None, z: .None }
+    if size_continues(mut p)? { size.y = .Some(expression(mut p)?) } else { return size }
+    if size_continues(mut p)? { size.z = .Some(expression(mut p)?) } else { return size }
+    if size_continues(mut p)? { fail unexpected(p, peek(p), "`)`") }
+    size
+}
+
+/// After one size: whether another follows. Takes the closing parenthesis when none does.
+priv fn size_continues(mut p: Parser) -> bool fails { Error } {
+    if accept(mut p, ')') { return false }
+    if !accept(mut p, ',') {
+        fail unexpected(p, peek(p), "workgroup size separator (`,`) or a closing parenthesis")
+    }
+    !accept(mut p, ')')
+}
+
+priv fn declaration(mut p: Parser) fails { Error } {
+    let docs = take_docs(mut p)
+    let deps = p.ast.deps.len()
+    let attrs_start = peek(p).start
+    let a = DeclAttrs {}
+    while at_attribute(p) {
+        p.pos += 1
+        let name = ident(mut p)?
+        if name.sym == KW_DIAGNOSTIC {
+            let f = diagnostic_control(mut p, attrs_start)?
+            add_filter(mut a.filters, f, true)?
+        } else {
+            decl_attribute(mut p, mut a, name)?
+        }
+    }
+    if a.group.is_some() != a.binding.is_some() {
+        let missing = if a.group.is_some() { "binding" } else { "group" }
+        let span = span_from(p, attrs_start)
+        let text = text_of(p, span)
+        fail error_at(span, "variable `$text` needs a '$missing' attribute", "definition of `$text`")
+    }
+    let t = next(mut p)
+    let kind = declaration_kind(mut p, t, a)?
+    if t.kind is .End { return }
+    if a.must_use is .Some(span) && !(kind is .Some(.Fn(_))) {
+        let e = error_at(span, "attribute `@must_use` is only valid on function declarations", "")
+        e.notes.push("place `@must_use` on a function declaration with a return type")
+        fail e
+    }
+    if a.group.is_some() && !(kind is .Some(.Var(_))) {
+        let e = error_at(a.group_at, "attributes `@group` and `@binding` are only valid on `var` declarations", "")
+        e.labels.push(Label { span: a.binding_at, text: "" })
+        fail e
+    }
+    if kind is .Some(k) {
+        let run = bnaga.Run { start: deps.to_u32(), len: (p.ast.deps.len() - deps).to_u32() }
+        p.ast.decls.push(Decl { kind: k, span: span_from(p, t.start), deps: run, docs })
+    }
+}
+
+/// Fails when `@diagnostic` decorates something it cannot.
+priv fn no_filters(a: DeclAttrs, what: str) fails { Error } {
+    if a.filters.is_empty() { return }
+    let e = Error { message: "`@diagnostic(…)` attribute(s) on $what are not supported" }
+    for f in a.filters { e.labels.push(Label { span: f.span, text: "" }) }
+    e.notes.push("`@diagnostic(…)` attributes are only permitted on `fn`s, some statements, and `switch`/`loop` bodies.")
+    // A filter before a `;` may have been meant for the whole module.
+    if what == "semicolons" {
+        e.notes.push("If you meant to declare a diagnostic filter that applies to the entire module, move this line to the top of the file and remove the `@` symbol.")
+    } else {
+        e.notes.push("These attributes are well-formed, you likely just need to move them.")
+    }
+    fail e
+}
+
+/// The declaration that starts at the taken token `t`; `None` for a lone `;` or the end.
+priv fn declaration_kind(mut p: Parser, t: Token, a: DeclAttrs) -> Option<DeclKind> fails { Error } {
+    if is_plain(t, ';') {
+        no_filters(a, "semicolons")?
+        return .None
+    }
+    if t.kind is .End { return .None }
+    if is_directive(t) {
+        let e = error_at(t.span(), "expected global declaration, but found a global directive", "written after first global declaration")
+        e.notes.push("global directives are only allowed before global declarations; maybe hoist this closer to the top of the shader module?")
+        fail e
+    }
+    let kw = if t.kind is .Word { t.aux } else { std.u32.MAX }
+    if kw == KW_FN { return .Some(function(mut p, a)?) }
+    if kw == KW_VAR {
+        no_filters(a, "`var`s")?
+        return .Some(global_var(mut p, a)?)
+    }
+    if kw == KW_STRUCT {
+        no_filters(a, "`struct`s")?
+        return .Some(struct_decl(mut p)?)
+    }
+    if kw == KW_CONST {
+        no_filters(a, "`const`s")?
+        let name = new_ident(mut p)?
+        let ty = optional_type(mut p)?
+        let _ = expect(mut p, '=')?
+        let init = expression(mut p)?
+        let _ = expect(mut p, ';')?
+        p.ast.consts.push(Const { name, ty, init })
+        return .Some(.Const((p.ast.consts.len() - 1).to_u32()))
+    }
+    if kw == KW_OVERRIDE {
+        no_filters(a, "`override`s")?
+        let name = new_ident(mut p)?
+        let ty = optional_type(mut p)?
+        let init: Option<ExprId> = if accept(mut p, '=') { .Some(expression(mut p)?) } else { .None }
+        let _ = expect(mut p, ';')?
+        p.ast.overrides.push(Override { name, id: a.id, ty, init })
+        return .Some(.Override((p.ast.overrides.len() - 1).to_u32()))
+    }
+    if kw == KW_ALIAS {
+        no_filters(a, "`alias`es")?
+        let name = new_ident(mut p)?
+        let _ = expect(mut p, '=')?
+        let ty = type_name(mut p)?
+        let _ = expect(mut p, ';')?
+        p.ast.aliases.push(Alias { name, ty })
+        return .Some(.Alias((p.ast.aliases.len() - 1).to_u32()))
+    }
+    if kw == KW_CONST_ASSERT {
+        no_filters(a, "`const_assert`s")?
+        return .Some(.ConstAssert(const_assert(mut p)?))
+    }
+    fail unexpected(p, t, "global item (`struct`, `const`, `var`, `alias`, `fn`, `diagnostic`, `enable`, `requires`, `;`) or the end of the file")
+}
+
+priv fn global_var(mut p: Parser, a: DeclAttrs) -> DeclKind fails { Error } {
+    let space = template_args(mut p)?
+    let name = new_ident(mut p)?
+    let ty = optional_type(mut p)?
+    let init: Option<ExprId> = if accept(mut p, '=') { .Some(expression(mut p)?) } else { .None }
+    let _ = expect(mut p, ';')?
+    p.ast.globals.push(Global {
+        name, space, group: a.group, binding: a.binding, ty, init, coherent: a.coherent, volatile: a.volatile,
+    })
+    .Var((p.ast.globals.len() - 1).to_u32())
+}
+
+priv fn struct_decl(mut p: Parser) -> DeclKind fails { Error } {
+    let name = new_ident(mut p)?
+    let _ = expect(mut p, '{')?
+    let first = p.ast.members.len()
+    let ready = true
+    while !accept(mut p, '}') {
+        if !ready { fail unexpected(p, peek(p), "`,`") }
+        let m = member(mut p)?
+        for i in first..p.ast.members.len() {
+            let old = p.ast.members[i].name
+            if old.sym == m.name.sym {
+                let text = text_of(p, m.name.span)
+                let e = error_at(m.name.span, "redefinition of `$text`", "redefinition of `$text`")
+                e.labels.push(Label { span: old.span, text: "previous definition of `$text`" })
+                fail e
+            }
+        }
+        p.ast.members.push(m)
+        ready = accept(mut p, ',')
+    }
+    let members = bnaga.Run { start: first.to_u32(), len: (p.ast.members.len() - first).to_u32() }
+    p.ast.structs.push(Struct { name, members })
+    .Struct((p.ast.structs.len() - 1).to_u32())
+}
+
+priv fn member(mut p: Parser) -> Member fails { Error } {
+    let docs = take_docs(mut p)
+    let start = peek(p).start
+    let size: Option<ExprId> = .None
+    let align: Option<ExprId> = .None
+    let b = BindingAttrs {}
+    while at_attribute(p) {
+        p.pos += 1
+        let attr = ident(mut p)?
+        let text = text_of(p, attr.span)
+        if text == "size" {
+            let e = attribute_expr(mut p)?
+            set_once(mut size, e, p, attr)?
+        } else if text == "align" {
+            let e = attribute_expr(mut p)?
+            set_once(mut align, e, p, attr)?
+        } else {
+            binding_attribute(mut p, mut b, attr)?
+        }
+    }
+    let binding = finish_binding(b, span_from(p, start))?
+    let name = new_ident(mut p)?
+    let _ = expect(mut p, ':')?
+    let ty = type_name(mut p)?
+    Member { name, ty, binding, align, size, docs }
+}
+
+priv fn function(mut p: Parser, a: DeclAttrs) -> DeclKind fails { Error } {
+    let filter = write_filters(mut p, a.filters, p.ast.filter)
+    let start = peek(p).start
+    let name = new_ident(mut p)?
+    let first = p.ast.params.len()
+    let _ = expect(mut p, '(')?
+    let ready = true
+    while !accept(mut p, ')') {
+        if !ready { fail unexpected(p, peek(p), "`,`") }
+        let binding = varying_binding(mut p)?
+        let param = new_ident(mut p)?
+        let _ = expect(mut p, ':')?
+        let ty = type_name(mut p)?
+        let local = add_local(mut p, Local { kind: .Param, name: param, ty: .Some(ty), init: .None })
+        p.ast.params.push(Param { local, binding })
+        ready = accept(mut p, ',')
+    }
+    let params = bnaga.Run { start: first.to_u32(), len: (p.ast.params.len() - first).to_u32() }
+    let result: Option<FnResult> = .None
+    if peek(p).kind is .Arrow {
+        p.pos += 1
+        let binding = varying_binding(mut p)?
+        let ty = type_name(mut p)?
+        result = .Some(FnResult { ty, binding, must_use: a.must_use.is_some() })
+    } else if a.must_use is .Some(attr) {
+        let e = error_at(attr, "function annotated with @must_use but does not return any value", "")
+        e.labels.push(Label { span: span_from(p, start), text: "" })
+        e.notes.push("declare a return type or remove the attribute")
+        fail e
+    }
+    // The parameters share the body's scope. Their own types cannot see them, so bind them now.
+    open_scope(mut p)
+    for i in first..p.ast.params.len() { bind_local(mut p, p.ast.params[i].local)? }
+    let _ = expect(mut p, '{')?
+    let body = statements(mut p, 1)?
+    close_scope(mut p)
+    let entry = entry_point(a)?
+    p.ast.functions.push(Function { name, params, result, body, entry, filter })
+    .Fn((p.ast.functions.len() - 1).to_u32())
+}
+
+/// The entry point the attributes describe, if they name a stage.
+priv fn entry_point(a: DeclAttrs) -> Option<EntryPoint> fails { Error } {
+    let .Some(stage) = a.stage else { return .None }
+    if stage.compute_like() && a.workgroup_size.is_none() {
+        fail error_at(a.stage_at, "workgroup size is missing on compute shader entry point", "must be paired with a `@workgroup_size` attribute")
+    }
+    if stage is .AnyHit | .ClosestHit | .Miss && a.incoming_payload.is_none() {
+        fail error_at(a.stage_at, "incoming payload is missing on a `closest_hit`, `any_hit` or `miss` shader entry point", "must be paired with a `@incoming_payload` attribute")
+    }
+    .Some(EntryPoint {
+        stage, early_depth_test: a.early_depth_test, workgroup_size: a.workgroup_size,
+        mesh_output: a.mesh_output, task_payload: a.task_payload, incoming_payload: a.incoming_payload,
+    })
+}

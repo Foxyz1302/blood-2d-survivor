@@ -1,0 +1,158 @@
+/// What the display that shows a window can do with bright and colorful light.
+namespace bgpu_hal.dxgi
+
+/// Where to ask. The factory is kept until Windows says that it is out of date.
+struct HdrSource { hwnd: u64, library: Option<bgpu_vk.SystemLibrary> = .None, factory: Object = Object {} }
+
+fn HdrSource.release(h: HdrSource) needs { bgpu_vk.Memory, bgpu_vk.Library, Com } {
+    h.factory.release()
+    if h.library is .Some(l) { l.close() }
+}
+
+/// Primaries of red, green and blue, and how far they are from what was measured.
+@derive(Copy) priv struct Gamut { gamut: bgpu_types.DisplayGamut, primaries: [f32; 6] }
+
+priv const GAMUTS: [Gamut; 3] = [
+    Gamut { gamut: .Srgb, primaries: [0.640, 0.330, 0.300, 0.600, 0.150, 0.060] },
+    Gamut { gamut: .DisplayP3, primaries: [0.680, 0.320, 0.265, 0.690, 0.150, 0.060] },
+    Gamut { gamut: .Rec2020, primaries: [0.708, 0.292, 0.170, 0.797, 0.131, 0.046] },
+]
+
+/// The known gamut nearest to the measured primaries. A display that reports only zeros has none.
+fn classify_gamut(measured: [f32; 6]) -> Option<bgpu_types.DisplayGamut> {
+    let is_known = false
+    for i in 0..6 { if measured[i] != 0.0 { is_known = true } }
+    if !is_known { return .None }
+    let best: Option<bgpu_types.DisplayGamut> = .None
+    let least: f32 = 0.0
+    for g in GAMUTS {
+        let distance: f32 = 0.0
+        for i in 0..6 {
+            let d = measured[i] - g.primaries[i]
+            distance += d * d
+        }
+        if best is .None || distance < least {
+            best = .Some(g.gamut)
+            least = distance
+        }
+    }
+    best
+}
+
+fn HdrSource.display_hdr_info(mut h: HdrSource) -> Option<bgpu_types.DisplayHdrInfo> needs { bgpu_vk.Memory, bgpu_vk.Library, Com, std.Log } {
+    if h.library is .None { h.library = bgpu_vk.SystemLibrary.open("dxgi.dll") }
+    let .Some(library) = h.library else {
+        std.Log.warn("dxgi.dll did not load")
+        return .None
+    }
+    let .Some(user) = bgpu_vk.SystemLibrary.open("user32.dll") else { return .None }
+    defer user.close()
+    if h.factory.addr == 0 || Com.call(h.factory.method(13), h.factory.addr) == 0 {
+        h.factory.release()
+        h.factory = Object {}
+        let create = library.symbol(c"CreateDXGIFactory1")
+        let code = if create == 0 { E_NOINTERFACE } else { Com.create_factory(create, IID_IDXGIFACTORY1, mut h.factory.addr) }
+        if code < 0 {
+            std.Log.warn("CreateDXGIFactory1 failed: ${HResult { code }.text()}")
+            return .None
+        }
+    }
+    // `MONITOR_DEFAULTTONEAREST`.
+    let monitor = Com.monitor_from_window(user.symbol(c"MonitorFromWindow"), h.hwnd, 2)
+    if monitor == 0 {
+        std.Log.warn("MonitorFromWindow failed; cannot identify the window's output")
+        return .None
+    }
+    let words: [u32; 38] = [0; 38]
+    if !describe_output(h.factory, monitor, mut words) { return .None }
+    .Some(hdr_info_from(words, sdr_white_nits(user, monitor)))
+}
+
+/// Fills in the `DXGI_OUTPUT_DESC1` of the output that `monitor` is.
+priv fn describe_output(factory: Object, monitor: u64, mut words: [u32; 38]) -> bool needs { bgpu_vk.Memory, Com, std.Log } {
+    let a: u32 = 0
+    loop {
+        let adapter = Object {}
+        if Com.object_at(factory.method(12), factory.addr, a, mut adapter.addr) < 0 { break () }
+        defer adapter.release()
+        let o: u32 = 0
+        loop {
+            let output = Object {}
+            if Com.object_at(adapter.method(7), adapter.addr, o, mut output.addr) < 0 { break () }
+            defer output.release()
+            o += 1
+            // `DXGI_OUTPUT_DESC`, whose last field is the monitor.
+            let desc: [u32; 24] = [0; 24]
+            if Com.fill_words(output.method(7), output.addr, mut desc) < 0 { continue }
+            if (desc[22].to_u64() | desc[23].to_u64() << 32) != monitor { continue }
+            let output6 = try { output.cast(IID_IDXGIOUTPUT6)? } catch {
+                x => {
+                    std.Log.warn("Casting to IDXGIOutput6 failed: ${x.text()}")
+                    return false
+                }
+            }
+            defer output6.release()
+            let code = Com.fill_words(output6.method(27), output6.addr, mut words)
+            if code < 0 { std.Log.warn("IDXGIOutput6::GetDesc1 failed: ${HResult { code }.text()}") }
+            return code >= 0
+        }
+        a += 1
+    }
+    std.Log.warn("No DXGI output matches the window's monitor")
+    false
+}
+
+priv fn pair(numbers: [f32; 11], i: u64) -> [f32; 2] { [numbers[i], numbers[i + 1]] }
+
+/// `w` is a `DXGI_OUTPUT_DESC1`.
+fn hdr_info_from(w: [u32; 38], sdr_white_nits: Option<f32>) -> bgpu_types.DisplayHdrInfo {
+    let numbers: [f32; 11] = [0.0; 11]
+    for i in 0..11 { numbers[i] = f32.from_bits(w[26 + i]) }
+    let space = w[25]
+    let gamut = classify_gamut([numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5]])
+    bgpu_types.DisplayHdrInfo {
+        luminance: .Some(bgpu_types.DisplayLuminance { max_nits: .Some(numbers[9]), max_full_frame_nits: .Some(numbers[10]), min_nits: .Some(numbers[8]), sdr_white_nits }),
+        chromaticity: .Some(bgpu_types.DisplayChromaticity { red: .Some(pair(numbers, 0)), green: .Some(pair(numbers, 2)), blue: .Some(pair(numbers, 4)), white: .Some(pair(numbers, 6)) }),
+        // The desktop is brighter than SDR if it is composed in one of these two spaces.
+        coarse: .Some(bgpu_types.DisplayCoarseRange { high_dynamic_range: .Some(space == 12 || space == 1), gamut }),
+        bits_per_color: if w[24] < 256 { .Some(w[24].to_u8()) } else { .None },
+    }
+}
+
+/// How bright Windows shows white in SDR on this monitor. The setting is of a path between a source of images and a
+/// monitor, and the source is found by its name.
+priv fn sdr_white_nits(user: bgpu_vk.SystemLibrary, monitor: u64) -> Option<f32> needs { bgpu_vk.Library, Com } {
+    // `MONITORINFOEXW`, with the name of the source from word 10 on.
+    let info: [u32; 26] = [0; 26]
+    info[0] = 104
+    if Com.words_of(user.symbol(c"GetMonitorInfoW"), monitor, mut info) == 0 { return .None }
+    let active: u32 = 2
+    let path_count: u32 = 0
+    let mode_count: u32 = 0
+    if Com.config_sizes(user.symbol(c"GetDisplayConfigBufferSizes"), active, mut path_count, mut mode_count) != 0 { return .None }
+    let paths: Vec<u32> = Vec.filled(path_count.to_u64() * 18, 0)
+    let modes: Vec<u32> = Vec.filled(mode_count.to_u64() * 16, 0)
+    if Com.query_config(user.symbol(c"QueryDisplayConfig"), active, mut path_count, mut paths, mut mode_count, mut modes, 0) != 0 { return .None }
+    let ask = user.symbol(c"DisplayConfigGetDeviceInfo")
+    for i in 0..path_count.to_u64() {
+        let at = i * 18
+        // `DISPLAYCONFIG_SOURCE_DEVICE_NAME`: what is asked, its size, and the adapter and number of the source.
+        let source: [u32; 21] = [0; 21]
+        source[0] = 1
+        source[1] = 84
+        for k in 0..3 { source[2 + k] = paths[at + k] }
+        if Com.device_info(ask, mut source) != 0 { continue }
+        let is_same = true
+        for k in 0..16 { if source[5 + k] != info[10 + k] { is_same = false } }
+        if !is_same { continue }
+        // `DISPLAYCONFIG_SDR_WHITE_LEVEL`, of the target.
+        let white: [u32; 6] = [0; 6]
+        white[0] = 11
+        white[1] = 24
+        for k in 0..3 { white[2 + k] = paths[at + 5 + k] }
+        if Com.device_info(ask, mut white) != 0 || white[5] == 0 { return .None }
+        // In thousandths of 80 nits.
+        return .Some(white[5].to_f32() * 80.0 / 1000.0)
+    }
+    .None
+}

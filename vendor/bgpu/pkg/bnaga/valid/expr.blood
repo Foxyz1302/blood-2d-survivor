@@ -1,0 +1,495 @@
+/// Expressions.
+namespace bnaga
+
+/// The function being checked, and what is known about it.
+priv struct Scope {
+    info: FunctionInfo
+    known: Vec<Known>
+}
+
+priv fn is_float(i: TypeInner) -> bool { i is .Scalar(k) && k.kind is .Float }
+priv fn is_int(s: Scalar) -> bool { s.kind is .Sint | .Uint }
+priv fn is_number(s: Scalar) -> bool { s.kind is .Sint | .Uint | .Float }
+
+/// Expression `id` as a constant `u32`.
+priv fn const_u32_in(m: Module, e: Exprs, id: ExprId) -> Result<u32, NotU32> {
+    let .Some(l) = constant_literal(m, e, id) else { return .Err(.NotConst) }
+    literal_u32(l)
+}
+
+priv fn check_literal(caps: u64, l: Literal) fails { ValidationError } {
+    let _ = check_width(caps, l.scalar())?
+    let v: f64 = match l {
+        .F64(x) => x
+        .F32(x) => x.to_f64()
+        _ => return
+    }
+    if v.is_nan() { fail invalid("Float literal is NaN") }
+    if !v.is_finite() { fail invalid("Float literal is infinite") }
+}
+
+/// Checks module-scope expression `id`.
+priv fn check_global_expr(c: Checker, m: Module, id: ExprId) fails { ValidationError } {
+    let known_ = c.global_known[id.ix.to_u64()]
+    if known_ is .Runtime { fail invalid("The expression is not a constant or override expression") }
+    match m.global_exprs.get(id) {
+        .Literal(l) => check_literal(c.o.capabilities, l)?
+        .Constant(_) | .ZeroValue(_) => {}
+        .Compose { ty, components } => {
+            check_compose(m, ty, [c.info.global_types[m.global_exprs.item(components, k).ix.to_u64()] for k in 0..components.len])?
+        }
+        .Splat { value: v, .. } => {
+            if !(m.types.resolve(c.info.global_types[v.ix.to_u64()]) is .Scalar(_)) { fail invalid("Splatting [${v.ix}] can't be done") }
+        }
+        _ => if known_ is .Const || c.o.overrides_resolved { fail invalid("The expression is not a fully evaluated constant expression") }
+    }
+}
+
+/// How many elements `i` can be indexed by. `None` when only running the shader tells.
+priv fn indexable_length(m: Module, i: TypeInner, resolved: bool) -> Option<u32> fails { ValidationError } {
+    let at = if i is .Pointer { base, .. } { m.types.inner(base) } else { i }
+    let size: ArraySize = match at {
+        .Vector { size: n, .. } => return .Some(n.count())
+        .Matrix { columns, .. } => return .Some(columns.count())
+        .ValuePointer { size: .Some(n), .. } => return .Some(n.count())
+        .Array { size: n, .. } => n
+        .BindingArray { size: n, .. } => n
+        _ => fail invalid("Type is not indexable, and has no length (validation error)")
+    }
+    if size is .Pending(_) {
+        if !resolved { return .None }
+        let n = m.array_length(size)
+        if n.is_none() { fail invalid("array element count must be positive (> 0)") }
+        return n
+    }
+    if size is .Constant(n) { .Some(n) } else { .None }
+}
+
+/// The type of the texture or sampler `id`, looking through binding arrays.
+priv fn resource_type(m: Module, f: Function, id: ExprId) -> TypeId fails { ValidationError } {
+    let base = match f.exprs.get(id) {
+        .GlobalVariable(g) => return m.globals[g.ix.to_u64()].ty
+        .FunctionArgument(i) => return f.arguments[i.to_u64()].ty
+        .Access { base: b, .. } => b
+        .AccessIndex { base: b, .. } => b
+        _ => fail invalid("Not a global variable")
+    }
+    let .GlobalVariable(g) = f.exprs.get(base) else { fail invalid("Not a global variable") }
+    let ty = m.globals[g.ix.to_u64()].ty
+    let .BindingArray { base: element, .. } = m.types.inner(ty) else { fail invalid("Needs to be an binding array instead of [${ty.ix}]") }
+    element
+}
+
+/// The dimension of the texture that integer coordinates of type `i` address.
+priv fn texel_dimension(i: TypeInner) -> Option<ImageDimension> {
+    let .Some(s) = sized(i) else { return .None }
+    if !is_int(s.scalar) { return .None }
+    match s.size {
+        .None => .Some(.D1)
+        .Some(.Bi) => .Some(.D2)
+        .Some(.Tri) => .Some(.D3)
+        .Some(.Quad) => .None
+    }
+}
+
+priv fn is_multisampled(c: ImageClass) -> bool { c is .Sampled { multi: true, .. } | .Depth { multi: true } }
+priv fn is_mipmapped(c: ImageClass) -> bool { c is .Sampled { multi: false, .. } | .Depth { multi: false } }
+
+/// Whether `i` is a scalar or vector of `n` components of this kind.
+priv fn is_coordinate(i: TypeInner, n: u32, float: bool) -> bool {
+    let .Some(s) = sized(i) else { return false }
+    length_of(s) == n && (if float { s.scalar.kind is .Float } else { s.scalar.kind is .Sint }) && (n == 1) == s.size.is_none()
+}
+
+@cold priv fn bad_binary(m: Module, op: BinaryOp, l: ExprId, a: TypeInner, r: ExprId, b: TypeInner) -> ValidationError {
+    invalid("Operation ${debug("$op")} can't work with [${l.ix}] (of type ${debug_inner(m, a)}) and [${r.ix}] (of type ${debug_inner(m, b)})")
+}
+
+priv fn binary_fits(op: BinaryOp, a: TypeInner, b: TypeInner) -> bool {
+    let x = sized(a)
+    let number = x is .Some(s) && is_number(s.scalar)
+    match op {
+        .Add | .Subtract => (number || a is .Matrix { .. } | .CooperativeMatrix { .. }) && a == b
+        .Divide | .Modulo | .Less | .LessEqual | .Greater | .GreaterEqual => number && a == b
+        .Multiply => multiply_fits(a, b)
+        .Equal | .NotEqual => is_sized(a) && a == b
+        .LogicalAnd | .LogicalOr => x is .Some(s) && s.scalar.kind is .Bool && a == b
+        .And | .InclusiveOr => x is .Some(s) && s.scalar.kind is .Bool | .Sint | .Uint && a == b
+        .ExclusiveOr => x is .Some(s) && is_int(s.scalar) && a == b
+        .ShiftLeft | .ShiftRight => x is .Some(s) && is_int(s.scalar) && sized(b) is .Some(y) && y.scalar.kind is .Uint && s.size == y.size
+    }
+}
+
+priv fn is_sized(i: TypeInner) -> bool {
+    match i {
+        .Array { size, .. } => size is .Constant(_)
+        .Image { .. } | .Sampler { .. } | .AccelerationStructure { .. } | .RayQuery { .. } | .HitObject | .BindingArray { .. } => false
+        _ => true
+    }
+}
+
+priv fn multiply_fits(a: TypeInner, b: TypeInner) -> bool {
+    let .Some(s) = a.scalar() else { return false }
+    let .Some(t) = b.scalar() else { return false }
+    if !is_number(s) || s.width != t.width { return false }
+    match a {
+        .Scalar(_) => match b {
+            .Scalar(_) | .Vector { .. } | .CooperativeMatrix { .. } => s == t
+            .Matrix { .. } => s.kind is .Float
+            _ => false
+        }
+        .Vector { size, .. } => match b {
+            .Scalar(_) => s == t
+            .Vector { size: n, .. } => s == t && size == n
+            .Matrix { rows, .. } => s.kind is .Float && size == rows
+            _ => false
+        }
+        .Matrix { columns, .. } => match b {
+            .Scalar(_) => t.kind is .Float
+            .Vector { size, .. } => t.kind is .Float && columns == size
+            .Matrix { rows, .. } => columns == rows
+            _ => false
+        }
+        .CooperativeMatrix { .. } => b is .Scalar(_) && s == t
+        _ => false
+    }
+}
+
+/// Whether shifting a `left` by the constant `right` would shift all its bits out.
+priv fn shifts_too_far(m: Module, e: Exprs, left: Sized, right: ExprId) -> bool {
+    let bits = left.scalar.width.to_u32() * 8
+    if left.size.is_none() { return at_least(m, e, right, bits) }
+    match e.get(right) {
+        .Splat { value: v, .. } => at_least(m, e, v, bits)
+        .Compose { components, .. } => for k in 0..components.len {
+            if at_least(m, e, e.item(components, k), bits) { return true }
+        } else { false }
+        _ => false
+    }
+}
+
+priv fn at_least(m: Module, e: Exprs, id: ExprId, n: u32) -> bool { const_u32_in(m, e, id) is .Ok(v) && v >= n }
+
+priv fn has_zero(m: Module, e: Exprs, id: ExprId) -> bool {
+    match e.get(id) {
+        .Literal(_) | .ZeroValue(_) => const_u32_in(m, e, id) is .Ok(0)
+        .Splat { value: v, .. } => has_zero(m, e, v)
+        .Compose { components, .. } => for k in 0..components.len {
+            if has_zero(m, e, e.item(components, k)) { return true }
+        } else { false }
+        .Constant(k) => has_zero(m, m.global_exprs, m.constants[k.ix.to_u64()].init)
+        _ => false
+    }
+}
+
+/// Checks `x`. Answers the stages that can run it.
+priv fn check_expr(c: Checker, m: Module, f: Function, s: Scope, x: Expr) -> u16 fails { ValidationError } {
+    let t = m.types
+    match x {
+        .Constant(_) | .Override(_) | .GlobalVariable(_) | .LocalVariable(_) | .AtomicResult { .. } | .RayQueryProceedResult => {}
+        .Access { base, index } => {
+            let b = scope_type(m, s, base)
+            let ok = b is .Matrix { .. } | .Vector { .. } | .Array { .. } | .Pointer { .. } | .ValuePointer { size: .Some(_), .. } | .BindingArray { .. }
+            if !ok { fail invalid("Base type [${base.ix}] is not compatible with this expression") }
+            if !(scope_type(m, s, index) is .Scalar(k) && is_int(k)) { fail invalid("Accessing with index [${index.ix}] can't be done") }
+            match const_u32_in(m, f.exprs, index) {
+                .Ok(n) => {
+                    if indexable_length(m, b, c.o.overrides_resolved)? is .Some(len) && n >= len {
+                        fail invalid("Accessing index $n is out of [${base.ix}] bounds")
+                    }
+                }
+                .Err(.NotConst) => {}
+                .Err(.Negative) => fail invalid("Accessing [${base.ix}] via a negative index is invalid")
+                .Err(.WrongType) => fail invalid("Accessing with index [${index.ix}] can't be done")
+            }
+        }
+        .AccessIndex { base, index } => {
+            let b = scope_type(m, s, base)
+            let limit = match if b is .Pointer { base: p, .. } { t.inner(p) } else { b } {
+                .Vector { size, .. } => size.count()
+                .ValuePointer { size: .Some(size), .. } => size.count()
+                .Matrix { columns, .. } => columns.count()
+                .Array { size: .Constant(n), .. } => n
+                .Array { .. } | .BindingArray { .. } => 0xFFFF_FFFF
+                .Struct { members, .. } => members.len
+                _ => fail invalid("Base type [${base.ix}] is not compatible with this expression")
+            }
+            if index >= limit { fail invalid("Accessing index $index is out of [${base.ix}] bounds") }
+        }
+        .Splat { value: v, .. } => if !(scope_type(m, s, v) is .Scalar(_)) { fail invalid("Splatting [${v.ix}] can't be done") }
+        .Swizzle { size, vector, pattern } => {
+            let .Vector { size: n, .. } = scope_type(m, s, vector) else { fail invalid("Swizzling [${vector.ix}] can't be done") }
+            let all: [Component; 4] = [pattern.x, pattern.y, pattern.z, pattern.w]
+            for k in 0..size.count().to_u64() {
+                if all[k].index() >= n.count() { fail invalid("Swizzle component ${debug("${all[k]}")} is outside of vector size ${debug("$n")}") }
+            }
+        }
+        .Literal(l) => check_literal(c.o.capabilities, l)?
+        .ZeroValue(ty) => {
+            if c.types[ty.ix.to_u64()].flags & TYPE_CONSTRUCTIBLE == 0 || t.inner(ty) is .RayQuery { .. } | .HitObject {
+                fail invalid("Cannot construct zero value of [${ty.ix}] because it is not a constructible type")
+            }
+        }
+        .Compose { ty, components } => check_compose(m, ty, [s.info.types[f.exprs.item(components, k).ix.to_u64()] for k in 0..components.len])?
+        .FunctionArgument(k) => if k >= f.arguments.len() { fail invalid("Function argument $k doesn't exist") }
+        .Load { pointer } => {
+            let ok = match scope_type(m, s, pointer) {
+                .Pointer { base, .. } => c.types[base.ix.to_u64()].flags & (TYPE_SIZED | TYPE_DATA) == (TYPE_SIZED | TYPE_DATA) && !(t.inner(base) is .HitObject)
+                .ValuePointer { .. } => true
+                _ => false
+            }
+            if !ok { fail invalid("Loading of [${pointer.ix}] can't be done") }
+        }
+        .ImageSample { .. } => return check_sample(m, f, s, x)?
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let ty = resource_type(m, f, image)?
+            let .Image { dim, arrayed, class } = t.inner(ty) else { fail invalid("Needs to be an image instead of [${ty.ix}]") }
+            if texel_dimension(scope_type(m, s, coordinate)) != Option<ImageDimension>.Some(dim) { fail bad_coordinate(dim, coordinate) }
+            if arrayed != array_index.is_some() { fail invalid("Image array index parameter is misplaced") }
+            if array_index is .Some(e) && !(scope_type(m, s, e) is .Scalar(k) && (k == I32 || k == U32)) { fail bad_layer(e) }
+            let multi = is_multisampled(class)
+            if sample is .Some(e) {
+                if !multi { fail invalid("Cannot textureLoad from a specific multisample sample on a non-multisampled image.") }
+                if !(scope_type(m, s, e) is .Scalar(k) && (k == I32 || k == U32)) { fail bad_level_index(e) }
+            } else if multi {
+                fail invalid("Cannot textureLoad from a multisampled image without specifying a sample.")
+            }
+            let mips = is_mipmapped(class)
+            if level is .Some(e) {
+                if !mips { fail invalid("Cannot textureLoad with a specific mip level on a non-mipmapped image.") }
+                if !(scope_type(m, s, e) is .Scalar(k) && is_int(k)) { fail bad_layer(e) }
+            } else if mips {
+                fail invalid("Cannot textureLoad from a mipmapped image without specifying a level.")
+            }
+        }
+        .ImageQuery { image, query } => {
+            let ty = resource_type(m, f, image)?
+            let .Image { arrayed, class, .. } = t.inner(ty) else { fail invalid("Needs to be an image instead of [${ty.ix}]") }
+            let ok = match query {
+                .NumLayers => arrayed
+                .Size { level: .None } => true
+                .Size { level: .Some(e) } => {
+                    if !(scope_type(m, s, e) is .Scalar(k) && (k == I32 || k == U32)) { fail bad_level_index(e) }
+                    is_mipmapped(class)
+                }
+                .NumLevels => is_mipmapped(class)
+                .NumSamples => is_multisampled(class)
+            }
+            if !ok { fail bad_image_class(class) }
+        }
+        .Unary { op, expr } => {
+            let ok = sized(scope_type(m, s, expr)) is .Some(k) && match op {
+                .Negate => k.scalar.kind is .Float | .Sint
+                .LogicalNot => k.scalar.kind is .Bool
+                .BitwiseNot => is_int(k.scalar)
+            }
+            if !ok { fail invalid("Operation ${debug("$op")} can't work with [${expr.ix}]") }
+        }
+        .Binary { op, left, right } => {
+            let a = scope_type(m, s, left)
+            let b = scope_type(m, s, right)
+            if !binary_fits(op, a, b) { fail bad_binary(m, op, left, a, right, b) }
+            if op is .ShiftLeft | .ShiftRight && sized(a) is .Some(k) && shifts_too_far(m, f.exprs, k, right) {
+                fail invalid("Shift amount exceeds the bit width of ${debug_inner(m, a)}")
+            }
+            if op is .Divide | .Modulo && a.scalar() is .Some(k) && is_int(k) && has_zero(m, f.exprs, right) { fail invalid("Division by zero") }
+        }
+        .Select { condition, accept, reject } => {
+            let a = scope_type(m, s, accept)
+            let r = scope_type(m, s, reject)
+            if a != r {
+                fail invalid(
+                    "Expected selection argument types to match, but reject value of type ${debug_inner(m, r)} does not match accept value of value ${debug_inner(m, a)}",
+                )
+            }
+            let i = scope_type(m, s, condition)
+            let ok = match i {
+                .Scalar(k) => k.kind is .Bool && sized(a).is_some()
+                .Vector { size, scalar } => scalar.kind is .Bool && a is .Vector { size: n, .. } && n == size
+                _ => false
+            }
+            if !ok { fail invalid("Expected selection condition to be a boolean value, got ${debug_inner(m, i)}") }
+        }
+        .Derivative { expr, .. } => {
+            if !(sized(scope_type(m, s, expr)) is .Some(k) && k.scalar.kind is .Float && k.scalar.width >= 4) {
+                fail invalid("Derivatives can only be taken from scalar and vector floats")
+            }
+            return STAGE_FRAGMENT
+        }
+        .Relational { fun, argument } => {
+            let i = scope_type(m, s, argument)
+            if fun is .All | .Any {
+                if !(i is .Vector { scalar, .. } && scalar.kind is .Bool) { fail invalid("Relational argument [${argument.ix}] is not a boolean vector") }
+            } else if !(sized(i) is .Some(k) && k.scalar.kind is .Float) {
+                fail invalid("Relational argument [${argument.ix}] is not a float")
+            }
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            if arg1.is_none() && arg2.is_some() || arg2.is_none() && arg3.is_some() { fail bad_count(fun) }
+            let o = overloads_of(fun)
+            let n: u32 = 0
+            for a in [Option<ExprId>.Some(arg), arg1, arg2, arg3] {
+                let .Some(e) = a else { break }
+                narrow(mut o, n, scope_type(m, s, e), t)
+                if none_left(o) { fail invalid("Argument [$n] to ${debug("$fun")} as expression [${e.ix}] has an invalid type.") }
+                n += 1
+            }
+            if n < o.arity { fail bad_count(fun) }
+        }
+        .As { expr, target } => {
+            let i = scope_type(m, s, expr)
+            if sized(i).is_none() && !(i is .Matrix { .. } && target.kind is .Float) { fail invalid("Unable to cast") }
+            try { let _ = check_width(c.o.capabilities, target)? } catch { ValidationError { .. } => fail invalid("Unable to cast") }
+        }
+        .Bitcast { expr, ty } => {
+            let from = bit_size(c, scope_type(m, s, expr))
+            if from.is_none() || from != bit_size(c, t.inner(ty)) { fail invalid("Unable to bitcast the argument to [${ty.ix}]") }
+        }
+        .CallResult(g) => return c.info.functions[g.ix.to_u64()].available_stages
+        .WorkGroupUniformLoadResult { ty } => {
+            let wanted = TYPE_SIZED | TYPE_CONSTRUCTIBLE
+            if c.types[ty.ix.to_u64()].flags & wanted != wanted {
+                fail invalid("workgroupUniformLoad result type can't be [${ty.ix}]. It can only be a constructible type.")
+            }
+            return STAGE_COMPUTE_LIKE
+        }
+        .ArrayLength(e) => {
+            if !(scope_type(m, s, e) is .Pointer { base, .. } && t.inner(base) is .Array { size: .Dynamic, .. }) { fail invalid("Array length of [${e.ix}] can't be done") }
+        }
+        .RayQueryGetIntersection { query, .. } => check_query(m, scope_type(m, s, query), query, false)?
+        .RayQueryGetCurrentTMax { query } => check_query(m, scope_type(m, s, query), query, false)?
+        .RayQueryVertexPositions { query, .. } => check_query(m, scope_type(m, s, query), query, true)?
+        .HitObjectQuery { hit_object, .. } => {
+            if !(scope_type(m, s, hit_object) is .Pointer { base, space: .Function } && t.inner(base) is .HitObject) {
+                fail invalid("Hit object [${hit_object.ix}] is not a pointer to a hit object in the function address space")
+            }
+            return STAGE_RAY_GENERATION | STAGE_CLOSEST_HIT | STAGE_MISS
+        }
+        .SubgroupBallotResult | .SubgroupOperationResult { .. } => return c.subgroup_stages
+        .CooperativeLoad { columns, rows, role, data } => {
+            let scalar: Option<Scalar> = if scope_type(m, s, data.pointer).pointee() is .Some(r) { t.resolve(r).scalar() } else { .None }
+            let .Some(k) = scalar else { fail invalid("Loading of [${data.pointer.ix}] can't be done") }
+            try { fits_cooperative(c.o, columns, rows, k, role)? } catch { e => fail because(invalid("Invalid type of cooperative load"), e) }
+            return STAGE_COMPUTE
+        }
+        .CooperativeMultiplyAdd { a, b, c: d } => {
+            check_multiply_add(c, scope_type(m, s, a), scope_type(m, s, b), scope_type(m, s, d))?
+            return STAGE_COMPUTE
+        }
+    }
+    STAGE_ALL
+}
+
+@cold priv fn bad_count(f: MathFunction) -> ValidationError { invalid("Invalid argument count for ${debug("$f")}") }
+@cold priv fn bad_layer(e: ExprId) -> ValidationError { invalid("Image array index type of [${e.ix}] is not an integer scalar") }
+@cold priv fn bad_level_index(e: ExprId) -> ValidationError { invalid("Image sample or level-of-detail index's type of [${e.ix}] is not an integer scalar") }
+@cold priv fn bad_image_class(k: ImageClass) -> ValidationError { invalid("Unable to operate on image class ${debug("$k")}") }
+@cold priv fn bad_coordinate(d: ImageDimension, e: ExprId) -> ValidationError {
+    invalid("Image coordinate type of [${e.ix}] does not match dimension ${debug("$d")}")
+}
+
+priv fn check_query(m: Module, i: TypeInner, query: ExprId, vertices: bool) fails { ValidationError } {
+    let ok = i is .Pointer { base, space: .Function } && m.types.inner(base) is .RayQuery { vertex_return } && (vertex_return || !vertices)
+    if !ok { fail invalid("Get intersection of [${query.ix}] can't be done") }
+}
+
+/// The size in bytes of a type a bitcast can read or make.
+priv fn bit_size(c: Checker, i: TypeInner) -> Option<u32> {
+    let .Some(s) = sized(i) else { return .None }
+    if !is_number(s.scalar) { return .None }
+    let ok = try {
+        let _ = check_width(c.o.capabilities, s.scalar)?
+        true
+    } catch { ValidationError { .. } => false }
+    if ok { .Some(length_of(s) * s.scalar.width.to_u32()) } else { .None }
+}
+
+priv fn check_multiply_add(c: Checker, a: TypeInner, b: TypeInner, d: TypeInner) fails { ValidationError } {
+    let .CooperativeMatrix { columns: ac, rows: ar, scalar: ab, role: .A } = a else { fail invalid("Invalid operand for cooperative op") }
+    let .CooperativeMatrix { columns: bc, rows: br, scalar: bs, role: .B } = b else { fail invalid("Invalid operand for cooperative op") }
+    let .CooperativeMatrix { columns: cc, rows: cr, scalar: cs, role: .C } = d else { fail invalid("Invalid operand for cooperative op") }
+    if ab != bs {
+        fail invalid(
+            "cooperative multiply-add operands A and B must have the same component type, but A is ${debug("$ab")} and B is ${debug("$bs")}",
+        )
+    }
+    if ac != br || ar != cr || bc != cc {
+        fail invalid(
+            "cooperative multiply-add operands must be shaped KxM, NxK and NxM (columns x rows), but A is ${ac.count()}x${ar.count()}, B is ${bc.count()}x${br.count()} and C is ${cc.count()}x${cr.count()}",
+        )
+    }
+    if c.o.cooperative_matrices is .Some(all) {
+        let one = CooperativeConfiguration { m: ar.count(), n: bc.count(), k: ac.count(), ab_scalar: ab, c_scalar: cs }
+        for k in all { if k == one { return } }
+        fail invalid(
+            "cooperative multiply-add operands are not one supported configuration: CooperativeMatrixConfiguration { m: ${one.m}, n: ${one.n}, k: ${one.k}, ab_scalar: ${debug("$ab")}, c_scalar: ${debug("$cs")} }",
+        )
+    }
+}
+
+@cold priv fn bad_clamp(what: str) -> ValidationError { invalid("Clamping sample coordinate to edge is not supported with $what") }
+
+priv fn check_sample(m: Module, f: Function, s: Scope, x: Expr) -> u16 fails { ValidationError } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } = x else { return STAGE_ALL }
+    let t = m.types
+    let image_ty = resource_type(m, f, image)?
+    let sampler_ty = resource_type(m, f, sampler)?
+    let .Sampler { comparison } = t.inner(sampler_ty) else { fail invalid("Needs to be an image instead of [${sampler_ty.ix}]") }
+    let .Image { dim, arrayed, class } = t.inner(image_ty) else { fail invalid("Needs to be an image instead of [${image_ty.ix}]") }
+    if arrayed != array_index.is_some() { fail invalid("Image array index parameter is misplaced") }
+    if array_index is .Some(e) && !(scope_type(m, s, e) is .Scalar(k) && is_int(k)) { fail bad_layer(e) }
+    let depth = class is .Depth { multi: false }
+    let ok = depth || class is .External || class is .Sampled { kind, multi: false } && (kind is .Float || kind is .Uint | .Sint && gather.is_some())
+    if !ok { fail bad_image_class(class) }
+    if comparison != depth_ref.is_some() || comparison && !depth {
+        fail invalid(
+            "Comparison sampling mismatch: image has class ${debug("$class")}, but the sampler is comparison=$comparison, and the reference was provided=${depth_ref.is_some()}",
+        )
+    }
+    let n: u32 = match dim { .D1 => 1, .D2 => 2, .D3 | .Cube => 3 }
+    if !is_coordinate(scope_type(m, s, coordinate), n, true) { fail bad_coordinate(dim, coordinate) }
+    if offset is .Some(e) {
+        if !(s.known[e.ix.to_u64()] is .Const) { fail invalid("Sample offset must be a const-expression") }
+        if !is_coordinate(scope_type(m, s, e), n, false) { fail invalid("Sample offset constant [${e.ix}] doesn't match the image dimension ${debug("$dim")}") }
+    }
+    if depth_ref is .Some(e) {
+        if !is_float(scope_type(m, s, e)) { fail invalid("Depth reference [${e.ix}] is not a scalar float") }
+        if !(level is .Auto | .Zero) { fail invalid("Depth sample level can only be Auto or Zero") }
+    }
+    if gather is .Some(component) {
+        if dim is .D1 | .D3 { fail invalid("Gather can't be done for image dimension ${debug("$dim")}") }
+        if class is .Depth { .. } && !(component is .X) { fail invalid("Gather component ${debug("$component")} doesn't exist in the image") }
+        if !(level is .Zero) { fail invalid("Gather level can only be Zero") }
+    }
+    if clamp_to_edge {
+        if !(class is .Sampled { kind: .Float, multi: false } | .External) { fail bad_clamp("image class `${debug("$class")}`") }
+        if !(dim is .D2) { fail bad_clamp("image dimension `${debug("$dim")}`") }
+        if gather.is_some() { fail bad_clamp("gather") }
+        if array_index.is_some() { fail bad_clamp("array index") }
+        if offset.is_some() { fail bad_clamp("offset") }
+        if !(level is .Zero) { fail bad_clamp("non-zero level") }
+        if depth_ref.is_some() { fail bad_clamp("depth comparison") }
+    } else if class is .External {
+        fail bad_image_class(class)
+    }
+    match level {
+        .Auto => return STAGE_FRAGMENT
+        .Zero => {}
+        .Exact(e) => {
+            let good = if class is .Depth { .. } { scope_type(m, s, e) is .Scalar(k) && is_int(k) } else { is_float(scope_type(m, s, e)) }
+            if !good { fail invalid("Sample level (exact) type [${e.ix}] has an invalid type") }
+        }
+        .Bias(e) => {
+            if !is_float(scope_type(m, s, e)) { fail invalid("Sample level (bias) type [${e.ix}] is not a scalar float") }
+            if !(class is .Sampled { kind: .Float, multi: false }) { fail bad_image_class(class) }
+            if dim is .D1 { fail invalid("Bias can't be done for image dimension ${debug("$dim")}") }
+            return STAGE_FRAGMENT
+        }
+        .Gradient { x: dx, y: dy } => {
+            for e in [dx, dy] {
+                if !is_coordinate(scope_type(m, s, e), n, true) { fail invalid("Sample level (gradient) of [${e.ix}] doesn't match the image dimension ${debug("$dim")}") }
+            }
+        }
+    }
+    STAGE_ALL
+}

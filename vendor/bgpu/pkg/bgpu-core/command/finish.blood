@@ -1,0 +1,309 @@
+/// Turning a tape into a command buffer: every command is looked up, checked and recorded into the hal, with the lock held.
+///
+/// The error is the one that wgpu gives. It looks at whether a resource is valid when a command is recorded, and at the
+/// rest when the encoder is finished, so a resource that is not valid comes before any mistake of another kind, even in
+/// an earlier command.
+namespace bgpu_core
+
+fn finish_encoder(mut s: State, mut g: Gear, move r: FinishRequest, mut tape: EncoderTape) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    let FinishRequest { maps, number, raw, is_native, is_open, label, encoder_label, error } = move r
+    let out = CommandBuffer { label: move label, maps: move maps, trace: if s.trace.is_on { s.trace_tape(tape) } else { "" } }
+    let idle = raw
+    if error is .None && raw is .Some(encoder) {
+        idle = .None
+        let w = s.new_work(encoder, encoder_label.clone())
+        w[0].is_open = is_native
+        match move try { encode(mut s, mut g, mut w[0], tape)? } {
+            .Ok(_) => {
+                s.hold_all(mut w[0])
+                out.work = .Some(move w)
+            }
+            .Err(e) => {
+                error = .Some(move e)
+                w[0].held[0].clear()
+                discard_work(mut s, mut g, move w)
+            }
+        }
+    }
+    if move error is .Some(e) {
+        if s.trace.is_on { s.trace_failure(s.trace_failed_tape(g, tape, e), .None, e.text()) }
+        if !e.is_destroyed_error() { s.handle_error(.CommandEncoder(e.clone()), encoder_label, "CommandEncoder::finish") }
+        out.error = .Some(move e)
+    }
+    if is_native && idle is .Some(k) { g.encoders[k.to_u64()].discard_encoding() }
+    if is_open { close_encoder(mut s, mut g, number, idle, mut tape) }
+    s.command_buffers.insert(move out, true)
+}
+
+/// Something that was destroyed is no mistake yet: it is told when the command buffer is submitted.
+priv fn CommandEncoderError.is_destroyed_error(e: CommandEncoderError) -> bool {
+    match e {
+        .DestroyedResource(_) | .Clear(.DestroyedResource(_)) | .Query(.DestroyedResource(_)) => true,
+        .ComputePass(x) => x.inner is .DestroyedResource(_),
+        .RenderPass(x) => x.is_destroyed_error(),
+        _ => false,
+    }
+}
+
+/// Takes a hold on everything that the trackers have, and on what was put in `held`.
+priv fn State.hold_all(mut s: State, mut w: Work) {
+    w.buffers.add_indices(mut w.held[0].buffers)
+    w.textures.add_indices(mut w.held[0].textures)
+    s.hold_held(w.held[0])
+}
+
+fn State.hold_held(mut s: State, h: Held) {
+    for i in h.buffers { s.buffers.hold(i) }
+    for i in h.textures { s.textures.hold(i) }
+    for i in h.groups { s.groups.hold(i) }
+    for i in h.compute_pipelines { s.compute_pipelines.hold(i) }
+    for i in h.query_sets { s.query_sets.hold(i) }
+    for i in h.render_pipelines { s.render_pipelines.hold(i) }
+    for i in h.views { s.views.hold(i) }
+    for i in h.bundles { s.bundles.hold(i) }
+    for i in h.ray_pipelines { s.ray_pipelines.hold(i) }
+    for i in h.blases { s.blases.hold(i) }
+    for i in h.tlases { s.tlases.hold(i) }
+}
+
+priv fn encode(mut s: State, mut g: Gear, mut w: Work, t: EncoderTape) needs { bgpu_hal.Gpu, std.Log } fails { CommandEncoderError } {
+    if !s.valid { fail CommandEncoderError.Device(.Lost) }
+    let clock: u64 = 0
+    let text: u64 = 0
+    // Builds and the checks of indirect draws can take new buffers, which would be for nothing. All names are checked before, and then
+    // not again.
+    let is_costly = !t.rays.builds.is_empty()
+    for r in t.render_passes { is_costly = is_costly || r.tape.has_indirect }
+    if is_costly { check_names_from(s, g, t, 0, 0)? }
+    for k in 0..t.commands.len() {
+        if t.commands[k] is .Clock(now) {
+            clock = now
+            continue
+        }
+        if t.commands[k] is .Compute(i) {
+            match move try { encode_compute_pass(mut s, mut g, mut w, t.compute_passes[i.to_u64()])? } {
+                .Ok(_) => (),
+                .Err(f) => {
+                    let PassFailure { error, is_first } = move f
+                    if !is_first { check_names_from(s, g, t, k + 1, clock)? }
+                    fail CommandEncoderError.ComputePass(move error)
+                }
+            }
+            continue
+        }
+        if t.commands[k] is .Render(i) {
+            match move try { encode_render_pass(mut s, mut g, mut w, t.render_passes[i.to_u64()])? } {
+                .Ok(_) => (),
+                .Err(f) => {
+                    let RenderFailure { error, is_first } = move f
+                    if !is_first { check_names_from(s, g, t, k + 1, clock)? }
+                    fail CommandEncoderError.RenderPass(move error)
+                }
+            }
+            continue
+        }
+        if t.commands[k] is .Rays(i) {
+            match move try { encode_ray_pass(mut s, mut g, mut w, t.ray_passes[i.to_u64()])? } {
+                .Ok(_) => (),
+                .Err(f) => {
+                    let RayFailure { error, is_first } = move f
+                    if !is_first { check_names_from(s, g, t, k + 1, clock)? }
+                    fail CommandEncoderError.RayTracingPass(move error)
+                }
+            }
+            continue
+        }
+        if !is_costly { check_names(s, g, t, t.commands[k], clock)? }
+        match move try { encode_command(mut s, mut g, mut w, t, t.commands[k], clock, mut text)? } {
+            .Ok(_) => (),
+            .Err(e) => {
+                check_names_from(s, g, t, k + 1, clock)?
+                fail e
+            }
+        }
+    }
+    if w.debug_depth > 0 { fail CommandEncoderError.DebugGroupError(.MissingPop) }
+    try { w.close(mut s, mut g)? } catch { e => fail CommandEncoderError.Device(move e) }
+}
+
+/// Fails if a command from `from_` on names something that is not valid.
+@cold
+priv fn check_names_from(s: State, g: Gear, t: EncoderTape, from_: u64, clock: u64) fails { CommandEncoderError } {
+    let now = clock
+    for k in from_..t.commands.len() {
+        if t.commands[k] is .Clock(n) { now = n } else { check_names(s, g, t, t.commands[k], now)? }
+    }
+}
+
+/// The first mistake on a tape that is about a name.
+fn find_wrong_name(s: State, g: Gear, t: EncoderTape) -> Option<CommandEncoderError> {
+    match move try { check_names_from(s, g, t, 0, 0)? } { .Ok(_) => .None, .Err(e) => .Some(move e) }
+}
+
+/// Requires that what a name stands for was made without errors, and was not dropped when it was named. Something of
+/// another device is fine here.
+fn State.check_name(s: State, g: Gear, t: Tape, kind: ResourceKind, n: Name, clock: u64) fails { InvalidResource } {
+    if n.epoch != 0 && s.is_good(kind, n, clock) { return }
+    let at = t.ref_of(n, s.facts.tag)
+    if s.find_at(kind, at, clock) is .Some(i) { fail InvalidResource { res: s.ident(kind, i) } }
+    match s.bad_id(g, kind, at, .None, true) {
+        .Device(_) => (),
+        .Invalid(e) => fail e,
+        .Destroyed(e) => fail InvalidResource { res: e.res.clone() },
+    }
+}
+
+fn State.is_good(s: State, kind: ResourceKind, n: Name, clock: u64) -> bool {
+    match kind {
+        .Buffer => s.buffers.is_good(n, clock),
+        .Texture => s.textures.is_good(n, clock),
+        .TextureView => s.views.is_good(n, clock),
+        .QuerySet => s.query_sets.is_good(n, clock),
+        .BindGroup => s.groups.is_good(n, clock),
+        .ComputePipeline => s.compute_pipelines.is_good(n, clock),
+        .RenderPipeline => s.render_pipelines.is_good(n, clock),
+        .RenderBundle => s.bundles.is_good(n, clock),
+        .RayTracingPipeline => s.ray_pipelines.is_good(n, clock),
+        .Blas => s.blases.is_good(n, clock),
+        .Tlas => s.tlases.is_good(n, clock),
+        _ => false,
+    }
+}
+
+/// Whether a name of this device leads to something valid.
+@inline
+fn Table.is_good<T>(t: Table<T>, n: Name, clock: u64) -> bool {
+    let i = n.index.to_u64()
+    if n.epoch == 0 || i >= t.slots.len() { return false }
+    let slot = t.slots[i]
+    slot.epoch == n.epoch && slot.dropped_at > clock && slot.valid
+}
+
+/// The index of what [[State.check_name]] let through, unless it is another device's.
+fn State.here(s: State, g: Gear, t: Tape, kind: ResourceKind, n: Name) -> u32 fails { DeviceError } {
+    if n.epoch != 0 { return n.index }
+    match s.bad_id(g, kind, t.ref_of(n, s.facts.tag), .None, true) {
+        .Device(e) => fail e,
+        // It has just been there, but its device can have dropped it since.
+        .Invalid(_) | .Destroyed(_) => fail DeviceError.Lost,
+    }
+}
+
+fn check_names(s: State, g: Gear, t: EncoderTape, c: Command, clock: u64) fails { CommandEncoderError } {
+    let m = t.more
+    match c {
+        .Clock(_) | .PushGroup(_) | .PopGroup | .Marker(_) => (),
+        .CopyBuffers { src, dst, .. } => try {
+            s.check_name(g, m, .Buffer, src, clock)?
+            s.check_name(g, m, .Buffer, dst, clock)?
+        } catch { e => fail CommandEncoderError.InvalidResource(move e) },
+        .CopyBufferToTexture(i) | .CopyTextureToBuffer(i) | .CopyTextures(i) => {
+            let copy = t.copies[i.to_u64()]
+            try {
+                if copy.src is .Some(p) { s.check_name(g, m, .Texture, p.texture, clock)? }
+                if copy.dst is .Some(p) { s.check_name(g, m, .Texture, p.texture, clock)? }
+                if !(c is .CopyTextures(_)) { s.check_name(g, m, .Buffer, copy.buffer, clock)? }
+            } catch { e => fail CommandEncoderError.InvalidResource(move e) }
+        }
+        .ClearBuffer { buffer, .. } => try { s.check_name(g, m, .Buffer, buffer, clock)? } catch { e => fail CommandEncoderError.Clear(.InvalidResource(move e)) },
+        .ClearTexture(i) => try { s.check_name(g, m, .Texture, t.clears[i.to_u64()].0, clock)? } catch { e => fail CommandEncoderError.Clear(.InvalidResource(move e)) },
+        .WriteTimestamp { set, .. } => try { s.check_name(g, m, .QuerySet, set, clock)? } catch { e => fail CommandEncoderError.Query(.InvalidResource(move e)) },
+        .ResolveQueries { set, buffer, .. } => try {
+            s.check_name(g, m, .QuerySet, set, clock)?
+            s.check_name(g, m, .Buffer, buffer, clock)?
+        } catch { e => fail CommandEncoderError.Query(.InvalidResource(move e)) },
+        .Transition { buffers, textures } => try { check_transition_names(s, g, m, .Texture, buffers, textures, clock)? } catch { e => fail CommandEncoderError.TransitionResources(.InvalidResource(move e)) },
+        .Compute(i) => {
+            let run = t.compute_passes[i.to_u64()]
+            try { check_pass_names(s, g, run, 0, run.clock)? } catch { e => fail CommandEncoderError.ComputePass(move e) }
+        }
+        .Render(i) => try { check_render_names(s, g, t.render_passes[i.to_u64()], 0, t.render_passes[i.to_u64()].clock)? } catch { e => fail CommandEncoderError.RenderPass(move e) },
+        .Rays(i) => try { check_ray_names(s, g, t.ray_passes[i.to_u64()], 0, t.ray_passes[i.to_u64()].clock)? } catch { e => fail CommandEncoderError.RayTracingPass(move e) },
+        .Build(i) => try { check_build_names(s, g, m, t.rays, t.rays.builds[i.to_u64()], clock)? } catch { e => fail CommandEncoderError.BuildAccelerationStructure(.InvalidResource(move e)) },
+    }
+}
+
+fn check_transition_names(s: State, g: Gear, m: Tape, kind: ResourceKind, buffers: Span, textures: Span, clock: u64) fails { InvalidResource } {
+    for i in buffers.first..buffers.end() { s.check_name(g, m, .Buffer, m.buffer_states[i.to_u64()].buffer, clock)? }
+    for i in textures.first..textures.end() { s.check_name(g, m, kind, m.texture_states[i.to_u64()].texture, clock)? }
+}
+
+/// The time only matters to [[check_names]], which was here before.
+priv fn encode_command(mut s: State, mut g: Gear, mut w: Work, t: EncoderTape, c: Command, _clock: u64, mut text: u64) needs { bgpu_hal.Gpu, std.Log } fails { CommandEncoderError } {
+    if c is .ResolveQueries { set, first, count, buffer, offset } {
+        try { resolve_queries(mut s, mut g, mut w, t.more, set, first, count, buffer, offset)? } catch { e => fail CommandEncoderError.Query(move e) }
+        return
+    }
+    if c is .Build(i) && t.rays.builds[i.to_u64()].is_native {
+        try { note_native_build(mut s, g, mut w, t.more, t.rays, t.rays.builds[i.to_u64()])? } catch { e => fail CommandEncoderError.BuildAccelerationStructure(move e) }
+        return
+    }
+    try { w.open(mut s, mut g)? } catch { e => fail CommandEncoderError.Device(move e) }
+    let e = w.encoder.to_u64()
+    let has_labels = s.facts.flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS == 0
+    match c {
+        .CopyBuffers { src, dst, src_offset, dst_offset, size } => copy_buffers(s, mut g, mut w, t.more, src, dst, src_offset, dst_offset, size)?,
+        .CopyBufferToTexture(i) => copy_buffer_to_texture(mut s, mut g, mut w, t.more, t.copies[i.to_u64()])?,
+        .CopyTextureToBuffer(i) => copy_texture_to_buffer(mut s, mut g, mut w, t.more, t.copies[i.to_u64()])?,
+        .CopyTextures(i) => copy_textures(mut s, mut g, mut w, t.more, t.copies[i.to_u64()])?,
+        .ClearBuffer { buffer, offset, size } => try { fill_buffer(s, mut g, mut w, t.more, buffer, offset, size)? } catch { x => fail CommandEncoderError.Clear(move x) },
+        .ClearTexture(i) => {
+            let (texture, range) = t.clears[i.to_u64()]
+            try { fill_texture(mut s, mut g, mut w, t.more, texture, range)? } catch { x => fail CommandEncoderError.Clear(move x) }
+        }
+        .WriteTimestamp { set, index } => try { write_encoder_timestamp(mut s, mut g, mut w, t.more, set, index)? } catch { x => fail CommandEncoderError.Query(move x) },
+        .PushGroup(n) => {
+            w.debug_depth += 1
+            if has_labels { g.encoders[e].begin_debug_marker(t.more.label(text, n)) }
+            text += n.to_u64()
+        }
+        .PopGroup => {
+            if w.debug_depth == 0 { fail CommandEncoderError.DebugGroupError(.InvalidPop) }
+            w.debug_depth -= 1
+            if has_labels { g.encoders[e].end_debug_marker() }
+        }
+        .Marker(n) => {
+            if has_labels { g.encoders[e].insert_debug_marker(t.more.label(text, n)) }
+            text += n.to_u64()
+        }
+        .Transition { buffers, textures } => try { transition(mut s, mut g, mut w, t.more, buffers, textures)? } catch { x => fail CommandEncoderError.TransitionResources(move x) },
+        .Clock(_) | .ResolveQueries { .. } | .Compute(_) | .Render(_) | .Rays(_) => (),
+        .Build(i) => try { encode_build(mut s, mut g, mut w, t.more, t.rays, t.rays.builds[i.to_u64()])? } catch { x => fail CommandEncoderError.BuildAccelerationStructure(move x) },
+    }
+}
+
+/// The error for uses that do not go together.
+@cold
+fn State.usage_error(s: State, conflict: UsageConflict) -> ResourceUsage {
+    let label = match conflict { .Buffer { index, .. } => s.buffers.items[index.to_u64()].label.clone(), .Texture { index, .. } => s.textures.items[index.to_u64()].desc.label.clone() }
+    ResourceUsage { conflict, label }
+}
+
+fn State.whole_texture(s: State, i: u32) -> bgpu_types.TextureSelector { s.textures.items[i.to_u64()].extent().selector() }
+
+priv fn transition(mut s: State, mut g: Gear, mut w: Work, m: Tape, buffers: Span, textures: Span) needs { bgpu_hal.Gpu } fails { TransitionResourcesError } {
+    let scope = BufferScope.new()
+    let texture_scope = TextureScope.new()
+    scope.reserve(s.buffers.size())
+    texture_scope.reserve(s.textures.size())
+    for k in buffers.first..buffers.end() {
+        let b = m.buffer_states[k.to_u64()]
+        let i = try { s.here(g, m, .Buffer, b.buffer)? } catch { e => fail TransitionResourcesError.Device(move e) }
+        try { scope.merge_single(i, b.state)? } catch { e => fail TransitionResourcesError.ResourceUsage(s.usage_error(e)) }
+    }
+    for k in textures.first..textures.end() {
+        let t = m.texture_states[k.to_u64()]
+        let i = try { s.here(g, m, .Texture, t.texture)? } catch { e => fail TransitionResourcesError.Device(move e) }
+        let part = TextureUse { index: i, extent: s.textures.items[i.to_u64()].extent(), selector: t.selector ?? s.whole_texture(i), state: t.state }
+        if !part.is_within() { continue }
+        try { texture_scope.merge_single(part)? } catch { e => fail TransitionResourcesError.ResourceUsage(s.usage_error(e)) }
+    }
+    w.buffers.set_from_scope(scope)
+    w.textures.set_from_scope(texture_scope)
+    w.flush_barriers(s, mut g)
+}
+
+/// Whether the texture has all of the part.
+fn TextureUse.is_within(u: TextureUse) -> bool {
+    u.selector.mips.start < u.selector.mips.end && u.selector.mips.end <= u.extent.mips && u.selector.layers.start < u.selector.layers.end && u.selector.layers.end <= u.extent.layers
+}

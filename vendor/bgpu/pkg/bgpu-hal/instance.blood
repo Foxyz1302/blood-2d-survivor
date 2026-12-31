@@ -1,0 +1,214 @@
+/// Instances, and the adapters they find.
+namespace bgpu_hal
+
+/// A connection to one graphics API. `Instance.close` it last: after its adapters are no longer used and everything
+/// made from them is closed.
+pub enum Instance {
+    Noop(bgpu_hal.noop.Instance),
+    Vulkan(bgpu_hal.vulkan.Instance),
+    Dx12(bgpu_hal.dx12.Instance),
+    Gles(bgpu_hal.gles.Instance),
+    Metal(bgpu_hal.metal.Instance),
+    Web(bgpu_hal.web.Instance),
+}
+
+/// A GPU, or something that acts like one. It names what the instance found and owns nothing, so there is nothing to
+/// close, but it must not be used after its instance is.
+pub enum Adapter {
+    Noop(bgpu_hal.noop.Adapter),
+    Vulkan(bgpu_hal.vulkan.Adapter),
+    Dx12(bgpu_hal.dx12.Adapter),
+    Gles(bgpu_hal.gles.Adapter),
+    Metal(bgpu_hal.metal.Adapter),
+    Web(bgpu_hal.web.Adapter),
+}
+
+/// The back ends of this package. `Instance.init` fails with those that this system does not have.
+pub fn backends() -> [Backend; 6] { [.Noop, .Vulkan, .Dx12, .Gles, .Metal, .Web] }
+
+pub fn Instance.init(backend: Backend, desc: InstanceDescriptor) -> Instance needs { Gpu, std.Log } fails { InstanceError } {
+    if std.os.target() is .Wasm {
+        return match backend { .Noop => .Noop(bgpu_hal.noop.Instance.init(desc)?), .Web => .Web(bgpu_hal.web.Instance {}), _ => fail InstanceError { message: "not in a browser" } }
+    }
+    match backend {
+        .Noop => .Noop(bgpu_hal.noop.Instance.init(desc)?),
+        .Vulkan => .Vulkan(bgpu_hal.vulkan.Instance.init(desc, bgpu_hal.vulkan.Additions {})?),
+        .Dx12 => .Dx12(bgpu_hal.dx12.Instance.init(desc)?),
+        .Gles => .Gles(bgpu_hal.gles.Instance.init(desc)?),
+        .Metal => .Metal(bgpu_hal.metal.Instance.init(desc)?),
+        .Web => fail InstanceError { message: "only in a browser" },
+    }
+}
+
+pub fn Instance.close(move i: Instance) needs { Gpu } {
+    // Those of a browser have nothing to give back.
+    if std.os.target() is .Wasm { return }
+    match move i {
+        .Noop(_) => (),
+        .Vulkan(v) => bgpu_hal.vulkan.Instance.close(move v),
+        .Dx12(d) => bgpu_hal.dx12.Instance.close(move d),
+        .Gles(g) => bgpu_hal.gles.Instance.close(move g),
+        .Metal(m) => bgpu_hal.metal.Instance.close(move m),
+        .Web(_) => (),
+    }
+}
+
+pub fn Instance.backend(i: Instance) -> Backend {
+    if std.os.target() is .Wasm {
+        return match i { .Noop(_) => .Noop, .Web(_) => .Web, _ => .Web }
+    }
+    match i {
+        .Noop(_) => .Noop,
+        .Vulkan(_) => .Vulkan,
+        .Dx12(_) => .Dx12,
+        .Gles(_) => .Gles,
+        .Metal(_) => .Metal,
+        .Web(_) => .Web,
+    }
+}
+
+/// The display and the window must live as long as the surface.
+pub fn Instance.create_surface(i: Instance, display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface needs { Gpu, std.Log } fails { InstanceError } {
+    if std.os.target() is .Wasm {
+        return match i { .Noop(_) => Surface { backend: .Noop, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }, .Web(w) => Surface.from_web(w.create_surface(window)?), _ => fail InstanceError { message: "not in a browser" } }
+    }
+    match i {
+        .Noop(_) => Surface { backend: .Noop, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() },
+        .Vulkan(v) => Surface.from_vulkan(v.create_surface(display, window)?),
+        .Dx12(d) => Surface.from_dx12(d.create_surface(display, window)?),
+        .Gles(g) => Surface.from_gles(g.create_surface(display, window)?),
+        .Metal(m) => Surface.from_metal(m.create_surface(display, window)?),
+        .Web(_) => fail InstanceError { message: "only in a browser" },
+    }
+}
+
+/// The adapters, in no order of preference. `surface_hint` helps back ends that can only find those of one surface.
+pub fn Instance.enumerate_adapters(i: Instance, _surface_hint: Option<view Surface>, options: AdapterOptions = AdapterOptions {}) -> Vec<ExposedAdapter> needs { Gpu, std.Log } {
+    if std.os.target() is .Wasm {
+        return match i { .Noop(n) => n.enumerate_adapters(), .Web(w) => w.enumerate_adapters(), _ => [] }
+    }
+    match i {
+        .Noop(n) => n.enumerate_adapters(),
+        .Vulkan(v) => v.enumerate_adapters(),
+        .Dx12(d) => d.enumerate_adapters(options.dx12_luid),
+        .Gles(g) => g.enumerate_adapters(),
+        .Metal(m) => m.enumerate_adapters(),
+        .Web(_) => [],
+    }
+}
+
+pub fn Adapter.backend(a: Adapter) -> Backend {
+    if std.os.target() is .Wasm {
+        return match a { .Noop(_) => .Noop, .Web(_) => .Web, _ => .Web }
+    }
+    match a {
+        .Noop(_) => .Noop,
+        .Vulkan(_) => .Vulkan,
+        .Dx12(_) => .Dx12,
+        .Gles(_) => .Gles,
+        .Metal(_) => .Metal,
+        .Web(_) => .Web,
+    }
+}
+
+/// Opens a device with one queue of family `queue_family`, an index into `AdapterInfo.queue_families`.
+///
+/// `features` and `limits` must be within what the adapter exposed.
+pub fn Adapter.open(a: Adapter, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints, queue_family: u32) -> OpenDevice needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm {
+        return match a { .Noop(n) => n.open(), .Web(w) => w.open(features, limits)?, _ => fail DeviceError.Unexpected }
+    }
+    match a {
+        .Noop(n) => n.open(),
+        .Vulkan(v) => v.open(features, limits, memory_hints, queue_family, bgpu_hal.vulkan.Additions {})?,
+        .Dx12(d) => d.open(features, limits, memory_hints)?,
+        .Gles(g) => g.open(features)?,
+        .Metal(m) => m.open(features, limits)?,
+        .Web(_) => fail DeviceError.Unexpected,
+    }
+}
+
+/// `TextureFormatCapabilities` bits: what textures of `format` can be used for.
+pub fn Adapter.texture_format_capabilities(a: Adapter, format: bgpu_types.TextureFormat) -> u32 needs { Gpu } {
+    if std.os.target() is .Wasm {
+        return match a { .Noop(_) => 0, .Web(w) => w.texture_format_capabilities(format), _ => 0 }
+    }
+    match a {
+        .Noop(_) => 0,
+        .Vulkan(v) => v.texture_format_capabilities(format),
+        .Dx12(d) => d.texture_format_capabilities(format),
+        .Gles(g) => g.texture_format_capabilities(format),
+        .Metal(m) => m.c.formats.of(format),
+        .Web(_) => 0,
+    }
+}
+
+/// `.None` if the adapter cannot present to `surface`.
+pub fn Adapter.surface_capabilities(a: Adapter, surface: Surface) -> Option<SurfaceCapabilities> needs { Gpu, std.Log } {
+    if std.os.target() is .Wasm {
+        return match a { .Noop(_) => .None, .Web(_) => .Some(surface.web[0].capabilities()), _ => .None }
+    }
+    match a {
+        .Noop(_) => .None,
+        .Vulkan(v) => v.surface_capabilities(surface.vulkan[0]),
+        .Dx12(_) => .Some(surface.dx12[0].capabilities()),
+        .Gles(g) => g.surface_capabilities(surface.gles[0]),
+        .Metal(m) => .Some(surface.metal[0].capabilities(m.c.formats)),
+        .Web(_) => .None,
+    }
+}
+
+/// What the system says now of the display `surface` is on. `.None` if it says nothing.
+pub fn Adapter.surface_display_hdr_info(a: Adapter, surface: Surface) -> Option<bgpu_types.DisplayHdrInfo> needs { Gpu, std.Log } {
+    if std.os.target() is .Wasm {
+        return match a { .Noop(_) => .None, .Web(_) => .None, _ => .None }
+    }
+    match a {
+        .Noop(_) => .None,
+        .Vulkan(v) => v.surface_display_hdr_info(surface.vulkan[0]),
+        .Dx12(_) => surface.dx12[0].display_hdr_info(),
+        .Gles(_) => .None,
+        .Metal(_) => surface.metal[0].display_hdr_info(),
+        .Web(_) => .None,
+    }
+}
+
+/// The time, on the clock that presentation statistics use.
+pub fn Adapter.get_presentation_timestamp(a: Adapter) -> bgpu_types.PresentationTimestamp needs { Gpu } {
+    if std.os.target() is .Wasm {
+        return match a { .Noop(_) => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP, .Web(_) => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP, _ => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP }
+    }
+    match a {
+        .Noop(_) => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP,
+        .Vulkan(v) => v.get_presentation_timestamp(),
+        .Dx12(d) => d.get_presentation_timestamp(),
+        .Gles(_) => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP,
+        .Metal(m) => m.get_presentation_timestamp(),
+        .Web(_) => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP,
+    }
+}
+
+/// `BufferUses` bits the hardware orders by itself: while a buffer stays in one of these, uses of it need no barrier
+/// between them.
+pub fn Adapter.get_ordered_buffer_usages(a: Adapter) -> u16 {
+    match a {
+        .Noop(_) => bgpu_types.BufferUses.INCLUSIVE | bgpu_types.BufferUses.MAP_WRITE,
+        .Vulkan(_) => bgpu_types.BufferUses.INCLUSIVE | bgpu_types.BufferUses.MAP_WRITE,
+        .Dx12(_) => bgpu_types.BufferUses.INCLUSIVE | bgpu_types.BufferUses.MAP_WRITE,
+        .Gles(_) => bgpu_types.BufferUses.INCLUSIVE | bgpu_types.BufferUses.MAP_WRITE,
+        .Metal(_) => bgpu_types.BufferUses.INCLUSIVE | bgpu_types.BufferUses.MAP_WRITE,
+        .Web(_) => bgpu_types.BufferUses.INCLUSIVE | bgpu_types.BufferUses.MAP_WRITE,
+    }
+}
+
+/// `TextureUses` bits the hardware orders by itself, as for buffers.
+pub fn Adapter.get_ordered_texture_usages(a: Adapter) -> u32 {
+    match a {
+        .Noop(_) => bgpu_types.TextureUses.INCLUSIVE | bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE,
+        .Vulkan(_) => bgpu_types.TextureUses.INCLUSIVE,
+        .Dx12(_) => bgpu_types.TextureUses.INCLUSIVE | bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE,
+        .Gles(_) => bgpu_types.TextureUses.INCLUSIVE | bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE,
+        .Metal(_) => bgpu_types.TextureUses.INCLUSIVE | bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE,
+        .Web(_) => bgpu_types.TextureUses.INCLUSIVE,
+    }
+}

@@ -1,0 +1,158 @@
+/// What traces say of bind groups and what they are made of.
+namespace bgpu_core
+
+@cold
+fn State.trace_group_layout(mut s: State, i: u32, desc: BindGroupLayoutDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateBindGroupLayout(${trace_id(s.layouts.ref_to(i, 0))}, (")
+    r.line("label: ${ron_label(desc.label)}")
+    if r.open_list("entries: ", desc.entries.len()) {
+        for e in desc.entries { r.layout_entry(e) }
+        r.close("]")
+    }
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+/// Of the kinds of binding, all but one are `None`.
+priv fn Ron.layout_entry(mut r: Ron, e: bgpu_types.BindGroupLayoutEntry) {
+    let at = match e.ty { .Buffer { .. } => 0, .Sampler(_) => 1, .Texture { .. } => 2, .StorageTexture { .. } => 3, .ExternalTexture => 4, .AccelerationStructure { .. } => 5 }
+    r.open("(")
+    r.line("binding: ${e.binding}")
+    r.line("visibility: ${ron_stages(e.visibility)}")
+    let kinds = ["buffer", "sampler", "texture", "storage_texture", "external_texture", "acceleration_structure"]
+    for k in 0..kinds.len() {
+        if k != at {
+            r.line("${kinds[k]}: None")
+            continue
+        }
+        if e.ty is .ExternalTexture {
+            r.line("external_texture: Some(())")
+            continue
+        }
+        r.open("${kinds[k]}: Some((")
+        match e.ty {
+            .Buffer { ty, has_dynamic_offset, min_binding_size } => {
+                if ty is .Storage { read_only } {
+                    r.open("ty: Storage(")
+                    r.line("read_only: $read_only")
+                    r.close(")")
+                } else { r.line("ty: Uniform") }
+                r.line("has_dynamic_offset: $has_dynamic_offset")
+                r.line("min_binding_size: ${ron_some(min_binding_size)}")
+            }
+            .Sampler(ty) => r.line("ty: ${ron_kebab(ty)}"),
+            .Texture { sample_type, view_dimension, multisampled } => {
+                if sample_type is .Float { filterable } {
+                    r.open("sample_type: Float(")
+                    r.line("filterable: $filterable")
+                    r.close(")")
+                } else { r.line("sample_type: ${rust_sample_type(sample_type)}") }
+                r.line("view_dimension: ${ron_view_dimension(view_dimension)}")
+                r.line("multisampled: $multisampled")
+            }
+            .StorageTexture { access, format, view_dimension } => {
+                r.line("access: ${ron_kebab(access)}")
+                r.line("format: ${ron_format(format)}")
+                r.line("view_dimension: ${ron_view_dimension(view_dimension)}")
+            }
+            .AccelerationStructure { vertex_return } => r.line("vertex_return: $vertex_return"),
+            .ExternalTexture => (),
+        }
+        r.close("))")
+    }
+    r.line("count: ${ron_some(e.count)}")
+    r.close(")")
+}
+
+/// `kind` is that of the pipeline.
+@cold
+fn State.trace_derived_layout(mut s: State, i: u32, kind: ResourceKind, pipeline: Ref, index: u32) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("Get${kind.name()}BindGroupLayout(")
+    r.line("id: ${trace_id(s.layouts.ref_to(i, 0))}")
+    r.line("pipeline: ${trace_id(pipeline)}")
+    r.line("index: $index")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_pipeline_layout(mut s: State, i: u32, desc: PipelineLayoutDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreatePipelineLayout(${trace_id(s.pipeline_layouts.ref_to(i, 0))}, (")
+    r.line("label: ${ron_label(desc.label)}")
+    if r.open_list("bind_group_layouts: ", desc.bind_group_layouts.len()) {
+        for l in desc.bind_group_layouts { r.line(if l is .Some(x) { "Some(${trace_id(x.at)})" } else { "None" }) }
+        r.close("]")
+    }
+    r.line("immediate_size: ${desc.immediate_size}")
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+priv fn Ron.buffer_binding(mut r: Ron, b: BufferBinding) {
+    r.line("buffer: ${trace_id(b.buffer.at)}")
+    r.line("offset: ${b.offset}")
+    r.line("size: ${ron_some(b.size)}")
+}
+
+@cold
+fn State.trace_group(mut s: State, i: u32, desc: BindGroupDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateBindGroup(${trace_id(s.groups.ref_to(i, 0))}, (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("layout: ${trace_id(desc.layout.at)}")
+    if r.open_list("entries: ", desc.entries.len()) {
+        for e in desc.entries {
+            r.open("(")
+            r.line("binding: ${e.binding}")
+            r.bound(e.resource)
+            r.close(")")
+        }
+        r.close("]")
+    }
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+priv fn Ron.bound(mut r: Ron, b: BindingResource) {
+    let several: Vec<Ref> = []
+    let name = ""
+    match b {
+        .Buffer(x) => {
+            r.open("resource: Buffer((")
+            r.buffer_binding(x)
+            r.close("))")
+            return
+        }
+        .BufferArray(all) => {
+            if all.is_empty() {
+                r.line("resource: BufferArray([])")
+                return
+            }
+            r.open("resource: BufferArray([")
+            for x in all {
+                r.open("(")
+                r.buffer_binding(x)
+                r.close(")")
+            }
+            r.close("])")
+            return
+        }
+        .Sampler(x) => { r.line("resource: Sampler(${trace_id(x.at)})"); return }
+        .TextureView(x) => { r.line("resource: TextureView(${trace_id(x.at)})"); return }
+        .ExternalTexture(x) => { r.line("resource: ExternalTexture(${trace_id(x.at)})"); return }
+        .AccelerationStructure(x) => { r.line("resource: AccelerationStructure(${trace_id(x.at)})"); return }
+        .SamplerArray(all) => { name = "SamplerArray"; for x in all { several.push(x.at) } }
+        .TextureViewArray(all) => { name = "TextureViewArray"; for x in all { several.push(x.at) } }
+        .AccelerationStructureArray(all) => { name = "AccelerationStructureArray"; for x in all { several.push(x.at) } }
+    }
+    if several.is_empty() {
+        r.line("resource: $name([])")
+        return
+    }
+    r.open("resource: $name([")
+    for x in several { r.line(trace_id(x)) }
+    r.close("])")
+}

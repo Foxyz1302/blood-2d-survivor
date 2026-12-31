@@ -1,0 +1,426 @@
+/// Type names and template arguments: https://www.w3.org/TR/WGSL/#predeclared-types
+namespace bnaga
+
+/// A predeclared type, or one that still needs its template arguments.
+@derive(Copy)
+priv enum Named {
+    Type(TypeInner)
+    RayDesc
+    RayIntersection
+    Vector(VectorSize)
+    Matrix { columns: VectorSize, rows: VectorSize }
+    Array
+    Atomic
+    Pointer
+    Sampled { dim: ImageDimension, arrayed: bool, multi: bool }
+    Storage { dim: ImageDimension, arrayed: bool }
+    BindingArray
+    AccelerationStructure
+    RayQuery
+    HitObject
+    Cooperative { columns: CooperativeSize, rows: CooperativeSize }
+}
+
+priv fn predeclared_name(word: str) -> Option<Named> {
+    let b: [u8] = word
+    // `vecN`, `vecNf`, `matCxR`, `matCxRh` and so on.
+    if (b.len() == 4 || b.len() == 5) && word.starts_with("vec") && b[3] >= '2' && b[3] <= '4' {
+        let size = VectorSize.from_count((b[3] - '0').to_u32())
+        if b.len() == 4 { return .Some(.Vector(size)) }
+        return match b[4] {
+            'i' => .Some(.Type(.Vector { size, scalar: I32 }))
+            'u' => .Some(.Type(.Vector { size, scalar: U32 }))
+            'f' => .Some(.Type(.Vector { size, scalar: F32 }))
+            'h' => .Some(.Type(.Vector { size, scalar: F16 }))
+            _ => .None
+        }
+    }
+    if (b.len() == 6 || b.len() == 7) && word.starts_with("mat") && b[3] >= '2' && b[3] <= '4' && b[4] == 'x' && b[5] >= '2' && b[5] <= '4' {
+        let columns = VectorSize.from_count((b[3] - '0').to_u32())
+        let rows = VectorSize.from_count((b[5] - '0').to_u32())
+        if b.len() == 6 { return .Some(.Matrix { columns, rows }) }
+        return match b[6] {
+            'f' => .Some(.Type(.Matrix { columns, rows, scalar: F32 }))
+            'h' => .Some(.Type(.Matrix { columns, rows, scalar: F16 }))
+            _ => .None
+        }
+    }
+    if word.starts_with("texture_") { return texture_name(word) }
+    match word {
+        "bool" => .Some(.Type(.Scalar(BOOL)))
+        "i32" => .Some(.Type(.Scalar(I32)))
+        "u32" => .Some(.Type(.Scalar(U32)))
+        "f32" => .Some(.Type(.Scalar(F32)))
+        "i16" => .Some(.Type(.Scalar(I16)))
+        "u16" => .Some(.Type(.Scalar(U16)))
+        "f16" => .Some(.Type(.Scalar(F16)))
+        "i64" => .Some(.Type(.Scalar(I64)))
+        "u64" => .Some(.Type(.Scalar(U64)))
+        "f64" => .Some(.Type(.Scalar(F64)))
+        "array" => .Some(.Array)
+        "atomic" => .Some(.Atomic)
+        "ptr" => .Some(.Pointer)
+        "sampler" => .Some(.Type(.Sampler(false)))
+        "sampler_comparison" => .Some(.Type(.Sampler(true)))
+        "binding_array" => .Some(.BindingArray)
+        "acceleration_structure" => .Some(.AccelerationStructure)
+        "ray_query" => .Some(.RayQuery)
+        "hit_object" => .Some(.HitObject)
+        "RayDesc" => .Some(.RayDesc)
+        "RayIntersection" => .Some(.RayIntersection)
+        "coop_mat8x8" => .Some(.Cooperative { columns: .Eight, rows: .Eight })
+        "coop_mat8x16" => .Some(.Cooperative { columns: .Eight, rows: .Sixteen })
+        "coop_mat16x8" => .Some(.Cooperative { columns: .Sixteen, rows: .Eight })
+        "coop_mat16x16" => .Some(.Cooperative { columns: .Sixteen, rows: .Sixteen })
+        _ => .None
+    }
+}
+
+priv fn depth_texture(dim: ImageDimension, arrayed: bool, multi: bool) -> Option<Named> {
+    .Some(.Type(.Image { dim, arrayed, class: .Depth(multi) }))
+}
+
+priv fn texture_name(word: str) -> Option<Named> {
+    match word {
+        "texture_1d" => .Some(.Sampled { dim: .D1, arrayed: false, multi: false })
+        "texture_2d" => .Some(.Sampled { dim: .D2, arrayed: false, multi: false })
+        "texture_2d_array" => .Some(.Sampled { dim: .D2, arrayed: true, multi: false })
+        "texture_3d" => .Some(.Sampled { dim: .D3, arrayed: false, multi: false })
+        "texture_cube" => .Some(.Sampled { dim: .Cube, arrayed: false, multi: false })
+        "texture_cube_array" => .Some(.Sampled { dim: .Cube, arrayed: true, multi: false })
+        "texture_multisampled_2d" => .Some(.Sampled { dim: .D2, arrayed: false, multi: true })
+        "texture_storage_1d" => .Some(.Storage { dim: .D1, arrayed: false })
+        "texture_storage_2d" => .Some(.Storage { dim: .D2, arrayed: false })
+        "texture_storage_2d_array" => .Some(.Storage { dim: .D2, arrayed: true })
+        "texture_storage_3d" => .Some(.Storage { dim: .D3, arrayed: false })
+        "texture_depth_2d" => depth_texture(.D2, false, false)
+        "texture_depth_2d_array" => depth_texture(.D2, true, false)
+        "texture_depth_cube" => depth_texture(.Cube, false, false)
+        "texture_depth_cube_array" => depth_texture(.Cube, true, false)
+        "texture_depth_multisampled_2d" => depth_texture(.D2, false, true)
+        "texture_external" => .Some(.Type(.Image { dim: .D2, arrayed: false, class: .External }))
+        _ => .None
+    }
+}
+
+/// Fails when the module has not enabled what `n` needs.
+priv fn check_extension(l: Lower, n: Named, span: Span) fails { bnaga.wgsl.Error } {
+    let on = l.a.extensions
+    let needs: Option<bnaga.wgsl.Extension> = match n {
+        .Type(i) => match i.scalar() {
+            .Some(s) if s == F16 => .Some(.F16)
+            .Some(s) if s == F64 => .Some(.F64)
+            .Some(s) if s == I16 || s == U16 => .Some(.Int16)
+            .Some(s) if s == I64 || s == U64 => .Some(.Int64)
+            _ => .None
+        }
+        .RayDesc | .RayIntersection | .AccelerationStructure | .RayQuery => if on.has(.RayTracingPipeline) { .None } else { .Some(.RayQuery) }
+        .HitObject => .Some(.RayTracingInvocationReorder)
+        .Cooperative { .. } => .Some(.CooperativeMatrix)
+        .BindingArray => .Some(.BindingArray)
+        _ => .None
+    }
+    if needs is .Some(e) && !on.has(e) { fail bnaga.wgsl.extension_off(e, span) }
+}
+
+// ---------------------------------------------------------------- template arguments
+
+/// The template arguments still to be read, and the name they belong to.
+@derive(Copy)
+priv struct TemplateArgs { args: Run, used: u32 = 0, owner: Span }
+
+priv fn next_optional(l: Lower, mut t: TemplateArgs) -> Option<bnaga.wgsl.ExprId> {
+    if t.used == t.args.len { return .None }
+    t.used += 1
+    .Some(ast_arg(l, t.args, t.used - 1))
+}
+
+priv fn next_required(l: Lower, mut t: TemplateArgs, what: str) -> bnaga.wgsl.ExprId fails { bnaga.wgsl.Error } {
+    let .Some(e) = next_optional(l, mut t) else {
+        fail quoting(l, t.owner, "", " needs a template argument specified: $what", "is missing a template argument")
+    }
+    e
+}
+
+/// Fails when arguments are left over.
+priv fn finish_template(l: Lower, t: TemplateArgs) fails { bnaga.wgsl.Error } {
+    if t.used == t.args.len { return }
+    let e = bnaga.wgsl.Error { message: "unused expressions for template" }
+    for i in t.used..t.args.len { e.labels.push(bnaga.wgsl.Label { span: ast_span(l, ast_arg(l, t.args, i)), text: "unused" }) }
+    fail e
+}
+
+/// An argument that must be one of WGSL's own words, such as `storage` or `read`.
+priv fn enumerant(l: Lower, e: bnaga.wgsl.ExprId) -> bnaga.wgsl.Word fails { bnaga.wgsl.Error } {
+    let span = ast_span(l, e)
+    let .Name(id) = l.a.exprs[e.ix.to_u64()] else {
+        fail refusal(span, "unexpected expression", "needs to be an identifier resolving to a predeclared enumerant")
+    }
+    let n = l.a.names[id.ix.to_u64()]
+    if n.local.is_some() || !(l.decls[n.word.sym.to_u64()] is .Nothing) {
+        fail quoting(l, span, "identifier ", " resolves to a declaration", "needs to resolve to a predeclared enumerant")
+    }
+    if n.args.len > 0 { fail refusal(span, "unexpected template", "expected identifier") }
+    n.word
+}
+
+priv fn address_space(l: Lower, e: bnaga.wgsl.ExprId) -> AddressSpace fails { bnaga.wgsl.Error } {
+    let w = enumerant(l, e)?
+    let ray = l.a.extensions.has(.RayTracingPipeline)
+    match l.a.text(w.span) {
+        "private" => .Private
+        "workgroup" => .WorkGroup
+        "uniform" => .Uniform
+        "storage" => .Storage(0)
+        "immediate" => .Immediate
+        "function" => .Function
+        "task_payload" => {
+            if !l.a.extensions.has(.MeshShader) { fail bnaga.wgsl.extension_off(.MeshShader, w.span) }
+            .TaskPayload
+        }
+        "ray_payload" => {
+            if !ray { fail bnaga.wgsl.extension_off(.RayTracingPipeline, w.span) }
+            .RayPayload
+        }
+        "incoming_ray_payload" => {
+            if !ray { fail bnaga.wgsl.extension_off(.RayTracingPipeline, w.span) }
+            .IncomingRayPayload
+        }
+        _ => fail quoting(l, w.span, "unknown address space: ", "", "unknown address space")
+    }
+}
+
+priv fn access_mode(l: Lower, e: bnaga.wgsl.ExprId) -> u32 fails { bnaga.wgsl.Error } {
+    let w = enumerant(l, e)?
+    match l.a.text(w.span) {
+        "read" => ACCESS_LOAD
+        "write" => ACCESS_STORE
+        "read_write" => ACCESS_LOAD | ACCESS_STORE
+        "atomic" => ACCESS_ATOMIC | ACCESS_LOAD | ACCESS_STORE
+        _ => fail quoting(l, w.span, "unknown access: ", "", "unknown access")
+    }
+}
+
+/// `space`, with its access mode when it takes one. Storage is read-only unless told otherwise.
+priv fn with_access(l: Lower, mut t: TemplateArgs, space: AddressSpace) -> AddressSpace fails { bnaga.wgsl.Error } {
+    if !(space is .Storage(_)) { return space }
+    if next_optional(l, mut t) is .Some(e) { .Storage(access_mode(l, e)?) } else { .Storage(ACCESS_LOAD) }
+}
+
+/// The address space of a `var` from its template arguments.
+priv fn var_space(l: Lower, args: Run) -> AddressSpace fails { bnaga.wgsl.Error } {
+    let t = TemplateArgs { args, owner: Span {} }
+    let .Some(e) = next_optional(l, mut t) else { return .Handle }
+    let space = with_access(l, mut t, address_space(l, e)?)?
+    finish_template(l, t)?
+    space
+}
+
+priv fn type_argument(mut l: Lower, mut t: TemplateArgs, what: str) -> TypeId fails { bnaga.wgsl.Error } {
+    let e = next_required(l, mut t, what)?
+    let .Name(id) = l.a.exprs[e.ix.to_u64()] else { fail not_a_type(ast_span(l, e)) }
+    lower_type(mut l, id, .None)?
+}
+
+@cold
+priv fn not_a_type(span: Span) -> bnaga.wgsl.Error {
+    refusal(span, "unexpected expression", "needs to be an identifier resolving to a type declaration (alias or struct) or predeclared type(-generator)")
+}
+
+/// The span of the argument [[next_required]] gave last.
+priv fn last_span(l: Lower, t: TemplateArgs) -> Span { ast_span(l, ast_arg(l, t.args, t.used - 1)) }
+
+priv fn scalar_argument(mut l: Lower, mut t: TemplateArgs) -> Scalar fails { bnaga.wgsl.Error } {
+    let ty = type_argument(mut l, mut t, "`T`, a scalar type")?
+    let .Scalar(s) = l.b.m.types.inner(ty) else {
+        let e = quoting(l, last_span(l, t), "unknown scalar type: ", "", "unknown scalar type")
+        e.notes.push("Valid scalar types are f32, f64, i32, u32, bool")
+        fail e
+    }
+    s
+}
+
+priv fn array_size(mut l: Lower, mut t: TemplateArgs) -> ArraySize fails { bnaga.wgsl.Error } {
+    let .Some(e) = next_optional(l, mut t) else { return .Dynamic }
+    let span = ast_span(l, e)
+    let old = enter_mode(mut l, const_mode(l.b.mode))
+    l.fault = .Other
+    let size: Option<ExprId> = try { .Some(expression(mut l, e)?) } catch {
+        err => {
+            // An override decides it, so only the pipeline will know.
+            if !(l.fault is .Override) { fail err }
+            .None
+        }
+    }
+    if size is .Some(id) {
+        let n = const_value(l, id)
+        l.b.mode = old
+        return match n {
+            .Ok(k) if k > 0 => .Constant(k)
+            .Err(.NotConst) | .Err(.WrongType) => fail not_a_const_integer(span)
+            _ => fail refusal(span, "array element count must be positive (> 0)", "must be positive")
+        }
+    }
+    l.b.mode = .Override
+    let id = expression(mut l, e)?
+    let kind = inner(mut l, id)?.scalar()
+    if !(kind is .Some(s) && s.kind is .Sint | .Uint) { fail not_a_const_integer(span) }
+    let o = if l.b.m.global_exprs.get(id) is .Override(o) { o } else {
+        let ty = register_type(mut l, id)?
+        l.b.m.overrides.push(Override { name: .None, id: .None, ty, init: .Some(id), span })
+        OverrideId { ix: (l.b.m.overrides.len() - 1).to_u32() }
+    }
+    l.b.mode = old
+    .Pending(o)
+}
+
+// ---------------------------------------------------------------- types
+
+/// The type `id` names; `alias` names the type itself when it is a new one.
+priv fn lower_type(mut l: Lower, id: bnaga.wgsl.NameId, move alias: Option<str>) -> TypeId fails { bnaga.wgsl.Error } {
+    let n = l.a.names[id.ix.to_u64()]
+    if n.local.is_some() { fail not_a_type(n.word.span) }
+    let t = TemplateArgs { args: n.args, owner: n.word.span }
+    match l.decls[n.word.sym.to_u64()] {
+        .Type(ty) => {
+            finish_template(l, t)?
+            return ty
+        }
+        .Nothing => {}
+        _ => fail not_a_type(n.word.span)
+    }
+    let .Some(named) = predeclared_name(l.a.text(n.word.span)) else { fail unknown_name(l, n.word.span, word_text(l, n.word)) }
+    check_extension(l, named, n.word.span)?
+    let ty = finish_type(mut l, named, mut t, move alias)?
+    finish_template(l, t)?
+    ty
+}
+
+/// Reads the template arguments `named` takes.
+priv fn finish_type(mut l: Lower, named: Named, mut t: TemplateArgs, move alias: Option<str>) -> TypeId fails { bnaga.wgsl.Error } {
+    let i: TypeInner = match named {
+        .Type(i) => {
+            if i is .Image { class: .External, .. } { declare_external_texture(mut l.b.m) }
+            i
+        }
+        .RayDesc => return declare_ray_desc(mut l.b.m)
+        .RayIntersection => return declare_ray_intersection(mut l.b.m)
+        .Vector(size) => .Vector { size, scalar: scalar_argument(mut l, mut t)? }
+        .Matrix { columns, rows } => {
+            let scalar = scalar_argument(mut l, mut t)?
+            if !(scalar.kind is .Float) {
+                fail refusal(last_span(l, t), "matrix scalar type must be floating-point, but found `${scalar_name(scalar)}`", "must be floating-point (e.g. `f32`)")
+            }
+            .Matrix { columns, rows, scalar }
+        }
+        .Array => {
+            let base = type_argument(mut l, mut t, "`T`, a type")?
+            let size = array_size(mut l, mut t)?
+            layouts(mut l)?
+            .Array { base, size, stride: l.b.layouts[base.ix.to_u64()].stride() }
+        }
+        .Atomic => .Atomic(scalar_argument(mut l, mut t)?)
+        .Pointer => {
+            let space = address_space(l, next_required(l, mut t, "`AS`, an address space")?)?
+            let base = type_argument(mut l, mut t, "`T`, a type")?
+            .Pointer { base, space: with_access(l, mut t, space)? }
+        }
+        .Sampled { dim, arrayed, multi } => {
+            let scalar = scalar_argument(mut l, mut t)?
+            if scalar.width != 4 {
+                fail refusal(last_span(l, t), "texture sample type must be one of f32, i32 or u32, but found ${scalar_name(scalar)}", "must be one of f32, i32 or u32")
+            }
+            .Image { dim, arrayed, class: .Sampled { kind: scalar.kind, multi } }
+        }
+        .Storage { dim, arrayed } => {
+            let w = enumerant(l, next_required(l, mut t, "`Format`, a texel format")?)?
+            let .Some(format) = storage_format(l.a.text(w.span)) else { fail quoting(l, w.span, "unknown storage format: ", "", "unknown storage format") }
+            let access = access_mode(l, next_required(l, mut t, "`Access`, an access mode")?)?
+            .Image { dim, arrayed, class: .Storage { format, access } }
+        }
+        .BindingArray => {
+            let base = type_argument(mut l, mut t, "`T`, a type")?
+            .BindingArray { base, size: array_size(mut l, mut t)? }
+        }
+        .AccelerationStructure => .AccelerationStructure(vertex_return(l, mut t)?)
+        .RayQuery => .RayQuery(vertex_return(l, mut t)?)
+        .HitObject => .HitObject
+        .Cooperative { columns, rows } => {
+            let ty = type_argument(mut l, mut t, "`T`, a type")?
+            let .Scalar(scalar) = l.b.m.types.inner(ty) else {
+                fail noted(last_span(l, t), "cooperative scalar type is not supported", "type needs the scalar type specified", "must be F32")
+            }
+            let w = enumerant(l, next_required(l, mut t, "`Role`, a cooperative matrix role")?)?
+            let role: CooperativeRole = match l.a.text(w.span) {
+                "A" => .A
+                "B" => .B
+                "C" => .C
+                _ => fail quoting(l, w.span, "unknown access: ", "", "unknown access")
+            }
+            .CooperativeMatrix { columns, rows, scalar, role }
+        }
+    }
+    l.b.m.types.insert(move alias, i, Span {})
+}
+
+/// The `vertex_return` flag of ray types.
+priv fn vertex_return(l: Lower, mut t: TemplateArgs) -> bool fails { bnaga.wgsl.Error } {
+    let .Some(e) = next_optional(l, mut t) else { return false }
+    let w = enumerant(l, e)?
+    if l.a.text(w.span) != "vertex_return" { fail quoting(l, w.span, "unknown ray flag: ", "", "unknown ray flag") }
+    if !l.a.extensions.has(.RayQueryVertexReturn) { fail bnaga.wgsl.extension_off(.RayQueryVertexReturn, w.span) }
+    true
+}
+
+priv fn storage_format(word: str) -> Option<StorageFormat> {
+    for f in STORAGE_FORMATS {
+        if f.name == word { return .Some(f.value) }
+    }
+    .None
+}
+
+priv struct FormatName { name: str, value: StorageFormat }
+
+priv const STORAGE_FORMATS: [FormatName; 41] = [
+    FormatName { name: "r8unorm", value: .R8Unorm },
+    FormatName { name: "r8snorm", value: .R8Snorm },
+    FormatName { name: "r8uint", value: .R8Uint },
+    FormatName { name: "r8sint", value: .R8Sint },
+    FormatName { name: "r16unorm", value: .R16Unorm },
+    FormatName { name: "r16snorm", value: .R16Snorm },
+    FormatName { name: "r16uint", value: .R16Uint },
+    FormatName { name: "r16sint", value: .R16Sint },
+    FormatName { name: "r16float", value: .R16Float },
+    FormatName { name: "rg8unorm", value: .Rg8Unorm },
+    FormatName { name: "rg8snorm", value: .Rg8Snorm },
+    FormatName { name: "rg8uint", value: .Rg8Uint },
+    FormatName { name: "rg8sint", value: .Rg8Sint },
+    FormatName { name: "r32uint", value: .R32Uint },
+    FormatName { name: "r32sint", value: .R32Sint },
+    FormatName { name: "r32float", value: .R32Float },
+    FormatName { name: "rg16unorm", value: .Rg16Unorm },
+    FormatName { name: "rg16snorm", value: .Rg16Snorm },
+    FormatName { name: "rg16uint", value: .Rg16Uint },
+    FormatName { name: "rg16sint", value: .Rg16Sint },
+    FormatName { name: "rg16float", value: .Rg16Float },
+    FormatName { name: "rgba8unorm", value: .Rgba8Unorm },
+    FormatName { name: "rgba8snorm", value: .Rgba8Snorm },
+    FormatName { name: "rgba8uint", value: .Rgba8Uint },
+    FormatName { name: "rgba8sint", value: .Rgba8Sint },
+    FormatName { name: "rgb10a2uint", value: .Rgb10a2Uint },
+    FormatName { name: "rgb10a2unorm", value: .Rgb10a2Unorm },
+    FormatName { name: "rg11b10ufloat", value: .Rg11b10Ufloat },
+    FormatName { name: "r64uint", value: .R64Uint },
+    FormatName { name: "rg32uint", value: .Rg32Uint },
+    FormatName { name: "rg32sint", value: .Rg32Sint },
+    FormatName { name: "rg32float", value: .Rg32Float },
+    FormatName { name: "rgba16unorm", value: .Rgba16Unorm },
+    FormatName { name: "rgba16snorm", value: .Rgba16Snorm },
+    FormatName { name: "rgba16uint", value: .Rgba16Uint },
+    FormatName { name: "rgba16sint", value: .Rgba16Sint },
+    FormatName { name: "rgba16float", value: .Rgba16Float },
+    FormatName { name: "rgba32uint", value: .Rgba32Uint },
+    FormatName { name: "rgba32sint", value: .Rgba32Sint },
+    FormatName { name: "rgba32float", value: .Rgba32Float },
+    FormatName { name: "bgra8unorm", value: .Bgra8Unorm },
+]

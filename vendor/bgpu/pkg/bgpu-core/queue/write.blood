@@ -1,0 +1,86 @@
+/// Writing from the CPU, before the next submission.
+namespace bgpu_core
+
+/// Copies `data` into a buffer. It happens before anything that is submitted later.
+pub fn Device.write_buffer(d: Device, id: BufferId, offset: u64, data: [u8]) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        if l.state[0].trace.is_on { l.state[0].trace_write(id.at, offset, data, data.len(), true) }
+        try { put_buffer(mut l.state[0], mut l.gear[0], id, offset, data)? } catch { e => {
+            let label = l.state[0].facts.queue_label.clone()
+            l.state[0].handle_error(ErrorSource.QueueWrite(move e), label, "Queue::write_buffer")
+        } }
+    })
+}
+
+/// Whether [[Device.write_buffer]] would accept that many bytes there.
+pub fn Device.validate_write_buffer(d: Device, id: BufferId, offset: u64, size: u64) fails { QueueWriteError } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        if !l.state[0].valid { fail QueueWriteError.Queue(.Lost) }
+        let i = l.state[0].buffer_to_write(l.gear[0], id)?
+        try { check_write(l.state[0], i, offset, size)? } catch { e => fail QueueWriteError.Transfer(move e) }
+    })
+}
+
+fn State.queue_ident(s: State) -> ResourceIdent { ResourceIdent { kind: .Queue, label: s.facts.queue_label.clone() } }
+
+priv fn State.buffer_to_write(s: State, g: Gear, id: BufferId) -> u32 fails { QueueWriteError } {
+    let .Some(i) = s.buffer_at(id) else {
+        match s.bad_id(g, .Buffer, id.at, .Some(s.queue_ident()), true) {
+            .Device(e) => fail QueueWriteError.Queue(e),
+            .Invalid(e) => fail QueueWriteError.InvalidResource(e),
+            .Destroyed(e) => fail QueueWriteError.DestroyedResource(e),
+        }
+    }
+    if !s.buffers.is_valid(i) { fail QueueWriteError.InvalidResource(InvalidResource { res: s.buffer_ident(i) }) }
+    i
+}
+
+priv fn check_write(s: State, i: u32, offset: u64, size: u64) fails { TransferError } {
+    if s.buffers.slots[i.to_u64()].is_busy { fail TransferError.BufferNotAvailable }
+    try { s.check_buffer_usage(i, bgpu_types.BufferUsages.COPY_DST)? } catch { e => fail TransferError.MissingBufferUsage(move e) }
+    if size % bgpu_types.COPY_BUFFER_ALIGNMENT != 0 { fail TransferError.UnalignedCopySize(size) }
+    if offset % bgpu_types.COPY_BUFFER_ALIGNMENT != 0 { fail TransferError.UnalignedBufferOffset(offset) }
+    let has = s.buffers.items[i.to_u64()].size
+    if offset > has { fail TransferError.BufferStartOffsetOverrun { start_offset: offset, buffer_size: has, side: .Destination } }
+    if size > has - offset { fail TransferError.BufferEndOffsetOverrun { start_offset: offset, size, buffer_size: has, side: .Destination } }
+}
+
+priv fn put_buffer(mut s: State, mut g: Gear, id: BufferId, offset: u64, data: [u8]) needs { bgpu_hal.Gpu, std.Log } fails { QueueWriteError } {
+    let i = s.buffer_to_write(g, id)?
+    if !s.valid { fail QueueWriteError.Queue(.Lost) }
+    let size = data.len()
+    if size > 0 {
+        put_bytes(mut s, mut g, i, offset, data)?
+        return
+    }
+    try { check_write(s, i, offset, size)? } catch { e => fail QueueWriteError.Transfer(move e) }
+}
+
+/// A pending clear or initial upload must stay ahead of this write. Otherwise WebGPU can take
+/// the bytes directly. Keep the same tracking for mapping, destruction and the next submission.
+fn put_bytes(mut s: State, mut g: Gear, i: u32, offset: u64, data: [u8]) needs { bgpu_hal.Gpu, std.Log } fails { QueueWriteError } {
+    let size = data.len()
+    let direct = std.os.target() is .Wasm && g.queue.backend() is .Web && !s.buffers.items[i.to_u64()].is_pending
+    let staged: Option<bgpu_hal.Buffer> = .None
+    if !direct {
+        // As in wgpu, staging can run out of memory before the call is checked.
+        let staging = try { new_staging(mut s, g, size)? } catch { e => fail QueueWriteError.Queue(move e) }
+        staging.mapping.write(0, data)
+        staging.flush(g)
+        s.pending.staging.push(staging.raw)
+        staged = .Some(staging.raw)
+    }
+    if s.buffers.is_destroyed(i) { fail QueueWriteError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    try { check_write(s, i, offset, size)? } catch { e => fail QueueWriteError.Transfer(move e) }
+    let e = try { activate(mut s, mut g)? } catch { x => fail QueueWriteError.Queue(move x) }
+    transition_pending_buffer(mut s, mut g, i, e)
+    let target_buffer = s.buffers.items[i.to_u64()].raw
+    if staged is .Some(source) {
+        g.encoders[e].copy_buffer_to_buffer(source, target_buffer, [bgpu_hal.BufferCopy { dst_offset: offset, size }])
+    } else {
+        g.queue.web_write_buffer(target_buffer, offset, data)
+    }
+    s.note_pending_buffer(i)
+    let written: Vec<bgpu_hal.MemoryRange> = []
+    s.buffers.items[i.to_u64()].init.drain(mut written, bgpu_hal.MemoryRange { start: offset, end: offset + size })
+}

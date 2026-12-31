@@ -1,0 +1,280 @@
+/// The commands of the queue that move data: clears, copies, results of queries, and immediates.
+///
+/// A buffer that OpenGL does not have, because this context cannot map one while it is in use, is only in the CPU's memory.
+/// Copies from and to it are uploads and downloads.
+namespace bgpu_hal.gles
+
+@inline priv fn whole(low: u32, high: u32) -> u64 { low.to_u64() | (high.to_u64() << 32) }
+
+fn Queue.move_data(q: Queue, mut w: Walk, r: Recorded, i: u64) needs { bgpu_hal.Gpu, std.Log } {
+    let c = r.commands[i]
+    match c.op & 0xFF {
+        OP_CLEAR_BUFFER => q.clear_buffer(whole(c.a, c.b), c.c, c.d),
+        OP_COPY_BUFFER => q.copy_buffer(w, whole(c.a, c.b), whole(c.c, c.d), c),
+        OP_COPY_QUERIES => {
+            let names: [u32] = r.queries
+            q.copy_queries(names[c.a.to_u64()..c.b.to_u64()], whole(c.c, c.d), c.e)
+        }
+        _ => {
+            w.length = 2
+            let more = r.commands[i + 1]
+            match c.op & 0xFF {
+                OP_COPY_TEXTURE => q.copy_texture(c, more),
+                OP_BUFFER_TO_TEXTURE => if c.with8() != 0 { q.upload_compressed(c, more) } else { q.upload(c, more) },
+                _ => q.download(c, more),
+            }
+        }
+    }
+}
+
+priv fn Queue.clear_buffer(q: Queue, raw: u64, start: u32, end: u32) needs { bgpu_hal.Gpu } {
+    if is_emulated(raw) {
+        emulated_bytes(raw).add(start.to_u64()).fill(0, (end - start).to_u64())
+        return
+    }
+    let g = q.common.calls()
+    let target = buffer_target(raw)
+    g.bind_buffer(bgpu_gl.COPY_READ_BUFFER, q.zero_buffer)
+    g.bind_buffer(target, raw.to_u32())
+    let at = start.to_u64()
+    while at < end.to_u64() {
+        let size = std.num.min(end.to_u64() - at, ZERO_BUFFER_SIZE)
+        g.copy_buffer_sub_data(bgpu_gl.COPY_READ_BUFFER, target, 0, at.to_i64(), size.to_i64())
+        at += size
+    }
+}
+
+priv fn Queue.copy_buffer(q: Queue, w: Walk, src: u64, dst: u64, c: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let (from_, to, size) = (c.e.to_u64(), c.f.to_u64(), c.g.to_u64())
+    let read = bgpu_gl.COPY_READ_BUFFER
+    let write = bgpu_gl.COPY_WRITE_BUFFER
+    if is_emulated(src) && is_emulated(dst) {
+        emulated_bytes(dst).add(to).copy_from(emulated_bytes(src).add(from_), size)
+    } else if is_emulated(dst) {
+        g.bind_buffer(read, src.to_u32())
+        q.common.get_buffer_sub_data(read, from_, emulated_bytes(dst).add(to), size)
+    } else if is_emulated(src) {
+        g.bind_buffer(write, dst.to_u32())
+        g.buffer_sub_data(write, to.to_i64(), size.to_i64(), gl_ptr(emulated_bytes(src).add(from_)))
+    } else {
+        g.bind_buffer(read, src.to_u32())
+        g.bind_buffer(write, dst.to_u32())
+        g.copy_buffer_sub_data(read, write, from_.to_i64(), to.to_i64(), size.to_i64())
+    }
+    g.bind_buffer(read, 0)
+    g.bind_buffer(write, 0)
+    // Copies are outside of passes, but an index buffer set before one stays set.
+    if w.index_buffer != 0 { g.bind_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, w.index_buffer) }
+}
+
+/// Attaches one picture of a texture to the framebuffer that copies read from.
+priv fn Queue.read_from(q: Queue, name: u32, target: u32, level: u32, z: u32) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let to = bgpu_gl.READ_FRAMEBUFFER
+    if is_layered_target(target) {
+        g.framebuffer_texture_layer(to, bgpu_gl.COLOR_ATTACHMENT0, name, level.to_i32(), z.to_i32())
+    } else {
+        g.framebuffer_texture2d(to, bgpu_gl.COLOR_ATTACHMENT0, target_of_layer(target, z), name, level.to_i32())
+    }
+}
+
+priv fn Queue.copy_texture(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let (src_target, dst_target) = (c.c & 0xFFFF, c.c >> 16)
+    let level = c.with16().to_i32()
+    let (width, height) = (m.c.to_i32(), m.d.to_i32())
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo)
+    g.bind_texture(dst_target, c.b)
+    // A framebuffer has one picture at a time.
+    for z in 0..m.e {
+        q.read_from(c.a, src_target, c.with8(), c.f + z)
+        if is_layered_target(dst_target) {
+            g.copy_tex_sub_image3d(dst_target, level, m.op.to_i32(), m.a.to_i32(), (m.b + z).to_i32(), c.d.to_i32(), c.e.to_i32(), width, height)
+        } else {
+            g.copy_tex_sub_image2d(target_of_layer(dst_target, m.b + z), level, m.op.to_i32(), m.a.to_i32(), c.d.to_i32(), c.e.to_i32(), width, height)
+        }
+    }
+}
+
+/// Where the data of a copy is: binds the buffer and gives the offset, or gives an address of the CPU's.
+priv fn Queue.bind_source(q: Queue, target: u32, raw: u64, offset: u32) -> bgpu_gl.Ptr needs { bgpu_hal.Gpu } {
+    if is_emulated(raw) { return gl_ptr(emulated_bytes(raw).add(offset.to_u64())) }
+    q.common.gl.bind_buffer(target, raw.to_u32())
+    offset_ptr(offset)
+}
+
+priv fn Queue.upload(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let level = c.with16().to_i32()
+    g.bind_texture(c.d, c.c)
+    g.pixel_storei(bgpu_gl.UNPACK_ROW_LENGTH, m.op.to_i32())
+    g.pixel_storei(bgpu_gl.UNPACK_IMAGE_HEIGHT, m.a.to_i32())
+    let data = q.bind_source(bgpu_gl.PIXEL_UNPACK_BUFFER, whole(c.a, c.b), c.e)
+    let (external, data_type) = (c.f & 0xFFFF, c.f >> 16)
+    let (x, y, width, height) = (m.b.to_i32(), m.c.to_i32(), m.e.to_i32(), m.f.to_i32())
+    if is_layered_target(c.d) {
+        g.tex_sub_image3d(c.d, level, x, y, m.d.to_i32(), width, height, m.g.to_i32(), external, data_type, data)
+    } else {
+        g.tex_sub_image2d(target_of_layer(c.d, m.d), level, x, y, width, height, external, data_type, data)
+    }
+    g.bind_buffer(bgpu_gl.PIXEL_UNPACK_BUFFER, 0)
+}
+
+/// OpenGL takes compressed data only without gaps. With some between its rows, each row of blocks goes by itself.
+priv fn Queue.upload_compressed(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let (block_width, block_height, block_size) = (c.g & 0xFF, (c.g >> 8) & 0xFF, c.g >> 16)
+    let (width, height, depth) = (m.e, m.f, m.g)
+    let tight_row = (width + block_width - 1) / block_width * block_size
+    let own_rows = (height + block_height - 1) / block_height
+    let row = if m.op == 0 { tight_row } else { m.op }
+    let rows = if m.a == 0 { own_rows } else { m.a }
+    g.bind_texture(c.d, c.c)
+    g.pixel_storei(bgpu_gl.UNPACK_ROW_LENGTH, 0)
+    g.pixel_storei(bgpu_gl.UNPACK_IMAGE_HEIGHT, 0)
+    let data = q.bind_source(bgpu_gl.PIXEL_UNPACK_BUFFER, whole(c.a, c.b), c.e)
+    if row == tight_row && (rows == own_rows || depth == 1) {
+        q.upload_blocks(c, m, 0, height, 0, depth, tight_row * own_rows * depth, data)
+    } else {
+        for z in 0..depth {
+            for i in 0..own_rows {
+                let from_ = data.add(((z * rows + i).to_u64()) * row.to_u64())
+                let top = i * block_height
+                q.upload_blocks(c, m, top, std.num.min(block_height, height - top), z, 1, tight_row, from_)
+            }
+        }
+    }
+    g.bind_buffer(bgpu_gl.PIXEL_UNPACK_BUFFER, 0)
+}
+
+/// Uploads `height` rows from `top` on, of `depth` pictures from `first` on. All counts from where the copy starts.
+priv fn Queue.upload_blocks(q: Queue, c: Command, m: Command, top: u32, height: u32, first: u32, depth: u32, bytes: u32, data: bgpu_gl.Ptr) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let level = c.with16().to_i32()
+    let (x, y, z) = (m.b.to_i32(), (m.c + top).to_i32(), m.d + first)
+    if is_layered_target(c.d) {
+        g.compressed_tex_sub_image3d(c.d, level, x, y, z.to_i32(), m.e.to_i32(), height.to_i32(), depth.to_i32(), c.f, bytes.to_i32(), data)
+    } else {
+        g.compressed_tex_sub_image2d(target_of_layer(c.d, z), level, x, y, m.e.to_i32(), height.to_i32(), c.f, bytes.to_i32(), data)
+    }
+}
+
+priv fn Queue.download(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu, std.Log } {
+    let g = q.common.calls()
+    let block_size = c.with8()
+    if block_size == 0 {
+        std.Log.error("OpenGL ES cannot read compressed textures, so this back end does not")
+        return
+    }
+    let raw = whole(c.a, c.b)
+    let row = c.g
+    let rows = m.op
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo)
+    g.pixel_storei(bgpu_gl.PACK_ROW_LENGTH, row.to_i32())
+    let data = q.bind_source(bgpu_gl.PIXEL_PACK_BUFFER, raw, c.e)
+    for z in 0..m.f {
+        q.read_from(c.c, c.d, c.with16(), m.c + z)
+        let to = data.add(z.to_u64() * rows.to_u64() * row.to_u64() * block_size.to_u64())
+        g.read_pixels(m.a.to_i32(), m.b.to_i32(), m.d.to_i32(), m.e.to_i32(), c.f & 0xFFFF, c.f >> 16, to)
+    }
+    if !is_emulated(raw) { g.bind_buffer(bgpu_gl.PIXEL_PACK_BUFFER, 0) }
+}
+
+/// The results of queries take 8 bytes each. They go through a buffer of their own, for the CPU may not write to the caller's.
+priv fn Queue.copy_queries(q: Queue, names: [u32], raw: u64, offset: u32) needs { bgpu_hal.Gpu } {
+    let c = q.base()
+    let bytes = names.len() * bgpu_hal.QUERY_SIZE
+    let between = c.gl.new_buffer()
+    let from_ = bgpu_gl.COPY_READ_BUFFER
+    if c.can(PrivateCapabilities.QUERY_BUFFERS) && !is_emulated(raw) {
+        // The GPU writes them, when it has them.
+        c.gl.bind_buffer(bgpu_gl.QUERY_BUFFER, between)
+        c.gl.buffer_data(bgpu_gl.QUERY_BUFFER, bytes.to_i64(), bgpu_gl.Ptr {}, bgpu_gl.STREAM_COPY)
+        for i in 0..names.len() { System.query_to(c.gl.get_query_objectui64v_fp, names[i], bgpu_gl.QUERY_RESULT, bgpu_gl.Ptr { addr: i * bgpu_hal.QUERY_SIZE }) }
+        // While one is bound, results go to it.
+        c.gl.bind_buffer(bgpu_gl.QUERY_BUFFER, 0)
+        c.gl.bind_buffer(from_, between)
+    } else {
+        let results = q.wait_for_queries(names)
+        if is_emulated(raw) {
+            let _ = System.put_words(emulated_bytes(raw).add(offset.to_u64()), results, bytes)
+            c.gl.delete_buffer(between)
+            return
+        }
+        c.gl.bind_buffer(from_, between)
+        c.gl.buffer_data(from_, bytes.to_i64(), bgpu_gl.At.words_mut(mut results), bgpu_gl.STREAM_COPY)
+        bgpu_gl.keep(results)
+    }
+    let target = buffer_target(raw)
+    c.gl.bind_buffer(target, raw.to_u32())
+    c.gl.copy_buffer_sub_data(from_, target, 0, offset.to_i64(), bytes.to_i64())
+    c.gl.bind_buffer(from_, 0)
+    c.gl.delete_buffer(between)
+}
+
+/// Waits for the GPU to have the results.
+priv fn Queue.wait_for_queries(q: Queue, names: [u32]) -> Vec<u64> needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let results: Vec<u64> = Vec.filled(names.len(), 0)
+    for i in 0..names.len() {
+        if q.common.can(PrivateCapabilities.QUERY_64BIT) {
+            let one: [u64; 1] = [0]
+            g.get_query_objectui64v(names[i], bgpu_gl.QUERY_RESULT, mut one)
+            results[i] = one[0]
+        } else {
+            let one: [u32; 1] = [0]
+            g.get_query_objectuiv(names[i], bgpu_gl.QUERY_RESULT, mut one)
+            results[i] = one[0].to_u64()
+        }
+    }
+    results
+}
+
+// ---------------------------------------------------------------- immediates
+
+/// Sets a uniform from the immediates. In them each column of three rows takes the room of four.
+fn Queue.set_immediate(q: Queue, c: Command, data: Vec<u32>) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let at = c.a.to_i32()
+    let ty = c.with16()
+    let (kind, rows, columns) = (ty & 0xF, (ty >> 4) & 0xF, ty >> 8)
+    let start = c.b.to_u64()
+    if columns == 1 {
+        let all: [u32] = data
+        let x = all[start..start + rows.to_u64()]
+        // They are kept as bits, which is all that OpenGL sees of them.
+        let call = match (kind, rows) {
+            (0, 1) => g.uniform1fv_fp,
+            (0, 2) => g.uniform2fv_fp,
+            (0, 3) => g.uniform3fv_fp,
+            (0, _) => g.uniform4fv_fp,
+            (1, 1) => g.uniform1iv_fp,
+            (1, 2) => g.uniform2iv_fp,
+            (1, 3) => g.uniform3iv_fp,
+            (1, _) => g.uniform4iv_fp,
+            (_, 1) => g.uniform1uiv_fp,
+            (_, 2) => g.uniform2uiv_fp,
+            (_, 3) => g.uniform3uiv_fp,
+            _ => g.uniform4uiv_fp,
+        }
+        System.set_uniform(call, at, 1, x)
+        return
+    }
+    let m: [f32; 16] = [0.0; 16]
+    let step = if rows == 3 { 4u64 } else { rows.to_u64() }
+    for column in 0..columns.to_u64() {
+        for row in 0..rows.to_u64() { m[column * rows.to_u64() + row] = f32.from_bits(data[start + column * step + row]) }
+    }
+    match (columns, rows) {
+        (2, 2) => g.uniform_matrix2fv(at, 1, 0, m),
+        (2, 3) => g.uniform_matrix2x3fv(at, 1, 0, m),
+        (2, 4) => g.uniform_matrix2x4fv(at, 1, 0, m),
+        (3, 2) => g.uniform_matrix3x2fv(at, 1, 0, m),
+        (3, 3) => g.uniform_matrix3fv(at, 1, 0, m),
+        (3, 4) => g.uniform_matrix3x4fv(at, 1, 0, m),
+        (4, 2) => g.uniform_matrix4x2fv(at, 1, 0, m),
+        (4, 3) => g.uniform_matrix4x3fv(at, 1, 0, m),
+        _ => g.uniform_matrix4fv(at, 1, 0, m),
+    }
+}

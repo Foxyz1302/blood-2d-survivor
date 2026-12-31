@@ -1,0 +1,288 @@
+/// The graph of a function's statements, for [[write]]: ported from naga's `back/dot`.
+namespace bnaga.dot
+
+priv struct Edge { from: u64, to: u64, label: str }
+
+/// An edge between a statement's node and an expression.
+priv struct Use { node: u64, expr: u32, label: str }
+
+priv struct Graph {
+    nodes: Vec<str> = []
+    flow: Vec<Edge> = []
+    /// `break` and `continue`, which are drawn apart; `broken` ones have nowhere to go.
+    jumps: Vec<Edge> = []
+    broken: Vec<bool> = []
+    uses: Vec<Use> = []
+    emits: Vec<Use> = []
+    calls: Vec<Use> = []
+    /// Statements still to be drawn, so that a module built by hand with a block inside itself ends.
+    left: u64
+}
+
+@derive(Copy)
+priv struct Targets {
+    continue_to: Option<u64> = .None
+    break_to: Option<u64> = .None
+}
+
+priv fn use_expr(mut g: Graph, node: u64, x: bnaga.ExprId, label: str) { g.uses.push(Use { node, expr: x.ix, label: label.clone() }) }
+priv fn use_optional(mut g: Graph, node: u64, x: Option<bnaga.ExprId>, label: str) {
+    if x is .Some(e) { use_expr(mut g, node, e, label) }
+}
+priv fn emit(mut g: Graph, node: u64, x: u32) { g.emits.push(Use { node, expr: x, label: "" }) }
+priv fn flow(mut g: Graph, from: u64, to: u64, label: str) { g.flow.push(Edge { from, to, label: label.clone() }) }
+
+priv fn jump(mut g: Graph, from: u64, root: u64, target: Option<u64>, label: str) {
+    g.jumps.push(Edge { from, to: target ?? root, label: if target is .Some(_) { label.clone() } else { "Broken" } })
+    g.broken.push(target.is_none())
+}
+
+/// The node that stands for the next statement.
+priv fn new_node(mut g: Graph, label: str) -> u64 {
+    g.nodes.push(label.clone())
+    g.nodes.len() - 1
+}
+
+/// Draws `block`, and answers its first and last node.
+priv fn add_block(mut g: Graph, body: bnaga.Body, block: bnaga.Run, targets: Targets) -> (u64, u64) {
+    let root = g.nodes.len()
+    let _ = new_node(mut g, if root == 0 { "Root" } else { "Node" })
+    let last = root
+    for k in block.start.to_u64()..block.start.to_u64() + block.len.to_u64() {
+        if k >= body.lists.len() || body.lists[k].to_u64() >= body.stmts.len() || g.left == 0 { break }
+        g.left -= 1
+        let id = new_node(mut g, "")
+        flow(mut g, last, id, "")
+        // Where the next statement hangs from: a statement with branches has a node where they meet.
+        let merge = id
+        let label = add_statement(mut g, body, body.stmts[body.lists[k].to_u64()], id, root, targets, mut merge)
+        g.nodes[id] = label
+        last = merge
+    }
+    (root, last)
+}
+
+priv fn add_statement(
+    mut g: Graph, body: bnaga.Body, s: bnaga.Stmt, id: u64, root: u64, targets: Targets, mut merge: u64,
+) -> str {
+    match s {
+        .Emit { start, end } => {
+            for e in start..std.num.min(end, start.saturating_add(g.left.to_u32())) { emit(mut g, id, e) }
+            "Emit"
+        }
+        .Kill => "Kill"
+        .Break => {
+            jump(mut g, id, root, targets.break_to, "Break")
+            "Break"
+        }
+        .Continue => {
+            jump(mut g, id, root, targets.continue_to, "Continue")
+            "Continue"
+        }
+        .ControlBarrier(_) => "ControlBarrier"
+        .MemoryBarrier(_) => "MemoryBarrier"
+        .Block(b) => {
+            let (other, last) = add_block(mut g, body, b, targets)
+            flow(mut g, id, other, "")
+            merge = last
+            "Block"
+        }
+        .If { condition, accept, reject } => {
+            use_expr(mut g, id, condition, "condition")
+            let (accept_id, accept_last) = add_block(mut g, body, accept, targets)
+            flow(mut g, id, accept_id, "accept")
+            let (reject_id, reject_last) = add_block(mut g, body, reject, targets)
+            flow(mut g, id, reject_id, "reject")
+            merge = new_node(mut g, "Merge")
+            flow(mut g, accept_last, merge, "")
+            flow(mut g, reject_last, merge, "")
+            "If"
+        }
+        .Switch { selector, cases } => {
+            use_expr(mut g, id, selector, "selector")
+            merge = new_node(mut g, "Merge")
+            let inner = Targets { continue_to: targets.continue_to, break_to: .Some(merge) }
+            for c in cases.start.to_u64()..cases.start.to_u64() + cases.len.to_u64() {
+                if c >= body.cases.len() { break }
+                let case = body.cases[c]
+                let (case_id, case_last) = add_block(mut g, body, case.body, inner)
+                flow(mut g, id, case_id, if case.value is .Default { "default" } else { "case" })
+                flow(mut g, case_last, merge, "")
+            }
+            "Switch"
+        }
+        .Loop { body: inner, continuing, break_if } => {
+            let breaking = Targets { continue_to: targets.continue_to, break_to: .Some(id) }
+            let (continuing_id, continuing_last) = add_block(mut g, body, continuing, breaking)
+            let (body_id, body_last) = add_block(mut g, body, inner, Targets { continue_to: .Some(continuing_id), break_to: .Some(id) })
+            flow(mut g, id, body_id, "body")
+            flow(mut g, body_last, continuing_id, "continuing")
+            flow(mut g, continuing_last, body_id, "continuing")
+            use_optional(mut g, continuing_id, break_if, "break if")
+            "Loop"
+        }
+        .Return { value } => {
+            use_optional(mut g, id, value, "value")
+            "Return"
+        }
+        .Store { pointer, value } => {
+            use_expr(mut g, id, value, "value")
+            emit(mut g, id, pointer.ix)
+            "Store"
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            use_expr(mut g, id, image, "image")
+            use_expr(mut g, id, coordinate, "coordinate")
+            use_optional(mut g, id, array_index, "array_index")
+            use_expr(mut g, id, value, "value")
+            "ImageStore"
+        }
+        .Call { function, arguments, result } => {
+            for a in arguments.start.to_u64()..arguments.start.to_u64() + arguments.len.to_u64() {
+                if a < body.lists.len() { use_expr(mut g, id, bnaga.ExprId { ix: body.lists[a] }, "arg") }
+            }
+            if result is .Some(e) { emit(mut g, id, e.ix) }
+            g.calls.push(Use { node: id, expr: function.ix, label: "" })
+            "Call"
+        }
+        .Atomic { pointer, fun, value, result } => {
+            if result is .Some(e) { emit(mut g, id, e.ix) }
+            use_expr(mut g, id, pointer, "pointer")
+            use_expr(mut g, id, value, "value")
+            if fun is .Exchange { compare } { use_optional(mut g, id, compare, "cmp") }
+            "Atomic"
+        }
+        .ImageAtomic { image, coordinate, array_index, value, .. } => {
+            use_expr(mut g, id, image, "image")
+            use_expr(mut g, id, coordinate, "coordinate")
+            use_optional(mut g, id, array_index, "array_index")
+            use_expr(mut g, id, value, "value")
+            "ImageAtomic"
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            emit(mut g, id, result.ix)
+            use_expr(mut g, id, pointer, "pointer")
+            "WorkGroupUniformLoad"
+        }
+        .RayQuery { query, fun } => {
+            use_expr(mut g, id, query, "query")
+            match fun {
+                .Initialize { acceleration_structure, descriptor } => {
+                    use_expr(mut g, id, acceleration_structure, "acceleration_structure")
+                    use_expr(mut g, id, descriptor, "descriptor")
+                    "RayQueryInitialize"
+                }
+                .Proceed { result } => {
+                    emit(mut g, id, result.ix)
+                    "RayQueryProceed"
+                }
+                .GenerateIntersection { hit_t } => {
+                    use_expr(mut g, id, hit_t, "hit_t")
+                    "RayQueryGenerateIntersection"
+                }
+                .ConfirmIntersection => "RayQueryConfirmIntersection"
+                .Terminate => "RayQueryTerminate"
+                .Begin => "RayQueryVariableUsageBegins"
+            }
+        }
+        .SubgroupBallot { result, predicate } => {
+            use_expr(mut g, id, predicate, "predicate")
+            emit(mut g, id, result.ix)
+            "SubgroupBallot"
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            use_expr(mut g, id, argument, "arg")
+            emit(mut g, id, result.ix)
+            collective_label(op, collective_op)
+        }
+        .SubgroupGather { mode, argument, result } => {
+            match mode {
+                .Broadcast(x) | .Shuffle(x) | .ShuffleDown(x) | .ShuffleUp(x) | .ShuffleXor(x) | .QuadBroadcast(x) => use_expr(mut g, id, x, "index")
+                .BroadcastFirst | .QuadSwap(_) => {}
+            }
+            use_expr(mut g, id, argument, "arg")
+            emit(mut g, id, result.ix)
+            match mode {
+                .BroadcastFirst => "SubgroupBroadcastFirst"
+                .Broadcast(_) => "SubgroupBroadcast"
+                .Shuffle(_) => "SubgroupShuffle"
+                .ShuffleDown(_) => "SubgroupShuffleDown"
+                .ShuffleUp(_) => "SubgroupShuffleUp"
+                .ShuffleXor(_) => "SubgroupShuffleXor"
+                .QuadBroadcast(_) => "SubgroupQuadBroadcast"
+                .QuadSwap(.X) => "SubgroupQuadSwapX"
+                .QuadSwap(.Y) => "SubgroupQuadSwapY"
+                .QuadSwap(.Diagonal) => "SubgroupQuadSwapDiagonal"
+            }
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            use_expr(mut g, id, argument, "arg")
+            emit(mut g, id, result.ix)
+            if order is .Lsb { "SubgroupBallotFindLSB" } else { "SubgroupBallotFindMSB" }
+        }
+        .CooperativeStore { target, data } => {
+            use_expr(mut g, id, target, "target")
+            use_expr(mut g, id, data.pointer, "pointer")
+            use_expr(mut g, id, data.stride, "stride")
+            if data.row_major { "CoopStoreT" } else { "CoopStore" }
+        }
+        .RayPipeline(.TraceRay { acceleration_structure, descriptor, payload }) => {
+            use_expr(mut g, id, acceleration_structure, "acceleration_structure")
+            use_expr(mut g, id, descriptor, "descriptor")
+            use_expr(mut g, id, payload, "payload")
+            "TraceRay"
+        }
+        .RayPipeline(.ReorderThread { hint, bits }) => {
+            use_expr(mut g, id, hint, "hint")
+            use_expr(mut g, id, bits, "bits")
+            "ReorderThread"
+        }
+        .HitObject { hit_object, fun } => {
+            use_expr(mut g, id, hit_object, "hit_object")
+            match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => {
+                    use_expr(mut g, id, acceleration_structure, "acceleration_structure")
+                    use_expr(mut g, id, descriptor, "descriptor")
+                    use_expr(mut g, id, payload, "payload")
+                    "HitObjectTraceRay"
+                }
+                .RecordMiss { descriptor } => {
+                    use_expr(mut g, id, descriptor, "descriptor")
+                    "HitObjectRecordMiss"
+                }
+                .RecordFromQuery { query } => {
+                    use_expr(mut g, id, query, "query")
+                    "HitObjectRecordFromQuery"
+                }
+                .RecordEmpty => "HitObjectRecordEmpty"
+                .ExecuteShader { payload } => {
+                    use_expr(mut g, id, payload, "payload")
+                    "HitObjectExecuteShader"
+                }
+                .Reorder { hint } => {
+                    if hint is .Some(h) {
+                        use_expr(mut g, id, h.hint, "hint")
+                        use_expr(mut g, id, h.bits, "bits")
+                    }
+                    "ReorderThreadWithHitObject"
+                }
+            }
+        }
+        .DebugPrintf { arguments, .. } => {
+            for a in arguments.start.to_u64()..arguments.start.to_u64() + arguments.len.to_u64() {
+                if a < body.lists.len() { use_expr(mut g, id, bnaga.ExprId { ix: body.lists[a] }, "arg") }
+            }
+            "DebugPrintf"
+        }
+    }
+}
+
+/// No front end makes the other pairs; those are given their operation's name.
+priv fn collective_label(op: bnaga.SubgroupOperation, collective: bnaga.CollectiveOperation) -> str {
+    let name = bnaga.rust_debug("$op")
+    match collective {
+        .Reduce => "Subgroup$name"
+        .ExclusiveScan => "SubgroupExclusive$name"
+        .InclusiveScan => "SubgroupInclusive$name"
+    }
+}

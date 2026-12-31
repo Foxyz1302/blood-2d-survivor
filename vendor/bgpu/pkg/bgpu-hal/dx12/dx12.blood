@@ -1,0 +1,117 @@
+/// The Direct3D 12 back end, ported from wgpu-hal's.
+///
+/// What a handle's `raw` is depends on the resource. Buffers, textures, fences and command buffers are the COM object
+/// itself. Others need more than one number, so their `raw` is the address of a record in C's heap, which nothing changes
+/// once it is made: recording reads it without a lock. See `records.blood`.
+namespace bgpu_hal.dx12
+
+const MAX_ROOT_ELEMENTS: u64 = 64
+/// In bytes. A root signature has room for 64 words in all.
+const MAX_IMMEDIATE_SIZE: u32 = 128
+const MAX_IMMEDIATES: u64 = 32
+/// The size of the buffer of zeros that clears are copied from.
+const ZERO_BUFFER_SIZE: u64 = 256 << 10
+/// In place of the index of a root parameter: there is none.
+const NO_ROOT: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq) enum MemoryArchitecture { Unified { cache_coherent: bool }, NonUnified }
+
+@derive(Copy) struct PrivateCapabilities {
+    /// `InstanceFlags` bits.
+    instance_flags: u32 = 0
+    /// WARP from 1.0.13 on, as NuGet has it, may hang on shaders with debug information. The one that comes with Windows counts
+    /// its versions from 10 and does not: https://github.com/gfx-rs/wgpu/issues/8368
+    avoid_shader_debug_info: bool = false
+    heterogeneous_resource_heaps: bool = false
+    memory_architecture: MemoryArchitecture = .NonUnified
+    heap_create_not_zeroed: bool = false
+    casting_fully_typed_format_supported: bool = false
+    /// Not on Intel's Iris Xe.
+    suballocation_supported: bool = false
+    shader_model: bnaga.hlsl.ShaderModel = .V5_1
+    max_sampler_descriptor_heap_size: u32 = 0
+    unrestricted_buffer_texture_copy_pitch_supported: bool = false
+}
+
+fn PrivateCapabilities.texture_data_placement_alignment(p: PrivateCapabilities) -> u64 {
+    if p.unrestricted_buffer_texture_copy_pitch_supported { 4 } else { bgpu_d3d12.D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.to_u64() }
+}
+
+fn PrivateCapabilities.texture_data_pitch_alignment(p: PrivateCapabilities) -> u32 {
+    if p.unrestricted_buffer_texture_copy_pitch_supported { 1 } else { bgpu_d3d12.D3D12_TEXTURE_DATA_PITCH_ALIGNMENT }
+}
+
+/// The libraries every program needs. The rest are loaded by what uses them.
+@derive(Copy) struct Libraries {
+    d3d12: bgpu_d3d12.D3d12Dll = bgpu_d3d12.D3d12Dll {}
+    dxgi: bgpu_d3d12.DxgiDll = bgpu_d3d12.DxgiDll {}
+    kernel: bgpu_d3d12.Kernel32Dll = bgpu_d3d12.Kernel32Dll {}
+}
+
+/// `S_OK`, or what went wrong, for calls that hand nothing back.
+@inline fn code_of(e: bgpu_d3d12.Error) -> bgpu_d3d12.HRESULT { e.result }
+
+/// The system's text for a result and its number, as the windows crate writes an error.
+@cold fn Libraries.explain(l: Libraries, r: bgpu_d3d12.HRESULT) -> str needs { bgpu_hal.Gpu } {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(r.raw.to_u32().to_u64(), 8, std.enc.Case.Upper)
+    let code = digits.to_str() ?? "?"
+    if l.kernel.format_message_w_fp == 0 { return "0x$code" }
+    let text: Vec<u16> = Vec.filled(512, 0)
+    let how = bgpu_d3d12.FORMAT_MESSAGE_OPTIONS { raw: bgpu_d3d12.FORMAT_MESSAGE_FROM_SYSTEM.raw | bgpu_d3d12.FORMAT_MESSAGE_IGNORE_INSERTS.raw }
+    let n = l.kernel.format_message_w(how, bgpu_d3d12.Ptr {}, r.raw.to_u32(), 0, bgpu_d3d12.WStrPtr { addr: bgpu_d3d12.At.u16_slice_mut(mut text).addr }, 512, bgpu_d3d12.Ptr {})
+    if n == 0 { return "0x$code" }
+    let message = bgpu_d3d12.wide_text(text)
+    "${std.text.trim(message)} (0x$code)"
+}
+
+/// Logs a failed call, and says what it means for the device.
+@cold fn Libraries.failed(l: Libraries, what: str, e: bgpu_d3d12.Error) -> bgpu_hal.DeviceError needs { bgpu_hal.Gpu, std.Log } {
+    let why = l.explain(e.result)
+    std.Log.error("$what failed: $why")
+    device_error(e.result)
+}
+
+fn device_error(r: bgpu_d3d12.HRESULT) -> bgpu_hal.DeviceError {
+    if r == bgpu_d3d12.E_OUTOFMEMORY { return .OutOfMemory }
+    if r == bgpu_d3d12.DXGI_ERROR_DEVICE_RESET || r == bgpu_d3d12.DXGI_ERROR_DEVICE_REMOVED { return .Lost }
+    .Unexpected
+}
+
+/// Gives an object the name debuggers and the debug layer show.
+fn Libraries.set_name(l: Libraries, object: u64, label: Option<view str>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(name) = label else { return }
+    let wide = bgpu_d3d12.WideStr.new(name)
+    defer bgpu_d3d12.keep(wide)
+    try { bgpu_d3d12.ID3D12Object { raw: object }.set_name(wide.ptr())? } catch { e => fail l.failed("SetName", e) }
+}
+
+/// Something of the system to wait for, which one wait resets.
+fn Libraries.create_event(l: Libraries) -> bgpu_d3d12.HANDLE needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let event = l.kernel.create_event_a(bgpu_d3d12.Ptr {}, 0, 0, bgpu_d3d12.CStrPtr {})
+    if event.is_null() {
+        std.Log.error("CreateEventA failed: ${l.kernel.get_last_error().raw}")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    event
+}
+
+@inline fn Libraries.close_handle(l: Libraries, h: bgpu_d3d12.HANDLE) needs { bgpu_hal.Gpu } { if !h.is_null() { let _ = l.kernel.close_handle(h) } }
+
+/// Gives up a reference that may be null.
+@inline fn release(object: u64) needs { bgpu_hal.Gpu } { if object != 0 { let _ = bgpu_d3d12.release_object(object) } }
+@inline fn add_ref(object: u64) needs { bgpu_hal.Gpu } { if object != 0 { let _ = bgpu_d3d12.add_object_ref(object) } }
+
+@inline fn resource(raw: u64) -> bgpu_d3d12.ID3D12Resource { bgpu_d3d12.ID3D12Resource { raw } }
+/// `BOOL`.
+@inline fn bool32(b: bool) -> i32 { if b { 1 } else { 0 } }
+@inline fn has(f: bgpu_types.Features, wanted: bgpu_types.Features) -> bool { bgpu_hal.vulkan.has(f, wanted) }
+@inline fn vk_ptr(p: bgpu_d3d12.Ptr) -> bgpu_vk.Ptr { bgpu_vk.Ptr { addr: p.addr } }
+
+/// A description of a buffer. Direct3D wants most of it to be one.
+fn buffer_desc(size: u64, flags: bgpu_d3d12.D3D12_RESOURCE_FLAGS) -> bgpu_d3d12.D3D12_RESOURCE_DESC {
+    bgpu_d3d12.D3D12_RESOURCE_DESC {
+        dimension: bgpu_d3d12.D3D12_RESOURCE_DIMENSION_BUFFER, width: size, height: 1, depth_or_array_size: 1, mip_levels: 1,
+        sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: 1 }, layout: bgpu_d3d12.D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags,
+    }
+}

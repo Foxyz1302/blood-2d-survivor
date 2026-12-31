@@ -1,0 +1,654 @@
+/// Compaction: drops what a module does not use, and renumbers the rest.
+///
+/// A set of ids is a `Vec<u32>` with a slot for each. While tracing, a slot is 1 if its id is used;
+/// then [[number]] turns it into the new id plus one. [[use_id]] works on both, so each kind of
+/// expression and statement lists its operands only once, for tracing and for rewriting alike. While
+/// rewriting, an empty set keeps every id.
+namespace bnaga
+
+priv struct Compactor {
+    /// Tracing is over, and ids are being replaced.
+    done: bool = false
+    types: Vec<u32> = []
+    globals: Vec<u32> = []
+    constants: Vec<u32> = []
+    overrides: Vec<u32> = []
+    functions: Vec<u32> = []
+    global_exprs: Vec<u32> = []
+    /// The expressions of the function at hand.
+    exprs: Vec<u32> = []
+    /// `exprs` holds the module-scope expressions for now, not `global_exprs`.
+    swapped: bool = false
+    /// `Emit`s are mapped by their ends: ids have moved, and more than what is unused has gone.
+    by_ends: bool = false
+    /// Functions whose calls are yet to be traced.
+    pending: Vec<FnId> = []
+}
+
+priv fn no_ids(n: u64) -> Vec<u32> { Vec.filled(n, 0) }
+
+@inline
+priv fn use_id(done: bool, mut set: Vec<u32>, i: u32) -> u32 {
+    if done { return if set.is_empty() { i } else { set[i.to_u64()] - 1 } }
+    set[i.to_u64()] = 1
+    i
+}
+
+priv fn number(mut set: Vec<u32>) {
+    let next: u32 = 0
+    for i in 0..set.len() {
+        if set[i] != 0 {
+            next += 1
+            set[i] = next
+        }
+    }
+}
+
+priv fn all_ids(mut set: Vec<u32>) { for x in mut set { x = 1 } }
+
+/// Whether old id `i` survives.
+priv fn kept(set: Vec<u32>, i: u64) -> bool { set[i] != 0 }
+
+priv fn use_type(mut c: Compactor, id: TypeId) -> TypeId { TypeId { ix: use_id(c.done, mut c.types, id.ix) } }
+priv fn use_global(mut c: Compactor, id: GlobalId) -> GlobalId { GlobalId { ix: use_id(c.done, mut c.globals, id.ix) } }
+priv fn use_global_expr(mut c: Compactor, id: ExprId) -> ExprId {
+    ExprId { ix: if c.swapped { use_id(c.done, mut c.exprs, id.ix) } else { use_id(c.done, mut c.global_exprs, id.ix) } }
+}
+@inline
+priv fn use_expr(mut c: Compactor, id: ExprId) -> ExprId { ExprId { ix: use_id(c.done, mut c.exprs, id.ix) } }
+
+priv fn use_opt_type(mut c: Compactor, id: Option<TypeId>) -> Option<TypeId> { if id is .Some(t) { .Some(use_type(mut c, t)) } else { .None } }
+priv fn use_opt_global(mut c: Compactor, id: Option<GlobalId>) -> Option<GlobalId> { if id is .Some(g) { .Some(use_global(mut c, g)) } else { .None } }
+priv fn use_opt_global_expr(mut c: Compactor, id: Option<ExprId>) -> Option<ExprId> { if id is .Some(e) { .Some(use_global_expr(mut c, e)) } else { .None } }
+priv fn use_opt_expr(mut c: Compactor, id: Option<ExprId>) -> Option<ExprId> { if id is .Some(e) { .Some(use_expr(mut c, e)) } else { .None } }
+
+priv fn use_constant(mut c: Compactor, m: Module, id: ConstId) -> ConstId {
+    if !c.done {
+        let k = m.constants[id.ix.to_u64()]
+        let _ = use_type(mut c, k.ty)
+        let _ = use_global_expr(mut c, k.init)
+    }
+    ConstId { ix: use_id(c.done, mut c.constants, id.ix) }
+}
+
+priv fn use_override(mut c: Compactor, m: Module, id: OverrideId) -> OverrideId {
+    if !c.done {
+        let o = m.overrides[id.ix.to_u64()]
+        let _ = use_type(mut c, o.ty)
+        let _ = use_opt_global_expr(mut c, o.init)
+    }
+    OverrideId { ix: use_id(c.done, mut c.overrides, id.ix) }
+}
+
+priv fn use_function(mut c: Compactor, id: FnId) -> FnId {
+    if !c.done && c.functions[id.ix.to_u64()] == 0 { c.pending.push(id) }
+    FnId { ix: use_id(c.done, mut c.functions, id.ix) }
+}
+
+/// A type with the types and overrides it is made of replaced. A struct's members are left to the
+/// caller.
+priv fn use_inner(mut c: Compactor, m: Module, i: TypeInner) -> TypeInner {
+    match i {
+        .Array { base, size, stride } => {
+            let b = use_type(mut c, base)
+            .Array { base: b, size: use_size(mut c, m, size), stride }
+        }
+        .BindingArray { base, size } => {
+            let b = use_type(mut c, base)
+            .BindingArray { base: b, size: use_size(mut c, m, size) }
+        }
+        .Pointer { base, space } => .Pointer { base: use_type(mut c, base), space }
+        _ => i
+    }
+}
+
+priv fn use_size(mut c: Compactor, m: Module, size: ArraySize) -> ArraySize {
+    if size is .Pending(o) { .Pending(use_override(mut c, m, o)) } else { size }
+}
+
+/// An expression with its operands replaced. `operands` are a function's, or module scope's when
+/// `c.exprs` holds those. A `Compose`'s components are left to the caller.
+priv fn use_operands(mut c: Compactor, m: Module, x: Expr) -> Expr {
+    match x {
+        .Literal(_) | .FunctionArgument(_) | .LocalVariable(_) | .SubgroupBallotResult | .RayQueryProceedResult => x
+        .Constant(id) => .Constant(use_constant(mut c, m, id))
+        .Override(id) => .Override(use_override(mut c, m, id))
+        .ZeroValue(ty) => .ZeroValue(use_type(mut c, ty))
+        .Compose { ty, components } => .Compose { ty: use_type(mut c, ty), components }
+        .Access { base, index } => {
+            let b = use_expr(mut c, base)
+            .Access { base: b, index: use_expr(mut c, index) }
+        }
+        .AccessIndex { base, index } => .AccessIndex { base: use_expr(mut c, base), index }
+        .Splat { size, value } => .Splat { size, value: use_expr(mut c, value) }
+        .Swizzle { size, vector, pattern } => .Swizzle { size, vector: use_expr(mut c, vector), pattern }
+        .GlobalVariable(id) => .GlobalVariable(use_global(mut c, id))
+        .Load { pointer } => .Load { pointer: use_expr(mut c, pointer) }
+        .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            let i = use_expr(mut c, image)
+            let s = use_expr(mut c, sampler)
+            let at = use_expr(mut c, coordinate)
+            let layer = use_opt_expr(mut c, array_index)
+            let o = use_opt_expr(mut c, offset)
+            let l: SampleLevel = match level {
+                .Auto | .Zero => level
+                .Exact(e) => .Exact(use_expr(mut c, e))
+                .Bias(e) => .Bias(use_expr(mut c, e))
+                .Gradient { x: dx, y: dy } => {
+                    let gx = use_expr(mut c, dx)
+                    .Gradient { x: gx, y: use_expr(mut c, dy) }
+                }
+            }
+            let d = use_opt_expr(mut c, depth_ref)
+            .ImageSample { image: i, sampler: s, gather, coordinate: at, array_index: layer, offset: o, level: l, depth_ref: d, clamp_to_edge }
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let i = use_expr(mut c, image)
+            let at = use_expr(mut c, coordinate)
+            let layer = use_opt_expr(mut c, array_index)
+            let s = use_opt_expr(mut c, sample)
+            .ImageLoad { image: i, coordinate: at, array_index: layer, sample: s, level: use_opt_expr(mut c, level) }
+        }
+        .ImageQuery { image, query } => {
+            let i = use_expr(mut c, image)
+            let q: ImageQuery = if query is .Size { level } { .Size { level: use_opt_expr(mut c, level) } } else { query }
+            .ImageQuery { image: i, query: q }
+        }
+        .Unary { op, expr } => .Unary { op, expr: use_expr(mut c, expr) }
+        .Binary { op, left, right } => {
+            let l = use_expr(mut c, left)
+            .Binary { op, left: l, right: use_expr(mut c, right) }
+        }
+        .Select { condition, accept, reject } => {
+            let i = use_expr(mut c, condition)
+            let a = use_expr(mut c, accept)
+            .Select { condition: i, accept: a, reject: use_expr(mut c, reject) }
+        }
+        .Derivative { axis, ctrl, expr } => .Derivative { axis, ctrl, expr: use_expr(mut c, expr) }
+        .Relational { fun, argument } => .Relational { fun, argument: use_expr(mut c, argument) }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            let a = use_expr(mut c, arg)
+            let b = use_opt_expr(mut c, arg1)
+            let d = use_opt_expr(mut c, arg2)
+            .Math { fun, arg: a, arg1: b, arg2: d, arg3: use_opt_expr(mut c, arg3) }
+        }
+        .As { expr, target } => .As { expr: use_expr(mut c, expr), target }
+        .Bitcast { expr, ty } => {
+            let t = use_type(mut c, ty)
+            .Bitcast { expr: use_expr(mut c, expr), ty: t }
+        }
+        // The call itself marks its function as used.
+        .CallResult(f) => if c.done { .CallResult(use_function(mut c, f)) } else { x }
+        .AtomicResult { ty, comparison } => .AtomicResult { ty: use_type(mut c, ty), comparison }
+        .WorkGroupUniformLoadResult { ty } => .WorkGroupUniformLoadResult { ty: use_type(mut c, ty) }
+        .SubgroupOperationResult { ty } => .SubgroupOperationResult { ty: use_type(mut c, ty) }
+        .ArrayLength(e) => .ArrayLength(use_expr(mut c, e))
+        .RayQueryVertexPositions { query, committed } => .RayQueryVertexPositions { query: use_expr(mut c, query), committed }
+        .RayQueryGetIntersection { query, committed } => .RayQueryGetIntersection { query: use_expr(mut c, query), committed }
+        .RayQueryGetCurrentTMax { query } => .RayQueryGetCurrentTMax { query: use_expr(mut c, query) }
+        .HitObjectQuery { hit_object, query } => .HitObjectQuery { hit_object: use_expr(mut c, hit_object), query }
+        .CooperativeLoad { columns, rows, role, data } => .CooperativeLoad { columns, rows, role, data: use_cooperative(mut c, data) }
+        .CooperativeMultiplyAdd { a, b, c: d } => {
+            let p = use_expr(mut c, a)
+            let q = use_expr(mut c, b)
+            .CooperativeMultiplyAdd { a: p, b: q, c: use_expr(mut c, d) }
+        }
+    }
+}
+
+priv fn use_cooperative(mut c: Compactor, d: CooperativeData) -> CooperativeData {
+    let pointer = use_expr(mut c, d.pointer)
+    CooperativeData { pointer, stride: use_expr(mut c, d.stride), row_major: d.row_major }
+}
+
+/// A statement with its operands replaced. Blocks and the arguments of calls are left to the caller.
+priv fn use_statement(mut c: Compactor, s: Stmt) -> Stmt {
+    match s {
+        .Block(_) | .Break | .Continue | .Kill | .ControlBarrier(_) | .MemoryBarrier(_) | .DebugPrintf { .. } => s
+        .Emit { start, end } => if c.done { use_range(c, start, end) } else { s }
+        .If { condition, accept, reject } => .If { condition: use_expr(mut c, condition), accept, reject }
+        .Switch { selector, cases } => .Switch { selector: use_expr(mut c, selector), cases }
+        .Loop { body, continuing, break_if } => .Loop { body, continuing, break_if: use_opt_expr(mut c, break_if) }
+        .Return { value } => .Return { value: use_opt_expr(mut c, value) }
+        .Store { pointer, value } => {
+            let p = use_expr(mut c, pointer)
+            .Store { pointer: p, value: use_expr(mut c, value) }
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            let i = use_expr(mut c, image)
+            let at = use_expr(mut c, coordinate)
+            let layer = use_opt_expr(mut c, array_index)
+            .ImageStore { image: i, coordinate: at, array_index: layer, value: use_expr(mut c, value) }
+        }
+        .Atomic { pointer, fun, value, result } => {
+            let p = use_expr(mut c, pointer)
+            let f: AtomicFunction = if fun is .Exchange { compare } { .Exchange { compare: use_opt_expr(mut c, compare) } } else { fun }
+            let v = use_expr(mut c, value)
+            .Atomic { pointer: p, fun: f, value: v, result: use_opt_expr(mut c, result) }
+        }
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            let i = use_expr(mut c, image)
+            let at = use_expr(mut c, coordinate)
+            let layer = use_opt_expr(mut c, array_index)
+            .ImageAtomic { image: i, coordinate: at, array_index: layer, fun, value: use_expr(mut c, value) }
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            let p = use_expr(mut c, pointer)
+            .WorkGroupUniformLoad { pointer: p, result: use_expr(mut c, result) }
+        }
+        .Call { function, arguments, result } => {
+            let f = use_function(mut c, function)
+            .Call { function: f, arguments, result: use_opt_expr(mut c, result) }
+        }
+        .RayQuery { query, fun } => {
+            let q = use_expr(mut c, query)
+            let f: RayQueryFunction = match fun {
+                .Initialize { acceleration_structure, descriptor } => {
+                    let a = use_expr(mut c, acceleration_structure)
+                    .Initialize { acceleration_structure: a, descriptor: use_expr(mut c, descriptor) }
+                }
+                .Proceed { result } => .Proceed { result: use_expr(mut c, result) }
+                .GenerateIntersection { hit_t } => .GenerateIntersection { hit_t: use_expr(mut c, hit_t) }
+                .ConfirmIntersection | .Terminate | .Begin => fun
+            }
+            .RayQuery { query: q, fun: f }
+        }
+        .RayPipeline(fun) => .RayPipeline(match fun {
+            .TraceRay { acceleration_structure, descriptor, payload } => {
+                let a = use_expr(mut c, acceleration_structure)
+                let d = use_expr(mut c, descriptor)
+                .TraceRay { acceleration_structure: a, descriptor: d, payload: use_expr(mut c, payload) }
+            }
+            .ReorderThread { hint, bits } => {
+                let h = use_expr(mut c, hint)
+                .ReorderThread { hint: h, bits: use_expr(mut c, bits) }
+            }
+        })
+        .HitObject { hit_object, fun } => {
+            let h = use_expr(mut c, hit_object)
+            .HitObject { hit_object: h, fun: use_hit_object(mut c, fun) }
+        }
+        .SubgroupBallot { result, predicate } => {
+            let r = use_expr(mut c, result)
+            .SubgroupBallot { result: r, predicate: use_expr(mut c, predicate) }
+        }
+        .SubgroupGather { mode, argument, result } => {
+            let how: GatherMode = match mode {
+                .BroadcastFirst | .QuadSwap(_) => mode
+                .Broadcast(i) => .Broadcast(use_expr(mut c, i))
+                .Shuffle(i) => .Shuffle(use_expr(mut c, i))
+                .ShuffleDown(i) => .ShuffleDown(use_expr(mut c, i))
+                .ShuffleUp(i) => .ShuffleUp(use_expr(mut c, i))
+                .ShuffleXor(i) => .ShuffleXor(use_expr(mut c, i))
+                .QuadBroadcast(i) => .QuadBroadcast(use_expr(mut c, i))
+            }
+            let a = use_expr(mut c, argument)
+            .SubgroupGather { mode: how, argument: a, result: use_expr(mut c, result) }
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            let a = use_expr(mut c, argument)
+            .SubgroupCollective { op, collective_op, argument: a, result: use_expr(mut c, result) }
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            let a = use_expr(mut c, argument)
+            .SubgroupBallotFindBit { order, argument: a, result: use_expr(mut c, result) }
+        }
+        .CooperativeStore { target, data } => {
+            let t = use_expr(mut c, target)
+            .CooperativeStore { target: t, data: use_cooperative(mut c, data) }
+        }
+    }
+}
+
+priv fn use_hit_object(mut c: Compactor, fun: HitObjectFunction) -> HitObjectFunction {
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => {
+            let a = use_expr(mut c, acceleration_structure)
+            let d = use_expr(mut c, descriptor)
+            .TraceRay { acceleration_structure: a, descriptor: d, payload: use_expr(mut c, payload) }
+        }
+        .RecordMiss { descriptor } => .RecordMiss { descriptor: use_expr(mut c, descriptor) }
+        .RecordFromQuery { query } => .RecordFromQuery { query: use_expr(mut c, query) }
+        .ExecuteShader { payload } => .ExecuteShader { payload: use_expr(mut c, payload) }
+        .Reorder { hint: .Some(h) } => {
+            let hint = use_expr(mut c, h.hint)
+            .Reorder { hint: .Some(ReorderHint { hint, bits: use_expr(mut c, h.bits) }) }
+        }
+        .Reorder { .. } | .RecordEmpty => fun
+    }
+}
+
+/// An `Emit` cut down to the expressions that are left.
+priv fn use_range(c: Compactor, start: u32, end: u32) -> Stmt {
+    if c.by_ends {
+        return if start == end { .Emit { start, end } } else { .Emit { start: c.exprs[start.to_u64()] - 1, end: c.exprs[(end - 1).to_u64()] } }
+    }
+    let first: u32 = 0
+    let n: u32 = 0
+    for i in start.to_u64()..end.to_u64() {
+        if c.exprs[i] == 0 { continue }
+        if n == 0 { first = c.exprs[i] - 1 }
+        n += 1
+    }
+    .Emit { start: first, end: first + n }
+}
+
+// ---------------------------------------------------------------- tracing
+
+/// Marks the operands of every expression already marked, last to first.
+priv fn trace_exprs(mut c: Compactor, m: Module, e: Exprs, from: u64, to: u64) {
+    let i = to
+    while i > from {
+        i -= 1
+        if c.exprs[i] == 0 { continue }
+        let x = use_operands(mut c, m, e.items[i])
+        if x is .Compose { components, .. } {
+            for k in 0..components.len { let _ = use_expr(mut c, e.item(components, k)) }
+        }
+    }
+}
+
+/// What `f` uses. Answers the set of its own expressions.
+priv fn trace_function(mut c: Compactor, m: Module, f: Function) -> Vec<u32> {
+    c.exprs = no_ids(f.exprs.items.len())
+    for a in f.arguments { let _ = use_type(mut c, a.ty) }
+    if f.result is .Some(r) { let _ = use_type(mut c, r.ty) }
+    for v in f.locals {
+        let _ = use_type(mut c, v.ty)
+        let _ = use_opt_expr(mut c, v.init)
+    }
+    for n in f.named { let _ = use_expr(mut c, n.expr) }
+    for s in f.body.stmts {
+        let _ = use_statement(mut c, s)
+        if argument_list(s) is .Some(run) {
+            for i in 0..run.len { let _ = use_id(false, mut c.exprs, f.body.lists[(run.start + i).to_u64()]) }
+        }
+    }
+    trace_exprs(mut c, m, f.exprs, 0, f.exprs.items.len())
+    std.mem.replace(mut c.exprs, [])
+}
+
+priv fn argument_list(s: Stmt) -> Option<Run> {
+    match s {
+        .Call { arguments, .. } => .Some(arguments)
+        .DebugPrintf { arguments, .. } => .Some(arguments)
+        _ => .None
+    }
+}
+
+priv fn trace_entry_point(mut c: Compactor, m: Module, e: EntryPoint) {
+    if e.workgroup_overrides is .Some(w) {
+        for x in [w.x, w.y, w.z] { let _ = use_opt_global_expr(mut c, x) }
+    }
+    let _ = use_opt_global(mut c, e.task_payload)
+    let _ = use_opt_global(mut c, e.incoming_ray_payload)
+    if e.mesh_info is .Some(i) { let _ = use_mesh_info(mut c, i) }
+    if e.stage is .Task | .Mesh {
+        // Back ends write these stages with a `u32` the shader may not name.
+        for i in 0..m.types.items.len() {
+            if m.types.items[i].inner == TypeInner.Scalar(U32) {
+                c.types[i] = 1
+                break
+            }
+        }
+    }
+}
+
+priv fn use_mesh_info(mut c: Compactor, i: MeshStageInfo) -> MeshStageInfo {
+    let out = i
+    out.output_variable = use_global(mut c, i.output_variable)
+    out.vertex_output_type = use_type(mut c, i.vertex_output_type)
+    out.primitive_output_type = use_type(mut c, i.primitive_output_type)
+    out.max_vertices_override = use_opt_global_expr(mut c, i.max_vertices_override)
+    out.max_primitives_override = use_opt_global_expr(mut c, i.max_primitives_override)
+    out
+}
+
+priv fn use_special(mut c: Compactor, mut s: SpecialTypes) {
+    s.ray_desc = use_opt_type(mut c, s.ray_desc)
+    s.ray_intersection = use_opt_type(mut c, s.ray_intersection)
+    s.ray_vertex_return = use_opt_type(mut c, s.ray_vertex_return)
+    s.external_texture_params = use_opt_type(mut c, s.external_texture_params)
+    s.external_texture_transfer_function = use_opt_type(mut c, s.external_texture_transfer_function)
+    for p in mut s.predeclared { p.ty = use_type(mut c, p.ty) }
+}
+
+/// Marks what the used types and module-scope expressions need. A type may depend on an expression,
+/// through an array length, and an expression on a type, so both are walked together from the last.
+priv fn trace_types_and_exprs(mut c: Compactor, m: Module) {
+    // One past the last expression that each type, or one before it, depends on.
+    let depends: Vec<u64> = []
+    let last: u64 = 0
+    for t in m.types.items {
+        let size: Option<ArraySize> = match t.inner {
+            .Array { size: n, .. } => .Some(n)
+            .BindingArray { size: n, .. } => .Some(n)
+            _ => .None
+        }
+        if size is .Some(.Pending(o)) && m.overrides[o.ix.to_u64()].init is .Some(e) { last = std.num.max(last, e.ix.to_u64() + 1) }
+        depends.push(last)
+    }
+    let done = m.global_exprs.items.len()
+    let i = m.types.items.len()
+    while i > 0 {
+        i -= 1
+        trace_global_exprs(mut c, m, depends[i], done)
+        done = std.num.min(done, depends[i])
+        if c.types[i] == 0 { continue }
+        let inner = use_inner(mut c, m, m.types.items[i].inner)
+        if inner is .Struct { members, .. } {
+            for k in 0..members.len { let _ = use_type(mut c, m.types.member(members, k).ty) }
+        }
+    }
+    trace_global_exprs(mut c, m, 0, done)
+}
+
+priv fn trace_global_exprs(mut c: Compactor, m: Module, from: u64, to: u64) {
+    if from >= to { return }
+    // Here the operands are module-scope expressions too.
+    std.mem.swap(mut c.exprs, mut c.global_exprs)
+    c.swapped = true
+    trace_exprs(mut c, m, m.global_exprs, from, to)
+    c.swapped = false
+    std.mem.swap(mut c.exprs, mut c.global_exprs)
+}
+
+// ---------------------------------------------------------------- rewriting
+
+/// `e` without the expressions `c.exprs` lacks.
+priv fn compact_exprs(mut c: Compactor, m: Module, e: Exprs) -> Exprs {
+    // The last one kept has the greatest number.
+    let count: u32 = 0
+    for i in 0..c.exprs.len() { count = std.num.max(count, c.exprs[i]) }
+    let out = Exprs { items: Vec.with_capacity(count.to_u64()), spans: Vec.with_capacity(count.to_u64()), lists: Vec.with_capacity(e.lists.len()) }
+    for i in 0..e.items.len() {
+        if !kept(c.exprs, i) { continue }
+        let x = use_operands(mut c, m, e.items[i])
+        if x is .Compose { ty, components } {
+            let start = out.lists.len().to_u32()
+            for k in 0..components.len { out.lists.push(use_expr(mut c, e.item(components, k))) }
+            x = .Compose { ty, components: Run { start, len: components.len } }
+        }
+        out.items.push(x)
+        out.spans.push(e.spans[i])
+    }
+    out
+}
+
+/// Rewrites `f` for the expressions `used` keeps.
+priv fn compact_function(mut c: Compactor, m: Module, mut f: Function, move used: Vec<u32>) {
+    number(mut used)
+    c.exprs = used
+    for a in mut f.arguments { a.ty = use_type(mut c, a.ty) }
+    if f.result is .Some(r) { f.result = .Some(FunctionResult { ty: use_type(mut c, r.ty), binding: r.binding }) }
+    for v in mut f.locals {
+        v.ty = use_type(mut c, v.ty)
+        v.init = use_opt_expr(mut c, v.init)
+    }
+    f.exprs = compact_exprs(mut c, m, f.exprs)
+    for n in mut f.named { n.expr = use_expr(mut c, n.expr) }
+    rewrite_body(mut c, mut f.body)
+}
+
+priv fn rewrite_body(mut c: Compactor, mut b: Body) {
+    for s in mut b.stmts {
+        s = use_statement(mut c, s)
+        if argument_list(s) is .Some(run) {
+            for k in run.start.to_u64()..(run.start + run.len).to_u64() { b.lists[k] = c.exprs[b.lists[k].to_u64()] - 1 }
+        }
+    }
+}
+
+priv fn compact_types(mut c: Compactor, m: Module) -> Types {
+    let out = Types {}
+    for i in 0..m.types.items.len() {
+        if !kept(c.types, i) { continue }
+        let t = m.types.items[i].clone()
+        let inner = use_inner(mut c, m, t.inner)
+        if inner is .Struct { members, span } {
+            let start = out.members.len().to_u32()
+            for k in 0..members.len {
+                let member = m.types.members[(members.start + k).to_u64()].clone()
+                member.ty = use_type(mut c, member.ty)
+                out.members.push(member)
+            }
+            inner = .Struct { members: Run { start, len: members.len }, span }
+        }
+        let id = out.insert(t.name, inner, m.types.spans[i])
+        assert id.ix + 1 == c.types[i]
+    }
+    out
+}
+
+/// The new id of what had `old`, if it is kept.
+priv fn renumbered(set: Vec<u32>, old: u32) -> Option<u32> {
+    let i = old.to_u64()
+    if i < set.len() && set[i] != 0 { .Some(set[i] - 1) } else { .None }
+}
+
+/// Doc comments follow their items, and go with those that are dropped.
+priv fn compact_docs(c: Compactor, move d: DocComments) -> DocComments {
+    let out = DocComments { entry_points: d.entry_points.clone(), module: d.module.clone() }
+    for t in d.types { if renumbered(c.types, t.ty.ix) is .Some(ix) { out.types.push(TypeDoc { ty: TypeId { ix }, lines: t.lines.clone() }) } }
+    for t in d.struct_members {
+        if renumbered(c.types, t.ty.ix) is .Some(ix) { out.struct_members.push(MemberDoc { ty: TypeId { ix }, index: t.index, lines: t.lines.clone() }) }
+    }
+    for t in d.functions { if renumbered(c.functions, t.function.ix) is .Some(ix) { out.functions.push(FunctionDoc { function: FnId { ix }, lines: t.lines.clone() }) } }
+    for t in d.constants { if renumbered(c.constants, t.constant.ix) is .Some(ix) { out.constants.push(ConstantDoc { constant: ConstId { ix }, lines: t.lines.clone() }) } }
+    for t in d.global_variables {
+        if renumbered(c.globals, t.global.ix) is .Some(ix) { out.global_variables.push(GlobalDoc { global: GlobalId { ix }, lines: t.lines.clone() }) }
+    }
+    out
+}
+
+/// Drops the types, constants, variables and expressions `m` does not use. With `keep_unused`, that
+/// is only what has no name; without it, whatever no entry point reaches. Named constants with a
+/// concrete type always stay.
+pub fn compact(mut m: Module, keep_unused: bool) {
+    let c = Compactor {
+        types: no_ids(m.types.items.len()), globals: no_ids(m.globals.len()), constants: no_ids(m.constants.len()),
+        overrides: no_ids(m.overrides.len()), functions: no_ids(m.functions.len()), global_exprs: no_ids(m.global_exprs.items.len()),
+    }
+    let entry_exprs: Vec<Vec<u32>> = []
+    for e in m.entry_points {
+        trace_entry_point(mut c, m, e)
+        entry_exprs.push(trace_function(mut c, m, e.function))
+    }
+    if keep_unused {
+        for i in 0..m.functions.len() { let _ = use_function(mut c, FnId { ix: i.to_u32() }) }
+    }
+    let function_exprs: Vec<Vec<u32>> = [[] for _ in m.functions]
+    let next: u64 = 0
+    while next < c.pending.len() {
+        let id = c.pending[next]
+        next += 1
+        let used = trace_function(mut c, m, m.functions[id.ix.to_u64()])
+        function_exprs[id.ix.to_u64()] = used
+    }
+    use_special(mut c, mut m.special)
+    if keep_unused { all_ids(mut c.globals) }
+    for i in 0..m.globals.len() {
+        if !kept(c.globals, i) { continue }
+        let _ = use_type(mut c, m.globals[i].ty)
+        let _ = use_opt_global_expr(mut c, m.globals[i].init)
+    }
+    for i in 0..m.constants.len() {
+        let k = m.constants[i]
+        if k.name.is_some() && !m.types.is_abstract(m.types.inner(k.ty)) { let _ = use_constant(mut c, m, ConstId { ix: i.to_u32() }) }
+    }
+    if keep_unused {
+        for i in 0..m.overrides.len() {
+            if m.overrides[i].name.is_some() { let _ = use_override(mut c, m, OverrideId { ix: i.to_u32() }) }
+        }
+        for i in 0..m.types.items.len() {
+            if m.types.items[i].name.is_some() { c.types[i] = 1 }
+        }
+    }
+    trace_types_and_exprs(mut c, m)
+
+    c.done = true
+    number(mut c.types)
+    number(mut c.globals)
+    number(mut c.constants)
+    number(mut c.overrides)
+    number(mut c.functions)
+    number(mut c.global_exprs)
+
+    let docs = std.mem.replace(mut m.doc_comments, .None)
+    if docs is .Some(d) { m.doc_comments = .Some(compact_docs(c, d.clone())) }
+    m.types = compact_types(mut c, m)
+    use_special(mut c, mut m.special)
+    c.exprs = c.global_exprs.clone()
+    m.global_exprs = compact_exprs(mut c, m, m.global_exprs)
+    let constants: Vec<Constant> = []
+    for i in 0..m.constants.len() {
+        if !kept(c.constants, i) { continue }
+        let k = m.constants[i].clone()
+        k.ty = use_type(mut c, k.ty)
+        k.init = use_global_expr(mut c, k.init)
+        constants.push(k)
+    }
+    m.constants = constants
+    let overrides: Vec<Override> = []
+    for i in 0..m.overrides.len() {
+        if !kept(c.overrides, i) { continue }
+        let o = m.overrides[i].clone()
+        o.ty = use_type(mut c, o.ty)
+        o.init = use_opt_global_expr(mut c, o.init)
+        overrides.push(o)
+    }
+    m.overrides = overrides
+    let globals: Vec<GlobalVariable> = []
+    for i in 0..m.globals.len() {
+        if !kept(c.globals, i) { continue }
+        let g = m.globals[i].clone()
+        g.ty = use_type(mut c, g.ty)
+        g.init = use_opt_global_expr(mut c, g.init)
+        globals.push(g)
+    }
+    m.globals = globals
+    let functions: Vec<Function> = []
+    let old = std.mem.replace(mut m.functions, [])
+    let i: u64 = 0
+    for f in move old {
+        if kept(c.functions, i) {
+            compact_function(mut c, m, mut f, std.mem.replace(mut function_exprs[i], []))
+            functions.push(f)
+        }
+        i += 1
+    }
+    m.functions = functions
+    let entries = std.mem.replace(mut m.entry_points, [])
+    for k in 0..entries.len() {
+        compact_function(mut c, m, mut entries[k].function, std.mem.replace(mut entry_exprs[k], []))
+        entries[k].task_payload = use_opt_global(mut c, entries[k].task_payload)
+        entries[k].incoming_ray_payload = use_opt_global(mut c, entries[k].incoming_ray_payload)
+        if entries[k].mesh_info is .Some(info) { entries[k].mesh_info = .Some(use_mesh_info(mut c, info)) }
+        if entries[k].workgroup_overrides is .Some(w) {
+            let x = use_opt_global_expr(mut c, w.x)
+            let y = use_opt_global_expr(mut c, w.y)
+            entries[k].workgroup_overrides = .Some(WorkgroupOverrides { x, y, z: use_opt_global_expr(mut c, w.z) })
+        }
+    }
+    m.entry_points = entries
+}

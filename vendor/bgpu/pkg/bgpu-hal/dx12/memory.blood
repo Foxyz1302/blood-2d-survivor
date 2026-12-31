@@ -1,0 +1,225 @@
+/// Memory for resources, in heaps they share. Ported from `gpu-allocator` 0.28 (Traverse Research, MIT or Apache-2.0),
+/// whose list of pieces the Vulkan back end also uses.
+namespace bgpu_hal.dx12
+
+@derive(Copy, Eq) enum MemoryLocation { GpuOnly, CpuToGpu, GpuToCpu }
+
+/// What a heap may hold. Old hardware wants a heap for each kind, and the rest takes `All`.
+@derive(Copy, Eq) enum HeapCategory { All, Buffer, RtvDsvTexture, OtherTexture }
+
+fn HeapCategory.of(d: bgpu_d3d12.D3D12_RESOURCE_DESC) -> HeapCategory {
+    if d.dimension == bgpu_d3d12.D3D12_RESOURCE_DIMENSION_BUFFER { return .Buffer }
+    let drawn = bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.or(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    if d.flags.and(drawn).raw != 0 { .RtvDsvTexture } else { .OtherTexture }
+}
+
+priv fn HeapCategory.flags(c: HeapCategory) -> bgpu_d3d12.D3D12_HEAP_FLAGS {
+    match c {
+        .All => bgpu_d3d12.D3D12_HEAP_FLAG_NONE,
+        .Buffer => bgpu_d3d12.D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        .RtvDsvTexture => bgpu_d3d12.D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+        .OtherTexture => bgpu_d3d12.D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    }
+}
+
+/// A heap. One that is null is a free place in the list of a type.
+struct Block {
+    heap: bgpu_d3d12.ID3D12Heap = bgpu_d3d12.ID3D12Heap {}
+    size: u64 = 0
+    /// Made for one allocation too large for a heap that others share.
+    is_personal: bool = false
+    list: bgpu_hal.vulkan.FreeList
+}
+
+struct MemoryType { location: MemoryLocation, category: HeapCategory, properties: bgpu_d3d12.D3D12_HEAP_PROPERTIES, blocks: Vec<Block> = [], shared_blocks: u32 = 0 }
+
+/// What a resource is placed in, or only its size if it has a heap of its own.
+@derive(Copy) struct Allocation { heap: bgpu_d3d12.ID3D12Heap = bgpu_d3d12.ID3D12Heap {}, offset: u64 = 0, size: u64 = 0, ty: u32 = 0, block: u32 = 0, chunk: u32 = 0, is_image: bool = false }
+
+struct Allocator { types: Vec<MemoryType>, sizes: bgpu_hal.vulkan.AllocationSizes, allocations: bgpu_hal.Slab<Allocation> }
+
+/// `one_heap_for_all` is false on hardware with resource heap tier 1.
+fn Allocator.new(one_heap_for_all: bool, sizes: bgpu_hal.vulkan.AllocationSizes) -> Allocator {
+    let custom = bgpu_d3d12.D3D12_HEAP_PROPERTIES { r#type: bgpu_d3d12.D3D12_HEAP_TYPE_CUSTOM, memory_pool_preference: bgpu_d3d12.D3D12_MEMORY_POOL_L0 }
+    let kinds: [(MemoryLocation, bgpu_d3d12.D3D12_HEAP_PROPERTIES); 3] = [
+        (MemoryLocation.GpuOnly, bgpu_d3d12.D3D12_HEAP_PROPERTIES { r#type: bgpu_d3d12.D3D12_HEAP_TYPE_DEFAULT }),
+        (MemoryLocation.CpuToGpu, bgpu_d3d12.D3D12_HEAP_PROPERTIES { cpu_page_property: bgpu_d3d12.D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, ..custom }),
+        (MemoryLocation.GpuToCpu, bgpu_d3d12.D3D12_HEAP_PROPERTIES { cpu_page_property: bgpu_d3d12.D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, ..custom }),
+    ]
+    let types: Vec<MemoryType> = []
+    for i in 0..3 {
+        let (location, properties) = kinds[i]
+        if one_heap_for_all {
+            types.push(MemoryType { location, category: .All, properties })
+            continue
+        }
+        let categories: [HeapCategory; 3] = [.Buffer, .RtvDsvTexture, .OtherTexture]
+        for k in 0..3 { types.push(MemoryType { location, category: categories[k], properties }) }
+    }
+    Allocator { types: move types, sizes, allocations: bgpu_hal.Slab.new<Allocation>() }
+}
+
+priv fn Block.new(device: bgpu_d3d12.ID3D12Device, t: MemoryType, size: u64, is_personal: bool) -> Block needs { bgpu_hal.Gpu } fails { bgpu_hal.vulkan.AllocationError } {
+    let desc = bgpu_d3d12.D3D12_HEAP_DESC {
+        size_in_bytes: size, properties: t.properties, alignment: bgpu_d3d12.D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT.to_u64(), flags: t.category.flags(),
+    }
+    let heap: bgpu_d3d12.ID3D12Heap = try { device.create_heap(desc)? } catch {
+        e => {
+            if e.result == bgpu_d3d12.E_OUTOFMEMORY { fail bgpu_hal.vulkan.AllocationError.OutOfMemory }
+            let why = e.result.text()
+            fail bgpu_hal.vulkan.AllocationError.Internal("ID3D12Device::CreateHeap failed: $why")
+        }
+    }
+    Block { heap, size, is_personal, list: bgpu_hal.vulkan.FreeList.new(size) }
+}
+
+/// Puts a block in a place that is free, and says which.
+priv fn MemoryType.add(mut t: MemoryType, move b: Block) -> u64 {
+    for i in 0..t.blocks.len() {
+        if t.blocks[i].heap.is_null() {
+            t.blocks[i] = move b
+            return i
+        }
+    }
+    t.blocks.push(move b)
+    t.blocks.len() - 1
+}
+
+/// Allocates from block `at`, if there is one and it has room.
+priv fn MemoryType.take_from(mut t: MemoryType, at: u64, ty: u32, size: u64, alignment: u64, name: str) -> Option<Allocation> {
+    if t.blocks[at].heap.is_null() { return .None }
+    // One allocation has all of a personal block.
+    if t.blocks[at].is_personal && !t.blocks[at].list.is_empty() { return .None }
+    let .Some(piece) = t.blocks[at].list.take(size, alignment, .Linear, 1, name) else { return .None }
+    .Some(Allocation { heap: t.blocks[at].heap, offset: piece.offset, size, ty, block: at.to_u32(), chunk: piece.chunk })
+}
+
+priv fn MemoryType.allocate(mut t: MemoryType, device: bgpu_d3d12.ID3D12Device, ty: u32, size: u64, alignment: u64, sizes: bgpu_hal.vulkan.AllocationSizes, name: str) -> Allocation needs { bgpu_hal.Gpu } fails { bgpu_hal.vulkan.AllocationError } {
+    let is_host = t.properties.r#type != bgpu_d3d12.D3D12_HEAP_TYPE_DEFAULT
+    let block_size = sizes.block_size(is_host, t.shared_blocks)
+    if size > block_size {
+        let made = Block.new(device, t, size, true)?
+        let at = t.add(move made)
+        return t.take_from(at, ty, size, alignment, name) ?? fail bgpu_hal.vulkan.AllocationError.Internal("a block does not hold what it was made for")
+    }
+    let i = t.blocks.len()
+    while i > 0 {
+        i -= 1
+        if t.take_from(i, ty, size, alignment, name) is .Some(a) { return a }
+    }
+    let made = Block.new(device, t, block_size, false)?
+    let at = t.add(move made)
+    t.shared_blocks += 1
+    t.take_from(at, ty, size, alignment, name) ?? fail bgpu_hal.vulkan.AllocationError.Internal("Allocation that must succeed failed. This is a bug in the allocator.")
+}
+
+/// Finds room in a heap, and gives the number the allocation goes by.
+fn Allocator.allocate(mut a: Allocator, device: bgpu_d3d12.ID3D12Device, location: MemoryLocation, category: HeapCategory, size: u64, alignment: u64, name: str) -> u32 needs { bgpu_hal.Gpu } fails { bgpu_hal.vulkan.AllocationError } {
+    if size == 0 || !bgpu_hal.is_power_of_two(alignment) { fail bgpu_hal.vulkan.AllocationError.InvalidRequest }
+    for i in 0..a.types.len() {
+        if a.types[i].location != location || (a.types[i].category != HeapCategory.All && a.types[i].category != category) { continue }
+        let found = a.types[i].allocate(device, i.to_u32(), size, alignment, a.sizes, name)?
+        found.is_image = category != HeapCategory.Buffer
+        return a.allocations.insert(found)
+    }
+    fail bgpu_hal.vulkan.AllocationError.NoCompatibleMemoryType
+}
+
+fn Allocator.get(a: Allocator, at: u32) -> Allocation { a.allocations.items[at.to_u64() - 1] ?? Allocation {} }
+
+/// Gives back what a resource was placed in. The resource must be gone.
+fn Allocator.release(mut a: Allocator, at: u32) needs { bgpu_hal.Gpu } {
+    let .Some(x) = a.allocations.remove(at) else { return }
+    let ty = x.ty.to_u64()
+    let b = x.block.to_u64()
+    a.types[ty].blocks[b].list.release(x.chunk)
+    let is_personal = a.types[ty].blocks[b].is_personal
+    // The last block that is shared stays for what comes next.
+    if !a.types[ty].blocks[b].list.is_empty() || (!is_personal && a.types[ty].shared_blocks <= 1) { return }
+    if !is_personal { a.types[ty].shared_blocks -= 1 }
+    bgpu_hal.dx12.release(a.types[ty].blocks[b].heap.raw)
+    a.types[ty].blocks[b] = Block { list: bgpu_hal.vulkan.FreeList.new(0) }
+}
+
+fn Allocator.destroy(a: Allocator) needs { bgpu_hal.Gpu } { for t in a.types { for b in t.blocks { release(b.heap.raw) } } }
+
+/// How many buffers and textures have memory of it, and how much.
+fn Allocator.count(a: Allocator) -> bgpu_hal.MemoryCount {
+    let out = bgpu_hal.MemoryCount {}
+    for x in a.allocations.items { if x is .Some(m) { out.add(m.is_image, m.size) } }
+    out
+}
+
+fn Allocator.report(a: Allocator) -> bgpu_types.AllocatorReport {
+    let out = bgpu_types.AllocatorReport { allocations: [], blocks: [], total_allocated_bytes: 0, total_reserved_bytes: 0 }
+    for t in a.types {
+        for block in t.blocks {
+            if block.heap.is_null() { continue }
+            let first = out.allocations.len()
+            for k in block.list.chunks {
+                if k.size == 0 || k.use_ == bgpu_hal.vulkan.ChunkUse.Free { continue }
+                out.allocations.push(bgpu_types.AllocationReport { name: k.name.clone(), offset: k.offset, size: k.size })
+                out.total_allocated_bytes += k.size
+            }
+            out.blocks.push(bgpu_types.MemoryBlockReport { size: block.size, allocations: bgpu_types.U64Range { start: first, end: out.allocations.len() } })
+            out.total_reserved_bytes += block.size
+        }
+    }
+    out
+}
+
+/// A resource, and the number of its allocation: zero if it has a heap of its own.
+@derive(Copy) struct Placed { resource: bgpu_d3d12.ID3D12Resource, memory: u32 = 0 }
+
+/// Refuses an allocation that would leave less memory than the instance's threshold for new resources, and says what
+/// `desc` needs.
+priv fn Context.check_budget(c: Context, sizes: bgpu_hal.vulkan.AllocationSizes, desc: bgpu_d3d12.D3D12_RESOURCE_DESC, location: MemoryLocation) -> bgpu_d3d12.D3D12_RESOURCE_ALLOCATION_INFO needs { bgpu_hal.Gpu } fails { Refused } {
+    let info = c.raw.get_resource_allocation_info(0, [desc])
+    // Some versions of WARP say this of very large resources, and trying to make one would lose the device.
+    if info.size_in_bytes == 0 { fail Refused.OutOfMemory }
+    let .Some(threshold) = c.memory_budget_thresholds.for_resource_creation else { return info }
+    let on_device = location == MemoryLocation.GpuOnly
+    let group = if on_device || c.private_caps.memory_architecture is .Unified { bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP_LOCAL } else { bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL }
+    let video = c.query_video_memory_info(group)?
+    let wanted = std.num.max(info.size_in_bytes, if on_device { sizes.min_device } else { sizes.min_host })
+    if video.current_usage.saturating_add(wanted) >= video.budget / 100 * threshold.to_u64() { fail Refused.OutOfMemory }
+    info
+}
+
+/// Makes a resource in memory of the device's.
+fn Context.create_resource(c: Context, r: Refs, desc: bgpu_d3d12.D3D12_RESOURCE_DESC, location: MemoryLocation, state: bgpu_d3d12.D3D12_RESOURCE_STATES, name: str) -> Placed needs { bgpu_hal.Gpu } fails { Refused } {
+    std.sync.Shared.with_mutex(r.memory, |mut a: Allocator| -> Placed {
+        let info = c.check_budget(a.sizes, desc, location)?
+        if !c.private_caps.suballocation_supported { return Placed { resource: c.create_committed(desc, location, state)? } }
+        let memory = try { a.allocate(c.raw, location, HeapCategory.of(desc), info.size_in_bytes, info.alignment, name)? } catch { e => fail Refused.Allocator(e) }
+        let at = a.get(memory)
+        let made: bgpu_d3d12.ID3D12Resource = try { c.raw.create_placed_resource(at.heap, at.offset, desc, state, bgpu_d3d12.Ptr {})? } catch {
+            e => {
+                a.release(memory)
+                fail Refused.Call { what: "Placed resource creation", code: e.result }
+            }
+        }
+        Placed { resource: made, memory }
+    })
+}
+
+priv fn Context.create_committed(c: Context, desc: bgpu_d3d12.D3D12_RESOURCE_DESC, location: MemoryLocation, state: bgpu_d3d12.D3D12_RESOURCE_STATES) -> bgpu_d3d12.ID3D12Resource needs { bgpu_hal.Gpu } fails { Refused } {
+    let on_card = location == MemoryLocation.GpuOnly && c.private_caps.memory_architecture is .NonUnified
+    let properties = bgpu_d3d12.D3D12_HEAP_PROPERTIES {
+        r#type: bgpu_d3d12.D3D12_HEAP_TYPE_CUSTOM,
+        cpu_page_property: match location {
+            .GpuOnly => bgpu_d3d12.D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            .CpuToGpu => bgpu_d3d12.D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+            .GpuToCpu => bgpu_d3d12.D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        },
+        memory_pool_preference: if on_card { bgpu_d3d12.D3D12_MEMORY_POOL_L1 } else { bgpu_d3d12.D3D12_MEMORY_POOL_L0 },
+    }
+    let flags = if c.private_caps.heap_create_not_zeroed { bgpu_d3d12.D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { bgpu_d3d12.D3D12_HEAP_FLAG_NONE }
+    try { c.raw.create_committed_resource(properties, flags, desc, state, bgpu_d3d12.Ptr {})? } catch { e => fail Refused.Call { what: "Committed resource creation", code: e.result } }
+}
+
+/// Destroys a resource and gives back its memory.
+fn Context.free_resource(_c: Context, r: Refs, raw: u64, memory: u32) needs { bgpu_hal.Gpu } {
+    release(raw)
+    if memory != 0 { std.sync.Shared.with_mutex(r.memory, |mut a: Allocator| { a.release(memory) }) }
+}

@@ -1,0 +1,128 @@
+/// Cuts a block of memory into pieces and joins them again, ported from `gpu-allocator` 0.28 (Traverse Research, MIT or
+/// Apache-2.0).
+namespace bgpu_hal.vulkan
+
+/// `NonLinear` is an image whose texels the driver arranges.
+@derive(Copy, Eq) enum ChunkUse { Free, Linear, NonLinear }
+
+/// A piece. `next` and `prev` are its neighbours, plus one, and zero at an end.
+struct Chunk { size: u64, offset: u64, use_: ChunkUse = .Free, name: str = "", next: u32 = 0, prev: u32 = 0 }
+
+struct FreeList {
+    size: u64
+    allocated: u64 = 0
+    chunks: Vec<Chunk>
+    /// Places in `chunks` with nothing in them.
+    vacant: Vec<u32> = []
+    free: Vec<u32> = []
+}
+
+/// Where a piece is, and what `FreeList.release` knows it by.
+@derive(Copy) struct Piece { offset: u64, chunk: u32 }
+
+@inline priv fn align_down(n: u64, alignment: u64) -> u64 { n & ~(alignment - 1) }
+@inline priv fn align_up(n: u64, alignment: u64) -> u64 { align_down(n + alignment - 1, alignment) }
+
+fn FreeList.new(size: u64) -> FreeList {
+    let chunks: Vec<Chunk> = []
+    chunks.push(Chunk { size, offset: 0 })
+    FreeList { size, chunks: move chunks, free: [0] }
+}
+
+/// Whether the last byte of the first piece is on the page where the second starts.
+@inline priv fn shares_page(offset: u64, size: u64, next: u64, page: u64) -> bool { align_down(offset + size - 1, page) == align_down(next, page) }
+
+/// Whether two uses must not share a page.
+@inline priv fn conflicts(a: ChunkUse, b: ChunkUse) -> bool { a != ChunkUse.Free && b != ChunkUse.Free && a != b }
+
+/// Takes `size` bytes from the smallest free piece they fit in, or says there is none.
+fn FreeList.take(mut l: FreeList, size: u64, alignment: u64, use_: ChunkUse, granularity: u64, name: str) -> Option<Piece> {
+    if size > l.size - l.allocated { return .None }
+    let best: Option<u64> = .None
+    let best_offset: u64 = 0
+    let best_taken: u64 = 0
+    let best_size: u64 = 0
+    for i in 0..l.free.len() {
+        let c = l.free[i].to_u64()
+        let free_size = l.chunks[c].size
+        if free_size < size || (best is .Some && free_size >= best_size) { continue }
+        let start = l.chunks[c].offset
+        let offset = align_up(start, alignment)
+        let prev = l.chunks[c].prev
+        if prev != 0 {
+            let p = prev.to_u64() - 1
+            if shares_page(l.chunks[p].offset, l.chunks[p].size, offset, granularity) && conflicts(l.chunks[p].use_, use_) { offset = align_up(offset, granularity) }
+        }
+        let taken = offset - start + size
+        if taken > free_size { continue }
+        let next = l.chunks[c].next
+        if next != 0 {
+            let n = next.to_u64() - 1
+            if shares_page(offset, size, l.chunks[n].offset, granularity) && conflicts(use_, l.chunks[n].use_) { continue }
+        }
+        best = .Some(i)
+        best_offset = offset
+        best_taken = taken
+        best_size = free_size
+    }
+    let .Some(at) = best else { return .None }
+    let found = l.free[at]
+    let f = found.to_u64()
+    l.allocated += best_taken
+    if best_size == best_taken {
+        bgpu_hal.take_at(mut l.free, at)
+        l.chunks[f].use_ = use_
+        l.chunks[f].name = name.clone()
+        return .Some(Piece { offset: best_offset, chunk: found })
+    }
+    // The new piece goes in front of what stays free.
+    let prev = l.chunks[f].prev
+    let made = l.add(Chunk { size: best_taken, offset: l.chunks[f].offset, use_, name: name.clone(), next: found + 1, prev })
+    l.chunks[f].prev = made + 1
+    l.chunks[f].offset += best_taken
+    l.chunks[f].size -= best_taken
+    if prev != 0 { l.chunks[prev.to_u64() - 1].next = made + 1 }
+    .Some(Piece { offset: best_offset, chunk: made })
+}
+
+priv fn FreeList.add(mut l: FreeList, move c: Chunk) -> u32 {
+    if l.vacant.try_pop() is .Some(at) {
+        l.chunks[at.to_u64()] = move c
+        return at
+    }
+    l.chunks.push(move c)
+    l.chunks.len().to_u32() - 1
+}
+
+/// Gives a piece back, and joins it to the free ones beside it.
+fn FreeList.release(mut l: FreeList, chunk: u32) {
+    let c = chunk.to_u64()
+    l.allocated -= l.chunks[c].size
+    l.chunks[c].use_ = .Free
+    l.chunks[c].name = ""
+    l.free.push(chunk)
+    let next = l.chunks[c].next
+    if next != 0 && l.chunks[next.to_u64() - 1].use_ == ChunkUse.Free { l.join(chunk, next - 1) }
+    let prev = l.chunks[c].prev
+    if prev != 0 && l.chunks[prev.to_u64() - 1].use_ == ChunkUse.Free { l.join(prev - 1, chunk) }
+}
+
+/// Makes `right` part of `left`.
+priv fn FreeList.join(mut l: FreeList, left: u32, right: u32) {
+    let a = left.to_u64()
+    let b = right.to_u64()
+    for i in 0..l.free.len() {
+        if l.free[i] == right {
+            bgpu_hal.take_at(mut l.free, i)
+            break
+        }
+    }
+    let next = l.chunks[b].next
+    l.chunks[a].size += l.chunks[b].size
+    l.chunks[a].next = next
+    if next != 0 { l.chunks[next.to_u64() - 1].prev = left + 1 }
+    l.chunks[b].size = 0
+    l.vacant.push(right)
+}
+
+@inline fn FreeList.is_empty(l: FreeList) -> bool { l.allocated == 0 }

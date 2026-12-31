@@ -1,0 +1,190 @@
+/// Bind groups, shaders and pipelines in a browser.
+namespace bgpu_hal.web
+
+fn Device.create_bind_group_layout(d: Device, desc: bgpu_hal.BindGroupLayoutDescriptor) -> bgpu_hal.BindGroupLayout needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.list("entries", [layout_entry(e) for e in desc.entries])
+    bgpu_hal.BindGroupLayout { raw: d.make(.BindGroupLayout, j).to_u64() }
+}
+fn Device.destroy_bind_group_layout(_d: Device, layout: bgpu_hal.BindGroupLayout) needs { bgpu_hal.Gpu } { let_go(layout.raw) }
+
+priv fn layout_entry(e: bgpu_types.BindGroupLayoutEntry) -> str {
+    let j = Json.new()
+    j.number("binding", e.binding.to_u64())
+    j.number("visibility", e.visibility & 7)
+    let of = Json.new()
+    match e.ty {
+        .Buffer { ty, has_dynamic_offset, min_binding_size } => {
+            of.word("type", match ty { .Uniform => "uniform", .Storage { read_only } => if read_only { "read-only-storage" } else { "storage" } })
+            of.flag("hasDynamicOffset", has_dynamic_offset)
+            of.number("minBindingSize", min_binding_size ?? 0)
+            j.raw("buffer", of.done())
+        }
+        .Sampler(ty) => {
+            of.word("type", kebab(bnaga.rust_debug("$ty")))
+            j.raw("sampler", of.done())
+        }
+        .Texture { sample_type, view_dimension, multisampled } => {
+            of.word("sampleType", match sample_type { .Float { filterable } => if filterable { "float" } else { "unfilterable-float" }, .Depth => "depth", .Sint => "sint", .Uint => "uint" })
+            of.word("viewDimension", view_name(view_dimension))
+            of.flag("multisampled", multisampled)
+            j.raw("texture", of.done())
+        }
+        .StorageTexture { access, format, view_dimension } => {
+            of.word("access", kebab(bnaga.rust_debug("$access")))
+            of.word("format", format.name())
+            of.word("viewDimension", view_name(view_dimension))
+            j.raw("storageTexture", of.done())
+        }
+        // Their features are never offered.
+        .AccelerationStructure { .. } | .ExternalTexture => (),
+    }
+    j.done()
+}
+
+fn Device.create_pipeline_layout(d: Device, desc: bgpu_hal.PipelineLayoutDescriptor) -> bgpu_hal.PipelineLayout needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.list("bindGroupLayouts", [if l is .Some(x) { thing(x.raw) } else { "null" } for l in desc.bind_group_layouts])
+    if desc.immediate_size != 0 { j.number("immediateSize", desc.immediate_size.to_u64()) }
+    bgpu_hal.PipelineLayout { raw: d.make(.PipelineLayout, j).to_u64() }
+}
+fn Device.destroy_pipeline_layout(_d: Device, layout: bgpu_hal.PipelineLayout) needs { bgpu_hal.Gpu } { let_go(layout.raw) }
+
+/// JavaScript knows from the layout which of the lists each entry is of.
+fn Device.create_bind_group(d: Device, desc: bgpu_hal.BindGroupDescriptor) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.thing("layout", desc.layout.raw)
+    j.list("buffers", ["{\"buffer\":${thing(b.buffer.raw)},\"offset\":${b.offset},\"size\":${b.size}}" for b in desc.buffers])
+    j.list("samplers", [thing(s.raw) for s in desc.samplers])
+    j.list("textures", [thing(t.view.raw) for t in desc.textures])
+    j.list("entries", ["[${e.binding},${e.resource_index}]" for e in desc.entries])
+    bgpu_hal.BindGroup { raw: d.make(.BindGroup, j).to_u64() }
+}
+fn Device.destroy_bind_group(_d: Device, group: bgpu_hal.BindGroup) needs { bgpu_hal.Gpu } { let_go(group.raw) }
+
+/// The core already specialized this copy for the pipeline. Write the lengths it found as numbers:
+/// naga otherwise spells the array of an override as `array<name>`, without an element type.
+/// Only members of entry-point inputs and outputs need IO attributes. The browser checks them
+/// even on structures that are only used for storage, where e.g. a matrix cannot have a location.
+priv fn prepare_wgsl(mut m: bnaga.Module) {
+    let io = Vec.filled(m.types.items.len(), false)
+    for e in m.entry_points {
+        for arg in e.function.arguments { io[arg.ty.ix.to_u64()] = true }
+        if e.function.result is .Some(r) { io[r.ty.ix.to_u64()] = true }
+    }
+    for i in 0..m.types.items.len() {
+        let ty = m.types.items[i].inner
+        if ty is .Array { base, size, stride } && size is .Pending(_) && m.array_length(size) is .Some(n) {
+            m.types.items[i].inner = .Array { base, size: .Constant(n), stride }
+        }
+        if !io[i] && ty is .Struct { members, .. } {
+            for k in 0..members.len { m.types.members[(members.start + k).to_u64()].binding = .None }
+        }
+    }
+}
+
+/// A browser only reads WGSL, so what came in another language is written in it.
+fn Device.create_shader_module(d: Device, desc: bgpu_hal.ShaderModuleDescriptor, move shader: bgpu_hal.ShaderInput) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu } fails { bgpu_hal.ShaderError } {
+    let .Naga(s) = move shader else { fail bgpu_hal.ShaderError.Compilation("a browser only takes WGSL") }
+    prepare_wgsl(mut s.module)
+    let text = try { bnaga.wgsl_out.write(s.module, s.info, 0)? } catch { e => fail bgpu_hal.ShaderError.Compilation(e.text()) }
+    let label = std.bytes.of_str((desc.label ?? "").to_owned())
+    let code = std.bytes.of_str(text)
+    bgpu_hal.ShaderModule { raw: Js.shader(d.id, label, code).to_u64(), entry: s.module.entry_points.len().to_u32() }
+}
+fn Device.destroy_shader_module(_d: Device, module: bgpu_hal.ShaderModule) needs { bgpu_hal.Gpu } { let_go(module.raw) }
+
+/// The values of its overrides are in the shader already.
+priv fn stage(s: bgpu_hal.ProgrammableStage) -> Json {
+    let j = Json.new()
+    j.thing("module", s.module.raw)
+    // The writer can rename an entry point such as `read`. Let WebGPU pick the sole one in a specialized module.
+    if s.module.entry != 1 { j.text("entryPoint", s.entry_point) }
+    j
+}
+
+fn Device.create_compute_pipeline(d: Device, desc: bgpu_hal.ComputePipelineDescriptor) -> bgpu_hal.ComputePipeline needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.thing("layout", desc.layout.raw)
+    j.raw("compute", stage(desc.stage).done())
+    bgpu_hal.ComputePipeline { raw: d.make(.ComputePipeline, j).to_u64() }
+}
+fn Device.destroy_compute_pipeline(_d: Device, pipeline: bgpu_hal.ComputePipeline) needs { bgpu_hal.Gpu } { let_go(pipeline.raw) }
+
+fn Device.create_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescriptor) -> bgpu_hal.RenderPipeline needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.thing("layout", desc.layout.raw)
+    if desc.vertex_processor is .Standard { vertex_buffers, vertex_stage } {
+        let v = stage(vertex_stage)
+        v.list("buffers", [if b is .Some(x) { vertex_buffer(x) } else { "null" } for b in vertex_buffers])
+        j.raw("vertex", v.done())
+    }
+    let p = Json.new()
+    p.word("topology", kebab(bnaga.rust_debug("${desc.primitive.topology}")))
+    if desc.primitive.strip_index_format is .Some(f) { p.word("stripIndexFormat", kebab(bnaga.rust_debug("$f"))) }
+    p.word("frontFace", kebab(bnaga.rust_debug("${desc.primitive.front_face}")))
+    if desc.primitive.cull_mode is .Some(f) { p.word("cullMode", kebab(bnaga.rust_debug("$f"))) }
+    if desc.primitive.unclipped_depth { p.flag("unclippedDepth", true) }
+    j.raw("primitive", p.done())
+    if desc.depth_stencil is .Some(x) { j.raw("depthStencil", depth_stencil(x)) }
+    let m = Json.new()
+    m.number("count", desc.multisample.count.to_u64())
+    m.number("mask", desc.multisample.mask & 0xFFFF_FFFF)
+    m.flag("alphaToCoverageEnabled", desc.multisample.alpha_to_coverage_enabled)
+    j.raw("multisample", m.done())
+    if desc.fragment_stage is .Some(s) {
+        let f = stage(s)
+        f.list("targets", [if t is .Some(x) { color_target(x) } else { "null" } for t in desc.color_targets])
+        j.raw("fragment", f.done())
+    }
+    bgpu_hal.RenderPipeline { raw: d.make(.RenderPipeline, j).to_u64() }
+}
+fn Device.destroy_render_pipeline(_d: Device, pipeline: bgpu_hal.RenderPipeline) needs { bgpu_hal.Gpu } { let_go(pipeline.raw) }
+
+priv fn vertex_buffer(b: bgpu_hal.VertexBufferLayout) -> str {
+    let j = Json.new()
+    j.number("arrayStride", b.array_stride)
+    j.word("stepMode", kebab(bnaga.rust_debug("${b.step_mode}")))
+    j.list("attributes", ["{\"format\":\"${kebab(bnaga.rust_debug("${a.format}"))}\",\"offset\":${a.offset},\"shaderLocation\":${a.shader_location}}" for a in b.attributes])
+    j.done()
+}
+
+priv fn depth_stencil(x: bgpu_types.DepthStencilState) -> str {
+    let j = Json.new()
+    j.word("format", x.format.name())
+    if x.depth_write_enabled is .Some(on) { j.flag("depthWriteEnabled", on) }
+    if x.depth_compare is .Some(c) { j.word("depthCompare", kebab(bnaga.rust_debug("$c"))) }
+    j.raw("stencilFront", stencil_face(x.stencil.front))
+    j.raw("stencilBack", stencil_face(x.stencil.back))
+    j.number("stencilReadMask", x.stencil.read_mask.to_u64())
+    j.number("stencilWriteMask", x.stencil.write_mask.to_u64())
+    j.raw("depthBias", "${x.bias.constant}")
+    j.float("depthBiasSlopeScale", x.bias.slope_scale.to_f64())
+    j.float("depthBiasClamp", x.bias.clamp.to_f64())
+    j.done()
+}
+
+priv fn stencil_face(f: bgpu_types.StencilFaceState) -> str {
+    let j = Json.new()
+    j.word("compare", kebab(bnaga.rust_debug("${f.compare}")))
+    j.word("failOp", kebab(bnaga.rust_debug("${f.fail_op}")))
+    j.word("depthFailOp", kebab(bnaga.rust_debug("${f.depth_fail_op}")))
+    j.word("passOp", kebab(bnaga.rust_debug("${f.pass_op}")))
+    j.done()
+}
+
+priv fn color_target(t: bgpu_types.ColorTargetState) -> str {
+    let j = Json.new()
+    j.word("format", t.format.name())
+    if t.blend is .Some(b) { j.raw("blend", "{\"color\":${blend(b.color)},\"alpha\":${blend(b.alpha)}}") }
+    j.number("writeMask", t.write_mask.to_u64())
+    j.done()
+}
+
+priv fn blend(c: bgpu_types.BlendComponent) -> str {
+    let j = Json.new()
+    j.word("srcFactor", kebab(bnaga.rust_debug("${c.src_factor}")))
+    j.word("dstFactor", kebab(bnaga.rust_debug("${c.dst_factor}")))
+    j.word("operation", kebab(bnaga.rust_debug("${c.operation}")))
+    j.done()
+}

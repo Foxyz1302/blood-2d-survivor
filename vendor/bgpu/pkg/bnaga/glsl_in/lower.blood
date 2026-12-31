@@ -1,0 +1,284 @@
+/// Lowers a statement's expression tree into IR: naga's `lower_inner` in `context.rs`.
+namespace bnaga.glsl_in
+
+/// How an expression's value is used.
+@derive(Copy, Eq)
+priv enum ExprPos {
+    Lhs
+    Rhs
+    AccessBase { constant_index: bool }
+}
+
+priv fn maybe_access_base(pos: ExprPos, constant_index: bool) -> ExprPos {
+    if pos is .Lhs { return pos }
+    if pos is .AccessBase { constant_index: false } { return pos }
+    .AccessBase { constant_index }
+}
+
+/// Lowers the tree at `expr` and forgets the statement's trees.
+priv fn lower(mut p: Front, expr: u32, pos: ExprPos) -> (Option<bnaga.ExprId>, bnaga.Span) fails { Error } {
+    let result = lower_inner(mut p, expr, pos)?
+    p.hir.truncate(p.frame.hir_base)
+    result
+}
+
+priv fn lower_expect(mut p: Front, expr: u32, pos: ExprPos) -> (bnaga.ExprId, bnaga.Span) fails { Error } {
+    let result = lower_value(mut p, expr, pos)?
+    p.hir.truncate(p.frame.hir_base)
+    result
+}
+
+/// Lowers a tree that must have a value.
+priv fn lower_value(mut p: Front, expr: u32, pos: ExprPos) -> (bnaga.ExprId, bnaga.Span) fails { Error } {
+    let (found, meta) = lower_inner(mut p, expr, pos)?
+    let .Some(id) = found else { fail semantic_str("Expression returns void", meta) }
+    (id, meta)
+}
+
+priv fn access_index(mut p: Front, base: bnaga.ExprId, index: u32, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    add_expression(mut p, .AccessIndex { base, index }, meta)?
+}
+
+priv fn binary_expr(mut p: Front, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    add_expression(mut p, .Binary { op, left, right }, meta)?
+}
+
+priv fn literal_expr(mut p: Front, l: bnaga.Literal, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    add_expression(mut p, .Literal(l), meta)?
+}
+
+priv fn splat_expr(mut p: Front, size: bnaga.VectorSize, value: bnaga.ExprId, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    add_expression(mut p, .Splat { size, value }, meta)?
+}
+
+priv fn lower_store(mut p: Front, pointer: bnaga.ExprId, value: bnaga.ExprId, meta: bnaga.Span) fails { Error } {
+    if local_expr(p, pointer) is .Some(.Swizzle { size, vector, pattern }) {
+        let target = vector
+        if local_expr(p, vector) is .Some(.Load { pointer: inner }) { target = inner }
+        for index in 0..size.count() {
+            let dst = access_index(mut p, target, pattern_at(pattern, index.to_u64()).index(), meta)?
+            let src = access_index(mut p, value, index, meta)?
+            emit_restart(mut p)
+            push_stmt(mut p, .Store { pointer: dst, value: src }, meta)
+        }
+        return
+    }
+    emit_restart(mut p)
+    push_stmt(mut p, .Store { pointer, value }, meta)
+}
+
+/// The value of a tree, or none for a call to a `void` function.
+priv fn lower_inner(mut p: Front, expr: u32, pos: ExprPos) -> (Option<bnaga.ExprId>, bnaga.Span) fails { Error } {
+    let node = hir(p, expr)
+    let meta = node.meta
+    let lhs = pos is .Lhs
+    let handle: bnaga.ExprId = match node.kind {
+        .Access { base, index } => lower_access(mut p, pos, base, index, meta)?
+        .Select { base, field } => {
+            let (object, _) = lower_value(mut p, base, pos)?
+            field_selection(mut p, pos, object, name_of(p, field), meta)?
+        }
+        .Literal(l) if !lhs => literal_expr(mut p, l, meta)?
+        .Binary { left, op, right } if !lhs => lower_binary(mut p, left, op, right, meta)?
+        .Unary { op, expr: operand } if !lhs => lower_unary(mut p, op, operand, meta)?
+        .Variable(var) => lower_variable(mut p, pos, var, meta)?
+        .Call { target, args } if !lhs => return (function_or_constructor_call(mut p, target, args, meta)?, meta)
+        .Conditional { condition, accept, reject } if !lhs => lower_conditional(mut p, pos, condition, accept, reject, meta)?
+        .Assign { tgt, value } if !lhs => lower_assign(mut p, tgt, value, meta)?
+        .PrePostfix { op, postfix, expr: operand } if !lhs => lower_pre_postfix(mut p, op, postfix, operand, meta)?
+        .Method { expr: object, name, args } if !lhs => lower_method(mut p, pos, object, name, args, meta)?
+        .Sequence(run) if !lhs => {
+            let last = bnaga.ExprId { ix: 0 }
+            for i in 0..run.len {
+                let (value, _) = lower_value(mut p, hir_item(p, run, i), .Rhs)?
+                last = value
+            }
+            last
+        }
+        _ => fail semantic("${hir_debug(p, expr)} cannot be in the left hand side", meta)
+    }
+    (.Some(handle), meta)
+}
+
+priv fn lower_access(mut p: Front, pos: ExprPos, base: u32, subscript: u32, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let (index, _) = lower_value(mut p, subscript, .Rhs)?
+    let constant_index: Option<u32> = .None
+    if !(pos is .Lhs) {
+        // naga reads the index from the function's arena even in a constant context.
+        if p.s.const_u32(index, false) is .Ok(v) { constant_index = .Some(v) }
+    }
+    let (object, _) = lower_value(mut p, base, maybe_access_base(pos, constant_index.is_some()))?
+    let pointer = bnaga.ExprId { ix: 0 }
+    if constant_index is .Some(k) {
+        pointer = access_index(mut p, object, k, meta)?
+    } else {
+        pointer = add_expression(mut p, .Access { base: object, index }, meta)?
+    }
+    if pos is .Rhs {
+        let resolved = resolve_type(mut p, pointer, meta)?
+        if resolved is .Pointer { .. } | .ValuePointer { .. } {
+            return add_expression(mut p, .Load { pointer }, meta)?
+        }
+    }
+    pointer
+}
+
+priv fn lower_variable(mut p: Front, pos: ExprPos, var: VarRef, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    if pos is .Lhs {
+        if !var.mutable { push_error(mut p, semantic_str("Variable cannot be used in LHS position", meta)) }
+        return var.expr
+    }
+    if pos is .AccessBase { constant_index } {
+        if !constant_index && var.constant is .Some((constant, ty)) {
+            let init = add_expression(mut p, .Constant(constant), bnaga.Span {})?
+            p.s.b.f.locals.push(bnaga.LocalVariable { name: .None, ty, init: .Some(init), span: bnaga.Span {} })
+            let local = bnaga.LocalId { ix: (p.s.b.f.locals.len() - 1).to_u32() }
+            return add_expression(mut p, .LocalVariable(local), bnaga.Span {})?
+        }
+        return var.expr
+    }
+    if var.load { return add_expression(mut p, .Load { pointer: var.expr }, meta)? }
+    if p.frame.is_const {
+        if var.constant is .Some((constant, _)) { return add_expression(mut p, .Constant(constant), meta)? }
+        // As naga, this looks in the function's arena.
+        if local_expr(p, var.expr) is .Some(.Override(o)) { return add_expression(mut p, .Override(o), meta)? }
+    }
+    var.expr
+}
+
+priv fn lower_unary(mut p: Front, op: bnaga.UnaryOp, operand: u32, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let (expr, _) = lower_value(mut p, operand, .Rhs)?
+    if resolve_type(mut p, expr, meta)? is .Matrix { scalar, .. } {
+        let .Some(minus_one) = minus_one(scalar) else {
+            fail semantic("Cannot apply operator ${unary_debug(op)} to type ${scalar_debug(scalar)}", meta)
+        }
+        let lhs = literal_expr(mut p, minus_one, meta)?
+        return binary_expr(mut p, .Multiply, lhs, expr, meta)?
+    }
+    add_expression(mut p, .Unary { op, expr }, meta)?
+}
+
+priv fn minus_one(s: bnaga.Scalar) -> Option<bnaga.Literal> {
+    match s.kind {
+        .Float => .Some(if s.width == 8 { .F64(-1.0) } else if s.width == 2 { .F16(0xBC00) } else { .F32(-1.0) })
+        .Sint => .Some(if s.width == 8 { .I64(-1) } else if s.width == 2 { .I16(-1) } else { .I32(-1) })
+        .AbstractInt => .Some(.AbstractInt(-1))
+        .AbstractFloat => .Some(.AbstractFloat(-1.0))
+        _ => .None
+    }
+}
+
+priv fn one_of(s: bnaga.Scalar) -> Option<bnaga.Literal> {
+    match s.kind {
+        .Float => .Some(if s.width == 8 { .F64(1.0) } else if s.width == 2 { .F16(0x3C00) } else { .F32(1.0) })
+        .Sint => .Some(if s.width == 8 { .I64(1) } else if s.width == 2 { .I16(1) } else { .I32(1) })
+        .Uint => .Some(if s.width == 8 { .U64(1) } else if s.width == 2 { .U16(1) } else { .U32(1) })
+        .Bool => .Some(.Bool(true))
+        .AbstractInt => .Some(.AbstractInt(1))
+        .AbstractFloat => .Some(.AbstractFloat(1.0))
+    }
+}
+
+priv fn lower_conditional(mut p: Front, pos: ExprPos, chosen: u32, first: u32, second: u32, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    let (condition, _) = lower_value(mut p, chosen, .Rhs)?
+    let outer = begin_body(mut p)
+    let (yes, yes_meta) = lower_value(mut p, first, pos)?
+    let accept_body = end_body(mut p, outer)
+    let outer = begin_body(mut p)
+    let (no, no_meta) = lower_value(mut p, second, pos)?
+    let reject_body = end_body(mut p, outer)
+    let a = expr_scalar(mut p, yes, yes_meta)?
+    let b = expr_scalar(mut p, no, no_meta)?
+    if a is .Some(x) && b is .Some(y) && type_power(x) is .Some(px) && type_power(y) is .Some(py) {
+        if px < py {
+            let outer = reopen_body(mut p, accept_body)
+            yes = conversion(mut p, yes, yes_meta, y)?
+            accept_body = end_body(mut p, outer)
+        } else if px > py {
+            let outer = reopen_body(mut p, reject_body)
+            no = conversion(mut p, no, no_meta, x)?
+            reject_body = end_body(mut p, outer)
+        }
+    }
+    let ty = resolve_type_id(mut p, yes, yes_meta)?
+    p.s.b.f.locals.push(bnaga.LocalVariable { name: .None, ty, init: .None, span: meta })
+    let local = bnaga.LocalId { ix: (p.s.b.f.locals.len() - 1).to_u32() }
+    let pointer = add_expression(mut p, .LocalVariable(local), meta)?
+    let outer = reopen_body(mut p, accept_body)
+    push_stmt(mut p, .Store { pointer, value: yes }, yes_meta)
+    let accept = close_run(mut p, end_body(mut p, outer))
+    let outer = reopen_body(mut p, reject_body)
+    push_stmt(mut p, .Store { pointer, value: no }, no_meta)
+    let reject = close_run(mut p, end_body(mut p, outer))
+    push_stmt(mut p, .If { condition, accept, reject }, meta)
+    add_expression(mut p, .Load { pointer }, meta)?
+}
+
+priv fn lower_assign(mut p: Front, tgt: u32, source: u32, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let (pointer, ptr_meta) = lower_value(mut p, tgt, .Lhs)?
+    let (value, value_meta) = lower_value(mut p, source, .Rhs)?
+    let ty = resolve_type(mut p, pointer, ptr_meta)?
+    if ty is .Pointer { base, .. } { ty = type_inner(p, base) }
+    if scalar_of(ty) is .Some(scalar) { value = implicit_conversion(mut p, value, value_meta, scalar)? }
+    lower_store(mut p, pointer, value, meta)?
+    value
+}
+
+priv fn lower_pre_postfix(mut p: Front, op: bnaga.BinaryOp, postfix: bool, operand: u32, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    let (pointer, _) = lower_value(mut p, operand, .Lhs)?
+    let left = pointer
+    if !(local_expr(p, pointer) is .Some(.Swizzle { .. })) { left = add_expression(mut p, .Load { pointer }, meta)? }
+    let ty = resolve_type(mut p, left, meta)?
+    let literal: Option<bnaga.Literal> = .None
+    let rows: Option<bnaga.VectorSize> = .None
+    let columns: Option<bnaga.VectorSize> = .None
+    match ty {
+        .Scalar(s) => literal = one_of(s)
+        .Vector { size, scalar } => {
+            literal = one_of(scalar)
+            rows = .Some(size)
+        }
+        .Matrix { columns: c, rows: r, scalar } => {
+            literal = one_of(scalar)
+            rows = .Some(r)
+            columns = .Some(c)
+        }
+        _ => {}
+    }
+    let .Some(literal) = literal else {
+        push_error(mut p, semantic_str("Increment/decrement only works on scalar/vector/matrix", meta))
+        return left
+    }
+    let right = literal_expr(mut p, literal, meta)?
+    if rows is .Some(size) {
+        right = splat_expr(mut p, size, right, meta)?
+        if columns is .Some(count) {
+            let matrix = insert_type(mut p, .None, ty, meta)
+            let components: Vec<bnaga.ExprId> = []
+            for _ in 0..count.count() { components.push(right) }
+            right = add_compose(mut p, matrix, components, meta)?
+        }
+    }
+    let value = binary_expr(mut p, op, left, right, meta)?
+    lower_store(mut p, pointer, value, meta)?
+    if postfix { left } else { value }
+}
+
+priv fn lower_method(mut p: Front, pos: ExprPos, object: u32, name: u32, args: bnaga.Run, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    for i in 0..args.len { let _ = lower_value(mut p, hir_item(p, args, i), .Rhs)? }
+    let method = name_of(p, name)
+    if method != "length" { fail semantic("unknown method '$method'", meta) }
+    if args.len != 0 { push_error(mut p, semantic_str(".length() doesn't take any arguments", meta)) }
+    let (array, _) = lower_value(mut p, object, pos)?
+    let ty = resolve_type(mut p, array, meta)?
+    if ty is .Array { size: .Constant(size), .. } {
+        let length = literal_expr(mut p, .U32(size), meta)?
+        return forced_conversion(mut p, length, meta, bnaga.I32)?
+    }
+    let length = add_expression(mut p, .ArrayLength(array), meta)?
+    conversion(mut p, length, meta, bnaga.I32)?
+}

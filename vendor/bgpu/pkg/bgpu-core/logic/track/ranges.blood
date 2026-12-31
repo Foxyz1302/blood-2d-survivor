@@ -1,0 +1,182 @@
+/// A pool of lists of ranges of array layers, each range with a state.
+///
+/// A texture whose parts are in different states has a slot here, with one list for each mip level. Ranges are kept in
+/// order and do not overlap. All lists share their memory, so that a texture allocates nothing of its own.
+namespace bgpu_core
+
+/// The most mip levels a slot has room for.
+priv const MIPS: u64 = 16
+/// The end of a list.
+priv const NIL: u32 = 0xFFFF_FFFF
+
+/// The layers from `start` up to `end` are in `state`.
+@derive(Copy) struct Layers { start: u32, end: u32, state: u32, next: u32 }
+
+struct RangePool {
+    /// The first range of each mip level, `MIPS` for each slot.
+    heads: Vec<u32> = []
+    nodes: Vec<Layers> = []
+    free_slots: Vec<u32> = []
+    /// Nodes to use again, linked by `next`.
+    free: u32 = 0xFFFF_FFFF
+}
+
+/// Part of a list: from the node `first` up to, and not including, `after`.
+@derive(Copy) struct Isolated { first: u32, after: u32 }
+
+fn RangePool.clear(mut p: RangePool) {
+    p.heads.clear()
+    p.nodes.clear()
+    p.free_slots.clear()
+    p.free = NIL
+}
+
+@inline fn RangePool.at(p: RangePool, node: u32) -> Layers { p.nodes[node.to_u64()] }
+
+@inline fn RangePool.head(p: RangePool, slot: u32, mip: u32) -> u32 { p.heads[slot.to_u64() * MIPS + mip.to_u64()] }
+
+fn RangePool.node(mut p: RangePool, start: u32, end: u32, state: u32, next: u32) -> u32 {
+    if p.free == NIL {
+        p.nodes.push(Layers { start, end, state, next })
+        return (p.nodes.len() - 1).to_u32()
+    }
+    let n = p.free
+    p.free = p.at(n).next
+    p.nodes[n.to_u64()] = Layers { start, end, state, next }
+    n
+}
+
+fn RangePool.empty_slot(mut p: RangePool) -> u32 {
+    if p.free_slots.is_empty() {
+        for _ in 0..MIPS { p.heads.push(NIL) }
+        return (p.heads.len() / MIPS - 1).to_u32()
+    }
+    let last = p.free_slots.len() - 1
+    let slot = p.free_slots[last]
+    p.free_slots.truncate(last)
+    slot
+}
+
+/// A slot with every layer of every mip level in `state`.
+fn RangePool.slot(mut p: RangePool, extent: TextureExtent, state: u32) -> u32 {
+    let slot = p.empty_slot()
+    for mip in 0..extent.mips {
+        let n = p.node(0, extent.layers, state, NIL)
+        p.heads[slot.to_u64() * MIPS + mip.to_u64()] = n
+    }
+    slot
+}
+
+/// A copy of a slot of another pool.
+fn RangePool.copy_slot(mut p: RangePool, other: RangePool, from: u32, extent: TextureExtent) -> u32 {
+    let slot = p.empty_slot()
+    for mip in 0..extent.mips {
+        let last = NIL
+        let c = other.head(from, mip)
+        while c != NIL {
+            let r = other.at(c)
+            let n = p.node(r.start, r.end, r.state, NIL)
+            p.link(slot, mip, last, n)
+            last = n
+            c = r.next
+        }
+    }
+    slot
+}
+
+fn RangePool.release(mut p: RangePool, slot: u32, extent: TextureExtent) {
+    for mip in 0..extent.mips {
+        let c = p.head(slot, mip)
+        while c != NIL {
+            let next = p.at(c).next
+            p.nodes[c.to_u64()].next = p.free
+            p.free = c
+            c = next
+        }
+        p.heads[slot.to_u64() * MIPS + mip.to_u64()] = NIL
+    }
+    p.free_slots.push(slot)
+}
+
+/// Puts `node` after `before`, or first if that is `NIL`.
+@inline
+fn RangePool.link(mut p: RangePool, slot: u32, mip: u32, before: u32, node: u32) {
+    if before == NIL { p.heads[slot.to_u64() * MIPS + mip.to_u64()] = node } else { p.nodes[before.to_u64()].next = node }
+}
+
+/// Joins neighbours in the same state.
+fn RangePool.coalesce(mut p: RangePool, slot: u32, mip: u32) {
+    let c = p.head(slot, mip)
+    while c != NIL {
+        let r = p.at(c)
+        if r.next == NIL { return }
+        let n = p.at(r.next)
+        if n.start != r.end || n.state != r.state {
+            c = r.next
+            continue
+        }
+        p.nodes[c.to_u64()] = Layers { end: n.end, next: n.next, ..r }
+        p.nodes[r.next.to_u64()].next = p.free
+        p.free = r.next
+    }
+}
+
+/// Splits ranges so that some of them cover exactly the layers from `start` up to `end`, which it answers. Layers that
+/// were in no range get `missing`.
+fn RangePool.isolate(mut p: RangePool, slot: u32, mip: u32, start: u32, end: u32, missing: u32) -> Isolated {
+    let before = NIL
+    let c = p.head(slot, mip)
+    while c != NIL && p.at(c).end <= start {
+        before = c
+        c = p.at(c).next
+    }
+    if c == NIL {
+        let n = p.node(start, end, missing, NIL)
+        p.link(slot, mip, before, n)
+        return Isolated { first: n, after: NIL }
+    }
+    let r = p.at(c)
+    if r.start < start {
+        let left = p.node(r.start, start, r.state, c)
+        p.nodes[c.to_u64()].start = start
+        p.link(slot, mip, before, left)
+        before = left
+    }
+    let from = before
+    let at = start
+    while at < end {
+        if c == NIL || p.at(c).start >= end {
+            let n = p.node(at, end, missing, c)
+            p.link(slot, mip, before, n)
+            before = n
+            break
+        }
+        let r = p.at(c)
+        if r.start > at {
+            let n = p.node(at, r.start, missing, c)
+            p.link(slot, mip, before, n)
+            before = n
+        }
+        if r.end > end {
+            let n = p.node(r.start, end, r.state, c)
+            p.nodes[c.to_u64()].start = end
+            p.link(slot, mip, before, n)
+            before = n
+            break
+        }
+        at = r.end
+        before = c
+        c = r.next
+    }
+    Isolated { first: if from == NIL { p.head(slot, mip) } else { p.at(from).next }, after: p.at(before).next }
+}
+
+/// Puts the layers from `start` up to `end` in `state`.
+fn RangePool.fill(mut p: RangePool, slot: u32, mip: u32, start: u32, end: u32, state: u32) {
+    let part = p.isolate(slot, mip, start, end, bgpu_types.TextureUses.UNKNOWN)
+    let c = part.first
+    while c != part.after {
+        p.nodes[c.to_u64()].state = state
+        c = p.at(c).next
+    }
+}

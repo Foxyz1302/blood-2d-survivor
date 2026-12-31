@@ -1,0 +1,322 @@
+/// Global variables, and the inputs and outputs of the entry point.
+namespace bnaga.glsl_out
+
+priv fn stage_text(s: bnaga.ShaderStage) -> view str fails { Error } {
+    match s {
+        .Vertex => "vs"
+        .Fragment => "fs"
+        .Compute => "cs"
+        _ => fail unsupported("this shader stage")
+    }
+}
+
+/// Resources are named after their binding, so that the host can find them.
+priv fn put_global_name(mut w: Writer, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let v = c.m.globals[id.ix.to_u64()]
+    if v.binding is .Some(b) {
+        w.out.push("_group_")
+        number(mut w.out, b.group)
+        w.out.push("_binding_")
+        number(mut w.out, b.binding)
+        w.out.push("_")
+        w.out.push(stage_text(c.entry.stage)?)
+    } else if v.space is .Immediate {
+        w.out.push("_immediates_binding_")
+        w.out.push(stage_text(c.entry.stage)?)
+    } else { w.out.push(w.names.global(id)) }
+}
+
+/// [[put_global_name]], kept for the host.
+priv fn put_reflected_name(mut w: Writer, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let start = w.out.len()
+    put_global_name(mut w, c, id)?
+    let name: view str = w.out[start..]
+    let kept = name.to_owned()
+    w.global_names[id.ix.to_u64()] = kept
+}
+
+priv fn mapped_binding(c: Ctx, binding: Option<bnaga.ResourceBinding>) -> Option<u8> {
+    if !c.o.version.has_explicit_locations() { return .None }
+    let .Some(from) = binding else { return .None }
+    for r in c.o.binding_map { if r.from == from { return .Some(r.to) } }
+    .None
+}
+
+priv fn put_global(mut w: Writer, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let v = c.m.globals[id.ix.to_u64()]
+    match c.m.types.inner(v.ty) {
+        .Image { dim, arrayed, class } => {
+            put_image_global(mut w, c, v, dim, arrayed, class)?
+            put_reflected_name(mut w, c, id)?
+            w.out.push(";\n")
+        }
+        // GLSL has only textures, which bring their sampler with them.
+        .Sampler { .. } => return
+        _ => put_other_global(mut w, c, id)?
+    }
+    w.out.push("\n")
+}
+
+/// Everything before the name of a texture.
+priv fn put_image_global(mut w: Writer, c: Ctx, v: bnaga.GlobalVariable, dim: bnaga.ImageDimension, arrayed: bool, class: bnaga.ImageClass) fails { Error } {
+    let binding = mapped_binding(c, v.binding)
+    if binding.is_some() || class is .Storage { .. } {
+        w.out.push("layout(")
+        if binding is .Some(n) { w.out.push("binding = $n") }
+        if class is .Storage { format, .. } {
+            if binding.is_some() { w.out.push(",") }
+            w.out.push(format_text(format)?)
+        }
+        w.out.push(") ")
+    }
+    if class is .Storage { access, .. } { put_access(mut w.out, access) }
+    w.out.push("uniform ")
+    // OpenGL ES has no 1D textures.
+    put_image_type(mut w.out, c, if dim is .D1 && c.o.version.is_es() { .D2 } else { dim }, arrayed, class)?
+    w.out.push(" ")
+}
+
+/// With both `readonly` and `writeonly`, a shader could only ask for the size.
+priv fn put_access(mut out: str, access: u32) {
+    if access & bnaga.ACCESS_ATOMIC != 0 { return }
+    if access & bnaga.ACCESS_STORE == 0 { out.push("readonly ") }
+    if access & bnaga.ACCESS_LOAD == 0 { out.push("writeonly ") }
+}
+
+priv fn put_layout(mut w: Writer, c: Ctx, v: bnaga.GlobalVariable) fails { Error } {
+    let memory: view str = ""
+    if v.space is .Uniform { memory = "std140" }
+    if v.space is .Storage { .. } {
+        // `GL_ARB_shader_storage_buffer_object` adds it to 400.
+        if !c.o.version.at_least(400, 310) { fail custom("Storage address space requires std430 layout support") }
+        memory = "std430"
+    }
+    let binding = mapped_binding(c, v.binding)
+    if memory == "" && binding.is_none() { return }
+    w.out.push("layout(")
+    w.out.push(memory)
+    if binding is .Some(n) {
+        if memory != "" { w.out.push(", ") }
+        w.out.push("binding = $n")
+    }
+    w.out.push(") ")
+}
+
+priv fn put_other_global(mut w: Writer, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let v = c.m.globals[id.ix.to_u64()]
+    put_layout(mut w, c, v)?
+    match v.space {
+        .Storage { access } => {
+            put_access(mut w.out, access)
+            if v.memory & bnaga.MEMORY_COHERENT != 0 { w.out.push("coherent ") }
+            if v.memory & bnaga.MEMORY_VOLATILE != 0 { w.out.push("volatile ") }
+            w.out.push("buffer ")
+            put_block(mut w, c, id, v.ty)?
+        }
+        .Uniform => {
+            w.out.push("uniform ")
+            put_block(mut w, c, id, v.ty)?
+        }
+        .Private => {
+            put_plain_global(mut w, c, id, v.ty)?
+            if has_zero(c.m.types, v.ty) {
+                w.out.push(" = ")
+                if v.init is .Some(e) { put_const(mut w, c, e, true)? } else { put_zero(mut w, c, v.ty)? }
+            }
+        }
+        .WorkGroup => {
+            w.out.push("shared ")
+            put_plain_global(mut w, c, id, v.ty)?
+        }
+        .Immediate => {
+            w.out.push("uniform ")
+            put_plain_global(mut w, c, id, v.ty)?
+        }
+        _ => fail unsupported("global variables in this address space")
+    }
+    w.out.push(";\n")
+}
+
+priv fn put_plain_global(mut w: Writer, c: Ctx, id: bnaga.GlobalId, ty: bnaga.TypeId) fails { Error } {
+    put_type(mut w, c, ty)?
+    w.out.push(" ")
+    put_reflected_name(mut w, c, id)?
+    put_lengths_of(mut w.out, c, ty)?
+}
+
+/// An interface block. A struct that ends in a runtime array gives it its members; anything else is
+/// its only member, which GLSL then lets the shader name without the block.
+priv fn put_block(mut w: Writer, c: Ctx, id: bnaga.GlobalId, ty: bnaga.TypeId) fails { Error } {
+    // Two underscores in a row are reserved.
+    let base: view str = w.names.ty(ty)
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '_' { end -= 1 }
+    let block = "${base[0..end]}_block_${w.blocks}${stage_name(c.entry.stage)}"
+    w.blocks += 1
+    w.out.push(block)
+    w.global_names[id.ix.to_u64()] = block
+    if c.m.types.inner(ty) is .Struct { members, .. } && is_block_only(c, members) {
+        w.out.push(" ")
+        put_struct_body(mut w, c, members)?
+        w.out.push(" ")
+        put_global_name(mut w, c, id)?
+    } else {
+        w.out.push(" { ")
+        put_type(mut w, c, ty)?
+        w.out.push(" ")
+        put_global_name(mut w, c, id)?
+        put_lengths_of(mut w.out, c, ty)?
+        w.out.push("; }")
+    }
+}
+
+priv fn stage_name(s: bnaga.ShaderStage) -> view str {
+    match s {
+        .Vertex => "Vertex"
+        .Task => "Task"
+        .Mesh => "Mesh"
+        .Fragment => "Fragment"
+        .Compute => "Compute"
+        .RayGeneration => "RayGeneration"
+        .Miss => "Miss"
+        .AnyHit => "AnyHit"
+        .ClosestHit => "ClosestHit"
+    }
+}
+
+// ---------------------------------------------------------------- inputs and outputs
+
+/// GLSL's name for what the pipeline supplies, or takes if `output`.
+priv fn built_in_text(c: Ctx, b: bnaga.BuiltIn, output: bool) -> view str fails { Error } {
+    match b {
+        .Position { .. } => if output { "gl_Position" } else { "gl_FragCoord" }
+        .ViewIndex => if c.o.version.is_webgl() { "gl_ViewID_OVR" } else { "uint(gl_ViewIndex)" }
+        .BaseInstance => "uint(gl_BaseInstance)"
+        .BaseVertex => "uint(gl_BaseVertex)"
+        .ClipDistances => "gl_ClipDistance"
+        .CullDistance => "gl_CullDistance"
+        .InstanceIndex => if has_flag(c, DRAW_PARAMETERS) { "(uint(gl_InstanceID) + uint(gl_BaseInstanceARB))" } else {
+            "(uint(gl_InstanceID) + naga_vs_first_instance)"
+        }
+        .PointSize => "gl_PointSize"
+        .VertexIndex => "uint(gl_VertexID)"
+        .DrawIndex => "gl_DrawID"
+        .FragDepth => "gl_FragDepth"
+        .PointCoord => "gl_PointCoord"
+        .FrontFacing => "gl_FrontFacing"
+        .PrimitiveIndex => "uint(gl_PrimitiveID)"
+        .Barycentric { perspective } => if perspective { "gl_BaryCoordEXT" } else { "gl_BaryCoordNoPerspEXT" }
+        .SampleIndex => "gl_SampleID"
+        .SampleMask => if output { "gl_SampleMask" } else { "gl_SampleMaskIn" }
+        .GlobalInvocationId => "gl_GlobalInvocationID"
+        .LocalInvocationId => "gl_LocalInvocationID"
+        .LocalInvocationIndex => "gl_LocalInvocationIndex"
+        .WorkGroupId => "gl_WorkGroupID"
+        .WorkGroupSize => "gl_WorkGroupSize"
+        .NumWorkGroups => "gl_NumWorkGroups"
+        .NumSubgroups => "gl_NumSubgroups"
+        .SubgroupId => "gl_SubgroupID"
+        .SubgroupSize => "gl_SubgroupSize"
+        .SubgroupInvocationId => "gl_SubgroupInvocationID"
+        _ => fail unsupported("built-in values of mesh shaders and ray tracing")
+    }
+}
+
+/// The name of an input or output. Those with a location are named after it and the stages it connects.
+priv fn put_varying_name(mut out: str, c: Ctx, binding: Option<bnaga.Binding>, output: bool) fails { Error } {
+    match binding {
+        .None => fail unsupported("an input or output without a binding")
+        .Some(.BuiltIn(b)) => out.push(built_in_text(c, b, output)?)
+        .Some(.Location { blend_src: .Some(1), .. }) => out.push("_fs2p_location1")
+        .Some(.Location { location, .. }) => {
+            out.push(match c.entry.stage {
+                .Vertex => if output { "_vs2fs_location" } else { "_p2vs_location" }
+                .Fragment => if output { "_fs2p_location" } else { "_vs2fs_location" }
+                _ => fail unsupported("locations in this shader stage")
+            })
+            number(mut out, location)
+        }
+    }
+}
+
+/// Declares an argument or the result of the entry point, a struct member by member. What the pipeline
+/// supplies is declared already.
+priv fn put_varying(mut w: Writer, c: Ctx, binding: Option<bnaga.Binding>, ty: bnaga.TypeId, output: bool) fails { Error } {
+    if c.m.types.inner(ty) is .Struct { members, .. } {
+        for k in 0..members.len {
+            let f = c.m.types.member(members, k)
+            put_varying(mut w, c, f.binding, f.ty, output)?
+        }
+        return
+    }
+    match binding {
+        .None => {}
+        .Some(.BuiltIn(.Position { invariant: true })) => {
+            // Only what a shader writes can be invariant, and OpenGL ES insists.
+            if c.o.version.is_es() && c.entry.stage is .Fragment { return }
+            w.out.push("invariant ")
+            w.out.push(if output { "gl_Position;\n" } else { "gl_FragCoord;\n" })
+        }
+        .Some(.BuiltIn(.ClipDistances)) => {
+            let .Array { size, .. } = c.m.types.inner(ty) else { fail unsupported("clip distances that are not an array") }
+            let n: u32 = match c.m.array_len(size) {
+                .Known(n) => n
+                .Unresolved => fail .ArraySizeNotResolved
+                .NotPositive => fail .ArraySizeNotPositive
+                .Dynamic => fail unsupported("a runtime array of clip distances")
+            }
+            w.clip_distances = n
+            w.out.push("out float gl_ClipDistance[$n];\n")
+        }
+        .Some(.BuiltIn(_)) => {}
+        .Some(.Location { location, interpolation, sampling, blend_src, .. }) => {
+            // Whether it goes from the vertex to the fragment shader.
+            let between = match c.entry.stage {
+                .Vertex => output
+                .Fragment => !output
+                .Compute => false
+                _ => fail unsupported("locations in this shader stage")
+            }
+            let v = c.o.version
+            let with_location = v.has_explicit_locations() || !between
+            if with_location && v.has_io_locations() {
+                w.out.push("layout(location = ")
+                number(mut w.out, location)
+                if blend_src is .Some(n) { w.out.push(", index = $n") }
+                w.out.push(") ")
+            }
+            if between {
+                if interpolation is .Some(i) {
+                    w.out.push(match i {
+                        .Perspective => "smooth "
+                        .Linear => "noperspective "
+                        .Flat => "flat "
+                        .PerVertex => fail unsupported("inputs for each vertex")
+                    })
+                }
+                // Before 4.20 these have to be right before `in` or `out`.
+                if sampling is .Some(s) {
+                    match s {
+                        .First => fail .FirstSamplingNotSupported
+                        .Center | .Either => {}
+                        .Centroid => w.out.push("centroid ")
+                        .Sample => w.out.push("sample ")
+                    }
+                }
+            }
+            w.out.push(if output { "out " } else { "in " })
+            put_type(mut w, c, ty)?
+            w.out.push(" ")
+            let start = w.out.len()
+            put_varying_name(mut w.out, c, binding, output)?
+            if with_location && !v.has_io_locations() {
+                let shown: view str = w.out[start..]
+                let name = shown.to_owned()
+                let kept = Varying { name, location, index: blend_src ?? 0 }
+                let known = w.varyings.find_index({ x => x.name == kept.name })
+                if known is .Some(i) { w.varyings[i] = kept } else { w.varyings.push(kept) }
+            }
+            w.out.push(";\n")
+        }
+    }
+}

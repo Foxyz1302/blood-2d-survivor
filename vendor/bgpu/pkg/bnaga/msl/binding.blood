@@ -1,0 +1,177 @@
+/// The attributes that tie variables to the pipeline: `[[position]]`, `[[buffer(0)]]`...
+namespace bnaga.msl
+
+/// Where a value enters or leaves a shader. The output of a vertex shader is the input of a fragment
+/// shader, and yet some attributes only go on one of them.
+@derive(Copy, Eq)
+priv enum Side { VertexInput, VertexOutput, FragmentInput, FragmentOutput, MeshOutput, Uniform }
+
+@derive(Copy, Eq)
+priv enum Attribute {
+    BuiltIn(bnaga.BuiltIn)
+    Vertex(u32)
+    Color { location: u32, blend_src: Option<u32> }
+    Varying { location: u32, how: Interpolation }
+    /// Something Metal refuses, for a resource without a slot.
+    Fake
+    Resource(BindTarget)
+    Payload
+    /// A depth that is on one side of the one it was rasterized at.
+    Depth(bnaga.ConservativeDepth)
+}
+
+@derive(Copy, Eq)
+priv enum Interpolation {
+    CenterPerspective
+    CenterNoPerspective
+    CentroidPerspective
+    CentroidNoPerspective
+    SamplePerspective
+    SampleNoPerspective
+    Flat
+    PerVertex
+}
+
+/// The attribute of an argument or a result.
+priv fn local_attribute(o: Options, b: bnaga.Binding, side: Side) -> Attribute fails { Error } {
+    match b {
+        .BuiltIn(x) => {
+            let v = o.lang_version
+            let missing: Option<str> = match x {
+                .Position { invariant: true } if v.before(2, 1) => .Some("invariant")
+                .BaseInstance if v.before(1, 2) => .Some("base_instance")
+                .InstanceIndex if v.before(1, 2) => .Some("instance_id")
+                .PrimitiveIndex if v.before(2, 3) => .Some("primitive_id")
+                .ViewIndex if v.before(2, 2) => .Some("amplification_id")
+                .Barycentric { .. } if v.before(2, 3) => .Some("barycentric_coord")
+                _ => .None
+            }
+            if missing is .Some(name) { fail .UnsupportedAttribute(name) }
+            // `invariant` only goes on the outputs of vertex shaders.
+            if x is .Position { .. } && !(side is .VertexOutput) { return .BuiltIn(.Position { invariant: false }) }
+            .BuiltIn(x)
+        }
+        .Location { location, interpolation, sampling, blend_src, per_primitive } => match side {
+            .VertexInput => .Vertex(location)
+            .FragmentOutput => {
+                if blend_src.is_some() && o.lang_version.before(1, 2) { fail .UnsupportedAttribute("blend_src") }
+                .Color { location, blend_src }
+            }
+            .Uniform => fail .GenericValidation("Unexpected Binding::Location($location) for the Uniform mode")
+            _ => .Varying { location, how: interpolation_of(interpolation, sampling ?? .Center, per_primitive)? }
+        }
+    }
+}
+
+priv fn interpolation_of(i: Option<bnaga.Interpolation>, s: bnaga.Sampling, per_primitive: bool) -> Interpolation fails { Error } {
+    let .Some(how) = i else { fail unreachable("a varying without interpolation") }
+    if per_primitive || how is .Flat { return .Flat }
+    let perspective = how is .Perspective
+    match s {
+        .Center => if how is .PerVertex { .PerVertex } else if perspective { .CenterPerspective } else { .CenterNoPerspective }
+        .Centroid if !(how is .PerVertex) => if perspective { .CentroidPerspective } else { .CentroidNoPerspective }
+        .Sample if !(how is .PerVertex) => if perspective { .SamplePerspective } else { .SampleNoPerspective }
+        _ => fail unreachable("an interpolation that is not sampled this way")
+    }
+}
+
+priv fn resources_of(o: Options, e: bnaga.EntryPoint) -> Option<view EntryPointResources> { o.per_entry_point.get_view(e.name) }
+
+/// The slots the options give a resource.
+priv fn target_of(o: Options, e: bnaga.EntryPoint, b: bnaga.ResourceBinding) -> Option<BindTarget> {
+    let .Some(r) = resources_of(o, e) else { return .None }
+    for x in r.resources { if x.binding == b { return .Some(x.target) } }
+    .None
+}
+
+priv fn buffer_attribute(o: Options, slot: Option<u8>) -> Option<Attribute> {
+    if slot is .Some(_) { return .Some(.Resource(BindTarget { buffer: slot })) }
+    if o.fake_missing_bindings { .Some(.Fake) } else { .None }
+}
+
+priv fn immediates_attribute(o: Options, e: bnaga.EntryPoint) -> Option<Attribute> {
+    buffer_attribute(o, if resources_of(o, e) is .Some(r) { r.immediates_buffer } else { .None })
+}
+
+priv fn sizes_attribute(o: Options, e: bnaga.EntryPoint) -> Option<Attribute> {
+    buffer_attribute(o, if resources_of(o, e) is .Some(r) { r.sizes_buffer } else { .None })
+}
+
+priv fn resource_attribute(o: Options, e: bnaga.EntryPoint, b: bnaga.ResourceBinding) -> Option<Attribute> {
+    if target_of(o, e, b) is .Some(t) { return .Some(.Resource(t)) }
+    if o.fake_missing_bindings { .Some(.Fake) } else { .None }
+}
+
+/// The sampler to write in the shader, if that is what `a` asks for.
+priv fn inline_sampler(o: Options, a: Attribute) -> Option<InlineSampler> fails { Error } {
+    let .Resource(t) = a else { return .None }
+    let .Some(.Inline(i)) = t.sampler else { return .None }
+    if i.to_u64() >= o.inline_samplers.len() { fail unreachable("an inline sampler that the options do not have") }
+    .Some(o.inline_samplers[i.to_u64()])
+}
+
+priv fn put_attribute(mut out: str, o: Options, a: Attribute) fails { Error } {
+    out.push(" [[")
+    match a {
+        .BuiltIn(b) => out.push(built_in_name(b)?)
+        .Vertex(i) => out.push("attribute($i)")
+        .Color { location, blend_src: .Some(i) } => out.push("color($location) index($i)")
+        .Color { location, .. } => out.push("color($location)")
+        .Varying { location, how } => {
+            out.push("user(${if o.spirv_cross_compatibility { "locn" } else { "loc" }}$location), ")
+            out.push(match how {
+                .CenterPerspective => "center_perspective"
+                .CenterNoPerspective => "center_no_perspective"
+                .CentroidPerspective => "centroid_perspective"
+                .CentroidNoPerspective => "centroid_no_perspective"
+                .SamplePerspective => "sample_perspective"
+                .SampleNoPerspective => "sample_no_perspective"
+                .Flat => "flat"
+                .PerVertex => fail unreachable("only fragment shaders see each vertex")
+            })
+        }
+        .Fake => out.push("user(fake0)")
+        .Resource(t) => {
+            if t.buffer is .Some(i) { out.push("buffer($i)") }
+            else if t.texture is .Some(i) { out.push("texture($i)") }
+            else if t.sampler is .Some(.Resource(i)) { out.push("sampler($i)") }
+            else { fail .UnimplementedBindTarget(t) }
+        }
+        .Payload => out.push("payload")
+        .Depth(d) => out.push(match d { .GreaterEqual => "depth(greater)", .LessEqual => "depth(less)", .Unchanged => "depth(any)" })
+    }
+    out.push("]]")
+}
+
+priv fn built_in_name(b: bnaga.BuiltIn) -> str fails { Error } {
+    match b {
+        .Position { invariant } => if invariant { "position, invariant" } else { "position" }
+        .ViewIndex => "amplification_id"
+        .BaseInstance => "base_instance"
+        .BaseVertex => "base_vertex"
+        .ClipDistances => "clip_distance"
+        .InstanceIndex => "instance_id"
+        .PointSize => "point_size"
+        .VertexIndex => "vertex_id"
+        .FragDepth => "depth(any)"
+        .PointCoord => "point_coord"
+        .FrontFacing => "front_facing"
+        .PrimitiveIndex => "primitive_id"
+        .Barycentric { perspective } => if perspective { "barycentric_coord" } else { "barycentric_coord, center_no_perspective" }
+        .SampleIndex => "sample_id"
+        .SampleMask => "sample_mask"
+        .GlobalInvocationId => "thread_position_in_grid"
+        .LocalInvocationId => "thread_position_in_threadgroup"
+        .LocalInvocationIndex => "thread_index_in_threadgroup"
+        .WorkGroupId => "threadgroup_position_in_grid"
+        .WorkGroupSize => "dispatch_threads_per_threadgroup"
+        .NumWorkGroups => "threadgroups_per_grid"
+        .NumSubgroups => "simdgroups_per_threadgroup"
+        .SubgroupId => "simdgroup_index_in_threadgroup"
+        .SubgroupSize => "threads_per_simdgroup"
+        .SubgroupInvocationId => "thread_index_in_simdgroup"
+        .CullDistance | .DrawIndex => fail .UnsupportedBuiltIn(b)
+        .CullPrimitive => "primitive_culled"
+        _ => fail unreachable("a value that Metal has no attribute for")
+    }
+}

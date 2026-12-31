@@ -1,0 +1,151 @@
+/// The stages of pipelines, which are checked and compiled one after another.
+namespace bgpu_core
+
+@derive(Copy) pub struct ProgrammableStage {
+    pub module: ShaderModuleId
+    /// May be left out if the module has only one for the stage.
+    pub entry_point: Option<view str> = .None
+    /// Values for overrides, by name or number.
+    pub constants: [bnaga.PipelineConstant]
+    /// Whether workgroup memory starts as zeros. WebGPU asks for it, and it has a cost.
+    pub zero_initialize_workgroup_memory: bool = true
+}
+
+/// What the stages so far come to.
+struct StageCompiler {
+    resources: PipelineResources = PipelineResources {}
+    io: StageIo = StageIo {}
+    topology: Option<bgpu_types.PrimitiveTopology> = .None
+    /// `ShaderStages` bits of those that could be checked.
+    validated: u64 = 0
+    /// How many stages were looked at.
+    count: u64 = 0
+    /// Modules of the hal to destroy once the pipeline is made.
+    generated: Vec<bgpu_hal.ShaderModule> = []
+}
+
+struct CompiledStage { module: bgpu_hal.ShaderModule, entry_point: str, constants: Vec<bnaga.PipelineConstant> = [], zero_initialize: bool }
+
+/// What the shaders of a pipeline have to fit, if it was given a layout, or what will be found out of them.
+fn State.pipeline_resources(s: State, layout: Option<u32>) -> PipelineResources {
+    if layout is .Some(i) { PipelineResources.from_layout(s.layout_entries(i)) } else { PipelineResources.derive(s.facts.limits) }
+}
+
+fn StageCompiler.finish(c: StageCompiler, g: Gear) needs { bgpu_hal.Gpu } { for m in c.generated { g.hal.destroy_shader_module(m) } }
+
+fn CompiledStage.to_hal(c: CompiledStage) -> bgpu_hal.ProgrammableStage from { c } {
+    bgpu_hal.ProgrammableStage { module: c.module, entry_point: c.entry_point, constants: c.constants, zero_initialize_workgroup_memory: c.zero_initialize }
+}
+
+fn State.pipeline_hal_error(mut s: State, e: bgpu_hal.PipelineError) -> CreatePipelineError needs { std.Log } {
+    match e {
+        .Device(x) => .Device(s.hal_error(x)),
+        .BinaryArchiveMiss { label, why } => .BinaryArchiveMiss { label: label.clone(), why: why.clone() },
+        .Linkage { stages, why } => .Internal { stage: stages, message: why.clone() },
+        .EntryPoint(stage) => .Internal { stage: stage_bit(stage), message: "The given EntryPoint is Invalid" },
+        .PipelineConstants { stages, why } => .PipelineConstants { stage: stages, message: why.clone() },
+    }
+}
+
+/// Checks the next stage of `m` against those before, and makes its module. The device is not locked.
+fn Device.compile_stage(d: Device, hal: bgpu_hal.Device, m: Making, mut c: StageCompiler, desc: ProgrammableStage, kind: StageKind, compare: Option<bgpu_types.CompareFunction>) -> CompiledStage needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let bit = stage_bit(kind.stage())
+    let n = c.count
+    c.count += 1
+    if m.sources[n].error is .Some(e) { fail e.clone() }
+    if m.sources[n].shader is .Some(shared) {
+        let result = std.sync.Shared.with(shared, |shader: bgpu_hal.NagaShader| -> Result<CompiledStage, CreatePipelineError> { try d.compile_naga(hal, m, mut c, n, shader, desc, kind, compare) })
+        return (move result)?
+    }
+    let name: Option<str> = if desc.entry_point is .Some(x) { .Some(x.to_owned()) } else { .None }
+    let entry_point = try { passthrough_entry_point_name(m.sources[n].entry_points, name)? } catch { e => fail CreatePipelineError.Stage { stage: bit, error: move e } }
+    if c.resources.provided.is_none() { fail CreatePipelineError.Implicit(.Passthrough(bit)) }
+    CompiledStage { module: m.sources[n].raw, entry_point, constants: desc.constants.to_vec(), zero_initialize: desc.zero_initialize_workgroup_memory }
+}
+
+priv fn Device.compile_naga(
+    d: Device, hal: bgpu_hal.Device, m: Making, mut c: StageCompiler, n: u64, shader: bgpu_hal.NagaShader, desc: ProgrammableStage, kind: StageKind, compare: Option<bgpu_types.CompareFunction>,
+) -> CompiledStage needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let stage = kind.stage()
+    let bit = stage_bit(stage)
+    let name: Option<str> = if desc.entry_point is .Some(x) { .Some(x.to_owned()) } else { .None }
+    let entry_point = try { entry_point_name(shader.module, stage, name)? } catch { e => fail CreatePipelineError.Stage { stage: bit, error: move e } }
+    let entry = bnaga.EntryPointName { stage, name: entry_point.clone() }
+    let special = try { bnaga.specialize(shader.module, .Some(entry), desc.constants)? } catch { e => fail CreatePipelineError.PipelineConstants { stage: bit, message: e.text() } }
+    let ready = bgpu_hal.NagaShader { module: bnaga.Module {}, info: bnaga.ModuleInfo {}, debug_source: shader.debug_source.clone() }
+    if move special is .Some(x) {
+        let bnaga.Specialized { module, info } = move x
+        ready.module = move module
+        ready.info = move info
+    } else {
+        ready.module = shader.module.clone()
+        ready.info = shader.info.clone()
+    }
+    let interface = ShaderInterface.new(ready.module, ready.info)
+    if compare is .Some(how) && how is .Equal | .NotEqual { warn_of_variance(interface, stage, entry_point, bnaga.rust_debug("$how")) }
+    c.io = try { interface.check_stage(mut c.resources, m.limits, entry_point, kind, c.io, c.topology)? } catch { e => fail CreatePipelineError.Stage { stage: bit, error: move e } }
+    c.validated = c.validated | bit
+    for k in 0..ready.module.entry_points.len() {
+        let is_it = ready.module.entry_points[k].stage == stage && ready.module.entry_points[k].name == entry_point
+        if is_it && ready.info.entry_points[k].inlined_size > bnaga.MAX_INLINED_FUNCTION_SIZE {
+            fail CreatePipelineError.Internal { stage: bit, message: "Inlining all calls would give more than ${bnaga.MAX_INLINED_FUNCTION_SIZE} statements and expressions" }
+        }
+    }
+    let hal_desc = bgpu_hal.ShaderModuleDescriptor { label: hal_label(m.flags, m.sources[n].label), runtime_checks: m.sources[n].checks }
+    let raw = try { hal.create_shader_module(hal_desc, .Naga(move ready))? } catch { e => match e {
+        .Device(x) => fail CreatePipelineError.Device(d.hal_failed(x)),
+        .Compilation(message) => fail CreatePipelineError.Internal { stage: bit, message: message.clone() },
+    } }
+    c.generated.push(raw)
+    CompiledStage { module: raw, entry_point, zero_initialize: desc.zero_initialize_workgroup_memory }
+}
+
+priv fn warn_of_variance(i: ShaderInterface, stage: bnaga.ShaderStage, name: str, how: str) needs { std.Log } {
+    let .Some(at) = i.find(stage, name) else { return }
+    if !i.entry_points[at].position_may_vary() { return }
+    std.Log.warn("Vertex shader with entry point $name outputs a @builtin(position) without the @invariant attribute and is used in a pipeline with $how. On some machines, this can cause bad artifacting as $how assumes the values output from the vertex shader exactly match the value in the depth buffer. The @invariant attribute on the @builtin(position) vertex output ensures that the exact same pixel depths are used every render.")
+}
+
+/// For each group of a pipeline layout, the least sizes of the buffers whose layout says none.
+fn State.late_sizes(s: State, r: PipelineResources, layout: u32) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let groups = s.pipeline_layouts.items[layout.to_u64()].bound.groups
+    for i in 0..s.pipeline_layouts.items[layout.to_u64()].group_count.to_u64() { out.push(if groups[i] is .Some(l) { r.late_sizes(i.to_u32(), s.layouts.items[l.to_u64()].entries) } else { [] }) }
+    out
+}
+
+fn State.check_layout(s: State, i: u32) fails { CreatePipelineError } {
+    if !s.pipeline_layouts.is_valid(i) { fail CreatePipelineError.InvalidResource(InvalidResource { res: s.pipeline_layout_ident(i) }) }
+}
+
+/// The pipeline layout that a pipeline was given, which may not be valid, or none to derive it.
+fn State.named_layout(s: State, g: Gear, id: Option<PipelineLayoutId>) -> Option<u32> fails { CreatePipelineError } {
+    let .Some(layout) = id else { return .None }
+    let .Some(i) = s.pipeline_layout_at(layout) else {
+        match s.bad_id(g, .PipelineLayout, layout.at, .None, false) {
+            .Device(e) => fail CreatePipelineError.Device(e),
+            .Invalid(e) => fail CreatePipelineError.InvalidResource(e),
+            .Destroyed(e) => fail CreatePipelineError.InvalidResource(InvalidResource { res: e.res.clone() }),
+        }
+    }
+    .Some(i)
+}
+
+/// The layout that a pipeline ends up with, which gets a hold more.
+fn hold_layout(mut s: State, mut g: Gear, given: Option<u32>, move r: PipelineResources) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    if given is .Some(i) {
+        s.pipeline_layouts.hold(i)
+        return i
+    }
+    let i = try { derive_pipeline_layout(mut s, mut g, move r.derived, r.immediates.size)? } catch { e => fail CreatePipelineError.Implicit(move e) }
+    // A hold instead of the user it came with.
+    s.pipeline_layouts.hold(i)
+    s.pipeline_layouts.slots[i.to_u64()].users = 0
+    s.pipeline_layouts.slots[i.to_u64()].dropped_at = 0
+    i
+}
+
+/// Says of the groups of a derived layout which pipeline they go with.
+fn State.mark_exclusive(mut s: State, layout: u32, e: Exclusive) {
+    for l in s.pipeline_layouts.items[layout.to_u64()].bound.groups { if l is .Some(at) { s.layouts.items[at.to_u64()].exclusive = e } }
+}

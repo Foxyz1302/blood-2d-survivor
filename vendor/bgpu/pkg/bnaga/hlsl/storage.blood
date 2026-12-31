@@ -1,0 +1,251 @@
+/// Storage buffers. They are all `ByteAddressBuffer`s: every load and store works out its address, and
+/// goes through a value's members one by one.
+namespace bnaga.hlsl
+
+/// Leaves in `w.chain` the way to what `pointer` points at, from the inside out, and answers the buffer.
+priv fn fill_chain(mut w: Writer, c: Ctx, pointer: bnaga.ExprId) -> bnaga.GlobalId fails { Error } {
+    w.chain.clear()
+    let at = pointer
+    loop {
+        let x = c.f.exprs.get(at)
+        match x {
+            .GlobalVariable(g) => {
+                if c.m.globals[g.ix.to_u64()].binding is .Some(b) {
+                    let .Some(target) = c.places[g.ix.to_u64()].target else { fail unsupported("A buffer without a binding") }
+                    if target.dynamic_storage_buffer_offsets_index is .Some(i) { w.chain.push(.BufferOffset { group: b.group, offset: i }) }
+                }
+                return g
+            }
+            .Access { base, index } => {
+                let .Some(stride) = stride_of(c, base) else { fail unsupported("Indexing a struct") }
+                w.chain.push(.Index { value: index, stride })
+                at = base
+            }
+            .AccessIndex { base, index } => {
+                if stride_of(c, base) is .Some(stride) { w.chain.push(.Offset(stride * index)) } else {
+                    let .Struct { members, .. } = target_type(c, base) else { fail unsupported("Indexing this type in a buffer") }
+                    w.chain.push(.Offset(c.m.types.member(members, index).offset))
+                }
+                at = base
+            }
+            _ => fail .Unimplemented("Pointer access of ${bnaga.rust_debug("$x")}")
+        }
+    }
+}
+
+/// How far apart the elements of what `base` points at are.
+priv fn stride_of(c: Ctx, base: bnaga.ExprId) -> Option<u32> {
+    match target_type(c, base) {
+        .Array { stride, .. } => .Some(stride)
+        .Vector { scalar, .. } => .Some(scalar.width.to_u32())
+        .ValuePointer { scalar, .. } => .Some(scalar.width.to_u32())
+        .Matrix { rows, scalar, .. } => .Some(column_stride(rows, scalar))
+        _ => .None
+    }
+}
+
+/// Writes the address `w.chain` leads to.
+priv fn put_chain(mut w: Writer, c: Ctx) fails { Error } {
+    // Indices may be loaded from buffers too, which needs a chain of their own.
+    let chain = std.mem.replace(mut w.chain, [])
+    if chain.is_empty() { put(mut w, "0") }
+    for i in 0..chain.len() {
+        if i > 0 { put(mut w, "+") }
+        match chain[i] {
+            .BufferOffset { group, offset } => {
+                put(mut w, "__dynamic_buffer_offsets")
+                number(mut w, group)
+                put(mut w, "._")
+                number(mut w, offset)
+            }
+            .Offset(n) => number(mut w, n)
+            .Index { value, stride } => {
+                put_with(mut w, c, "@*", value)?
+                number(mut w, stride)
+            }
+        }
+    }
+    w.chain = chain
+}
+
+/// Writes the load of a value of type `ty` from where `w.chain` leads.
+priv fn put_storage_load(mut w: Writer, c: Ctx, g: bnaga.GlobalId, ty: bnaga.Resolution) fails { Error } {
+    let kind = c.m.types.resolve(ty)
+    if shape(kind) is .Some(s) {
+        if s.scalar.width == 4 {
+            put(mut w, cast_text(s.scalar.kind)?)
+            fill(mut w, "(@.Load", [c.names.global(g)])
+            if s.size is .Some(n) { number(mut w, n.count()) }
+            put(mut w, "(")
+            put_chain(mut w, c)?
+            return put(mut w, "))")
+        }
+        fill(mut w, "@.Load<", [c.names.global(g)])
+        put_shape(mut w, s)?
+        put(mut w, ">(")
+        put_chain(mut w, c)?
+        return put(mut w, ")")
+    }
+    match kind {
+        .Matrix { columns, rows, scalar } => {
+            put_matrix(mut w, columns, rows, scalar)?
+            put(mut w, "(")
+            for i in 0..columns.count() { put_part_load(mut w, c, g, .Value(.Vector { size: rows, scalar }), i, i * column_stride(rows, scalar))? }
+        }
+        .Array { base, size: .Constant(n), stride } => {
+            let .Stored(id) = ty else { fail unsupported("Loading this array") }
+            put_constructor(mut w, c, id)?
+            for i in 0..n { put_part_load(mut w, c, g, .Stored(base), i, i * stride)? }
+        }
+        .Struct { members, .. } => {
+            let .Stored(id) = ty else { fail unsupported("Loading this struct") }
+            put_constructor(mut w, c, id)?
+            for i in 0..members.len {
+                let x = c.m.types.member(members, i)
+                put_part_load(mut w, c, g, .Stored(x.ty), i, x.offset)?
+            }
+        }
+        _ => fail unsupported("Loading a value of this type")
+    }
+    put(mut w, ")")
+}
+
+/// Writes the load of part number `i` of a value.
+priv fn put_part_load(mut w: Writer, c: Ctx, g: bnaga.GlobalId, ty: bnaga.Resolution, i: u32, offset: u32) fails { Error } {
+    if i > 0 { put(mut w, ", ") }
+    w.chain.push(.Offset(offset))
+    put_storage_load(mut w, c, g, ty)?
+    w.chain.truncate(w.chain.len() - 1)
+}
+
+/// What to store: a value, or a part of one that a variable has. `depth` numbers the variable.
+@derive(Copy)
+priv enum Stored {
+    Expression(bnaga.ExprId)
+    Element { depth: u32, index: u32, ty: bnaga.Resolution }
+    Member { depth: u32, base: bnaga.TypeId, index: u32 }
+    /// A column of a split matrix.
+    Column { depth: u32, base: bnaga.TypeId, index: u32, column: u32 }
+}
+
+priv fn member_of(c: Ctx, base: bnaga.TypeId, index: u32) -> view bnaga.StructMember from { c } {
+    let run = if c.m.types.inner(base) is .Struct { members, .. } { members } else { bnaga.Run {} }
+    c.m.types.member(run, index)
+}
+
+priv fn member_name(c: Ctx, base: bnaga.TypeId, index: u32) -> view str from { c } {
+    let run = if c.m.types.inner(base) is .Struct { members, .. } { members } else { bnaga.Run {} }
+    c.names.member(run, index)
+}
+
+priv fn stored_type(c: Ctx, v: Stored) -> bnaga.Resolution {
+    match v {
+        .Expression(e) => c.info.types[e.ix.to_u64()]
+        .Element { ty, .. } => ty
+        .Member { base, index, .. } => .Stored(member_of(c, base, index).ty)
+        .Column { base, index, .. } => {
+            let kind = c.m.types.inner(member_of(c, base, index).ty)
+            if kind is .Matrix { rows, scalar, .. } { .Value(.Vector { size: rows, scalar }) } else { .Value(kind) }
+        }
+    }
+}
+
+priv fn put_stored(mut w: Writer, c: Ctx, v: Stored) fails { Error } {
+    match v {
+        .Expression(e) => put_expr(mut w, c, e)?
+        .Element { depth, index, .. } => {
+            put_variable(mut w, depth)
+            put(mut w, "[")
+            number(mut w, index)
+            put(mut w, "]")
+        }
+        .Member { depth, base, index } => {
+            put_variable(mut w, depth)
+            put(mut w, ".")
+            put(mut w, member_name(c, base, index))
+        }
+        .Column { depth, base, index, column } => {
+            put_variable(mut w, depth)
+            fill(mut w, ".@_", [member_name(c, base, index)])
+            number(mut w, column)
+        }
+    }
+}
+
+priv fn put_variable(mut w: Writer, depth: u32) {
+    put(mut w, "_value")
+    number(mut w, depth)
+}
+
+/// Writes statements that store `v` where `w.chain` leads. `within` is the struct it is a member of.
+priv fn put_storage_store(mut w: Writer, c: Ctx, g: bnaga.GlobalId, v: Stored, level: u32, within: Option<bnaga.TypeId>) fails { Error } {
+    let ty = stored_type(c, v)
+    let kind = c.m.types.resolve(ty)
+    if shape(kind) is .Some(s) {
+        indent(mut w, level)
+        fill(mut w, "@.Store", [c.names.global(g)])
+        let words = s.scalar.width == 4
+        if words && s.size is .Some(n) { number(mut w, n.count()) }
+        put(mut w, "(")
+        put_chain(mut w, c)?
+        put(mut w, if words { ", asuint(" } else { ", " })
+        put_stored(mut w, c, v)?
+        return put(mut w, if words { "));\n" } else { ");\n" })
+    }
+    put_at(mut w, level, "{\n")
+    let depth = level + 1
+    match kind {
+        .Matrix { columns, rows, scalar } => {
+            let stride = column_stride(rows, scalar)
+            if within is .Some(base) && rows is .Bi {
+                let .Member { index, .. } = v else { fail unsupported("Storing this matrix") }
+                // The variable is the struct's, which is one level out.
+                for i in 0..columns.count() { put_part_store(mut w, c, g, .Column { depth: level, base, index, column: i }, depth, .None, i * stride)? }
+            } else {
+                indent(mut w, depth)
+                put_matrix(mut w, columns, rows, scalar)?
+                put(mut w, " ")
+                put_variable(mut w, depth)
+                put(mut w, " = ")
+                put_stored(mut w, c, v)?
+                put(mut w, ";\n")
+                let column: bnaga.Resolution = .Value(.Vector { size: rows, scalar })
+                for i in 0..columns.count() { put_part_store(mut w, c, g, .Element { depth, index: i, ty: column }, depth, .None, i * stride)? }
+            }
+        }
+        .Array { base, size: .Constant(n), stride } => {
+            indent(mut w, depth)
+            put_type(mut w, c, base)?
+            put(mut w, " ")
+            put_variable(mut w, depth)
+            put_array_size(mut w, c, base, .Constant(n))?
+            put(mut w, " = ")
+            put_stored(mut w, c, v)?
+            put(mut w, ";\n")
+            for i in 0..n { put_part_store(mut w, c, g, .Element { depth, index: i, ty: .Stored(base) }, depth, .None, i * stride)? }
+        }
+        .Struct { members, .. } => {
+            let .Stored(id) = ty else { fail unsupported("Storing this struct") }
+            indent(mut w, depth)
+            put(mut w, c.names.ty(id))
+            put(mut w, " ")
+            put_variable(mut w, depth)
+            put(mut w, " = ")
+            put_stored(mut w, c, v)?
+            put(mut w, ";\n")
+            for i in 0..members.len {
+                put_part_store(mut w, c, g, .Member { depth, base: id, index: i }, depth, .Some(id), c.m.types.member(members, i).offset)?
+            }
+        }
+        _ => fail unsupported("Storing a value of this type")
+    }
+    put_at(mut w, level, "}\n")
+}
+
+priv fn put_part_store(
+    mut w: Writer, c: Ctx, g: bnaga.GlobalId, v: Stored, level: u32, within: Option<bnaga.TypeId>, offset: u32,
+) fails { Error } {
+    w.chain.push(.Offset(offset))
+    put_storage_store(mut w, c, g, v, level, within)?
+    w.chain.truncate(w.chain.len() - 1)
+}

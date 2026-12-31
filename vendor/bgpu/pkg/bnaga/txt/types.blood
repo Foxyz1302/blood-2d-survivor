@@ -1,0 +1,320 @@
+/// Types, and what they are made of: scalars, address spaces, bindings and struct members.
+namespace bnaga.txt
+
+fn Printer.scalar(mut p: Printer, s: bnaga.Scalar) {
+    p.record("Scalar")
+    p.field("kind")
+    p.variant("${s.kind}")
+    p.field("width")
+    p.number(s.width.to_u64())
+    p.end()
+}
+
+/// `Some(..)` around what the caller writes next, before [[Printer.end]].
+fn Printer.some(mut p: Printer) {
+    p.tuple("Some")
+    p.item()
+}
+
+fn Printer.optional_string(mut p: Printer, s: Option<str>) {
+    if s is .Some(v) {
+        p.some()
+        p.string(v)
+        p.end()
+    } else {
+        p.atom("None")
+    }
+}
+
+fn Printer.optional_handle(mut p: Printer, ix: Option<u32>) {
+    if ix is .Some(v) {
+        p.some()
+        p.handle(v)
+        p.end()
+    } else {
+        p.atom("None")
+    }
+}
+
+fn Printer.optional_type(mut p: Printer, id: Option<bnaga.TypeId>) {
+    p.optional_handle(if id is .Some(v) { .Some(v.ix) } else { .None })
+}
+
+fn Printer.optional_expr(mut p: Printer, id: Option<bnaga.ExprId>) {
+    p.optional_handle(if id is .Some(v) { .Some(v.ix) } else { .None })
+}
+
+fn Printer.optional_global(mut p: Printer, id: Option<bnaga.GlobalId>) {
+    p.optional_handle(if id is .Some(v) { .Some(v.ix) } else { .None })
+}
+
+fn Printer.expr_field(mut p: Printer, name: str, id: bnaga.ExprId) {
+    p.field(name)
+    p.handle(id.ix)
+}
+
+fn Printer.type_field(mut p: Printer, name: str, id: bnaga.TypeId) {
+    p.field(name)
+    p.handle(id.ix)
+}
+
+fn Printer.space(mut p: Printer, s: bnaga.AddressSpace) {
+    if s is .Storage { access } {
+        p.record("Storage")
+        p.field("access")
+        p.flags("StorageAccess", access.to_u64(), ["LOAD", "STORE", "ATOMIC"])
+        p.end()
+    } else {
+        p.variant("$s")
+    }
+}
+
+fn Printer.built_in(mut p: Printer, b: bnaga.BuiltIn) {
+    match b {
+        .Position { invariant } => {
+            p.record("Position")
+            p.field("invariant")
+            p.boolean(invariant)
+            p.end()
+        }
+        .Barycentric { perspective } => {
+            p.record("Barycentric")
+            p.field("perspective")
+            p.boolean(perspective)
+            p.end()
+        }
+        _ => p.variant("$b")
+    }
+}
+
+fn Printer.binding(mut p: Printer, b: Option<bnaga.Binding>) {
+    let .Some(found) = b else { return p.atom("None") }
+    p.some()
+    match found {
+        .BuiltIn(x) => {
+            p.tuple("BuiltIn")
+            p.item()
+            p.built_in(x)
+            p.end()
+        }
+        .Location { location, interpolation, sampling, blend_src, per_primitive } => {
+            p.record("Location")
+            p.field("location")
+            p.number(location.to_u64())
+            p.field("interpolation")
+            if interpolation is .Some(v) {
+                p.some()
+                p.variant("$v")
+                p.end()
+            } else {
+                p.atom("None")
+            }
+            p.field("sampling")
+            if sampling is .Some(v) {
+                p.some()
+                p.variant("$v")
+                p.end()
+            } else {
+                p.atom("None")
+            }
+            p.field("blend_src")
+            if blend_src is .Some(v) {
+                p.some()
+                p.number(v.to_u64())
+                p.end()
+            } else {
+                p.atom("None")
+            }
+            p.field("per_primitive")
+            p.boolean(per_primitive)
+            p.end()
+        }
+    }
+    p.end()
+}
+
+fn Printer.array_size(mut p: Printer, s: bnaga.ArraySize) {
+    match s {
+        .Constant(n) => {
+            p.tuple("Constant")
+            p.item()
+            p.number(n.to_u64())
+            p.end()
+        }
+        .Pending(o) => {
+            p.tuple("Pending")
+            p.item()
+            p.handle(o.ix)
+            p.end()
+        }
+        .Dynamic => p.atom("Dynamic")
+    }
+}
+
+fn Printer.image_class(mut p: Printer, c: bnaga.ImageClass) {
+    match c {
+        .Sampled { kind, multi } => {
+            p.record("Sampled")
+            p.field("kind")
+            p.variant("$kind")
+            p.field("multi")
+            p.boolean(multi)
+            p.end()
+        }
+        .Depth { multi } => {
+            p.record("Depth")
+            p.field("multi")
+            p.boolean(multi)
+            p.end()
+        }
+        .External => p.atom("External")
+        .Storage { format, access } => {
+            p.record("Storage")
+            p.field("format")
+            p.variant("$format")
+            p.field("access")
+            p.flags("StorageAccess", access.to_u64(), ["LOAD", "STORE", "ATOMIC"])
+            p.end()
+        }
+    }
+}
+
+fn Printer.member(mut p: Printer, m: bnaga.StructMember) {
+    p.record("StructMember")
+    p.field("name")
+    p.optional_string(m.name)
+    p.type_field("ty", m.ty)
+    p.field("binding")
+    p.binding(m.binding)
+    p.field("offset")
+    p.number(m.offset.to_u64())
+    p.end()
+}
+
+fn Printer.inner(mut p: Printer, t: bnaga.Types, i: bnaga.TypeInner) {
+    match i {
+        .Scalar(s) => {
+            p.tuple("Scalar")
+            p.item()
+            p.scalar(s)
+            p.end()
+        }
+        .Vector { size, scalar } => {
+            p.record("Vector")
+            p.field("size")
+            p.variant("$size")
+            p.field("scalar")
+            p.scalar(scalar)
+            p.end()
+        }
+        .Matrix { columns, rows, scalar } => {
+            p.record("Matrix")
+            p.field("columns")
+            p.variant("$columns")
+            p.field("rows")
+            p.variant("$rows")
+            p.field("scalar")
+            p.scalar(scalar)
+            p.end()
+        }
+        .CooperativeMatrix { columns, rows, scalar, role } => {
+            p.record("CooperativeMatrix")
+            p.field("columns")
+            p.variant("$columns")
+            p.field("rows")
+            p.variant("$rows")
+            p.field("scalar")
+            p.scalar(scalar)
+            p.field("role")
+            p.variant("$role")
+            p.end()
+        }
+        .Atomic(s) => {
+            p.tuple("Atomic")
+            p.item()
+            p.scalar(s)
+            p.end()
+        }
+        .Pointer { base, space } => {
+            p.record("Pointer")
+            p.type_field("base", base)
+            p.field("space")
+            p.space(space)
+            p.end()
+        }
+        .ValuePointer { size, scalar, space } => {
+            p.record("ValuePointer")
+            p.field("size")
+            if size is .Some(v) {
+                p.some()
+                p.variant("$v")
+                p.end()
+            } else {
+                p.atom("None")
+            }
+            p.field("scalar")
+            p.scalar(scalar)
+            p.field("space")
+            p.space(space)
+            p.end()
+        }
+        .Array { base, size, stride } => {
+            p.record("Array")
+            p.type_field("base", base)
+            p.field("size")
+            p.array_size(size)
+            p.field("stride")
+            p.number(stride.to_u64())
+            p.end()
+        }
+        .Struct { members, span } => {
+            p.record("Struct")
+            p.field("members")
+            p.list()
+            for k in 0..members.len {
+                p.item()
+                p.member(t.member(members, k))
+            }
+            p.end()
+            p.field("span")
+            p.number(span.to_u64())
+            p.end()
+        }
+        .Image { dim, arrayed, class } => {
+            p.record("Image")
+            p.field("dim")
+            p.variant("$dim")
+            p.field("arrayed")
+            p.boolean(arrayed)
+            p.field("class")
+            p.image_class(class)
+            p.end()
+        }
+        .Sampler { comparison } => {
+            p.record("Sampler")
+            p.field("comparison")
+            p.boolean(comparison)
+            p.end()
+        }
+        .AccelerationStructure { vertex_return } => {
+            p.record("AccelerationStructure")
+            p.field("vertex_return")
+            p.boolean(vertex_return)
+            p.end()
+        }
+        .RayQuery { vertex_return } => {
+            p.record("RayQuery")
+            p.field("vertex_return")
+            p.boolean(vertex_return)
+            p.end()
+        }
+        .HitObject => p.atom("HitObject")
+        .BindingArray { base, size } => {
+            p.record("BindingArray")
+            p.type_field("base", base)
+            p.field("size")
+            p.array_size(size)
+            p.end()
+        }
+    }
+}

@@ -1,0 +1,46 @@
+/// naga's tests of the slots of immediate data, in `src/valid/immediates.rs`. naga has these types;
+/// here they are bgpu-core's.
+namespace bgpu_core
+
+priv fn slot_bits(offset: u32, size: u32) -> Option<u64> { .Some(ImmediateSlots.from_range(offset, size)?.bits) }
+
+test "immediate_slots_of_ranges" {
+    assert slot_bits(0, 4) == .Some(0x1) && slot_bits(4, 4) == .Some(0x2) && slot_bits(8, 4) == .Some(0x4)
+    assert slot_bits(0, 16) == .Some(0x0F) && slot_bits(16, 16) == .Some(0xF0)
+    assert slot_bits(0, 256) == .Some(0xFFFF_FFFF_FFFF_FFFF)
+    assert slot_bits(0, 257) == .None
+    // Ranges that do not end on a slot.
+    assert slot_bits(0, 3) == .Some(0x1) && slot_bits(0, 5) == .Some(0x3)
+}
+
+test "immediate_slots_contain_and_differ" {
+    let required = ImmediateSlots { bits: 0xF1 }
+    let set = ImmediateSlots {}
+    assert !set.contains(required)
+    let first = ImmediateSlots { bits: slot_bits(0, 4) ?? 0 }
+    set = set.union(first)
+    assert !set.contains(required)
+    set = set.union(ImmediateSlots { bits: slot_bits(16, 16) ?? 0 })
+    assert set.contains(required)
+    assert required.difference(first).bits == 0xF0
+}
+
+/// The slots of the struct `S` that `source` declares; `None` if it has more than slots can say.
+priv fn slots_of_s(source: str) -> Option<u64> fails { bnaga.wgsl.Error } {
+    let m = bnaga.parse_str(source)?
+    let layouts = m.type_layouts() ?? []
+    for i in 0..m.types.items.len() {
+        if m.types.items[i].name is .Some(name) && name == "S" {
+            let usage = ImmediateUsage.from_type(m, layouts, bnaga.TypeId { ix: i.to_u32() })
+            return if usage.slots is .Some(s) { .Some(s.bits) } else { .None }
+        }
+    }
+    .Some(0)
+}
+
+test "immediate_slots_of_types_leave_out_padding" {
+    assert slots_of_s("struct S { e64: mat4x4<f32>, e128: mat4x4<f32>, e192: mat4x4<f32>, e256: mat4x4<f32>, e260: f32 }")? == .None
+    assert slots_of_s("struct S { a: f32, b: vec4<f32> }")? == .Some(0xF1)
+    assert slots_of_s("struct S { mat: mat3x3<f32> }")? == .Some(0x777)
+    assert slots_of_s("struct S { f: f32, mat: mat2x2<f32> }")? == .Some(0x3D)
+}

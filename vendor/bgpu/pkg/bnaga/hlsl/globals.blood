@@ -1,0 +1,236 @@
+/// Structs, constants and global variables.
+namespace bnaga.hlsl
+
+/// Where the options put each global variable.
+priv fn resolve_places(m: bnaga.Module, o: Options) -> Vec<Place> {
+    let out: Vec<Place> = Vec.with_capacity<Place>(m.globals.len())
+    for v in m.globals {
+        let .Some(b) = v.binding else {
+            out.push(Place {})
+            continue
+        }
+        let p = Place {}
+        if o.fake_missing_bindings {
+            let fake = BindTarget { space: (b.group & 255).to_u8(), register: b.binding }
+            p = Place { target: .Some(fake), external: .Some(ExternalTextureBindTarget { planes: [fake, fake, fake], params: fake }) }
+        }
+        for x in o.binding_map { if x.resource == b { p.target = .Some(x.target) } }
+        for x in o.external_texture_binding_map { if x.resource == b { p.external = .Some(x.target) } }
+        out.push(p)
+    }
+    out
+}
+
+/// The first resource a function uses that is nowhere.
+priv fn missing_binding(c: Ctx, info: bnaga.FunctionInfo) -> Option<bnaga.ResourceBinding> {
+    if c.o.fake_missing_bindings { return .None }
+    for i in 0..c.m.globals.len() {
+        let p = c.places[i]
+        if info.global_uses[i] != 0 && c.m.globals[i].binding is .Some(b) && p.target.is_none() && p.external.is_none() { return .Some(b) }
+    }
+    .None
+}
+
+priv fn put_struct(mut w: Writer, c: Ctx, ty: bnaga.TypeId, members: bnaga.Run, span: u32, target: bool) fails { Error } {
+    fill(mut w, "struct @ {\n", [c.names.ty(ty)])
+    let end: u32 = 0
+    for i in 0..members.len {
+        let x = c.m.types.member(members, i)
+        let name: view str = c.names.member(members, i)
+        if x.binding.is_none() && x.offset > end {
+            for k in 0..(x.offset - end) / 4 {
+                let index = "$i"
+                let n = "$k"
+                fill(mut w, "    int _pad@_#;\n", [index, n])
+            }
+        }
+        let kind = c.m.types.inner(x.ty)
+        end = x.offset + hlsl_size(c, kind)?
+        indent(mut w, 1)
+        if kind is .Array { .. } {
+            put_host_type(mut w, c, x.ty)?
+            put(mut w, " ")
+            put(mut w, name)
+            put_lengths(mut w, c, x.ty)?
+        } else if splits(c, x) && kind is .Matrix { columns, rows, scalar } {
+            for k in 0..columns.count() {
+                if k > 0 { put(mut w, "; ") }
+                put_vector(mut w, rows, scalar)?
+                fill(mut w, " @_", [name])
+                number(mut w, k)
+            }
+        } else {
+            if x.binding is .Some(b) { put_modifier(mut w, c, b) }
+            // The rows of HLSL are the columns of WGSL.
+            if kind is .Matrix { .. } { put(mut w, "row_major ") }
+            put_type(mut w, c, x.ty)?
+            put(mut w, " ")
+            put(mut w, name)
+        }
+        put_semantic(mut w, c, x.binding, target)?
+        put(mut w, ";\n")
+    }
+    if c.m.types.member(members, members.len - 1).binding.is_none() && span > end {
+        for k in 0..(span - end) / 4 {
+            let n = "$k"
+            fill(mut w, "    int _end_pad_@;\n", [n])
+        }
+    }
+    put(mut w, "};\n")
+}
+
+/// The size HLSL gives a type in a constant buffer, where the last element or column has no padding.
+priv fn hlsl_size(c: Ctx, i: bnaga.TypeInner) -> u32 fails { Error } {
+    match i {
+        .Matrix { columns, rows, scalar } => (columns.count() - 1) * column_stride(rows, scalar) + rows.count() * scalar.width.to_u32()
+        .Array { base, size, stride } => {
+            let count = array_length(c, size)? ?? 1
+            (count - 1) * stride + hlsl_size(c, c.m.types.inner(base))?
+        }
+        _ => size_of(c, i)
+    }
+}
+
+priv fn put_constant(mut w: Writer, c: Ctx, id: bnaga.ConstId) fails { Error } {
+    let k = c.m.constants[id.ix.to_u64()]
+    put(mut w, "static const ")
+    put_type(mut w, c, k.ty)?
+    put(mut w, " ")
+    put(mut w, c.names.constant(id))
+    put_lengths(mut w, c, k.ty)?
+    put(mut w, " = ")
+    put_const(mut w, c, c.m.global_exprs, k.init)?
+    put(mut w, ";\n")
+}
+
+priv fn put_global(mut w: Writer, mut shared: Shared, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let v = c.m.globals[id.ix.to_u64()]
+    let place = c.places[id.ix.to_u64()]
+    let whole = c.m.types.inner(v.ty)
+    let kind = if whole is .BindingArray { base, .. } { c.m.types.inner(base) } else { whole }
+    if kind.is_external_image() { return put_external_texture(mut w, c, id, place)? }
+    if v.binding.is_some() && place.target.is_none() { return }
+    if kind is .Sampler { .. } { return put_sampler(mut w, mut shared, c, id)? }
+    let letter = match v.space {
+        .Immediate => return put_immediate(mut w, mut shared, c, id)?
+        .Private => {
+            put(mut w, "static ")
+            put_type(mut w, c, v.ty)?
+            ""
+        }
+        .WorkGroup | .TaskPayload => {
+            put(mut w, "groupshared ")
+            put_type(mut w, c, v.ty)?
+            ""
+        }
+        .Uniform => {
+            put(mut w, "cbuffer")
+            "b"
+        }
+        .Storage { access } => {
+            if v.memory & bnaga.MEMORY_COHERENT != 0 { put(mut w, "globallycoherent ") }
+            let writable = access & bnaga.ACCESS_STORE != 0
+            put(mut w, if writable { "RWByteAddressBuffer" } else { "ByteAddressBuffer" })
+            if writable { "u" } else { "t" }
+        }
+        .Handle => {
+            put_type(mut w, c, v.ty)?
+            if kind is .Image { class: .Storage { .. }, .. } { "u" } else { "t" }
+        }
+        .Function | .RayPayload | .IncomingRayPayload => fail unsupported("A variable for ray tracing pipelines")
+    }
+    let name: view str = c.names.global(id)
+    put(mut w, " ")
+    put(mut w, name)
+    if place.target is .Some(target) {
+        if whole is .BindingArray { base, size } {
+            if target.binding_array_size is .Some(n) {
+                put(mut w, "[")
+                number(mut w, n)
+                put(mut w, "]")
+            } else if size is .Dynamic { put(mut w, "[]") } else { put_array_size(mut w, c, base, size)? }
+        }
+        register(mut w, letter, target)
+    } else {
+        put_lengths(mut w, c, v.ty)?
+        if v.space is .Private {
+            put(mut w, " = ")
+            if v.init is .Some(init) { put_const(mut w, c, c.m.global_exprs, init)? } else { put_default(mut w, c, v.ty)? }
+        }
+    }
+    if v.space is .Uniform {
+        put(mut w, " { ")
+        put_host_type(mut w, c, v.ty)?
+        put(mut w, " ")
+        put(mut w, name)
+        put_lengths(mut w, c, v.ty)?
+        put(mut w, "; }\n")
+    } else { put(mut w, ";\n") }
+}
+
+/// Declares a sampler as an element of the sampler heap, at an index that a buffer has.
+priv fn put_sampler(mut w: Writer, mut shared: Shared, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let v = c.m.globals[id.ix.to_u64()]
+    let .Some(b) = v.binding else { fail unsupported("A sampler without a binding") }
+    let .Some(target) = c.places[id.ix.to_u64()].target else { return }
+    put_sampler_array(mut w, mut shared, c, b.group)?
+    let name: view str = c.names.global(id)
+    if c.m.types.inner(v.ty) is .Sampler { comparison } {
+        put(mut w, "static const ")
+        put_type(mut w, c, v.ty)?
+        let array = shared.sampler_arrays.get_view(b.group) ?? ""
+        fill(mut w, " @ = #[`[", [name, if comparison { "nagaComparisonSamplerHeap" } else { "nagaSamplerHeap" }, array])
+        number(mut w, target.register)
+        put(mut w, "]];\n")
+    } else {
+        let at = "${target.register}"
+        fill(mut w, "static const uint @ = #;\n", [name, at])
+    }
+}
+
+/// Declares the buffer of indices of a group's samplers, and before the first one the heaps.
+priv fn put_sampler_array(mut w: Writer, mut shared: Shared, c: Ctx, group: u32) fails { Error } {
+    if shared.sampler_arrays.contains(group) { return }
+    if shared.sampler_arrays.is_empty() {
+        let heaps = c.o.sampler_heap_target
+        let at = "${heaps.standard_samplers.register}"
+        let space = "${heaps.standard_samplers.space}"
+        fill(mut w, "SamplerState nagaSamplerHeap[2048]: register(s@, space#);\n", [at, space])
+        let compare_at = "${heaps.comparison_samplers.register}"
+        let compare_space = "${heaps.comparison_samplers.space}"
+        fill(mut w, "SamplerComparisonState nagaComparisonSamplerHeap[2048]: register(s@, space#);\n", [compare_at, compare_space])
+    }
+    let name = w.namer.call("nagaGroup${group}SamplerIndexArray")
+    let target: Option<BindTarget> = if c.o.fake_missing_bindings { .Some(BindTarget { space: 255, register: group }) } else { .None }
+    for x in c.o.sampler_buffer_binding_map { if x.group == group { target = .Some(x.target) } }
+    let .Some(t) = target else { fail unsupported("A sampler whose group has no buffer of indices") }
+    let at = "${t.register}"
+    let space = "${t.space}"
+    fill(mut w, "StructuredBuffer<uint> @ : register(t#, space`);\n", [name, at, space])
+    let _ = shared.sampler_arrays.insert(group, name)
+}
+
+/// Declares the three planes of an external texture and its parameters.
+priv fn put_external_texture(mut w: Writer, c: Ctx, id: bnaga.GlobalId, place: Place) fails { Error } {
+    if c.m.globals[id.ix.to_u64()].binding.is_none() { fail unsupported("An external texture without a binding") }
+    let .Some(target) = place.external else { return }
+    let .Some(names) = c.names.external_globals.get_view(id.ix) else { fail unsupported("An array of external textures") }
+    for i in 0..3u64 {
+        fill(mut w, "Texture2D<float4> @", [names[i]])
+        // Unlike other variables, these have no space before the colon.
+        put_tight_register(mut w, "t", target.planes[i])
+        put(mut w, ";\n")
+    }
+    let .Some(ty) = c.m.special.external_texture_params else { fail unsupported("An external texture without parameters") }
+    fill(mut w, "cbuffer @", [names[3]])
+    put_tight_register(mut w, "b", target.params)
+    fill(mut w, " { @ #; };\n", [c.names.ty(ty), names[3]])
+}
+
+/// Writes `: register(b0, space1)`.
+priv fn put_tight_register(mut w: Writer, kind: str, target: BindTarget) {
+    let outer = std.mem.take(mut w.out)
+    register(mut w, kind, target)
+    let text = std.mem.replace(mut w.out, outer)
+    put(mut w, text[1..text.len()])
+}

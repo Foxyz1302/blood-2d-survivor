@@ -1,0 +1,417 @@
+/// Recording inside passes: state, draws and dispatches.
+namespace bgpu_hal.dx12
+
+/// Forgets the last pass. Lists keep their memory.
+fn CommandEncoder.clear_pass(mut e: CommandEncoder) {
+    e.pass.kind = .Transfer
+    e.pass.has_label = false
+    e.pass.resolves.clear()
+    e.pass.layout = LayoutShared {}
+    e.pass.elements = [.Empty; 64]
+    e.pass.dirty = 0
+    e.pass.immediates = [0; 32]
+    e.pass.storage_offsets.clear()
+    e.pass.vertex_buffers = [bgpu_d3d12.D3D12_VERTEX_BUFFER_VIEW {}; 16]
+    e.pass.dirty_vertex_buffers = 0
+}
+
+priv fn CommandEncoder.begin_pass(mut e: CommandEncoder, kind: PassKind, label: Option<view str>, writes: Option<bgpu_hal.PassTimestampWrites>) needs { bgpu_hal.Gpu } {
+    e.pass.kind = kind
+    e.calls = Calls.of(e.list, kind)
+    if label is .Some(name) {
+        e.begin_debug_marker(name)
+        e.pass.has_label = true
+    }
+    e.pass.dirty = 0
+    e.pass.dirty_vertex_buffers = 0
+    let heaps: [bgpu_d3d12.ID3D12DescriptorHeap; 2] = [e.c.views.raw, e.c.samplers.raw]
+    e.list.set_descriptor_heaps(heaps)
+    let .Some(w) = writes else { return }
+    if w.beginning_of_pass_write_index is .Some(index) { e.write_timestamp(w.query_set, index) }
+    e.end_of_pass_query = match w.end_of_pass_write_index {
+        .Some(index) => .Some((w.query_set, index)),
+        .None => .None,
+    }
+}
+
+priv fn CommandEncoder.end_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.end_of_pass_query is .Some((set, index)) {
+        e.write_timestamp(set, index)
+        e.end_of_pass_query = .None
+    }
+    e.list.set_descriptor_heaps([])
+    if e.pass.has_label { e.list.end_event() }
+    e.clear_pass()
+}
+
+/// A view of one slice of a volume, to draw on it.
+priv fn CommandEncoder.slice_view(mut e: CommandEncoder, v: ViewRecord, slice: u32) -> u64 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(r) = e.refs else { fail bgpu_hal.DeviceError.Unexpected }
+    let l = e.c.libraries
+    let h = std.sync.Shared.with_mutex(r.rtvs, |mut p: CpuPool| -> Handle { p.take(l)? })
+    e.slices.push(h)
+    let desc = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC {
+        format: bgpu_d3d12.DXGI_FORMAT { raw: v.raw_format }, view_dimension: bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE3D,
+        anonymous: bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 { texture3d: bgpu_d3d12.D3D12_TEX3D_RTV { mip_slice: v.mip_slice, first_w_slice: slice, w_size: 1 } },
+    }
+    e.c.raw.create_render_target_view(resource(v.texture), bgpu_d3d12.At.d3d12_render_target_view_desc(desc), h.raw())
+    h.ptr
+}
+
+/// The view that lets a pass do no more with depth and stencil than it says.
+priv fn depth_stencil_view(v: ViewRecord, usage: u32) -> Handle {
+    let both = bgpu_hal.FormatAspects.DEPTH_STENCIL.to_u32()
+    let combined = v.aspects & both == both
+    let writes_depth = usage & bgpu_types.TextureUses.DEPTH_WRITE != 0
+    let writes_stencil = usage & bgpu_types.TextureUses.STENCIL_WRITE != 0
+    if combined && writes_depth && usage & bgpu_types.TextureUses.STENCIL_READ != 0 { return v.dsv_wr }
+    if combined && writes_stencil && usage & bgpu_types.TextureUses.DEPTH_READ != 0 { return v.dsv_rw }
+    if writes_depth || writes_stencil { v.dsv_ww } else { v.dsv_rr }
+}
+
+fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: bgpu_hal.RenderPassDescriptor) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    e.begin_pass(.Render, desc.label, desc.timestamp_writes)
+    let targets: [bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE; 8] = [bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE {}; 8]
+    let count = desc.color_attachments.len()
+    for i in 0..count {
+        let .Some(a) = desc.color_attachments[i] else {
+            targets[i].ptr = e.c.null_rtv.ptr
+            continue
+        }
+        let v = ViewRecord.at(a.target.view.raw)
+        targets[i].ptr = if a.target.view.dimension == bgpu_types.TextureViewDimension.D3 { e.slice_view(v, a.depth_slice ?? 0)? } else { v.rtv.ptr }
+        if a.resolve_target is .Some(r) {
+            let to = ViewRecord.at(r.view.raw)
+            e.pass.resolves.push(PassResolve { src: v.texture, src_subresource: v.subresource_index, dst: to.texture, dst_subresource: to.subresource_index, format: bgpu_d3d12.DXGI_FORMAT { raw: to.raw_format } })
+        }
+    }
+    let depth = ViewRecord {}
+    let depth_view: [bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE; 1] = [bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE {}]
+    if desc.depth_stencil_attachment is .Some(ds) {
+        depth = ViewRecord.at(ds.target.view.raw)
+        depth_view[0] = depth_stencil_view(depth, ds.target.usage).raw()
+    }
+    let depth_at = if desc.depth_stencil_attachment is .Some { bgpu_d3d12.At.d3d12_cpu_descriptor_handle_slice(depth_view) } else { bgpu_d3d12.Ptr {} }
+    e.list.om_set_render_targets(count.to_u32(), bgpu_d3d12.At.d3d12_cpu_descriptor_handle_slice(targets), false, depth_at)
+
+    for i in 0..count {
+        let .Some(a) = desc.color_attachments[i] else { continue }
+        if a.ops & bgpu_hal.AttachmentOps.LOAD_CLEAR == 0 { continue }
+        let v = a.clear_value
+        let color: [f32; 4] = [v.r.to_f32(), v.g.to_f32(), v.b.to_f32(), v.a.to_f32()]
+        e.list.clear_render_target_view(targets[i], color, [])
+    }
+    if desc.depth_stencil_attachment is .Some(ds) {
+        let flags = bgpu_d3d12.D3D12_CLEAR_FLAGS {}
+        if ds.depth_ops & bgpu_hal.AttachmentOps.LOAD_CLEAR != 0 && depth.aspects & bgpu_hal.FormatAspects.DEPTH.to_u32() != 0 { flags = flags.or(bgpu_d3d12.D3D12_CLEAR_FLAG_DEPTH) }
+        if ds.stencil_ops & bgpu_hal.AttachmentOps.LOAD_CLEAR != 0 && depth.aspects & bgpu_hal.FormatAspects.STENCIL.to_u32() != 0 { flags = flags.or(bgpu_d3d12.D3D12_CLEAR_FLAG_STENCIL) }
+        if flags.raw != 0 { e.list.clear_depth_stencil_view(depth_view[0], flags, ds.clear_depth, ds.clear_stencil.to_u8(), []) }
+    }
+    if desc.multiview_mask is .Some(mask) {
+        let list1: bgpu_d3d12.ID3D12GraphicsCommandList1 = e.list.cast() ?? bgpu_d3d12.ID3D12GraphicsCommandList1 {}
+        assert !list1.is_null()
+        list1.set_view_instance_mask(mask)
+        release(list1.raw)
+    }
+    e.set_viewport(bgpu_hal.Rect { x: 0.0f32, y: 0.0f32, w: desc.extent.width.to_f32(), h: desc.extent.height.to_f32() }, 0.0, 1.0)
+    e.set_scissor_rect(bgpu_hal.Rect { x: 0u32, y: 0u32, w: desc.extent.width, h: desc.extent.height })
+}
+
+/// Resolves what the pass drew with several samples. The interface has every target in `COLOR_TARGET`, and Direct3D has
+/// states of its own for this, so they go there and back.
+priv fn CommandEncoder.resolve_targets(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.pass.resolves.is_empty() { return }
+    let target = bgpu_d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET
+    e.barriers.clear()
+    for r in e.pass.resolves {
+        e.barriers.push(transition_barrier(r.src, r.src_subresource, target, bgpu_d3d12.D3D12_RESOURCE_STATE_RESOLVE_SOURCE))
+        e.barriers.push(transition_barrier(r.dst, r.dst_subresource, target, bgpu_d3d12.D3D12_RESOURCE_STATE_RESOLVE_DEST))
+    }
+    e.list.resource_barrier(e.barriers)
+    e.barriers.clear()
+    for r in e.pass.resolves {
+        e.list.resolve_subresource(resource(r.dst), r.dst_subresource, resource(r.src), r.src_subresource, r.format)
+        e.barriers.push(transition_barrier(r.src, r.src_subresource, bgpu_d3d12.D3D12_RESOURCE_STATE_RESOLVE_SOURCE, target))
+        e.barriers.push(transition_barrier(r.dst, r.dst_subresource, bgpu_d3d12.D3D12_RESOURCE_STATE_RESOLVE_DEST, target))
+    }
+    e.list.resource_barrier(e.barriers)
+}
+
+fn CommandEncoder.end_render_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    e.resolve_targets()
+    e.end_pass()
+}
+
+fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: bgpu_hal.ComputePassDescriptor) needs { bgpu_hal.Gpu } { e.begin_pass(.Compute, desc.label, desc.timestamp_writes) }
+fn CommandEncoder.end_compute_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } { e.end_pass() }
+
+/// Takes on a new layout, after which every root parameter must be set again.
+priv fn CommandEncoder.reset_signature(mut e: CommandEncoder, l: LayoutShared) {
+    if l.special_constants != NO_ROOT {
+        e.pass.elements[l.special_constants.to_u64()] = .SpecialConstants
+        e.pass.special = [0; 3]
+    }
+    if l.sampler_heap != NO_ROOT { e.pass.elements[l.sampler_heap.to_u64()] = .Samplers }
+    if l.immediates != NO_ROOT { e.pass.elements[l.immediates.to_u64()] = .Immediates }
+    e.pass.layout = l
+    e.pass.dirty = if l.total_root_elements >= 64 { u64.MAX } else { (1u64 << l.total_root_elements) - 1 }
+}
+
+/// Reads a layout, unless it is the one read last.
+@inline priv fn CommandEncoder.use_layout(mut e: CommandEncoder, raw: u64) needs { bgpu_hal.Gpu } {
+    if e.layout_raw == raw { return }
+    e.layout.load(raw)
+    e.layout_raw = raw
+}
+
+@inline(never) fn CommandEncoder.set_bind_group(mut e: CommandEncoder, layout: bgpu_hal.PipelineLayout, index: u32, group: bgpu_hal.BindGroup, dynamic_offsets: [u32]) needs { bgpu_hal.Gpu } {
+    e.use_layout(layout.raw)
+    let info = e.layout.groups[index.to_u64()]
+    if e.group_raw != group.raw {
+        e.group = GroupRecord.at(group.raw)
+        e.group_raw = group.raw
+    }
+    let changed: u64 = 0
+    let root = info.base_root_index.to_u64()
+    if info.has_table != 0 {
+        e.pass.elements[root] = .Table
+        e.pass.addresses[root] = e.group.table
+        changed = 1u64 << info.base_root_index
+        root += 1
+    }
+    let offset = info.offsets_start.to_u64()
+    if info.offsets_root != NO_ROOT {
+        while e.pass.storage_offsets.len() < info.offsets_end.to_u64() { e.pass.storage_offsets.push(0) }
+        let at = info.offsets_root.to_u64()
+        e.pass.elements[at] = .StorageOffsets
+        e.pass.offsets_start[at] = info.offsets_start
+        e.pass.offsets_end[at] = info.offsets_end
+        changed = changed | (1u64 << info.offsets_root)
+    }
+    for i in 0..std.num.min(e.group.dynamic_count.to_u64(), dynamic_offsets.len()) {
+        if e.group.dynamic[i] != 0 {
+            e.pass.elements[root] = .UniformBuffer
+            e.pass.addresses[root] = e.group.dynamic[i] + dynamic_offsets[i].to_u64()
+            changed = changed | (1u64 << root.to_u32())
+            root += 1
+        } else {
+            e.pass.storage_offsets[offset] = dynamic_offsets[i]
+            offset += 1
+        }
+    }
+    if e.pass.layout.signature == e.layout.shared.signature { e.pass.dirty = e.pass.dirty | changed } else { e.reset_signature(e.layout.shared) }
+}
+
+@inline(never) fn CommandEncoder.set_immediates(mut e: CommandEncoder, layout: bgpu_hal.PipelineLayout, offset_bytes: u32, data: [u32]) needs { bgpu_hal.Gpu } {
+    e.use_layout(layout.raw)
+    let first = offset_bytes.to_u64() / 4
+    for i in 0..data.len() { e.pass.immediates[first + i] = data[i] }
+    let root = e.layout.shared.immediates
+    e.pass.elements[root.to_u64()] = .Immediates
+    if e.pass.layout.signature == e.layout.shared.signature { e.pass.dirty = e.pass.dirty | (1u64 << root) } else { e.reset_signature(e.layout.shared) }
+}
+
+@inline priv fn CommandEncoder.set_constants(e: CommandEncoder, root: u32, values: [u32]) needs { bgpu_hal.Gpu } {
+    if values.len() == 1 {
+        System.set_constant(e.calls.constant, e.list.raw, root, values[0], 0)
+    } else {
+        System.set_constants(e.calls.constants, e.list.raw, root, values.len().to_u32(), values, 0)
+    }
+}
+
+/// Tells the command list of the root parameters that changed.
+priv fn CommandEncoder.update_root_elements(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    let left = e.pass.dirty
+    while left != 0 {
+        let i = left.trailing_zeros()
+        let root = i.to_u32()
+        left = left & (left - 1)
+        match e.pass.elements[i] {
+            .Table => System.set_address(e.calls.table, e.list.raw, root, e.pass.addresses[i]),
+            .UniformBuffer => System.set_address(e.calls.buffer, e.list.raw, root, e.pass.addresses[i]),
+            .Samplers => System.set_address(e.calls.table, e.list.raw, root, e.c.samplers.gpu),
+            // The third means nothing to a draw.
+            .SpecialConstants => e.set_constants(root, e.pass.special[0..if e.pass.kind == PassKind.Render { 2u64 } else { 3u64 }]),
+            .Immediates => if e.pass.layout.immediates_size > 0 { e.set_constants(root, e.pass.immediates[0..e.pass.layout.immediates_size.to_u64()]) },
+            .StorageOffsets => e.set_constants(root, e.pass.storage_offsets[e.pass.offsets_start[i].to_u64()..e.pass.offsets_end[i].to_u64()]),
+            // A group or the immediates of the pipeline were never set.
+            .Empty => { assert false }
+        }
+    }
+    e.pass.dirty = 0
+}
+
+@inline priv fn CommandEncoder.set_special(mut e: CommandEncoder, x: u32, y: u32, z: u32) {
+    let root = e.pass.layout.special_constants
+    if root == NO_ROOT || (e.pass.special[0] == x && e.pass.special[1] == y && e.pass.special[2] == z) { return }
+    e.pass.special = [x, y, z]
+    e.pass.dirty = e.pass.dirty | (1u64 << root)
+}
+
+@inline priv fn CommandEncoder.prepare_vertex_buffers(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    let left = e.pass.dirty_vertex_buffers
+    while left != 0 {
+        let i = left.trailing_zeros()
+        left = left & (left - 1)
+        System.set_vertex_buffers(e.calls.vertex_buffers, e.list.raw, i, 1, e.pass.vertex_buffers[i.to_u64()..i.to_u64() + 1])
+    }
+    e.pass.dirty_vertex_buffers = 0
+}
+
+/// Sets what is left to set before a draw. It has to wait until then: before, Direct3D may have another root signature.
+@inline priv fn CommandEncoder.prepare_draw(mut e: CommandEncoder, first_vertex: u32, first_instance: u32) needs { bgpu_hal.Gpu } {
+    if e.pass.dirty_vertex_buffers != 0 { e.prepare_vertex_buffers() }
+    e.set_special(first_vertex, first_instance, 0)
+    if e.pass.dirty != 0 { e.update_root_elements() }
+}
+
+@inline priv fn CommandEncoder.prepare_dispatch(mut e: CommandEncoder, x: u32, y: u32, z: u32) needs { bgpu_hal.Gpu } {
+    e.set_special(x, y, z)
+    if e.pass.dirty != 0 { e.update_root_elements() }
+}
+
+@inline(never) fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, pipeline: bgpu_hal.RenderPipeline) needs { bgpu_hal.Gpu } {
+    let p = PipelineRecord.at(pipeline.raw)
+    if e.pass.layout.signature != p.layout.signature {
+        e.list.set_graphics_root_signature(bgpu_d3d12.ID3D12RootSignature { raw: p.layout.signature })
+        e.reset_signature(p.layout)
+    }
+    e.list.set_pipeline_state(bgpu_d3d12.ID3D12PipelineState { raw: p.raw })
+    e.list.ia_set_primitive_topology(bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY { raw: p.topology })
+    for i in 0..16 {
+        let stride = p.strides[i]
+        if stride != NO_ROOT && e.pass.vertex_buffers[i].stride_in_bytes != stride {
+            e.pass.vertex_buffers[i].stride_in_bytes = stride
+            e.pass.dirty_vertex_buffers = e.pass.dirty_vertex_buffers | (1u32 << i.to_u32())
+        }
+    }
+}
+
+@inline(never) fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, pipeline: bgpu_hal.ComputePipeline) needs { bgpu_hal.Gpu } {
+    let p = PipelineRecord.at(pipeline.raw)
+    if e.pass.layout.signature != p.layout.signature {
+        e.list.set_compute_root_signature(bgpu_d3d12.ID3D12RootSignature { raw: p.layout.signature })
+        e.reset_signature(p.layout)
+    }
+    e.list.set_pipeline_state(bgpu_d3d12.ID3D12PipelineState { raw: p.raw })
+}
+
+@inline(never) fn CommandEncoder.set_index_buffer(e: CommandEncoder, binding: bgpu_hal.BufferBinding, format: bgpu_types.IndexFormat) needs { bgpu_hal.Gpu } {
+    let v = bgpu_d3d12.D3D12_INDEX_BUFFER_VIEW { buffer_location: resource(binding.buffer.raw).get_gpu_virtual_address() + binding.offset, size_in_bytes: binding.size.to_u32(), format: map_index_format(format) }
+    e.list.ia_set_index_buffer(bgpu_d3d12.At.d3d12_index_buffer_view(v))
+}
+
+@inline(never) fn CommandEncoder.set_vertex_buffer(mut e: CommandEncoder, index: u32, binding: bgpu_hal.BufferBinding) needs { bgpu_hal.Gpu } {
+    let i = index.to_u64()
+    e.pass.vertex_buffers[i].buffer_location = resource(binding.buffer.raw).get_gpu_virtual_address() + binding.offset
+    e.pass.vertex_buffers[i].size_in_bytes = binding.size.to_u32()
+    e.pass.dirty_vertex_buffers = e.pass.dirty_vertex_buffers | (1u32 << index)
+}
+
+fn CommandEncoder.set_viewport(e: CommandEncoder, rect: bgpu_hal.Rect<f32>, min_depth: f32, max_depth: f32) needs { bgpu_hal.Gpu } {
+    e.list.rs_set_viewports([bgpu_d3d12.D3D12_VIEWPORT { top_left_x: rect.x, top_left_y: rect.y, width: rect.w, height: rect.h, min_depth, max_depth }])
+}
+
+fn CommandEncoder.set_scissor_rect(e: CommandEncoder, rect: bgpu_hal.Rect<u32>) needs { bgpu_hal.Gpu } {
+    e.list.rs_set_scissor_rects([bgpu_d3d12.RECT { left: rect.x.to_i32(), top: rect.y.to_i32(), right: (rect.x + rect.w).to_i32(), bottom: (rect.y + rect.h).to_i32() }])
+}
+
+fn CommandEncoder.set_stencil_reference(e: CommandEncoder, value: u32) needs { bgpu_hal.Gpu } { e.list.om_set_stencil_ref(value) }
+fn CommandEncoder.set_blend_constants(e: CommandEncoder, color: [f32; 4]) needs { bgpu_hal.Gpu } { e.list.om_set_blend_factor(color) }
+
+@inline(never) fn CommandEncoder.draw(mut e: CommandEncoder, first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32) needs { bgpu_hal.Gpu } {
+    e.prepare_draw(first_vertex, first_instance)
+    System.draw(e.calls.draw, e.list.raw, vertex_count, instance_count, first_vertex, first_instance)
+}
+
+@inline(never) fn CommandEncoder.draw_indexed(mut e: CommandEncoder, first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32) needs { bgpu_hal.Gpu } {
+    e.prepare_draw(base_vertex.to_u32(), first_instance)
+    System.draw_indexed(e.calls.draw_indexed, e.list.raw, index_count, instance_count, first_index, base_vertex, first_instance)
+}
+
+/// The command list as the interface that draws meshes. It is one more reference to release.
+priv fn CommandEncoder.list6(e: CommandEncoder) -> bgpu_d3d12.ID3D12GraphicsCommandList6 needs { bgpu_hal.Gpu } {
+    let list: bgpu_d3d12.ID3D12GraphicsCommandList6 = e.list.cast() ?? bgpu_d3d12.ID3D12GraphicsCommandList6 {}
+    assert !list.is_null()
+    list
+}
+
+fn CommandEncoder.draw_mesh_tasks(mut e: CommandEncoder, x: u32, y: u32, z: u32) needs { bgpu_hal.Gpu } {
+    e.prepare_dispatch(x, y, z)
+    let list = e.list6()
+    list.dispatch_mesh(x, y, z)
+    release(list.raw)
+}
+
+@inline priv fn CommandEncoder.execute(e: CommandEncoder, signature: u64, buffer: bgpu_hal.Buffer, offset: u64, count: u32, count_buffer: u64, count_offset: u64) needs { bgpu_hal.Gpu } {
+    e.list.execute_indirect(bgpu_d3d12.ID3D12CommandSignature { raw: signature }, count, resource(buffer.raw), offset, resource(count_buffer), count_offset)
+}
+
+/// Runs calls whose signature may set the special constants. If it does, nobody knows what they are afterwards, so the next
+/// draw sets them again. wgpu-hal does not, and there a direct call with the constants of the last one sees others.
+priv fn CommandEncoder.execute_special(mut e: CommandEncoder, signature: u64, special: u64, buffer: bgpu_hal.Buffer, offset: u64, count: u32, counts: u64 = 0, count_offset: u64 = 0) needs { bgpu_hal.Gpu } {
+    e.execute(signature, buffer, offset, count, counts, count_offset)
+    if special != 0 { e.pass.dirty = e.pass.dirty | (1u64 << e.pass.layout.special_constants) }
+}
+
+/// Gets ready for indirect draws. `special` is the layout's own signature, which sets the special constants from the
+/// buffer, and otherwise they are zeros. Gives the signature to use.
+priv fn CommandEncoder.prepare_indirect(mut e: CommandEncoder, special: u64, otherwise: u64) -> u64 needs { bgpu_hal.Gpu } {
+    if special == 0 {
+        e.prepare_draw(0, 0)
+        return otherwise
+    }
+    e.prepare_vertex_buffers()
+    e.update_root_elements()
+    special
+}
+
+fn CommandEncoder.draw_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) needs { bgpu_hal.Gpu } {
+    let signature = e.prepare_indirect(e.pass.layout.draw, e.c.draw.raw)
+    e.execute_special(signature, e.pass.layout.draw, buffer, offset, draw_count)
+}
+
+fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) needs { bgpu_hal.Gpu } {
+    let signature = e.prepare_indirect(e.pass.layout.draw_indexed, e.c.draw_indexed.raw)
+    e.execute_special(signature, e.pass.layout.draw_indexed, buffer, offset, draw_count)
+}
+
+fn CommandEncoder.draw_mesh_tasks_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) needs { bgpu_hal.Gpu } {
+    e.prepare_dispatch(0, 0, 0)
+    // Feature `MESH_SHADING` not enabled.
+    assert !e.c.draw_mesh.is_null()
+    e.execute(e.c.draw_mesh.raw, buffer, offset, draw_count, 0, 0)
+}
+
+fn CommandEncoder.draw_indirect_count(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, count_buffer: bgpu_hal.Buffer, count_offset: u64, max_count: u32) needs { bgpu_hal.Gpu } {
+    let signature = e.prepare_indirect(e.pass.layout.draw, e.c.draw.raw)
+    e.execute_special(signature, e.pass.layout.draw, buffer, offset, max_count, count_buffer.raw, count_offset)
+}
+
+fn CommandEncoder.draw_indexed_indirect_count(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, count_buffer: bgpu_hal.Buffer, count_offset: u64, max_count: u32) needs { bgpu_hal.Gpu } {
+    let signature = e.prepare_indirect(e.pass.layout.draw_indexed, e.c.draw_indexed.raw)
+    e.execute_special(signature, e.pass.layout.draw_indexed, buffer, offset, max_count, count_buffer.raw, count_offset)
+}
+
+fn CommandEncoder.draw_mesh_tasks_indirect_count(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, count_buffer: bgpu_hal.Buffer, count_offset: u64, max_count: u32) needs { bgpu_hal.Gpu } {
+    e.prepare_dispatch(0, 0, 0)
+    // Feature `MESH_SHADING` not enabled.
+    assert !e.c.draw_mesh.is_null()
+    e.execute(e.c.draw_mesh.raw, buffer, offset, max_count, count_buffer.raw, count_offset)
+}
+
+@inline(never) fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) needs { bgpu_hal.Gpu } {
+    e.prepare_dispatch(x, y, z)
+    System.dispatch(e.calls.dispatch, e.list.raw, x, y, z)
+}
+
+fn CommandEncoder.dispatch_workgroups_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64) needs { bgpu_hal.Gpu } {
+    let signature = e.pass.layout.dispatch
+    if signature == 0 {
+        e.prepare_dispatch(0, 0, 0)
+        signature = e.c.dispatch.raw
+    } else {
+        e.update_root_elements()
+    }
+    e.execute_special(signature, e.pass.layout.dispatch, buffer, offset, 1)
+}

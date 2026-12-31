@@ -1,0 +1,116 @@
+/// Which bytes of a buffer were ever written.
+///
+/// WebGPU says that memory reads as zero until something is written to it. Instead of clearing everything, what is
+/// read before it was written is cleared then.
+namespace bgpu_core
+
+/// What an operation does to memory, as far as initializing it goes.
+@derive(Copy, Eq, Show) pub enum MemoryInitKind {
+    /// Writes all of it.
+    ImplicitlyInitialized,
+    /// Reads it, or may write only some of it.
+    NeedsInitializedMemory,
+}
+
+@derive(Copy, Eq) pub struct BufferInitAction { pub index: u32, pub range: bgpu_hal.MemoryRange, pub kind: MemoryInitKind }
+
+/// Keeps the ranges that were not written, in order and apart from each other. Most buffers have one or none, which
+/// takes no memory elsewhere.
+pub struct BufferInitTracker {
+    /// The only range if there is at most one; it may be empty.
+    priv only: bgpu_hal.MemoryRange
+    /// All of them if there are more.
+    priv ranges: Vec<bgpu_hal.MemoryRange> = []
+}
+
+priv const NOTHING: bgpu_hal.MemoryRange = bgpu_hal.MemoryRange { start: 0, end: 0 }
+
+/// Nothing is written yet.
+pub fn BufferInitTracker.new(size: u64) -> BufferInitTracker { BufferInitTracker { only: bgpu_hal.MemoryRange { start: 0, end: size } } }
+
+/// Everything is.
+pub fn BufferInitTracker.initialized() -> BufferInitTracker { BufferInitTracker.new(0) }
+
+/// The first range that ends after `at`.
+priv fn BufferInitTracker.find(t: BufferInitTracker, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = t.ranges.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.ranges[mid].end <= at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// A part of `query` with everything in it that is not written, if there is any. It may be larger than need be.
+pub fn BufferInitTracker.check(t: BufferInitTracker, query: bgpu_hal.MemoryRange) -> Option<bgpu_hal.MemoryRange> {
+    if t.ranges.is_empty() {
+        if t.only.end <= query.start || t.only.start >= query.end { return .None }
+        return .Some(bgpu_hal.MemoryRange { start: std.num.max(t.only.start, query.start), end: std.num.min(t.only.end, query.end) })
+    }
+    let i = t.find(query.start)
+    if i == t.ranges.len() || t.ranges[i].start >= query.end { return .None }
+    let more = i + 1 < t.ranges.len() && t.ranges[i + 1].start < query.end
+    .Some(bgpu_hal.MemoryRange { start: std.num.max(t.ranges[i].start, query.start), end: if more { query.end } else { std.num.min(t.ranges[i].end, query.end) } })
+}
+
+/// `action` if it changes anything or needs a clear, for less of the buffer if that is enough.
+pub fn BufferInitTracker.check_action(t: BufferInitTracker, action: BufferInitAction) -> Option<BufferInitAction> {
+    if t.check(action.range) is .Some(range) { .Some(BufferInitAction { range, ..action }) } else { .None }
+}
+
+/// Takes `range` as written, and adds to `out` the parts of it that were not.
+pub fn BufferInitTracker.drain(mut t: BufferInitTracker, mut out: Vec<bgpu_hal.MemoryRange>, range: bgpu_hal.MemoryRange) {
+    if range.start >= range.end { return }
+    if t.ranges.is_empty() {
+        let r = t.only
+        if r.end <= range.start || r.start >= range.end { return }
+        out.push(bgpu_hal.MemoryRange { start: std.num.max(r.start, range.start), end: std.num.min(r.end, range.end) })
+        let left = r.start < range.start
+        if left && r.end > range.end {
+            t.ranges.push(bgpu_hal.MemoryRange { start: r.start, end: range.start })
+            t.ranges.push(bgpu_hal.MemoryRange { start: range.end, end: r.end })
+        } else if left {
+            t.only.end = range.start
+        } else {
+            t.only = if r.end > range.end { bgpu_hal.MemoryRange { start: range.end, end: r.end } } else { NOTHING }
+        }
+        return
+    }
+    let first = t.find(range.start)
+    let last = first
+    while last < t.ranges.len() && t.ranges[last].start < range.end {
+        let r = t.ranges[last]
+        out.push(bgpu_hal.MemoryRange { start: std.num.max(r.start, range.start), end: std.num.min(r.end, range.end) })
+        last += 1
+    }
+    if first == last { return }
+    let left = bgpu_hal.MemoryRange { start: t.ranges[first].start, end: range.start }
+    let right = bgpu_hal.MemoryRange { start: range.end, end: t.ranges[last - 1].end }
+    let keep: Vec<bgpu_hal.MemoryRange> = []
+    for i in 0..first { keep.push(t.ranges[i]) }
+    if left.start < left.end { keep.push(left) }
+    if right.start < right.end { keep.push(right) }
+    for i in last..t.ranges.len() { keep.push(t.ranges[i]) }
+    if keep.len() < 2 {
+        t.only = if keep.is_empty() { NOTHING } else { keep[0] }
+        t.ranges.clear()
+    } else {
+        t.ranges = keep
+    }
+}
+
+/// Every part of `query` that is not written.
+pub fn BufferInitTracker.uninitialized(t: BufferInitTracker, query: bgpu_hal.MemoryRange) -> Vec<bgpu_hal.MemoryRange> {
+    let out: Vec<bgpu_hal.MemoryRange> = []
+    if t.ranges.is_empty() {
+        if t.check(query) is .Some(r) { out.push(r) }
+        return out
+    }
+    for i in t.find(query.start)..t.ranges.len() {
+        let r = t.ranges[i]
+        if r.start >= query.end { break }
+        out.push(bgpu_hal.MemoryRange { start: std.num.max(r.start, query.start), end: std.num.min(r.end, query.end) })
+    }
+    out
+}

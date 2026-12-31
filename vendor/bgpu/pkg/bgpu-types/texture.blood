@@ -1,0 +1,186 @@
+/// Textures and views of them.
+namespace bgpu_types
+
+@derive(Copy, Eq, Hash, Show) pub enum TextureDimension { D1, D2, D3 }
+
+@derive(Copy, Eq, Hash, Show) pub enum TextureDataOrder { LayerMajor, MipMajor }
+pub fn TextureDataOrder.default() -> TextureDataOrder { .LayerMajor }
+
+@derive(Copy, Eq, Hash, Show) pub enum TextureViewDimension { D1, D2, D2Array, Cube, CubeArray, D3 }
+pub fn TextureViewDimension.default() -> TextureViewDimension { .D2 }
+
+pub fn TextureViewDimension.compatible_texture_dimension(d: TextureViewDimension) -> TextureDimension {
+    match d {
+        .D1 => .D1,
+        .D2 | .D2Array | .Cube | .CubeArray => .D2,
+        .D3 => .D3,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum TextureAspect { All, StencilOnly, DepthOnly, Plane0, Plane1, Plane2 }
+pub fn TextureAspect.default() -> TextureAspect { .All }
+
+pub fn TextureAspect.from_plane(plane: u32) -> Option<TextureAspect> {
+    match plane {
+        0 => .Some(.Plane0),
+        1 => .Some(.Plane1),
+        2 => .Some(.Plane2),
+        _ => .None,
+    }
+}
+
+pub fn TextureAspect.to_plane(a: TextureAspect) -> Option<u32> {
+    match a {
+        .Plane0 => .Some(0),
+        .Plane1 => .Some(1),
+        .Plane2 => .Some(2),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub struct MipRange { pub start: u32, pub end: u32 }
+
+@derive(Copy, Eq) pub struct TextureSelector { pub mips: MipRange, pub layers: MipRange }
+
+@derive(Copy) pub struct TextureTransition<T> {
+    pub texture: T
+    pub selector: Option<TextureSelector> = .None
+    /// `TextureUses` bits.
+    pub state: u32
+}
+
+@derive(Copy, Eq, Hash) pub enum TextureSampleType {
+    Float { filterable: bool },
+    Depth,
+    Sint,
+    Uint,
+}
+
+pub fn TextureSampleType.default() -> TextureSampleType { .Float { filterable: true } }
+
+@derive(Copy, Eq, Hash, Show) pub enum StorageTextureAccess { WriteOnly, ReadOnly, ReadWrite, Atomic }
+
+@derive(Copy, Eq, Hash, Show) pub enum ComponentSwizzle { Zero, One, R, G, B, A }
+
+@derive(Copy, Eq, Hash) pub struct TextureComponentSwizzle {
+    pub r: ComponentSwizzle = .R
+    pub g: ComponentSwizzle = .G
+    pub b: ComponentSwizzle = .B
+    pub a: ComponentSwizzle = .A
+}
+
+pub fn TextureComponentSwizzle.default() -> TextureComponentSwizzle { TextureComponentSwizzle {} }
+
+/// The swizzle that reads through `s` what `other` picks.
+pub fn TextureComponentSwizzle.compose(s: TextureComponentSwizzle, other: TextureComponentSwizzle) -> TextureComponentSwizzle {
+    TextureComponentSwizzle { r: s.select(other.r), g: s.select(other.g), b: s.select(other.b), a: s.select(other.a) }
+}
+
+priv fn TextureComponentSwizzle.select(s: TextureComponentSwizzle, component: ComponentSwizzle) -> ComponentSwizzle {
+    match component {
+        .Zero => .Zero,
+        .One => .One,
+        .R => s.r,
+        .G => s.g,
+        .B => s.b,
+        .A => s.a,
+    }
+}
+
+@derive(Eq) pub struct TextureViewDescriptor {
+    pub label: str = ""
+    pub format: Option<TextureFormat> = .None
+    pub dimension: Option<TextureViewDimension> = .None
+    /// `TextureUsages` bits.
+    pub usage: Option<u32> = .None
+    pub aspect: TextureAspect = .All
+    pub base_mip_level: u32 = 0
+    pub mip_level_count: Option<u32> = .None
+    pub base_array_layer: u32 = 0
+    pub array_layer_count: Option<u32> = .None
+    pub swizzle: TextureComponentSwizzle = TextureComponentSwizzle {}
+}
+
+@derive(Eq) pub struct TextureDescriptor {
+    pub label: str = ""
+    pub size: Extent3d
+    pub mip_level_count: u32 = 1
+    pub sample_count: u32 = 1
+    pub dimension: TextureDimension = .D2
+    pub format: TextureFormat
+    /// `TextureUsages` bits.
+    pub usage: u32
+    pub view_formats: Vec<TextureFormat> = []
+    pub texture_binding_view_dimension: Option<TextureViewDimension> = .None
+}
+
+pub fn TextureDescriptor.mip_level_size(d: TextureDescriptor, level: u32) -> Option<Extent3d> {
+    if level >= d.mip_level_count { return .None }
+    .Some(d.size.mip_level_size(level, d.dimension))
+}
+
+/// The size a render pass into this mip level covers.
+pub fn TextureDescriptor.compute_render_extent(d: TextureDescriptor, mip_level: u32, plane: Option<u32>) -> Extent3d {
+    Extent3d { depth_or_array_layers: 1, ..d.plane_size(mip_level, plane) }
+}
+
+/// The size of one plane of a mip level. `plane` is given exactly for multi-planar formats, `mip_level` exists.
+pub fn TextureDescriptor.plane_size(d: TextureDescriptor, mip_level: u32, plane: Option<u32>) -> Extent3d {
+    assert plane.is_some() == d.format.is_multi_planar_format()
+    assert mip_level < d.mip_level_count
+    let size = d.size.mip_level_size(mip_level, d.dimension)
+    let (w_subsampling, h_subsampling) = d.format.subsampling_factors(plane)
+    Extent3d { width: size.width / w_subsampling, height: size.height / h_subsampling, depth_or_array_layers: size.depth_or_array_layers }
+}
+
+pub fn TextureDescriptor.array_layer_count(d: TextureDescriptor) -> u32 {
+    match d.dimension {
+        .D1 | .D3 => 1,
+        .D2 => d.size.depth_or_array_layers,
+    }
+}
+
+/// An estimate of the bytes the whole texture takes.
+pub fn TextureDescriptor.theoretical_memory_footprint(d: TextureDescriptor) -> u64 {
+    let total: u64 = 0
+    for level in 0..d.mip_level_count {
+        total = total.saturating_add(d.format.theoretical_memory_footprint(d.size.mip_level_size(level, d.dimension)))
+    }
+    total
+}
+
+pub fn TextureDescriptor.default_view_dimension(d: TextureDescriptor) -> TextureViewDimension {
+    match d.dimension {
+        .D1 => .D1,
+        .D2 => if d.array_layer_count() == 1 { .D2 } else { .D2Array },
+        .D3 => .D3,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum AddressMode { ClampToEdge, Repeat, MirrorRepeat, ClampToBorder }
+pub fn AddressMode.default() -> AddressMode { .ClampToEdge }
+
+@derive(Copy, Eq, Hash, Show) pub enum FilterMode { Nearest, Linear }
+pub fn FilterMode.default() -> FilterMode { .Nearest }
+
+@derive(Copy, Eq, Hash, Show) pub enum MipmapFilterMode { Nearest, Linear }
+pub fn MipmapFilterMode.default() -> MipmapFilterMode { .Nearest }
+
+@derive(Copy, Eq, Hash, Show) pub enum SamplerBorderColor { TransparentBlack, OpaqueBlack, OpaqueWhite, Zero }
+
+@derive(Eq) pub struct SamplerDescriptor {
+    pub label: str = ""
+    pub address_mode_u: AddressMode = .ClampToEdge
+    pub address_mode_v: AddressMode = .ClampToEdge
+    pub address_mode_w: AddressMode = .ClampToEdge
+    pub mag_filter: FilterMode = .Nearest
+    pub min_filter: FilterMode = .Nearest
+    pub mipmap_filter: MipmapFilterMode = .Nearest
+    pub lod_min_clamp: f32 = 0.0
+    pub lod_max_clamp: f32 = 32.0
+    pub compare: Option<CompareFunction> = .None
+    pub anisotropy_clamp: u16 = 1
+    pub border_color: Option<SamplerBorderColor> = .None
+}
+
+pub fn SamplerDescriptor.default() -> SamplerDescriptor { SamplerDescriptor {} }

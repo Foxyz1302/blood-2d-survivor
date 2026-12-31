@@ -1,0 +1,710 @@
+/// A device makes resources and destroys them.
+namespace bgpu_hal
+
+/// An open connection to a GPU.
+///
+/// Any thread may use it. What holds for every function:
+///
+/// - A resource passed to a device must be one it made, or one that was imported into it.
+/// - A resource must not be destroyed while the GPU may still use it, or twice.
+///
+/// `Device.close` it when everything it made is destroyed. Its queue and its encoders may be closed before or after.
+///
+/// It does not say `linear`, for then a `Shared` could not have it. Its parts are, so it must be closed all the same.
+pub struct Device {
+    priv backend: Backend
+    /// One, or none if the back end is another. The same goes for the rest.
+    priv noop: Vec<bgpu_hal.noop.Device>
+    priv vulkan: Vec<bgpu_hal.vulkan.Device>
+    priv dx12: Vec<bgpu_hal.dx12.Device>
+    priv gles: Vec<bgpu_hal.gles.Device>
+    priv metal: Vec<bgpu_hal.metal.Device>
+    priv web: Vec<bgpu_hal.web.Device>
+}
+
+fn Device.from_noop(move d: bgpu_hal.noop.Device) -> Device {
+    let one: Vec<bgpu_hal.noop.Device> = Vec.new_linear()
+    one.push_linear(move d)
+    Device { backend: .Noop, noop: move one, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Device.from_vulkan(move d: bgpu_hal.vulkan.Device) -> Device {
+    let one: Vec<bgpu_hal.vulkan.Device> = Vec.new_linear()
+    one.push_linear(move d)
+    Device { backend: .Vulkan, noop: Vec.new_linear(), vulkan: move one, dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Device.from_dx12(move d: bgpu_hal.dx12.Device) -> Device {
+    let one: Vec<bgpu_hal.dx12.Device> = Vec.new_linear()
+    one.push_linear(move d)
+    Device { backend: .Dx12, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: move one, gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Device.from_gles(move d: bgpu_hal.gles.Device) -> Device {
+    let one: Vec<bgpu_hal.gles.Device> = Vec.new_linear()
+    one.push_linear(move d)
+    Device { backend: .Gles, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: move one, metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Device.from_metal(move d: bgpu_hal.metal.Device) -> Device {
+    let one: Vec<bgpu_hal.metal.Device> = Vec.new_linear()
+    one.push_linear(move d)
+    Device { backend: .Metal, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: move one, web: Vec.new_linear() }
+}
+
+fn Device.from_web(move d: bgpu_hal.web.Device) -> Device {
+    let one: Vec<bgpu_hal.web.Device> = Vec.new_linear()
+    one.push_linear(move d)
+    Device { backend: .Web, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: move one }
+}
+
+/// The device of the Vulkan back end, which `d` must be of.
+fn Device.as_vulkan(d: Device) -> view bgpu_hal.vulkan.Device { d.vulkan[0] }
+
+pub fn Device.close(move d: Device) needs { Gpu } {
+    let Device { noop: n, vulkan: v, dx12: x, gles: g, metal: m, web: b, .. } = move d
+    n.drain_with(|move x: bgpu_hal.noop.Device| { bgpu_hal.noop.Device.close(move x) })
+    v.drain_with(|move x: bgpu_hal.vulkan.Device| { bgpu_hal.vulkan.Device.close(move x) })
+    x.drain_with(|move x: bgpu_hal.dx12.Device| { bgpu_hal.dx12.Device.close(move x) })
+    g.drain_with(|move x: bgpu_hal.gles.Device| { bgpu_hal.gles.Device.close(move x) })
+    m.drain_with(|move x: bgpu_hal.metal.Device| { bgpu_hal.metal.Device.close(move x) })
+    b.drain_with(|move x: bgpu_hal.web.Device| { bgpu_hal.web.Device.close(move x) })
+}
+
+/// Another handle to the same device, such as for a thread that must not wait for whoever has the first. Close each: what
+/// `Device.close` asks for holds for the last.
+pub fn Device.share(d: Device) -> Device needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { Device.from_web(d.web[0].share()) } else { Device.from_noop(d.noop[0].share()) } }
+    match d.backend {
+        .Noop | .Web => Device.from_noop(d.noop[0].share()),
+        .Vulkan => Device.from_vulkan(d.vulkan[0].share()),
+        .Dx12 => Device.from_dx12(d.dx12[0].share()),
+        .Gles => Device.from_gles(d.gles[0].share()),
+        .Metal => Device.from_metal(d.metal[0].share()),
+    }
+}
+
+pub fn Device.backend(d: Device) -> Backend { d.backend }
+
+/// Makes a buffer, and says how large it really is: a back end may round the size up. The caller initializes all of it
+/// that anything may read. It starts in no state (`BufferUses.empty()`).
+pub fn Device.create_buffer(d: Device, desc: BufferDescriptor) -> (Buffer, u64) needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_buffer(desc)? } else { d.noop[0].create_buffer(desc)? } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_buffer(desc)?,
+        .Vulkan => d.vulkan[0].create_buffer(desc)?,
+        .Dx12 => d.dx12[0].create_buffer(desc)?,
+        .Gles => d.gles[0].create_buffer(desc)?,
+        .Metal => d.metal[0].create_buffer(desc)?,
+    }
+}
+
+/// The buffer must not be mapped.
+pub fn Device.destroy_buffer(d: Device, buffer: Buffer) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_buffer(buffer) } else { d.noop[0].destroy_buffer(buffer) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].destroy_buffer(buffer),
+        .Vulkan => d.vulkan[0].destroy_buffer(buffer),
+        .Dx12 => d.dx12[0].destroy_buffer(buffer),
+        .Gles => d.gles[0].destroy_buffer(buffer),
+        .Metal => d.metal[0].destroy_buffer(buffer),
+    }
+}
+
+/// Counts a buffer that was made outside the hal and given to a layer above it.
+pub fn Device.add_raw_buffer(_d: Device, _buffer: Buffer) {}
+
+/// WebGPU can start a read as soon as its last writer has submitted. An empty range cancels it.
+pub fn Device.prepare_read(d: Device, buffer: Buffer, range: MemoryRange) needs { Gpu } {
+    if std.os.target() is .Wasm && d.backend is .Web {
+        bgpu_hal.web.Js.prepare_read(buffer.raw.to_u32(), range.start.to_f64(), (range.end - range.start).to_u32())
+    }
+}
+
+/// Refreshes a non-coherent mapping. A browser may have rejected the asynchronous request.
+pub fn Device.finish_read(d: Device, buffer: Buffer, range: MemoryRange) -> bool needs { Gpu } {
+    if std.os.target() is .Wasm && d.backend is .Web { return d.web[0].read_range(buffer, range) }
+    d.invalidate_mapped_ranges(buffer, [range])
+    true
+}
+
+/// Gives the CPU's address of `range` of the buffer. The GPU may use the buffer meanwhile.
+///
+/// - The buffer must have been made with `MAP_READ` or `MAP_WRITE`.
+/// - `range` must lie within the buffer and not be empty.
+/// - An access by the CPU and one by the GPU to the same byte, one of them a write, must be ordered.
+/// - If the mapping is not coherent, call `flush_mapped_ranges` between a write by the CPU and a read by the GPU, and
+///   `invalidate_mapped_ranges` between a write by the GPU and a read by the CPU.
+/// - The mapping must not be used after `unmap_buffer`.
+pub fn Device.map_buffer(d: Device, buffer: Buffer, range: MemoryRange) -> BufferMapping needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].map_buffer(buffer, range) } else { d.noop[0].map_buffer(buffer, range) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].map_buffer(buffer, range),
+        .Vulkan => d.vulkan[0].map_buffer(buffer, range)?,
+        .Dx12 => d.dx12[0].map_buffer(buffer, range)?,
+        .Gles => d.gles[0].map_buffer(buffer, range)?,
+        .Metal => d.metal[0].map_buffer(buffer, range)?,
+    }
+}
+
+/// The buffer must be mapped.
+pub fn Device.unmap_buffer(d: Device, buffer: Buffer) needs { Gpu } {
+    if std.os.target() is .Wasm { return () }
+    match d.backend {
+        .Noop | .Web => (),
+        .Vulkan => d.vulkan[0].unmap_buffer(buffer),
+        .Dx12 => d.dx12[0].unmap_buffer(buffer),
+        .Gles => d.gles[0].unmap_buffer(buffer),
+        .Metal => (),
+    }
+}
+
+/// Lets the GPU see what the CPU wrote. The buffer must be mapped, and the ranges lie within it.
+pub fn Device.flush_mapped_ranges(d: Device, buffer: Buffer, ranges: [MemoryRange]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].flush_mapped_ranges(buffer, ranges) } else { () } }
+    match d.backend {
+        .Noop | .Web => (),
+        .Vulkan => d.vulkan[0].flush_mapped_ranges(buffer, ranges),
+        .Dx12 => (),
+        .Gles => d.gles[0].flush_mapped_ranges(buffer, ranges),
+        .Metal => (),
+    }
+}
+
+/// Lets the CPU see what the GPU wrote. The buffer must be mapped, and the ranges lie within it.
+pub fn Device.invalidate_mapped_ranges(d: Device, buffer: Buffer, ranges: [MemoryRange]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].invalidate_mapped_ranges(buffer, ranges) } else { () } }
+    match d.backend {
+        .Noop | .Web => (),
+        .Vulkan => d.vulkan[0].invalidate_mapped_ranges(buffer, ranges),
+        .Dx12 => (),
+        .Gles => d.gles[0].invalidate_mapped_ranges(buffer, ranges),
+        .Metal => (),
+    }
+}
+
+/// Makes a texture, all of it in the state `UNINITIALIZED`.
+pub fn Device.create_texture(d: Device, desc: TextureDescriptor) -> Texture needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_texture(desc) } else { d.noop[0].create_texture(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_texture(desc),
+        .Vulkan => d.vulkan[0].create_texture(desc)?,
+        .Dx12 => d.dx12[0].create_texture(desc)?,
+        .Gles => d.gles[0].create_texture(desc)?,
+        .Metal => d.metal[0].create_texture(desc)?,
+    }
+}
+
+pub fn Device.destroy_texture(d: Device, texture: Texture) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_texture(texture) } else { d.noop[0].unmake("t", texture.id.to_u32()) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("t", texture.id.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_texture(texture),
+        .Dx12 => d.dx12[0].destroy_texture(texture),
+        .Gles => d.gles[0].destroy_texture(texture),
+        .Metal => d.metal[0].destroy_texture(texture),
+    }
+}
+
+/// Counts a texture that was made outside the hal and given to a layer above it.
+pub fn Device.add_raw_texture(_d: Device, _texture: Texture) {}
+
+pub fn Device.create_texture_view(d: Device, texture: Texture, desc: TextureViewDescriptor) -> TextureView needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_texture_view(texture, desc) } else { d.noop[0].create_texture_view(texture, desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_texture_view(texture, desc),
+        .Vulkan => d.vulkan[0].create_texture_view(texture, desc)?,
+        .Dx12 => d.dx12[0].create_texture_view(texture, desc)?,
+        .Gles => d.gles[0].create_texture_view(texture, desc),
+        .Metal => d.metal[0].create_texture_view(texture, desc)?,
+    }
+}
+
+pub fn Device.destroy_texture_view(d: Device, view_: TextureView) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_texture_view(view_) } else { d.noop[0].unmake("v", view_.id.to_u32()) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("v", view_.id.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_texture_view(view_),
+        .Dx12 => d.dx12[0].destroy_texture_view(view_),
+        .Gles => (),
+        .Metal => d.metal[0].destroy_texture_view(view_),
+    }
+}
+
+pub fn Device.create_sampler(d: Device, desc: SamplerDescriptor) -> Sampler needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_sampler(desc) } else { d.noop[0].create_sampler(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_sampler(desc),
+        .Vulkan => d.vulkan[0].create_sampler(desc)?,
+        .Dx12 => d.dx12[0].create_sampler(desc)?,
+        .Gles => d.gles[0].create_sampler(desc)?,
+        .Metal => d.metal[0].create_sampler(desc)?,
+    }
+}
+
+pub fn Device.destroy_sampler(d: Device, sampler: Sampler) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_sampler(sampler) } else { d.noop[0].unmake("s", sampler.entry) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("s", sampler.entry),
+        .Vulkan => d.vulkan[0].destroy_sampler(sampler),
+        .Dx12 => d.dx12[0].destroy_sampler(sampler),
+        .Gles => d.gles[0].destroy_sampler(sampler),
+        .Metal => d.metal[0].destroy_sampler(sampler),
+    }
+}
+
+/// Makes an encoder, closed, for the queue the device was opened with.
+pub fn Device.create_command_encoder(d: Device, label: Option<view str>) -> CommandEncoder needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_command_encoder(label) } else { CommandEncoder { backend: .Noop, noop: d.noop[0].create_command_encoder(), vulkan: bgpu_hal.vulkan.CommandEncoder.empty(), dx12: bgpu_hal.dx12.CommandEncoder.empty(), gles: bgpu_hal.gles.CommandEncoder.empty(), web: bgpu_hal.web.CommandEncoder.empty(), metal: Vec.new_linear() } } }
+    match d.backend {
+        .Noop | .Web => CommandEncoder { backend: .Noop, noop: d.noop[0].create_command_encoder(), vulkan: bgpu_hal.vulkan.CommandEncoder.empty(), dx12: bgpu_hal.dx12.CommandEncoder.empty(), gles: bgpu_hal.gles.CommandEncoder.empty(), web: bgpu_hal.web.CommandEncoder.empty(), metal: Vec.new_linear() },
+        .Vulkan => CommandEncoder { backend: .Vulkan, noop: bgpu_hal.noop.CommandEncoder.empty(), vulkan: d.vulkan[0].create_command_encoder(label)?, dx12: bgpu_hal.dx12.CommandEncoder.empty(), gles: bgpu_hal.gles.CommandEncoder.empty(), web: bgpu_hal.web.CommandEncoder.empty(), metal: Vec.new_linear() },
+        .Dx12 => CommandEncoder { backend: .Dx12, noop: bgpu_hal.noop.CommandEncoder.empty(), vulkan: bgpu_hal.vulkan.CommandEncoder.empty(), dx12: d.dx12[0].create_command_encoder(label)?, gles: bgpu_hal.gles.CommandEncoder.empty(), web: bgpu_hal.web.CommandEncoder.empty(), metal: Vec.new_linear() },
+        .Gles => CommandEncoder { backend: .Gles, noop: bgpu_hal.noop.CommandEncoder.empty(), vulkan: bgpu_hal.vulkan.CommandEncoder.empty(), dx12: bgpu_hal.dx12.CommandEncoder.empty(), gles: d.gles[0].create_command_encoder(), web: bgpu_hal.web.CommandEncoder.empty(), metal: Vec.new_linear() },
+        .Metal => CommandEncoder.from_metal(d.metal[0].create_command_encoder()),
+    }
+}
+
+pub fn Device.create_bind_group_layout(d: Device, desc: BindGroupLayoutDescriptor) -> BindGroupLayout needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_bind_group_layout(desc) } else { d.noop[0].create_bind_group_layout(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_bind_group_layout(desc),
+        .Vulkan => d.vulkan[0].create_bind_group_layout(desc)?,
+        .Dx12 => d.dx12[0].create_bind_group_layout(desc),
+        .Gles => d.gles[0].create_bind_group_layout(desc),
+        .Metal => d.metal[0].create_bind_group_layout(desc),
+    }
+}
+
+pub fn Device.destroy_bind_group_layout(d: Device, layout: BindGroupLayout) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_bind_group_layout(layout) } else { d.noop[0].unmake("l", layout.entry) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("l", layout.entry),
+        .Vulkan => d.vulkan[0].destroy_bind_group_layout(layout),
+        .Dx12 => d.dx12[0].destroy_bind_group_layout(layout),
+        .Gles => d.gles[0].destroy_bind_group_layout(layout),
+        .Metal => d.metal[0].destroy_bind_group_layout(layout),
+    }
+}
+
+pub fn Device.create_pipeline_layout(d: Device, desc: PipelineLayoutDescriptor) -> PipelineLayout needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_pipeline_layout(desc) } else { d.noop[0].create_pipeline_layout(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_pipeline_layout(desc),
+        .Vulkan => d.vulkan[0].create_pipeline_layout(desc)?,
+        .Dx12 => d.dx12[0].create_pipeline_layout(desc)?,
+        .Gles => d.gles[0].create_pipeline_layout(desc)?,
+        .Metal => d.metal[0].create_pipeline_layout(desc)?,
+    }
+}
+
+pub fn Device.destroy_pipeline_layout(d: Device, layout: PipelineLayout) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_pipeline_layout(layout) } else { d.noop[0].unmake("y", layout.entry) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("y", layout.entry),
+        .Vulkan => d.vulkan[0].destroy_pipeline_layout(layout),
+        .Dx12 => d.dx12[0].destroy_pipeline_layout(layout),
+        .Gles => d.gles[0].destroy_pipeline_layout(layout),
+        .Metal => d.metal[0].destroy_pipeline_layout(layout),
+    }
+}
+
+pub fn Device.create_bind_group(d: Device, desc: BindGroupDescriptor) -> BindGroup needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_bind_group(desc) } else { d.noop[0].create_bind_group(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_bind_group(desc),
+        .Vulkan => d.vulkan[0].create_bind_group(desc)?,
+        .Dx12 => d.dx12[0].create_bind_group(desc)?,
+        .Gles => d.gles[0].create_bind_group(desc)?,
+        .Metal => d.metal[0].create_bind_group(desc)?,
+    }
+}
+
+pub fn Device.destroy_bind_group(d: Device, group: BindGroup) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_bind_group(group) } else { d.noop[0].unmake("g", group.pool) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("g", group.pool),
+        .Vulkan => d.vulkan[0].destroy_bind_group(group),
+        .Dx12 => d.dx12[0].destroy_bind_group(group),
+        .Gles => d.gles[0].destroy_bind_group(group),
+        .Metal => d.metal[0].destroy_bind_group(group),
+    }
+}
+
+/// A shader the back end takes as it is must be valid, and must do nothing the device has no feature for.
+pub fn Device.create_shader_module(d: Device, desc: ShaderModuleDescriptor, move shader: ShaderInput) -> ShaderModule needs { Gpu, std.Log } fails { ShaderError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_shader_module(desc, move shader)? } else { d.noop[0].create_shader_module() } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_shader_module(),
+        .Vulkan => d.vulkan[0].create_shader_module(desc, move shader)?,
+        .Dx12 => d.dx12[0].create_shader_module(desc, move shader)?,
+        .Gles => d.gles[0].create_shader_module(desc, move shader)?,
+        .Metal => d.metal[0].create_shader_module(desc, move shader)?,
+    }
+}
+
+pub fn Device.destroy_shader_module(d: Device, module: ShaderModule) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_shader_module(module) } else { d.noop[0].unmake("m", module.entry) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("m", module.entry),
+        .Vulkan => d.vulkan[0].destroy_shader_module(module),
+        .Dx12 => d.dx12[0].destroy_shader_module(module),
+        .Gles => d.gles[0].destroy_shader_module(module),
+        .Metal => d.metal[0].destroy_shader_module(module),
+    }
+}
+
+/// The pipeline does not need the layout, the shaders or the cache once it is made. The same goes for the other kinds.
+pub fn Device.create_render_pipeline(d: Device, desc: RenderPipelineDescriptor) -> RenderPipeline needs { Gpu, std.Log } fails { PipelineError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_render_pipeline(desc) } else { d.noop[0].create_render_pipeline(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_render_pipeline(desc),
+        .Vulkan => d.vulkan[0].create_render_pipeline(desc)?,
+        .Dx12 => d.dx12[0].create_render_pipeline(desc)?,
+        .Gles => d.gles[0].create_render_pipeline(desc)?,
+        .Metal => d.metal[0].create_render_pipeline(desc)?,
+    }
+}
+
+pub fn Device.destroy_render_pipeline(d: Device, pipeline: RenderPipeline) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_render_pipeline(pipeline) } else { d.noop[0].unmake("r", pipeline.raw.to_u32()) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("r", pipeline.raw.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_pipeline(pipeline.raw),
+        .Dx12 => d.dx12[0].destroy_pipeline(pipeline.raw),
+        .Gles => d.gles[0].destroy_pipeline(pipeline.raw),
+        .Metal => d.metal[0].destroy_pipeline(pipeline.raw),
+    }
+}
+
+pub fn Device.create_compute_pipeline(d: Device, desc: ComputePipelineDescriptor) -> ComputePipeline needs { Gpu, std.Log } fails { PipelineError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_compute_pipeline(desc) } else { d.noop[0].create_compute_pipeline(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_compute_pipeline(desc),
+        .Vulkan => d.vulkan[0].create_compute_pipeline(desc)?,
+        .Dx12 => d.dx12[0].create_compute_pipeline(desc)?,
+        .Gles => d.gles[0].create_compute_pipeline(desc)?,
+        .Metal => d.metal[0].create_compute_pipeline(desc)?,
+    }
+}
+
+pub fn Device.destroy_compute_pipeline(d: Device, pipeline: ComputePipeline) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_compute_pipeline(pipeline) } else { d.noop[0].unmake("p", pipeline.raw.to_u32()) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("p", pipeline.raw.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_pipeline(pipeline.raw),
+        .Dx12 => d.dx12[0].destroy_pipeline(pipeline.raw),
+        .Gles => d.gles[0].destroy_pipeline(pipeline.raw),
+        .Metal => d.metal[0].destroy_pipeline(pipeline.raw),
+    }
+}
+
+pub fn Device.create_ray_tracing_pipeline(d: Device, desc: RayTracingPipelineDescriptor) -> RayTracingPipeline needs { Gpu, std.Log } fails { PipelineError } {
+    if std.os.target() is .Wasm { return d.noop[0].create_ray_tracing_pipeline(desc) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_ray_tracing_pipeline(desc),
+        .Vulkan => d.vulkan[0].create_ray_tracing_pipeline(desc)?,
+        .Dx12 => RayTracingPipeline {},
+        .Gles => RayTracingPipeline {},
+        .Metal => RayTracingPipeline {},
+    }
+}
+
+pub fn Device.destroy_ray_tracing_pipeline(d: Device, pipeline: RayTracingPipeline) needs { Gpu } {
+    if std.os.target() is .Wasm { return d.noop[0].unmake("n", pipeline.raw.to_u32()) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("n", pipeline.raw.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_pipeline(pipeline.raw),
+        .Dx12 => (),
+        .Gles => (),
+        .Metal => (),
+    }
+}
+
+/// The opaque data of some groups, for the tables `CommandEncoder.trace_rays` reads. Group 0 is the ray generation
+/// shader, 1 the miss shader, and the rest are the intersections in order.
+pub fn Device.get_raytracing_pipeline_group_data(d: Device, pipeline: RayTracingPipeline, groups: IndexRange) -> Vec<u8> needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return Vec.filled(((groups.end - groups.start) * bgpu_hal.noop.GROUP_DATA_SIZE).to_u64(), 0u8) }
+    match d.backend {
+        .Noop | .Web => Vec.filled(((groups.end - groups.start) * bgpu_hal.noop.GROUP_DATA_SIZE).to_u64(), 0u8),
+        .Vulkan => d.vulkan[0].get_raytracing_pipeline_group_data(pipeline, groups)?,
+        .Dx12 => [],
+        .Gles => [],
+        .Metal => [],
+    }
+}
+
+/// `desc.data` must be what a cache of this back end gave, for a device with the same `pipeline_cache_validation_key`.
+pub fn Device.create_pipeline_cache(d: Device, desc: PipelineCacheDescriptor) -> PipelineCache needs { Gpu, std.Log } fails { PipelineCacheError } {
+    if std.os.target() is .Wasm { return d.noop[0].create_pipeline_cache(desc) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_pipeline_cache(desc),
+        .Vulkan => d.vulkan[0].create_pipeline_cache(desc)?,
+        .Dx12 => PipelineCache {},
+        .Gles => PipelineCache {},
+        .Metal => d.metal[0].create_pipeline_cache(desc)?,
+    }
+}
+
+/// What tells whether data from a cache is good for this device. `.None` if the back end has no caches.
+pub fn Device.pipeline_cache_validation_key(d: Device) -> Option<[u8; 16]> {
+    if std.os.target() is .Wasm { return .None }
+    match d.backend {
+        .Noop | .Web => .None,
+        .Vulkan => .Some(d.vulkan[0].pipeline_cache_validation_key()),
+        .Dx12 => .None,
+        .Gles => .None,
+        .Metal => .None,
+    }
+}
+
+pub fn Device.destroy_pipeline_cache(d: Device, cache: PipelineCache) needs { Gpu } {
+    if std.os.target() is .Wasm { return d.noop[0].unmake("k", cache.raw.to_u32()) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("k", cache.raw.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_pipeline_cache(cache),
+        .Dx12 => (),
+        .Gles => (),
+        .Metal => d.metal[0].c.objc.release(cache.raw),
+    }
+}
+
+/// The contents of a cache, to make one again another day.
+pub fn Device.pipeline_cache_get_data(d: Device, cache: PipelineCache) -> Option<Vec<u8>> needs { Gpu } {
+    if std.os.target() is .Wasm { return .None }
+    match d.backend {
+        .Noop | .Web => .None,
+        .Vulkan => d.vulkan[0].pipeline_cache_get_data(cache),
+        .Dx12 => .None,
+        .Gles => .None,
+        .Metal => .None,
+    }
+}
+
+pub fn Device.create_query_set(d: Device, desc: bgpu_types.QuerySetDescriptor) -> QuerySet needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_query_set(desc) } else { d.noop[0].create_query_set(desc) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_query_set(desc),
+        .Vulkan => d.vulkan[0].create_query_set(desc)?,
+        .Dx12 => d.dx12[0].create_query_set(desc)?,
+        .Gles => d.gles[0].create_query_set(desc)?,
+        .Metal => d.metal[0].create_query_set(desc)?,
+    }
+}
+
+pub fn Device.destroy_query_set(d: Device, set: QuerySet) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_query_set(set) } else { d.noop[0].unmake("q", set.raw.to_u32()) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("q", set.raw.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_query_set(set),
+        .Dx12 => d.dx12[0].destroy_query_set(set),
+        .Gles => d.gles[0].destroy_query_set(set),
+        .Metal => d.metal[0].destroy_query_set(set),
+    }
+}
+
+/// Makes a fence whose value is zero.
+pub fn Device.create_fence(d: Device) -> Fence needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].create_fence() } else { d.noop[0].create_fence() } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_fence(),
+        .Vulkan => d.vulkan[0].create_fence()?,
+        .Dx12 => d.dx12[0].create_fence()?,
+        .Gles => d.gles[0].create_fence(),
+        .Metal => d.metal[0].create_fence()?,
+    }
+}
+
+pub fn Device.destroy_fence(d: Device, fence: Fence) needs { Gpu } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].destroy_fence(fence) } else { d.noop[0].destroy_fence(fence) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].destroy_fence(fence),
+        .Vulkan => d.vulkan[0].destroy_fence(fence),
+        .Dx12 => d.dx12[0].destroy_fence(fence),
+        .Gles => d.gles[0].destroy_fence(fence),
+        .Metal => d.metal[0].destroy_fence(fence),
+    }
+}
+
+/// The value the GPU has reached.
+pub fn Device.get_fence_value(d: Device, fence: Fence) -> u64 needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].get_fence_value(fence) } else { d.noop[0].get_fence_value(fence) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].get_fence_value(fence),
+        .Vulkan => d.vulkan[0].get_fence_value(fence)?,
+        .Dx12 => d.dx12[0].get_fence_value(fence),
+        .Gles => d.gles[0].get_fence_value(fence),
+        .Metal => d.metal[0].get_fence_value(fence),
+    }
+}
+
+/// Blocks until the fence reaches `value` or passes it, and says whether it did before `timeout`. `.None` waits for
+/// ever. A submission that will get it there must already have been made.
+pub fn Device.wait(d: Device, fence: Fence, value: u64, timeout: Option<std.time.Duration>) -> bool needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if d.backend is .Web { d.web[0].wait(fence, value, timeout) } else { d.noop[0].wait(fence, value) } }
+    match d.backend {
+        .Noop | .Web => d.noop[0].wait(fence, value),
+        .Vulkan => d.vulkan[0].wait(fence, value, timeout)?,
+        .Dx12 => d.dx12[0].wait(fence, value, timeout)?,
+        .Gles => d.gles[0].wait(fence, value, timeout)?,
+        .Metal => d.metal[0].wait(fence, value, timeout),
+    }
+}
+
+/// Tells a graphics debugger, if one is attached, to record from here. Whether one was.
+/// Tells a graphics debugger to record from here, and says whether there is one: Xcode for Metal, and RenderDoc for the rest.
+pub fn Device.start_graphics_debugger_capture(d: Device) -> bool needs { Gpu, std.Log } {
+    if std.os.target() is .Wasm { return false }
+    match d.backend {
+        .Vulkan | .Dx12 | .Gles => d.start_renderdoc(),
+        .Metal => d.metal[0].start_graphics_debugger_capture(),
+        .Noop | .Web => false,
+    }
+}
+pub fn Device.stop_graphics_debugger_capture(d: Device) needs { Gpu } {
+    if std.os.target() is .Wasm { return () }
+    match d.backend {
+        .Vulkan | .Dx12 | .Gles => d.stop_renderdoc(),
+        .Metal => d.metal[0].stop_graphics_debugger_capture(),
+        .Noop | .Web => (),
+    }
+}
+
+pub fn Device.create_acceleration_structure(d: Device, desc: AccelerationStructureDescriptor) -> AccelerationStructure needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return d.noop[0].create_acceleration_structure(desc) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].create_acceleration_structure(desc),
+        .Vulkan => d.vulkan[0].create_acceleration_structure(desc)?,
+        .Dx12 => d.dx12[0].create_acceleration_structure(desc)?,
+        .Gles => AccelerationStructure {},
+        .Metal => d.metal[0].create_acceleration_structure(desc)?,
+    }
+}
+
+pub fn Device.get_acceleration_structure_build_sizes(d: Device, desc: GetAccelerationStructureBuildSizesDescriptor) -> AccelerationStructureBuildSizes needs { Gpu } {
+    if std.os.target() is .Wasm { return bgpu_hal.noop.build_sizes(desc) }
+    match d.backend {
+        .Noop | .Web => bgpu_hal.noop.build_sizes(desc),
+        .Vulkan => d.vulkan[0].get_acceleration_structure_build_sizes(desc),
+        .Dx12 => d.dx12[0].get_acceleration_structure_build_sizes(desc),
+        .Gles => AccelerationStructureBuildSizes {},
+        .Metal => d.metal[0].get_acceleration_structure_build_sizes(desc),
+    }
+}
+
+/// What a `TlasInstance` names a bottom-level structure by.
+pub fn Device.get_acceleration_structure_device_address(d: Device, structure: AccelerationStructure) -> u64 needs { Gpu } {
+    if std.os.target() is .Wasm { return structure.raw }
+    match d.backend {
+        .Noop | .Web => structure.raw,
+        .Vulkan => d.vulkan[0].get_acceleration_structure_device_address(structure),
+        .Dx12 => d.dx12[0].get_acceleration_structure_device_address(structure),
+        .Gles => 0,
+        .Metal => d.metal[0].get_acceleration_structure_device_address(structure),
+    }
+}
+
+pub fn Device.destroy_acceleration_structure(d: Device, structure: AccelerationStructure) needs { Gpu } {
+    if std.os.target() is .Wasm { return d.noop[0].unmake("a", structure.raw.to_u32()) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].unmake("a", structure.raw.to_u32()),
+        .Vulkan => d.vulkan[0].destroy_acceleration_structure(structure),
+        .Dx12 => d.dx12[0].destroy_acceleration_structure(structure),
+        .Gles => (),
+        .Metal => d.metal[0].destroy_acceleration_structure(structure),
+    }
+}
+
+/// Adds an instance to `out` as the back end reads it: `Alignments.raw_tlas_instance_size` bytes.
+pub fn Device.tlas_instance_to_bytes(d: Device, instance: TlasInstance, mut out: Vec<u8>) {
+    if std.os.target() is .Wasm { return d.noop[0].tlas_instance_to_bytes(instance, mut out) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].tlas_instance_to_bytes(instance, mut out),
+        .Vulkan => bgpu_hal.vulkan.tlas_instance_to_bytes(instance, mut out),
+        .Dx12 => bgpu_hal.dx12.tlas_instance_to_bytes(instance, mut out),
+        .Gles => (),
+        .Metal => bgpu_hal.metal.tlas_instance_to_bytes(instance, mut out),
+    }
+}
+
+/// Says which bottom-level structures the command buffers read through others, before they are submitted. Only for back ends whose
+/// `Capabilities.needs_structure_dependencies` is true.
+pub fn Device.set_acceleration_structure_dependencies(d: Device, command_buffers: [CommandBuffer], dependencies: [AccelerationStructure]) needs { Gpu, std.Log } {
+    if std.os.target() is .Wasm { return d.noop[0].set_acceleration_structure_dependencies(command_buffers, dependencies) }
+    match d.backend {
+        .Noop | .Web => d.noop[0].set_acceleration_structure_dependencies(command_buffers, dependencies),
+        .Metal => d.metal[0].set_acceleration_structure_dependencies(command_buffers, dependencies),
+        _ => (),
+    }
+}
+
+/// The buffers and textures that have memory, and how many bytes.
+@derive(Copy) struct MemoryCount { buffers: u64 = 0, buffer_bytes: u64 = 0, images: u64 = 0, image_bytes: u64 = 0 }
+
+fn MemoryCount.add(mut m: MemoryCount, is_image: bool, size: u64) {
+    if is_image {
+        m.images += 1
+        m.image_bytes += size
+    } else {
+        m.buffers += 1
+        m.buffer_bytes += size
+    }
+}
+
+/// How many buffers and textures there are and what they take. It goes through all of them, so that nothing is counted
+/// while they are made. The rest is left at zero: who made it knows.
+pub fn Device.get_internal_counters(d: Device) -> bgpu_types.HalCounters {
+    let m = match d.backend {
+        .Noop => MemoryCount {},
+        .Vulkan => d.vulkan[0].count_memory(),
+        .Dx12 => d.dx12[0].count_memory(),
+        .Gles => d.gles[0].count_memory(),
+        .Metal => d.metal[0].count_memory(),
+        .Web => d.web[0].count_memory(),
+    }
+    bgpu_types.HalCounters {
+        buffers: bgpu_types.InternalCounter.of(m.buffers), buffer_memory: bgpu_types.InternalCounter.of(m.buffer_bytes),
+        textures: bgpu_types.InternalCounter.of(m.images), texture_memory: bgpu_types.InternalCounter.of(m.image_bytes),
+    }
+}
+
+/// What memory is taken and by what. `.None` if the back end does not say.
+pub fn Device.generate_allocator_report(d: Device) -> Option<bgpu_types.AllocatorReport> {
+    if std.os.target() is .Wasm { return .None }
+    match d.backend {
+        .Noop | .Web => .None,
+        .Vulkan => .Some(d.vulkan[0].generate_allocator_report()),
+        .Dx12 => .Some(d.dx12[0].generate_allocator_report()),
+        .Gles => .None,
+        .Metal => .None,
+    }
+}
+
+/// Fails with `OutOfMemory` if the GPU is so short of memory that the device should be given up.
+pub fn Device.check_if_oom(d: Device) needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return () }
+    match d.backend {
+        .Noop | .Web => (),
+        .Vulkan => d.vulkan[0].check_if_oom()?,
+        .Dx12 => d.dx12[0].check_if_oom()?,
+        .Gles => (),
+        .Metal => (),
+    }
+}
+
+/// The calls the back end got since the last time, if it is the one that does nothing and was told to write them down.
+pub fn Device.take_calls(d: Device) -> Vec<str> {
+    if std.os.target() is .Wasm { return d.noop[0].take_calls() }
+    match d.backend {
+        .Noop | .Web => d.noop[0].take_calls(),
+        .Vulkan => [],
+        .Dx12 => [],
+        .Gles => [],
+        .Metal => [],
+    }
+}
+
+pub fn Device.serialize_pipeline_cache(d: Device, cache: PipelineCache, path: str) needs { Gpu } fails { PipelineCacheError } {
+    if std.os.target() is .Wasm || !(d.backend is .Metal) { fail PipelineCacheError.Archive("File archives require Metal") }
+    d.metal[0].serialize_pipeline_cache(cache, path)?
+}

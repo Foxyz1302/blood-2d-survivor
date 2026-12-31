@@ -1,0 +1,291 @@
+/// Statements.
+namespace bnaga.msl
+
+priv fn put_block(mut w: Writer, c: Ctx, block: bnaga.Run, level: u32) fails { Error } {
+    for k in block.start.to_u64()..(block.start + block.len).to_u64() {
+        match c.f.body.stmts[c.f.body.lists[k].to_u64()] {
+            .Emit { start, end } => put_emit(mut w, c, start, end, level)?
+            .Store { pointer, value } => put_store(mut w, c, pointer, value, level)?
+            s => put_statement(mut w, c, s, level)?
+        }
+    }
+}
+
+@inline(never)
+priv fn put_statement(mut w: Writer, c: Ctx, s: bnaga.Stmt, level: u32) fails { Error } {
+    match s {
+        .Emit { start, end } => put_emit(mut w, c, start, end, level)?
+        .Block(run) => {
+            if run.len == 0 { return }
+            indent(mut w.out, level)
+            w.out.push("{\n")
+            put_block(mut w, c, run, level + 1)?
+            indent(mut w.out, level)
+            w.out.push("}\n")
+        }
+        .If { condition, accept, reject } => {
+            indent(mut w.out, level)
+            put_around(mut w, c, "if (", condition, ") {\n")?
+            put_block(mut w, c, accept, level + 1)?
+            if reject.len > 0 {
+                indent(mut w.out, level)
+                w.out.push("} else {\n")
+                put_block(mut w, c, reject, level + 1)?
+            }
+            indent(mut w.out, level)
+            w.out.push("}\n")
+        }
+        .Switch { selector, cases } => put_switch(mut w, c, selector, cases, level)?
+        .Loop { body, continuing, break_if } => put_loop(mut w, c, body, continuing, break_if, level)?
+        .Break => put_line(mut w, level, "break;\n")
+        .Continue => put_line(mut w, level, "continue;\n")
+        .Return { value: .Some(e) } => put_return(mut w, c, e, level)?
+        .Return { value: .None } => put_line(mut w, level, "return;\n")
+        .Kill => put_line(mut w, level, "metal::discard_fragment();\n")
+        .ControlBarrier(flags) | .MemoryBarrier(flags) => put_barrier(mut w, flags, level)
+        .Store { pointer, value } => put_store(mut w, c, pointer, value, level)?
+        .ImageStore { image, coordinate, array_index, value } => put_image_store(mut w, c, image, Texel { coordinate, array_index }, value, level)?
+        .Atomic { pointer, fun, value, result } => put_atomic(mut w, c, pointer, fun, value, result, level)?
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            put_image_atomic(mut w, c, image, Texel { coordinate, array_index }, fun, value, level)?
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            put_barrier(mut w, bnaga.BARRIER_WORK_GROUP, level)
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            put_load(mut w, c, pointer, true)?
+            w.out.push(";\n")
+            put_barrier(mut w, bnaga.BARRIER_WORK_GROUP, level)
+        }
+        .Call { function, arguments, result } => put_function_call(mut w, c, function, arguments, result, level)?
+        .RayQuery { query, fun } => put_ray_query(mut w, c, query, fun, level)?
+        .SubgroupBallot { result, predicate } => {
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            put_around(mut w, c, "metal::uint4(as_type<metal::uint2>((uint64_t)metal::simd_ballot(", predicate, ")), 0, 0);\n")?
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            w.out.push("metal::simd_")
+            w.out.push(collective_name(op, collective_op)?)
+            put_around(mut w, c, "(", argument, ");\n")?
+        }
+        .SubgroupGather { mode, argument, result } => put_gather(mut w, c, mode, argument, result, level)?
+        .SubgroupBallotFindBit { order, argument, result } => put_find_bit(mut w, c, order, argument, result, level)?
+        .CooperativeStore { target, data } => {
+            indent(mut w.out, level)
+            put_around(mut w, c, "simdgroup_store(", target, ", &")?
+            put_chain(mut w, c, data.pointer, c.o.bounds_checks.index)?
+            // The origin, and whether to transpose.
+            put_around(mut w, c, ", ", data.stride, if data.row_major { ");\n" } else { ", 0, true);\n" })?
+        }
+        .RayPipeline(_) | .HitObject { .. } => fail unreachable("Metal has no ray tracing pipelines")
+        .DebugPrintf { format, arguments } => {
+            if older(c, 3, 2) { fail .UnsupportedDebugPrintf }
+            indent(mut w.out, level)
+            w.out.push("metal::os_log_default.log_info(\"")
+            w.out.push(c.f.body.formats[format.to_u64()])
+            w.out.push("\"")
+            for i in 0..arguments.len { put_optional(mut w, c, .Some(argument_at(c, arguments, i)))? }
+            w.out.push(");\n")
+        }
+    }
+}
+
+priv fn put_line(mut w: Writer, level: u32, text: str) {
+    indent(mut w.out, level)
+    w.out.push(text)
+}
+
+priv fn argument_at(c: Ctx, run: bnaga.Run, i: u32) -> bnaga.ExprId { bnaga.ExprId { ix: c.f.body.lists[(run.start + i).to_u64()] } }
+
+/// Every kind of barrier that `flags`, `BARRIER_*` bits, has.
+priv fn put_barrier(mut w: Writer, flags: u32, level: u32) {
+    if flags == 0 { put_line(mut w, level, "metal::threadgroup_barrier(metal::mem_flags::mem_none);\n") }
+    if flags & bnaga.BARRIER_STORAGE != 0 { put_line(mut w, level, "metal::threadgroup_barrier(metal::mem_flags::mem_device);\n") }
+    if flags & bnaga.BARRIER_WORK_GROUP != 0 {
+        put_line(mut w, level, "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n")
+        if w.object_barriers { put_line(mut w, level, "metal::threadgroup_barrier(metal::mem_flags::mem_object_data);\n") }
+    }
+    if flags & bnaga.BARRIER_SUB_GROUP != 0 { put_line(mut w, level, "metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);\n") }
+    if flags & bnaga.BARRIER_TEXTURE != 0 { put_line(mut w, level, "metal::threadgroup_barrier(metal::mem_flags::mem_texture);\n") }
+}
+
+priv fn put_switch(mut w: Writer, c: Ctx, selector: bnaga.ExprId, cases: bnaga.Run, level: u32) fails { Error } {
+    let b = c.f.body
+    indent(mut w.out, level)
+    put_around(mut w, c, "switch(", selector, ") {\n")?
+    for k in cases.start.to_u64()..(cases.start + cases.len).to_u64() {
+        let one = b.cases[k]
+        indent(mut w.out, level + 1)
+        w.out.push(match one.value {
+            .I32(v) => "case $v:"
+            .U32(v) => "case ${v}u:"
+            .Default => "default:"
+        })
+        let braces = !(one.fall_through && one.body.len == 0)
+        w.out.push(if braces { " {\n" } else { "\n" })
+        put_block(mut w, c, one.body, level + 2)?
+        if !one.fall_through {
+            let ends = one.body.len > 0 && b.stmts[b.lists[(one.body.start + one.body.len - 1).to_u64()].to_u64()] is .Break | .Continue | .Return { .. } | .Kill
+            if !ends { put_line(mut w, level + 2, "break;\n") }
+        }
+        if braces { put_line(mut w, level + 1, "}\n") }
+    }
+    put_line(mut w, level, "}\n")
+}
+
+/// `while(true)`, with `continuing` at the top behind a variable that skips it the first time.
+priv fn put_loop(mut w: Writer, c: Ctx, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    let bound: Option<str> = if c.o.force_loop_bounding { .Some(w.namer.call("loop_bound")) } else { .None }
+    let gate: Option<str> = if continuing.len > 0 || break_if.is_some() { .Some(w.namer.call("loop_init")) } else { .None }
+    if gate.is_some() { hoist(mut w, c, body, continuing, break_if, level)? }
+    if bound is .Some(name) {
+        // Metal may assume that loops end, and drop the checks inside of one that does not. This one
+        // ends, after 2^64 times.
+        indent(mut w.out, level)
+        w.out.push("uint2 $name = uint2(4294967295u);\n")
+    }
+    if gate is .Some(name) {
+        indent(mut w.out, level)
+        w.out.push("bool $name = true;\n")
+    }
+    put_line(mut w, level, "while(true) {\n")
+    if bound is .Some(name) {
+        indent(mut w.out, level + 1)
+        w.out.push("if (metal::all($name == uint2(0u))) { break; }\n")
+        indent(mut w.out, level + 1)
+        w.out.push("$name -= uint2($name.y == 0u, 1u);\n")
+    }
+    if gate is .Some(name) {
+        indent(mut w.out, level + 1)
+        w.out.push("if (!$name) {\n")
+        put_block(mut w, c, continuing, level + 2)?
+        if break_if is .Some(e) {
+            indent(mut w.out, level + 2)
+            put_around(mut w, c, "if (", e, ") {\n")?
+            put_line(mut w, level + 3, "break;\n")
+            put_line(mut w, level + 2, "}\n")
+        }
+        put_line(mut w, level + 1, "}\n")
+        indent(mut w.out, level + 1)
+        w.out.push("$name = false;\n")
+    }
+    put_block(mut w, c, body, level + 1)?
+    put_line(mut w, level, "}\n")
+}
+
+/// The function gets the variables it uses after its arguments.
+priv fn put_function_call(mut w: Writer, c: Ctx, f: bnaga.FnId, arguments: bnaga.Run, result: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    indent(mut w.out, level)
+    if result is .Some(e) { put_result(mut w, c, e)? }
+    w.out.push(w.names.functions[f.ix.to_u64()].name)
+    w.out.push("(")
+    let first = true
+    for i in 0..arguments.len {
+        if !first { w.out.push(", ") }
+        first = false
+        put_expr(mut w, c, argument_at(c, arguments, i), true)?
+    }
+    let uses = c.info.functions[f.ix.to_u64()].global_uses
+    let sizes = false
+    for i in 0..uses.len() {
+        if uses[i] == 0 { continue }
+        if !first { w.out.push(", ") }
+        first = false
+        w.out.push(w.names.globals[i])
+        if needs_size(c.m.types, c.m.globals[i].ty) { sizes = true }
+    }
+    if sizes { w.out.push(if first { "_buffer_sizes" } else { ", _buffer_sizes" }) }
+    w.out.push(");\n")
+}
+
+priv fn put_atomic(
+    mut w: Writer, c: Ctx, pointer: bnaga.ExprId, fun: bnaga.AtomicFunction, value: bnaga.ExprId, result: Option<bnaga.ExprId>, level: u32,
+) fails { Error } {
+    indent(mut w.out, level)
+    if result is .Some(e) { put_result(mut w, c, e)? }
+    let name = if result.is_none() && is_long(type_at(c, value)) { long_atomic_name(fun)? } else { atomic_name(fun) }
+    let policy = policy_of(c, pointer)
+    let checked = policy is .ReadZeroSkipWrite && put_checks(mut w, c, pointer, 0, "")?
+    if checked { w.out.push(" ? ") }
+    if fun is .Exchange { compare: .Some(old) } {
+        w.out.push("naga_atomic_compare_exchange_weak_explicit(&")
+        put_chain(mut w, c, pointer, policy)?
+        put_around(mut w, c, ", ", old, ", ")?
+        put_around(mut w, c, "", value, ")")?
+    } else {
+        w.out.push("metal::atomic_")
+        w.out.push(name)
+        w.out.push("_explicit(&")
+        put_chain(mut w, c, pointer, policy)?
+        put_around(mut w, c, ", ", value, ", metal::memory_order_relaxed)")?
+    }
+    w.out.push(if checked { " : DefaultConstructible();\n" } else { ";\n" })
+}
+
+priv fn collective_name(op: bnaga.SubgroupOperation, how: bnaga.CollectiveOperation) -> str fails { Error } {
+    match how {
+        .Reduce => match op {
+            .All => "all"
+            .Any => "any"
+            .Add => "sum"
+            .Mul => "product"
+            .Max => "max"
+            .Min => "min"
+            .And => "and"
+            .Or => "or"
+            .Xor => "xor"
+        }
+        _ if op is .Add => if how is .ExclusiveScan { "prefix_exclusive_sum" } else { "prefix_inclusive_sum" }
+        _ if op is .Mul => if how is .ExclusiveScan { "prefix_exclusive_product" } else { "prefix_inclusive_product" }
+        _ => fail unreachable("scans add or multiply")
+    }
+}
+
+priv fn put_gather(mut w: Writer, c: Ctx, mode: bnaga.GatherMode, argument: bnaga.ExprId, result: bnaga.ExprId, level: u32) fails { Error } {
+    indent(mut w.out, level)
+    put_result(mut w, c, result)?
+    w.out.push(match mode {
+        .BroadcastFirst => "metal::simd_broadcast_first("
+        .Broadcast(_) => "metal::simd_broadcast("
+        .Shuffle(_) => "metal::simd_shuffle("
+        .ShuffleDown(_) => "metal::simd_shuffle_down("
+        .ShuffleUp(_) => "metal::simd_shuffle_up("
+        .ShuffleXor(_) => "metal::simd_shuffle_xor("
+        .QuadBroadcast(_) => "metal::quad_broadcast("
+        .QuadSwap(_) => "metal::quad_shuffle_xor("
+    })
+    put_expr(mut w, c, argument, true)?
+    match mode {
+        .BroadcastFirst => {}
+        .Broadcast(i) | .Shuffle(i) | .ShuffleDown(i) | .ShuffleUp(i) | .ShuffleXor(i) | .QuadBroadcast(i) => put_optional(mut w, c, .Some(i))?
+        .QuadSwap(d) => w.out.push(match d { .X => ", 1u", .Y => ", 2u", .Diagonal => ", 3u" })
+    }
+    w.out.push(");\n")
+}
+
+/// The first or last invocation set in a ballot, looking at one word after another.
+priv fn put_find_bit(mut w: Writer, c: Ctx, order: bnaga.BallotFindBitOrder, argument: bnaga.ExprId, result: bnaga.ExprId, level: u32) fails { Error } {
+    let words: [str; 4] = ["", "", "", ""]
+    let parts: [str; 4] = [".x;\n", ".y;\n", ".z;\n", ".w;\n"]
+    for i in 0..4u64 {
+        let name = w.namer.call("")
+        indent(mut w.out, level)
+        put_around(mut w, c, "uint $name = ", argument, parts[i])?
+        words[i] = name
+    }
+    indent(mut w.out, level)
+    put_result(mut w, c, result)?
+    let low = order is .Lsb
+    for k in 0..4u64 {
+        let i = if low { k } else { 3 - k }
+        let name = words[i].clone()
+        if k < 3 { w.out.push("($name != 0u ? ") }
+        w.out.push(if low { "(((metal::ctz($name) + 1) % 33) - 1)" } else { "metal::select(31 - metal::clz($name), uint(-1), $name == 0)" })
+        if i > 0 { w.out.push(" + ${i * 32}u") }
+        if k < 3 { w.out.push(" : ") }
+    }
+    w.out.push(")));\n")
+}

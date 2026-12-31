@@ -1,0 +1,166 @@
+/// Which expressions get a variable, and what it is called.
+namespace bnaga.msl
+
+/// Statements produce these, and always store them.
+priv fn is_statement_result(x: bnaga.Expr) -> bool {
+    x is .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .SubgroupBallotResult | .SubgroupOperationResult { .. }
+        | .RayQueryProceedResult
+}
+
+/// Gets `w` ready for the function of `c`: no expression has a variable yet, but [[Writer]]`.bakes`
+/// tells which will.
+priv fn start_function(mut w: Writer, c: Ctx) {
+    let n = c.f.exprs.items.len()
+    w.held = Vec.filled(n, .No)
+    w.hoisted = Vec.filled(n, false)
+    w.source_names = Vec.filled(n, 0)
+    w.bakes = Vec.filled(n, false)
+    w.held_names.clear()
+    w.strays.clear()
+    w.reads_t_max = false
+    for i in 0..c.f.named.len() { w.source_names[c.f.named[i].expr.ix.to_u64()] = i.to_u32() + 1 }
+    mark_checked_indices(mut w.bakes, c)
+    for i in 0..n {
+        let x = c.f.exprs.items[i]
+        if x is .RayQueryGetCurrentTMax { .. } { w.reads_t_max = true }
+        let ty = c.i.types[i]
+        if bnaga.back.bake_count(x) <= c.i.exprs[i].refs || is_statement_result(x) { w.bakes[i] = true }
+        // What starts a ray query reads each of its fields.
+        if ty is .Stored(id) && c.m.special.ray_desc is .Some(desc) && desc == id { w.bakes[i] = true }
+        // Pointers would become copies.
+        if w.source_names[i] > 0 && c.m.types.resolve(ty).space().is_none() { w.bakes[i] = true }
+        if x is .Math { fun, arg, arg1, arg2, .. } { mark_repeated(mut w.bakes, c, fun, arg, arg1, arg2) }
+    }
+    bnaga.back.cut_chains(c.m, c.f, c.i, mut w.bakes)
+}
+
+/// Marks the arguments that a function writes more than once.
+priv fn mark_repeated(mut bakes: Vec<bool>, c: Ctx, fun: bnaga.MathFunction, arg: bnaga.ExprId, arg1: Option<bnaga.ExprId>, arg2: Option<bnaga.ExprId>) {
+    let first = arg.ix.to_u64()
+    match fun {
+        .Dot4U8Packed | .Dot4I8Packed => {
+            bakes[first] = true
+            if arg1 is .Some(e) { bakes[e.ix.to_u64()] = true }
+        }
+        .FirstLeadingBit => bakes[first] = true
+        .Pack4xI8 | .Pack4xU8 | .Pack4xI8Clamp | .Pack4xU8Clamp | .Unpack4xI8 | .Unpack4xU8 => if older(c, 2, 1) { bakes[first] = true }
+        .ExtractBits => if arg1 is .Some(e) { bakes[e.ix.to_u64()] = true }
+        .InsertBits => if arg2 is .Some(e) { bakes[e.ix.to_u64()] = true }
+        .Sign => if kind_at(c, arg) is .Some(.Sint) { bakes[first] = true }
+        _ => {}
+    }
+}
+
+/// The variable `e` is about to get: after its name in the source, or else its id.
+priv fn new_name(mut w: Writer, c: Ctx, e: bnaga.ExprId) -> Held {
+    let i = w.source_names[e.ix.to_u64()]
+    if i == 0 { return .Number }
+    let name = w.namer.call(c.f.named[(i - 1).to_u64()].name)
+    w.held_names.push(name)
+    .Named(w.held_names.len().to_u32() - 1)
+}
+
+priv fn put_held(mut w: Writer, e: bnaga.ExprId, h: Held) {
+    if h is .Named(i) { return w.out.push(w.held_names[i.to_u64()]) }
+    w.out.push("_e")
+    number(mut w.out, e.ix)
+}
+
+/// The type of the variable that holds `e`.
+priv fn put_held_type(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    match c.i.types[e.ix.to_u64()] {
+        .Stored(ty) => put_type(mut w.out, w.names, c.m, ty)?
+        .Value(.Scalar(s)) => put_scalar(mut w.out, s)?
+        .Value(.Vector { size, scalar }) => put_vector(mut w.out, size, scalar)?
+        .Value(.Matrix { columns, rows, scalar }) => put_matrix(mut w.out, columns, rows, scalar)?
+        .Value(.CooperativeMatrix { columns, rows, scalar, .. }) => put_cooperative(mut w.out, columns, rows, scalar)?
+        .Value(_) => fail .FeatureNotImplemented("weird local type")
+    }
+}
+
+/// Up to the value: `name = `, after the type unless the variable was declared ahead of a loop.
+priv fn put_assignment(mut w: Writer, c: Ctx, e: bnaga.ExprId, h: Held) fails { Error } {
+    let i = e.ix.to_u64()
+    if w.hoisted[i] { w.hoisted[i] = false } else {
+        put_held_type(mut w, c, e)?
+        w.out.push(" ")
+    }
+    put_held(mut w, e, h)
+    w.out.push(" = ")
+}
+
+/// [[put_assignment]] for the result of a statement, which is named after its id.
+priv fn put_result(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    let i = e.ix.to_u64()
+    let h = if w.hoisted[i] { w.held[i] } else { Held.Number }
+    put_assignment(mut w, c, e, h)?
+    w.held[i] = h
+}
+
+/// Evaluates expressions, each into a variable if it needs one.
+priv fn put_emit(mut w: Writer, c: Ctx, start: u32, end: u32, level: u32) fails { Error } {
+    for ix in start..end {
+        let e = bnaga.ExprId { ix }
+        let i = ix.to_u64()
+        let x = c.f.exprs.items[i]
+        if x is .ImageLoad { image, level: mip, .. } { put_clamped_level(mut w, c, e, image, mip, level)? }
+        if x is .Math { fun, arg, arg1, .. } && fun is .Dot4I8Packed | .Dot4U8Packed && !older(c, 2, 1) {
+            put_packed_operands(mut w, c, fun is .Dot4I8Packed, [arg, given(arg1)?], level)?
+        }
+        if !w.bakes[i] { continue }
+        let h = if w.hoisted[i] { w.held[i] } else { new_name(mut w, c, e) }
+        // Not the variable, while its value is written.
+        if w.hoisted[i] { w.held[i] = .No }
+        indent(mut w.out, level)
+        put_assignment(mut w, c, e, h)?
+        put_expr(mut w, c, e, true)?
+        w.held[i] = h
+        w.out.push(";\n")
+    }
+}
+
+/// Declares, ahead of a loop, the variables of its body that `continuing` needs.
+///
+/// Metal has no `continuing`: it is written at the top of the loop, and skipped the first time. What
+/// the body evaluates would be declared below it. Evaluating it again there could give something else.
+priv fn hoist(mut w: Writer, c: Ctx, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    let b = c.f.body
+    let candidates: Vec<bool> = Vec.filled(c.f.exprs.items.len(), false)
+    let any = false
+    for k in body.start.to_u64()..(body.start + body.len).to_u64() {
+        let (first, end) = match b.stmts[b.lists[k].to_u64()] {
+            .Emit { start, end: e } => (start, e)
+            .Atomic { result: .Some(r), .. } | .Call { result: .Some(r), .. } | .RayQuery { fun: .Proceed { result: r }, .. }
+            | .WorkGroupUniformLoad { result: r, .. } | .SubgroupBallot { result: r, .. } | .SubgroupBallotFindBit { result: r, .. }
+            | .SubgroupGather { result: r, .. } | .SubgroupCollective { result: r, .. } => (r.ix, r.ix + 1)
+            _ => continue
+        }
+        for i in first.to_u64()..end.to_u64() {
+            if !w.bakes[i] { continue }
+            if !fits_in_variable(c.m, c.i.types[i]) { fail unreachable("a value that no variable can hold is needed twice") }
+            candidates[i] = true
+            any = true
+        }
+    }
+    if !any { return }
+    let used = c.m.exprs_used(c.f, continuing, break_if, candidates)
+    for i in 0..used.len() {
+        if !used[i] || !candidates[i] { continue }
+        let e = bnaga.ExprId { ix: i.to_u32() }
+        let h = new_name(mut w, c, e)
+        indent(mut w.out, level)
+        put_held_type(mut w, c, e)?
+        w.out.push(" ")
+        put_held(mut w, e, h)
+        w.out.push(" = {};\n")
+        w.held[i] = h
+        w.hoisted[i] = true
+    }
+}
+
+/// Whether Metal lets a variable of the type start empty.
+priv fn fits_in_variable(m: bnaga.Module, r: bnaga.Resolution) -> bool {
+    let i = m.types.resolve(r)
+    if r is .Stored(_) && i is .Array { size: .Constant(_), .. } | .Struct { .. } { return true }
+    i is .Scalar(_) | .Vector { .. } | .Matrix { .. } | .CooperativeMatrix { .. }
+}

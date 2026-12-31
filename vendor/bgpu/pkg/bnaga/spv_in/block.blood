@@ -1,0 +1,435 @@
+/// The instructions of a block.
+namespace bnaga.spv_in
+
+priv fn parse_block(mut p: Parser, label: u32) fails { Error } {
+    let i = label_of(mut p, label)
+    if p.labels[i].body == NONE { p.labels[i].body = 0 }
+    p.body = p.labels[i].body
+    p.label = label
+    p.selection_merge = .None
+    p.first_stmt = p.f.body.stmts.len().to_u32()
+    resume(mut p)
+    loop {
+        let inst = next_inst(mut p)?
+        if parse_block_inst(mut p, inst)? { return }
+        if p.f.exprs.items.len() > MAX_EXPRS { fail malformed("a function has too many expressions") }
+    }
+}
+
+/// Ends the block, whose statements become part of the current body.
+priv fn end_block(mut p: Parser) {
+    flush(mut p)
+    let i = label_of(mut p, p.label)
+    let old = p.labels[i].block
+    if old != NONE {
+        // The label was used before. Nothing refers to those statements any more.
+        let b = p.blocks[old.to_u64()]
+        for s in b.start.to_u64()..b.end.to_u64() { p.f.body.stmts[s] = .Break }
+    }
+    p.labels[i].block = p.blocks.len().to_u32()
+    p.blocks.push(Block { start: p.first_stmt, end: p.f.body.stmts.len().to_u32() })
+    add_part(mut p, p.body, .Block(p.label))
+}
+
+priv fn end_with(mut p: Parser, s: bnaga.Stmt) {
+    flush(mut p)
+    push_stmt(mut p, s, bnaga.Span {})
+    end_block(mut p)
+}
+
+/// Reads the rest of an instruction. True if the block ends with it.
+priv fn parse_block_inst(mut p: Parser, i: Inst) -> bool fails { Error } {
+    match i.op {
+        OP_LINE => {
+            expect(i, 4)?
+            skip(mut p, 3)?
+        }
+        OP_NO_LINE => expect(i, 1)?
+        OP_UNDEF => {
+            expect(i, 3)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let ty = type_of(p, type_id)?
+            let x = add(mut p, .ZeroValue(ty))
+            define(mut p, id, x, type_id)
+        }
+        OP_VARIABLE => parse_variable(mut p, i)?
+        OP_PHI => parse_phi(mut p, i)?
+        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => parse_access_chain(mut p, i)?
+        OP_VECTOR_EXTRACT_DYNAMIC => parse_extract_dynamic(mut p, i)?
+        OP_VECTOR_INSERT_DYNAMIC => parse_insert_dynamic(mut p, i)?
+        OP_COMPOSITE_EXTRACT => parse_composite_extract(mut p, i)?
+        OP_COMPOSITE_INSERT => parse_composite_insert(mut p, i)?
+        OP_COMPOSITE_CONSTRUCT => parse_composite_construct(mut p, i)?
+        OP_VECTOR_SHUFFLE => parse_shuffle(mut p, i)?
+        OP_LOAD => parse_load(mut p, i)?
+        OP_STORE => parse_store(mut p, i)?
+        OP_COPY_MEMORY => parse_copy_memory(mut p, i)?
+        OP_COPY_OBJECT => {
+            expect(i, 4)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let x = next_operand(mut p)?
+            define(mut p, id, x, type_id)
+        }
+        OP_ARRAY_LENGTH => {
+            expect(i, 5)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let structure = next(mut p)?
+            let index = next(mut p)?
+            let base = operand(mut p, structure)?
+            let member = add(mut p, .AccessIndex { base, index })
+            let x = add(mut p, .ArrayLength(member))
+            define(mut p, id, x, type_id)
+        }
+        OP_S_NEGATE | OP_F_NEGATE => {
+            expect(i, 4)?
+            parse_signed_unary(mut p, .Negate)?
+        }
+        OP_NOT => {
+            expect(i, 4)?
+            parse_signed_unary(mut p, .BitwiseNot)?
+        }
+        OP_LOGICAL_NOT => {
+            expect(i, 4)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let expr = next_operand(mut p)?
+            let x = add(mut p, .Unary { op: .LogicalNot, expr })
+            define(mut p, id, x, type_id)
+        }
+        OP_I_ADD | OP_F_ADD | OP_I_SUB | OP_F_SUB | OP_I_MUL | OP_F_MUL | OP_U_DIV | OP_S_DIV | OP_F_DIV | OP_U_MOD | OP_S_REM | OP_F_REM
+            | OP_S_MOD | OP_F_MOD | OP_VECTOR_TIMES_SCALAR | OP_MATRIX_TIMES_SCALAR | OP_VECTOR_TIMES_MATRIX | OP_MATRIX_TIMES_VECTOR
+            | OP_MATRIX_TIMES_MATRIX | OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL | OP_LOGICAL_OR | OP_LOGICAL_AND | OP_I_EQUAL | OP_I_NOT_EQUAL
+            | OP_U_GREATER_THAN | OP_S_GREATER_THAN | OP_U_GREATER_THAN_EQUAL | OP_S_GREATER_THAN_EQUAL | OP_U_LESS_THAN | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL | OP_S_LESS_THAN_EQUAL | OP_F_ORD_EQUAL | OP_F_UNORD_EQUAL | OP_F_ORD_NOT_EQUAL | OP_F_UNORD_NOT_EQUAL
+            | OP_F_ORD_LESS_THAN | OP_F_UNORD_LESS_THAN | OP_F_ORD_GREATER_THAN | OP_F_UNORD_GREATER_THAN | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_UNORD_LESS_THAN_EQUAL | OP_F_ORD_GREATER_THAN_EQUAL | OP_F_UNORD_GREATER_THAN_EQUAL | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_RIGHT_ARITHMETIC | OP_SHIFT_LEFT_LOGICAL | OP_BITWISE_OR | OP_BITWISE_XOR | OP_BITWISE_AND => {
+            expect(i, 5)?
+            parse_binary(mut p, i.op)?
+        }
+        OP_TRANSPOSE | OP_BIT_REVERSE | OP_BIT_COUNT | OP_DOT | OP_OUTER_PRODUCT => parse_plain_math(mut p, i)?
+        OP_BIT_FIELD_INSERT | OP_BIT_FIELD_S_EXTRACT | OP_BIT_FIELD_U_EXTRACT => parse_bit_field(mut p, i)?
+        OP_SELECT => {
+            expect(i, 6)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let ids: [u32; 3] = [next(mut p)?, next(mut p)?, next(mut p)?]
+            let condition = operand(mut p, ids[0])?
+            let accept = operand(mut p, ids[1])?
+            let reject = operand(mut p, ids[2])?
+            let x = add(mut p, .Select { condition, accept, reject })
+            define(mut p, id, x, type_id)
+        }
+        OP_BITCAST | OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F | OP_CONVERT_F_TO_U | OP_CONVERT_F_TO_S | OP_F_CONVERT | OP_U_CONVERT | OP_S_CONVERT =>
+            parse_conversion(mut p, i)?
+        OP_ANY | OP_ALL | OP_IS_NAN | OP_IS_INF | OP_IS_FINITE | OP_IS_NORMAL => {
+            expect(i, 4)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let argument = next_operand(mut p)?
+            let fun: bnaga.RelationalFunction = match i.op {
+                OP_ANY => .Any
+                OP_ALL => .All
+                OP_IS_NAN => .IsNan
+                OP_IS_INF => .IsInf
+                _ => fail .UnknownRelationalFunction(i.op)
+            }
+            let x = add(mut p, .Relational { fun, argument })
+            define(mut p, id, x, type_id)
+        }
+        OP_DPDX => parse_derivative(mut p, .X, .None)?
+        OP_DPDY => parse_derivative(mut p, .Y, .None)?
+        OP_FWIDTH => parse_derivative(mut p, .Width, .None)?
+        OP_DPDX_FINE => parse_derivative(mut p, .X, .Fine)?
+        OP_DPDY_FINE => parse_derivative(mut p, .Y, .Fine)?
+        OP_FWIDTH_FINE => parse_derivative(mut p, .Width, .Fine)?
+        OP_DPDX_COARSE => parse_derivative(mut p, .X, .Coarse)?
+        OP_DPDY_COARSE => parse_derivative(mut p, .Y, .Coarse)?
+        OP_FWIDTH_COARSE => parse_derivative(mut p, .Width, .Coarse)?
+        OP_EXT_INST => parse_ext_inst(mut p, i)?
+        OP_FUNCTION_CALL => parse_call(mut p, i)?
+        OP_IMAGE | OP_SAMPLED_IMAGE | OP_IMAGE_WRITE | OP_IMAGE_FETCH | OP_IMAGE_READ | OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+            | OP_IMAGE_GATHER | OP_IMAGE_DREF_GATHER | OP_IMAGE_QUERY_SIZE | OP_IMAGE_QUERY_SIZE_LOD | OP_IMAGE_QUERY_LEVELS
+            | OP_IMAGE_QUERY_SAMPLES => parse_image(mut p, i)?
+        OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => parse_barrier(mut p, i)?
+        OP_GROUP_NON_UNIFORM_BALLOT => parse_ballot(mut p, i)?
+        OP_GROUP_NON_UNIFORM_ALL | OP_GROUP_NON_UNIFORM_ANY | OP_GROUP_NON_UNIFORM_I_ADD | OP_GROUP_NON_UNIFORM_F_ADD
+            | OP_GROUP_NON_UNIFORM_I_MUL | OP_GROUP_NON_UNIFORM_F_MUL | OP_GROUP_NON_UNIFORM_S_MAX | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_F_MAX | OP_GROUP_NON_UNIFORM_S_MIN | OP_GROUP_NON_UNIFORM_U_MIN | OP_GROUP_NON_UNIFORM_F_MIN
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND | OP_GROUP_NON_UNIFORM_BITWISE_OR | OP_GROUP_NON_UNIFORM_BITWISE_XOR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_AND | OP_GROUP_NON_UNIFORM_LOGICAL_OR | OP_GROUP_NON_UNIFORM_LOGICAL_XOR => parse_collective(mut p, i)?
+        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST | OP_GROUP_NON_UNIFORM_BROADCAST | OP_GROUP_NON_UNIFORM_SHUFFLE | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST => parse_gather(mut p, i)?
+        OP_GROUP_NON_UNIFORM_QUAD_SWAP => parse_quad_swap(mut p, i)?
+        OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB => parse_find_bit(mut p, i)?
+        OP_ATOMIC_LOAD | OP_ATOMIC_STORE | OP_ATOMIC_I_INCREMENT | OP_ATOMIC_I_DECREMENT | OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_I_ADD | OP_ATOMIC_I_SUB | OP_ATOMIC_S_MIN | OP_ATOMIC_U_MIN | OP_ATOMIC_S_MAX | OP_ATOMIC_U_MAX | OP_ATOMIC_AND
+            | OP_ATOMIC_OR | OP_ATOMIC_XOR | OP_ATOMIC_F_ADD_EXT => parse_atomic(mut p, i)?
+        OP_KILL => {
+            expect(i, 1)?
+            end_with(mut p, .Kill)
+            return true
+        }
+        OP_UNREACHABLE => {
+            expect(i, 1)?
+            end_block(mut p)
+            return true
+        }
+        OP_RETURN => {
+            expect(i, 1)?
+            end_with(mut p, .Return { value: .None })
+            return true
+        }
+        OP_RETURN_VALUE => {
+            expect(i, 2)?
+            let value = next_operand(mut p)?
+            end_with(mut p, .Return { value: .Some(value) })
+            return true
+        }
+        OP_BRANCH => {
+            parse_branch(mut p, i)?
+            return true
+        }
+        OP_BRANCH_CONDITIONAL => {
+            parse_conditional(mut p, i)?
+            return true
+        }
+        OP_SWITCH => {
+            parse_switch(mut p, i)?
+            return true
+        }
+        OP_SELECTION_MERGE => {
+            expect(i, 3)?
+            let merge = next(mut p)?
+            skip(mut p, 1)?
+            claim(mut p, merge, p.body)
+            set_merger(mut p, merge, .SelectionMerge)
+            p.selection_merge = .Some(merge)
+        }
+        OP_LOOP_MERGE => parse_loop_merge(mut p, i)?
+        _ => fail unsupported(p, i.op)
+    }
+    false
+}
+
+priv fn parse_variable(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 4)?
+    flush(mut p)
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    skip(mut p, 1)?
+    let init: Option<bnaga.ExprId> = .None
+    if i.len > 4 {
+        expect(i, 5)?
+        let c = constant_of(p, next(mut p)?)?
+        init = .Some(add(mut p, c.expr))
+    }
+    let name = take_name(mut p, id)
+    let ty = type_of(p, type_id)?
+    if p.m.types.inner(ty) is .Pointer { base, .. } { ty = base }
+    let local = add_local(mut p, move name, ty)
+    p.f.locals[local.ix.to_u64()].init = init
+    let x = add(mut p, .LocalVariable(local))
+    define(mut p, id, x, type_id)
+    resume(mut p)
+}
+
+priv fn parse_phi(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 3)?
+    flush(mut p)
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let local = add_local(mut p, .Some("phi_$id"), type_of(p, type_id)?)
+    let pointer = add(mut p, .LocalVariable(local))
+    let start = p.sources.len().to_u32()
+    let count = (i.len - 3) / 2
+    for _ in 0..count {
+        let value = next(mut p)?
+        let from = next(mut p)?
+        p.sources.push(Source { id: value, from })
+    }
+    p.phis.push(Phi { local, sources: bnaga.Run { start, len: count } })
+    resume(mut p)
+    let x = add(mut p, .Load { pointer })
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_call(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 4)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let callee = next(mut p)?
+    let start = p.f.body.lists.len().to_u32()
+    for _ in 0..count {
+        let x = next_operand(mut p)?
+        p.f.body.lists.push(x.ix)
+    }
+    flush(mut p)
+    let function = add_call(mut p, p.function_id, callee)
+    let result: Option<bnaga.ExprId> = .None
+    if p.void_type != Option<u32>.Some(type_id) {
+        let x = add(mut p, .CallResult(function))
+        define(mut p, id, x, type_id)
+        result = .Some(x)
+    }
+    push_stmt(mut p, .Call { function, arguments: bnaga.Run { start, len: count }, result }, p.span)
+    resume(mut p)
+}
+
+// ---------------------------------------------------------------- branches
+
+priv fn set_merger(mut p: Parser, id: u32, merger: Merger) {
+    let i = label_of(mut p, id)
+    p.labels[i].merger = .Some(merger)
+}
+
+/// Adds to `body` what a branch to a block with this merger does.
+priv fn add_merger(mut p: Parser, body: u32, merger: Merger) {
+    match merger {
+        .LoopContinue => add_part(mut p, body, .Continue)
+        .LoopMerge | .SwitchMerge => add_part(mut p, body, .Break)
+        .SelectionMerge => {}
+    }
+}
+
+priv fn parse_branch(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 2)?
+    let target = next(mut p)?
+    if merger_of(p, target) is .Some(merger) {
+        end_block(mut p)
+        add_merger(mut p, p.body, merger)
+        return
+    }
+    claim(mut p, target, p.body)
+    end_block(mut p)
+}
+
+/// The condition to leave the loop, if this is the branch at the end of its `continuing` body that
+/// either leaves or starts again.
+priv fn loop_condition(mut p: Parser, condition: bnaga.ExprId, targets: [u32; 2]) -> bool {
+    let outer = p.bodies[p.bodies[p.body.to_u64()].parent.to_u64()].parent
+    let last = p.bodies[outer.to_u64()].last
+    if last == NONE { return false }
+    let .Loop { body, continuing, break_if: .None } = p.fragments[last.to_u64()].part else { return false }
+    if continuing != p.body { return false }
+    for breaks in 0..2u64 {
+        let leave = targets[breaks]
+        let again = targets[1 - breaks]
+        if !(merger_of(p, leave) is .Some(.LoopMerge)) || merger_of(p, again).is_some() { continue }
+        if body_of(p, again) != Option<u32>.Some(body) { continue }
+        let c = if breaks == 0 { condition } else { add(mut p, .Unary { op: .LogicalNot, expr: condition }) }
+        p.fragments[last.to_u64()].part = .Loop { body, continuing, break_if: .Some(c) }
+        return true
+    }
+    false
+}
+
+priv fn parse_conditional(mut p: Parser, i: Inst) fails { Error } {
+    let weights = at_least(i, 4)?
+    let condition = next_operand(mut p)?
+    let targets: [u32; 2] = [next(mut p)?, next(mut p)?]
+    skip(mut p, weights)?
+    let mergers: [Option<Merger>; 2] = [merger_of(p, targets[0]), merger_of(p, targets[1])]
+    let ends_loop = loop_condition(mut p, condition, targets)
+    let outer = p.body
+    end_block(mut p)
+    if ends_loop { return }
+    if targets[0] == targets[1] {
+        if mergers[0] is .Some(m) { add_merger(mut p, outer, m) } else { redirect(mut p, targets[0], outer) }
+        return
+    }
+    let sides: [u32; 2] = [0, 0]
+    for k in 0..2u64 {
+        sides[k] = add_body(mut p, outer)
+        if mergers[k] is .Some(m) { add_merger(mut p, sides[k], m) } else { redirect(mut p, targets[k], sides[k]) }
+    }
+    add_part(mut p, outer, .If { condition, accept: sides[0], reject: sides[1] })
+}
+
+/// Makes the block `id` go to `body`, wherever it went before.
+priv fn redirect(mut p: Parser, id: u32, body: u32) {
+    let i = label_of(mut p, id)
+    p.labels[i].body = body
+}
+
+priv fn parse_switch(mut p: Parser, i: Inst) fails { Error } {
+    let rest = at_least(i, 3)?
+    let selector_id = next(mut p)?
+    let default_id = next(mut p)?
+    if p.selection_merge is .Some(merge) { set_merger(mut p, merge, .SwitchMerge) }
+    let outer = p.body
+    let otherwise = add_body(mut p, outer)
+    claim(mut p, default_id, otherwise)
+    let v = p.values[at(p, selector_id)]
+    if v.epoch != p.epoch { fail malformed("a switch selects by an unknown value") }
+    let inner = inner_of(p, v.type_id)?
+    let selector = reach(mut p, selector_id, v)?
+    match inner {
+        .Scalar(s) if s.kind is .Uint => selector = add(mut p, .As { expr: selector, target: bnaga.I32 })
+        .Scalar(s) if s.kind is .Sint => {}
+        _ => fail malformed("a switch selects by something other than an integer")
+    }
+    // Each target, its body, and its literals, which are linked: an index into `literals`, or `NONE`.
+    let targets: Map<u32, u32> = Map.new()
+    let bodies: Vec<u32> = []
+    let first: Vec<i32> = []
+    let more: Vec<u32> = []
+    let last: Vec<u32> = []
+    let literals: Vec<(i32, u32)> = []
+    for _ in 0..rest / 2 {
+        let literal = next(mut p)?.to_i32()
+        let target = next(mut p)?
+        if targets.lookup(target) is .Some(k) {
+            let new = literals.len().to_u32()
+            literals.push((literal, NONE))
+            let l = last[k.to_u64()]
+            if l == NONE { more[k.to_u64()] = new } else { literals[l.to_u64()].1 = new }
+            last[k.to_u64()] = new
+            continue
+        }
+        let body = add_body(mut p, outer)
+        if merger_of(p, target) is .Some(m) { add_merger(mut p, body, m) }
+        claim(mut p, target, body)
+        let _ = targets.insert(target, bodies.len().to_u32())
+        bodies.push(body)
+        first.push(literal)
+        more.push(NONE)
+        last.push(NONE)
+    }
+    let start = p.cases.len().to_u32()
+    for k in 0..bodies.len() {
+        // All but the first literal get empty cases that fall through to the body.
+        let l = more[k]
+        while l != NONE {
+            let (value, next_) = literals[l.to_u64()]
+            p.cases.push(Case { value, body: add_body(mut p, outer) })
+            l = next_
+        }
+        p.cases.push(Case { value: first[k], body: bodies[k] })
+    }
+    end_block(mut p)
+    add_part(mut p, outer, .Switch { selector, cases: bnaga.Run { start, len: p.cases.len().to_u32() - start }, otherwise })
+}
+
+priv fn parse_loop_merge(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 4)?
+    let merge = next(mut p)?
+    let continuing = next(mut p)?
+    skip(mut p, i.len - 3)?
+    let outer = p.body
+    claim(mut p, merge, outer)
+    set_merger(mut p, merge, .LoopMerge)
+    let inner = add_body(mut p, outer)
+    let again = add_body(mut p, inner)
+    claim(mut p, continuing, again)
+    set_merger(mut p, continuing, .LoopContinue)
+    // The back edge must lead to the loop's own body.
+    redirect(mut p, p.label, inner)
+    add_part(mut p, outer, .Loop { body: inner, continuing: again, break_if: .None })
+    p.body = inner
+}

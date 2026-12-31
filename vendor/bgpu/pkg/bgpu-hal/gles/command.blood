@@ -1,0 +1,224 @@
+/// Recording: what does not belong to a pass. See `command_pass.blood` for the rest.
+namespace bgpu_hal.gles
+
+/// One thread records with it. It calls no OpenGL, takes no lock and, once its vectors have grown, asks for no memory.
+linear struct CommandEncoder {
+    /// `PrivateCapabilities` bits.
+    caps: u32 = 0
+    /// Where finished command buffers wait for the queue. `.None` in an encoder of another back end.
+    recorded: Option<std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>>> = .None
+    now: Recorded = Recorded {}
+    state: State = State {}
+    /// What was finished and not yet given back, by its place.
+    made: Vec<u32> = []
+    /// To record on again.
+    free: Vec<Recorded> = []
+    /// The words of the last pipeline and of the last group used, which programs often set again. Their handles are good for as
+    /// long as the command buffer is.
+    pipeline_raw: u64 = 0
+    pipeline: Vec<u32> = []
+    group_raw: u64 = 0
+    group: Vec<u32> = []
+}
+
+/// What an encoder of another back end holds.
+fn CommandEncoder.empty() -> CommandEncoder { CommandEncoder {} }
+
+fn Device.create_command_encoder(d: Device) -> CommandEncoder { CommandEncoder { caps: d.common.caps, recorded: .Some(d.recorded.share()) } }
+
+fn CommandEncoder.close(move e: CommandEncoder) {
+    let CommandEncoder { recorded, made, .. } = move e
+    let .Some(shared) = move recorded else { return }
+    std.sync.Shared.with_mutex(shared, |mut t: bgpu_hal.Slab<Recorded>| { for at in made { let _ = t.remove(at) } })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+@inline fn CommandEncoder.can(e: CommandEncoder, cap: u32) -> bool { e.caps & cap != 0 }
+@inline fn CommandEncoder.push(mut e: CommandEncoder, c: Command) { e.now.commands.push(c) }
+
+fn CommandEncoder.begin_encoding(mut e: CommandEncoder, label: Option<view str>) {
+    e.state.reset()
+    e.pipeline_raw = 0
+    e.group_raw = 0
+    // What was given back has room, and what a finished command buffer left behind has none.
+    if e.now.commands.cap() == 0 { if e.free.try_pop() is .Some(old) { e.now = move old } }
+    e.now.clear()
+    if label is .Some(name) { e.now.label = .Some(name.to_owned()) }
+}
+
+fn CommandEncoder.discard_encoding(mut e: CommandEncoder) { e.now.clear() }
+
+fn CommandEncoder.end_encoding(mut e: CommandEncoder) -> bgpu_hal.CommandBuffer {
+    let done = std.mem.replace(mut e.now, Recorded {})
+    let .Some(shared) = e.recorded else {
+        assert false
+        return bgpu_hal.CommandBuffer {}
+    }
+    let entry = std.sync.Shared.with_mutex(shared, |mut t: bgpu_hal.Slab<Recorded>| -> u32 { t.insert(move done) })
+    e.made.push(entry)
+    bgpu_hal.CommandBuffer { entry }
+}
+
+/// Takes back the memory of command buffers that the queue has walked.
+fn CommandEncoder.reset_all(mut e: CommandEncoder, buffers: [bgpu_hal.CommandBuffer]) {
+    for i in 0..buffers.len() {
+        let entry = buffers[i].entry
+        let .Some(shared) = e.recorded else { return }
+        let old = std.sync.Shared.with_mutex(shared, |mut t: bgpu_hal.Slab<Recorded>| -> Option<Recorded> { t.remove(entry) })
+        if move old is .Some(r) {
+            let again = r
+            again.clear()
+            e.free.push(move again)
+        }
+        e.made.retain(|at: u32| -> bool { at != entry })
+    }
+}
+
+// ---------------------------------------------------------------- barriers
+
+/// What shaders write to a buffer, OpenGL makes others see only when it is told to. The rest it orders by itself.
+fn CommandEncoder.transition_buffers(mut e: CommandEncoder, barriers: [bgpu_hal.BufferBarrier]) {
+    if !e.can(PrivateCapabilities.MEMORY_BARRIERS) { return }
+    for i in 0..barriers.len() {
+        let b = barriers[i]
+        if b.usage.from & bgpu_types.BufferUses.STORAGE_READ_WRITE == 0 { continue }
+        e.push(Command { op: OP_BUFFER_BARRIER, a: buffer_name(b.buffer), b: b.usage.to.to_u32() })
+    }
+}
+
+/// The same. For textures one barrier is of all of them.
+fn CommandEncoder.transition_textures(mut e: CommandEncoder, barriers: [bgpu_hal.TextureBarrier]) {
+    if !e.can(PrivateCapabilities.MEMORY_BARRIERS) { return }
+    let uses = 0u32
+    for i in 0..barriers.len() {
+        let u = barriers[i].usage
+        if u.from & (bgpu_types.TextureUses.STORAGE_READ_WRITE | bgpu_types.TextureUses.STORAGE_WRITE_ONLY) != 0 { uses |= u.to }
+    }
+    if uses != 0 { e.push(Command { op: OP_TEXTURE_BARRIER, a: uses }) }
+}
+
+// ---------------------------------------------------------------- copies
+
+@inline fn low(n: u64) -> u32 { n.to_u32() }
+@inline fn high(n: u64) -> u32 { (n >> 32).to_u32() }
+
+fn CommandEncoder.clear_buffer(mut e: CommandEncoder, b: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) {
+    e.push(Command { op: OP_CLEAR_BUFFER, a: low(b.raw), b: high(b.raw), c: range.start.to_u32(), d: range.end.to_u32() })
+}
+
+fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferCopy]) {
+    for i in 0..regions.len() {
+        let r = regions[i]
+        e.push(Command { op: OP_COPY_BUFFER, a: low(src.raw), b: high(src.raw), c: low(dst.raw), d: high(dst.raw), e: r.src_offset.to_u32(), f: r.dst_offset.to_u32(), g: r.size.to_u32() })
+    }
+}
+
+/// Where a copy starts in depth: the layer, or the slice of a volume.
+@inline priv fn depth_of(target: u32, b: bgpu_hal.TextureCopyBase) -> u32 { if target == bgpu_gl.TEXTURE_3D { b.origin.z } else { b.array_layer } }
+
+fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) {
+    let s = native(src)
+    let d = native(dst)
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let size = r.clamped(src.copy_size, dst.copy_size)
+        e.push(Command {
+            op: OP_COPY_TEXTURE | (r.src_base.mip_level << 8) | (r.dst_base.mip_level << 16), a: s.name, b: d.name, c: s.target | (d.target << 16),
+            d: r.src_base.origin.x, e: r.src_base.origin.y, f: depth_of(s.target, r.src_base),
+        })
+        e.push(Command { op: r.dst_base.origin.x, a: r.dst_base.origin.y, b: depth_of(d.target, r.dst_base), c: size.width, d: size.height, e: size.depth })
+    }
+}
+
+/// How texels are in memory, in one word.
+@inline priv fn format_word(f: TextureFormatDesc) -> u32 { f.external | (f.data_type << 16) }
+
+fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) {
+    let t = native(dst)
+    let format = describe_texture_format(dst.format)
+    let is_compressed = dst.format.is_compressed()
+    let (block_width, block_height) = dst.format.block_dimensions()
+    let block_size = dst.format.block_copy_size(.None) ?? 1
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let size = r.clamped(dst.copy_size)
+        let l = r.buffer_layout
+        // Zero is as many as the copy has.
+        let row = if l.bytes_per_row is .Some(n) { if is_compressed { n } else { n / block_size } } else { 0 }
+        let rows = l.rows_per_image ?? 0
+        let o = r.texture_base.origin
+        e.push(Command {
+            op: OP_BUFFER_TO_TEXTURE | (word_of(is_compressed) << 8) | (r.texture_base.mip_level << 16), a: low(src.raw), b: high(src.raw), c: t.name, d: t.target,
+            e: l.offset.to_u32(), f: if is_compressed { format.internal } else { format_word(format) },
+            g: block_width | (block_height << 8) | (block_size << 16),
+        })
+        e.push(Command { op: row, a: rows, b: o.x, c: o.y, d: depth_of(t.target, r.texture_base), e: size.width, f: size.height, g: size.depth })
+    }
+}
+
+fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferTextureCopy]) {
+    let t = native(src)
+    let format = describe_texture_format(src.format)
+    let is_compressed = src.format.is_compressed()
+    let block_size = src.format.block_copy_size(.None) ?? 1
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let size = r.clamped(src.copy_size)
+        let l = r.buffer_layout
+        let row_texels = if l.bytes_per_row is .Some(n) { n / block_size } else { size.width }
+        let o = r.texture_base.origin
+        e.push(Command {
+            op: OP_TEXTURE_TO_BUFFER | (if is_compressed { 0 } else { block_size << 8 }) | (r.texture_base.mip_level << 16), a: low(dst.raw), b: high(dst.raw), c: t.name,
+            d: t.target, e: l.offset.to_u32(), f: format_word(format), g: row_texels,
+        })
+        e.push(Command { op: l.rows_per_image ?? size.height, a: o.x, b: o.y, c: depth_of(t.target, r.texture_base), d: size.width, e: size.height, f: size.depth })
+    }
+}
+
+// ---------------------------------------------------------------- queries and markers
+
+fn CommandEncoder.begin_query(mut e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } {
+    e.push(Command { op: OP_BEGIN_QUERY, a: query_name(set, index), b: query_target(set) })
+}
+fn CommandEncoder.end_query(mut e: CommandEncoder, set: bgpu_hal.QuerySet) needs { bgpu_hal.Gpu } { e.push(Command { op: OP_END_QUERY, a: query_target(set) }) }
+fn CommandEncoder.write_timestamp(mut e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } {
+    e.push(Command { op: OP_TIMESTAMP, a: query_name(set, index) })
+}
+
+fn CommandEncoder.copy_query_results(mut e: CommandEncoder, set: bgpu_hal.QuerySet, range: bgpu_hal.IndexRange, b: bgpu_hal.Buffer, offset: u64) needs { bgpu_hal.Gpu } {
+    let start = e.now.queries.len().to_u32()
+    for i in range.start..range.end { e.now.queries.push(query_name(set, i)) }
+    e.push(Command { op: OP_COPY_QUERIES, a: start, b: e.now.queries.len().to_u32(), c: low(b.raw), d: high(b.raw), e: offset.to_u32() })
+}
+
+/// Keeps the text of a marker, and records `op` for it. OpenGL does not take an empty one.
+priv fn CommandEncoder.push_text(mut e: CommandEncoder, op: u32, text: str) {
+    let start = e.now.text.len().to_u32()
+    e.now.text.push_bytes(if text.is_empty() { "<empty>" } else { text })
+    e.push(Command { op, a: start, b: e.now.text.len().to_u32() })
+}
+
+fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) { e.push_text(OP_INSERT_MARKER, label) }
+fn CommandEncoder.begin_debug_marker(mut e: CommandEncoder, label: str) { e.push_text(OP_PUSH_GROUP, label) }
+fn CommandEncoder.end_debug_marker(mut e: CommandEncoder) { e.push(Command { op: OP_POP_GROUP }) }
+
+/// What a pass writes when it begins, and keeps for when it ends.
+fn CommandEncoder.start_timestamps(mut e: CommandEncoder, writes: Option<bgpu_hal.PassTimestampWrites>) needs { bgpu_hal.Gpu } {
+    let .Some(w) = writes else { return }
+    if w.beginning_of_pass_write_index is .Some(i) { e.write_timestamp(w.query_set, i) }
+    if w.end_of_pass_write_index is .Some(i) { e.state.end_of_pass_timestamp = query_name(w.query_set, i) }
+}
+fn CommandEncoder.finish_timestamps(mut e: CommandEncoder) {
+    if e.state.end_of_pass_timestamp == 0 { return }
+    e.push(Command { op: OP_TIMESTAMP, a: e.state.end_of_pass_timestamp })
+    e.state.end_of_pass_timestamp = 0
+}
+fn CommandEncoder.start_label(mut e: CommandEncoder, label: Option<view str>) {
+    let .Some(text) = label else { return }
+    e.begin_debug_marker(text)
+    e.state.has_pass_label = true
+}
+fn CommandEncoder.finish_label(mut e: CommandEncoder) {
+    if e.state.has_pass_label { e.end_debug_marker() }
+    e.state.has_pass_label = false
+}

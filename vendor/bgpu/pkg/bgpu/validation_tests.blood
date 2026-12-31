@@ -1,0 +1,323 @@
+/// Tests of wgpu's `tests/wgpu-validation` that are about the API itself. The rest of them are in `tools/core-oracle/calls`,
+/// where `VALIDATION.md` says which is where.
+namespace bgpu
+
+/// An adapter that does nothing, and says what `noop` has it say.
+fn noop_adapter(noop: bgpu_types.NoopBackendOptions, apply_limit_buckets: bool = false) -> Adapter needs { Gpu, std.Log } fails { Error } {
+    let desc = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP }
+    desc.backend_options.noop = noop.clone()
+    desc.backend_options.noop.enable = true
+    let i = Instance.new(desc)
+    defer i.close()
+    i.request_adapter(apply_limit_buckets: apply_limit_buckets)?
+}
+
+test "what is written to a buffer can be read back" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let b = d.create_buffer(label: "hello world", size: 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.COPY_SRC)
+        d.write_buffer(b, 0, [1, 2, 3, 4])
+        d.write_buffer(b, 4, [5, 6, 7, 8])
+        assert d.download_buffer(b)? == [1, 2, 3, 4, 5, 6, 7, 8]
+        let r = d.create_buffer(size: 4, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+        d.write_buffer_with(r, 0, 4, |mut all: [u8]| { for i in 0..4 { all[i] = (i + 1).to_u8() } })
+        let _ = d.submit([])
+        assert d.read_buffer(r)? == [1, 2, 3, 4]
+    } }
+}
+
+priv fn next(mut state: u64, below: u64) -> u64 {
+    state = (state * 1103515245 + 12345) & 0x7FFF_FFFF
+    (state >> 8) % below
+}
+
+/// Writes of any size at any place, in the same order each time.
+fn write_with_belt(is_recalled_on_submit: bool) needs { Gpu, std.Log } fails { Error, bgpu_core.WaitIdleError } {
+    let d = Device.noop()?
+    defer d.close()
+    let words: u64 = 256
+    let belt = StagingBelt.new(words * 4 / 2)
+    let target = d.create_buffer(size: words * 4, usage: bgpu_types.BufferUsages.COPY_DST)
+    let zeros = [0u8; 1024]
+    let state: u64 = 0xDEAD_BEEF
+    for _ in 0..100 {
+        let e = d.create_command_encoder()
+        for _ in 0..5 {
+            let offset = next(mut state, words)
+            let size = next(mut state, words - offset) + 1
+            belt.write_buffer(d, mut e, target, offset * 4, zeros[0..size * 4])
+        }
+        if is_recalled_on_submit { belt.finish_and_recall_on_submit(d, mut e) } else { belt.finish(d) }
+        let _ = d.submit([e.finish()])
+        if !is_recalled_on_submit { belt.recall(d) }
+        let _ = d.poll(.Poll)?
+    }
+}
+
+test "a belt takes writes of every size" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        write_with_belt(false)?
+        write_with_belt(true)?
+    } }
+}
+
+/// The first error of a belt whose memory can also be used for `usage`.
+fn error_of_belt(d: Device, usage: u64) -> str needs { Gpu, std.Log } {
+    let scope = d.push_error_scope(.Validation)
+    let belt = StagingBelt.new(512, usage)
+    let _ = belt.allocate(d, 4)
+    belt.finish(d)
+    if scope.pop(d) is .Some(e) { e.text() } else { "" }
+}
+
+test "the memory of a belt is only for copies, unless the device can map any buffer" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let some = Device.noop()?
+        defer some.close()
+        let any = Device.noop(required_features: bgpu_types.Features.MAPPABLE_PRIMARY_BUFFERS)?
+        defer any.close()
+        for usage in [bgpu_types.BufferUsages.COPY_SRC, bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.MAP_WRITE, bgpu_types.BufferUsages.MAP_WRITE] {
+            assert error_of_belt(some, usage) == ""
+        }
+        for usage in [bgpu_types.BufferUsages.MAP_READ, bgpu_types.BufferUsages.COPY_DST, bgpu_types.BufferUsages.INDEX, bgpu_types.BufferUsages.VERTEX, bgpu_types.BufferUsages.UNIFORM, bgpu_types.BufferUsages.STORAGE, bgpu_types.BufferUsages.INDIRECT, bgpu_types.BufferUsages.QUERY_RESOLVE] {
+            assert error_of_belt(some, usage).contains("can only be combined with the opposite `COPY`")
+            assert error_of_belt(any, usage) == ""
+        }
+    } }
+}
+
+/// Makes mistakes in a scope of its own, and counts those of others that it got.
+fn mistakes_of_others(d: Device, who: u64) -> u64 needs { Gpu, std.Log } {
+    let wrong: u64 = 0
+    for _ in 0..200 {
+        let scope = d.push_error_scope(.Validation)
+        let _ = d.create_buffer(label: "of $who", size: 1 << 63, usage: bgpu_types.BufferUsages.COPY_SRC)
+        match scope.pop(d) {
+            .Some(e) => if !e.message.contains("'of $who'") || !e.message.contains("Buffer size 9223372036854775808 is greater than the maximum buffer size") { wrong += 1 },
+            .None => wrong += 1,
+        }
+    }
+    wrong
+}
+
+test "a scope only catches the errors of its thread" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        let d = Device.noop()?
+        defer d.close()
+        d.keep_errors()
+        let who: Vec<u64> = [1, 2, 3, 4]
+        assert std.tasks.par_map(who, { (n: u64) -> u64 => mistakes_of_others(d, n) }) == [0u64, 0, 0, 0]
+        assert d.take_errors().is_empty()
+    } }
+}
+
+test "what was never written is zero when it is mapped" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let b = d.create_buffer(size: 1024, usage: bgpu_types.BufferUsages.MAP_READ)
+        let zeros = [0u8; 1024]
+        let _ = d.map_async(b, .Read)
+        let _ = d.poll()?
+        assert d.read_mapped(b)? == zeros
+        // Parts, which may have bytes in common.
+        assert d.read_mapped(b, 0, .Some(512))? == zeros[0..512] && d.read_mapped(b, 512, .Some(512))? == zeros[0..512]
+        assert d.read_mapped(b, 256, .Some(512))? == zeros[0..512]
+        d.unmap(b)
+        // The rest of a buffer that is written in part. It is mapped to write, and then copied to be read.
+        let w = d.create_buffer(size: 1024, usage: bgpu_types.BufferUsages.MAP_WRITE | bgpu_types.BufferUsages.COPY_SRC, mapped_at_creation: true)
+        d.write_mapped(w, 0, [1, 1, 1, 1])?
+        d.write_mapped(w, 1016, [2, 2, 2, 2])?
+        d.unmap(w)
+        let all = d.download_buffer(w)?
+        assert all[0..4] == [1, 1, 1, 1] && all[4..1016] == zeros[4..1016] && all[1016..1024] == [2, 2, 2, 2, 0, 0, 0, 0]
+    } }
+}
+
+test "only what is mapped can be used, and only as it was mapped" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let b = d.create_buffer(size: 1024, usage: bgpu_types.BufferUsages.MAP_WRITE | bgpu_types.BufferUsages.COPY_SRC)
+        assert (try d.write_mapped(b, 0, [1, 2, 3, 4])) is .Err
+        let _ = d.map_async(b, .Write, 0, .Some(512))
+        let _ = d.poll()?
+        assert (try d.write_mapped(b, 0, [1, 2, 3, 4])) is .Ok
+        assert (try d.write_mapped(b, 512, [1, 2, 3, 4])) is .Err
+        assert (try d.read_mapped(b, 0, .Some(4))) is .Err
+    } }
+}
+
+test "a mapping that cannot be says so" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let scope = d.push_error_scope(.Validation)
+        let b = d.create_buffer(label: "invalid", size: 4, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.MAP_WRITE)
+        assert scope.pop(d) is .Some
+        let again = d.push_error_scope(.Validation)
+        assert d.map_async(b, .Read) == .None
+        assert again.pop(d) is .Some
+        assert !(d.map_status(b) is .Mapped(_)) && !(d.map_status(b) is .Pending)
+    } }
+}
+
+test "a mapping fails if the device is destroyed before" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        for (mode, usage) in [(bgpu_types.MapMode.Read, bgpu_types.BufferUsages.MAP_READ), (bgpu_types.MapMode.Write, bgpu_types.BufferUsages.MAP_WRITE)] {
+            for size in [0u64, 16] {
+                let d = Device.noop()?
+                defer d.close()
+                let b = d.create_buffer(size: size, usage: usage)
+                let _ = d.map_async(b, mode)
+                assert d.map_status(b) == .Pending
+                d.destroy_device()
+                let _ = d.poll()?
+                assert d.map_status(b) is .Failed(_)
+                assert (try d.read_mapped(b)) is .Err
+            }
+        }
+    } }
+}
+
+/// What a submission says that asks for this mapping when it is done.
+fn error_of_late_map(d: Device, b: Buffer, offset: u64, size: Option<u64>) -> str needs { Gpu, std.Log } {
+    let scope = d.push_error_scope(.Validation)
+    let e = d.create_command_encoder()
+    e.map_buffer_on_submit(b, .Read, offset, size)
+    let _ = d.submit([e.finish()])
+    if scope.pop(d) is .Some(e) { e.text() } else { "" }
+}
+
+test "a mapping that was put off is checked when it is asked for" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let usage = bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST
+        let b = d.create_buffer(label: "read buffer", size: 16, usage: usage)
+        assert error_of_late_map(d, b, 8, .Some(12)).contains("is out-of-bounds for buffer of size 16")
+        let other = d.create_buffer(size: 16, usage: bgpu_types.BufferUsages.COPY_DST)
+        assert error_of_late_map(d, other, 0, .Some(4)).contains("MAP_READ")
+        // One that is mapped cannot be used by a submission.
+        let _ = d.map_async(b, .Read, 0, .Some(4))
+        let scope = d.push_error_scope(.Validation)
+        let e = d.create_command_encoder()
+        e.map_buffer_on_submit(b, .Read, 0, .Some(4))
+        e.clear_buffer(b)
+        let _ = d.submit([e.finish()])
+        assert scope.pop(d) is .Some(e) && e.message.contains("Buffer with 'read buffer' label is still mapped")
+    } }
+}
+
+test "a submission is done after the poll that follows it" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let b = d.create_buffer(size: 16, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
+        let e = d.create_command_encoder()
+        e.map_buffer_on_submit(b, .Read, 0, .Some(4))
+        e.clear_buffer(b)
+        let early = try d.poll(.Poll)
+        assert early is .Ok && d.map_status(b) == .Unmapped
+        let .Some(index) = d.submit([e.finish()]) else { assert false; return }
+        let _ = d.poll()?
+        assert d.map_status(b) == .Mapped(.Read) && d.is_done(index)
+    } }
+}
+
+test "a shader uses the matrices that the adapter has, and no others" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let a = noop_adapter(.{})?
+        defer a.close()
+        let d = a.request_device(required_features: bgpu_types.Features.EXPERIMENTAL_COOPERATIVE_MATRIX.union(bgpu_types.Features.SHADER_F16), experimental_features: .enabled())?
+        defer d.close()
+        let reported = a.cooperative_matrix_properties()
+        let types = [(bgpu_types.CooperativeScalarType.F16, "f16"), (bgpu_types.CooperativeScalarType.F32, "f32")]
+        let rejected: u64 = 0
+        for i in 0u32..8 {
+            let m = 8u32 << (i & 1)
+            let n = 8u32 << ((i >> 1) & 1)
+            let k = 8u32 << (i >> 2)
+            for (ab, ab_name) in types { for (cr, cr_name) in types {
+                let scope = d.push_error_scope(.Validation)
+                let source = "enable f16; enable wgpu_cooperative_matrix; @compute @workgroup_size(32) fn main() { var a: coop_mat${k}x$m<$ab_name, A>; var b: coop_mat${n}x$k<$ab_name, B>; var c: coop_mat${n}x$m<$cr_name, C>; c = coopMultiplyAdd(a, b, c); }"
+                let _ = d.create_shader_module(source: .Wgsl(source))
+                let is_valid = scope.pop(d) is .None
+                let wanted = bgpu_types.CooperativeMatrixProperties { m_size: m, n_size: n, k_size: k, ab_type: ab, cr_type: cr, saturating_accumulation: false }
+                let is_reported = false
+                for r in reported { if r == wanted { is_reported = true } }
+                assert is_valid == is_reported
+                if !is_valid { rejected += 1 }
+            } }
+        }
+        assert rejected == 32 - reported.len() && !reported.is_empty()
+    } }
+}
+
+/// The bucket that this adapter falls in, and whether it has subgroups after that.
+fn bucket_of(noop: bgpu_types.NoopBackendOptions) -> (str, bool) needs { Gpu, std.Log } {
+    match move try { noop_adapter(noop, true)? } {
+        .Ok(a) => {
+            defer a.close()
+            let name = if a.get_info().limit_bucket is .Some(b) { b.name.clone() } else { "-" }
+            (name, a.features().contains(bgpu_types.Features.SUBGROUP))
+        }
+        .Err(_) => ("none", false),
+    }
+}
+
+test "an adapter is put with those that are as good" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let least = bgpu_types.NoopBackendOptions { device_type: .Some(.DiscreteGpu), features: .Some(bgpu_types.Features.CORE_FEATURES_AND_LIMITS) }
+        assert bucket_of(least) == ("default", false)
+        assert bucket_of(.{ device_type: .Some(.Cpu), features: least.features }) == ("fallback", false)
+        assert bucket_of(.{ device_type: .Some(.DiscreteGpu), features: .Some(bgpu_types.Features {}) }) == ("none", false)
+        // Its subgroups have to be of sizes that the bucket has.
+        let (_, fits) = bucket_of(.{ device_type: .Some(.DiscreteGpu), subgroup_min_size: .Some(32), subgroup_max_size: .Some(32) })
+        assert fits
+        let all = bgpu_types.Features.all().difference(bgpu_types.Features.SHADER_F16)
+        let (_, above) = bucket_of(.{ device_type: .Some(.DiscreteGpu), features: .Some(all), subgroup_min_size: .Some(32), subgroup_max_size: .Some(65) })
+        assert !above
+        let limits = bgpu_types.Limits.unlimited()
+        limits.max_vertex_attributes = 29
+        let (_, below) = bucket_of(.{ device_type: .Some(.DiscreteGpu), limits: .Some(move limits), subgroup_min_size: .Some(7), subgroup_max_size: .Some(32) })
+        assert !below
+    } }
+}
+
+test "there can be several instances" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        for _ in 0..3 { noop_adapter(.{})?.close() }
+        let first = noop_adapter(.{})?
+        defer first.close()
+        let second = noop_adapter(.{})?
+        defer second.close()
+        let d = first.request_device()?
+        defer d.close()
+        let e = second.request_device()?
+        defer e.close()
+        let b = d.create_buffer(size: 4, usage: bgpu_types.BufferUsages.COPY_DST)
+        let scope = e.push_error_scope(.Validation)
+        e.write_buffer(b, 0, [1, 2, 3, 4])
+        assert scope.pop(e) is .Some
+    } }
+}
+
+test "trusted naga modules pass their runtime checks to core" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let a = noop_adapter(bgpu_types.NoopBackendOptions {})?
+        defer a.close()
+        let d = a.request_device(trace: .Memory)?
+        defer d.close()
+        let module = bnaga.lower(bnaga.wgsl.parse("@compute @workgroup_size(1) fn main() {}", bnaga.wgsl.Options {})?)?
+        let checks = bgpu_types.ShaderRuntimeChecks { force_loop_bounding: false, int_div_checks: false }
+        let shader = d.create_shader_module_from_naga_trusted("trusted", move module, checks)
+        let pipeline = d.create_compute_pipeline(module: shader)
+        d.drop(pipeline)
+        d.drop(shader)
+        let trace = d.as_core().take_trace() ?? bgpu_core.MemoryTrace {}
+        assert trace.actions.contains("bounds_checks: true")
+        assert trace.actions.contains("force_loop_bounding: false") && trace.actions.contains("int_div_checks: false")
+    } }
+}

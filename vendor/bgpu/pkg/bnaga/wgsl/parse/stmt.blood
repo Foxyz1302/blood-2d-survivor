@@ -1,0 +1,361 @@
+/// Statements: https://www.w3.org/TR/WGSL/#statements
+namespace bnaga.wgsl
+
+priv const FOR_INIT: str = "for loop initializer statement (`var`/`let`/`const` declaration, assignment, `i++`/`i--` statement, function call)"
+priv const FOR_UPDATE: str = "for loop update statement (assignment, `i++`/`i--` statement, function call)"
+
+priv fn push_stmt(mut p: Parser, kind: StmtKind, start: u32) -> StmtId {
+    p.ast.stmts.push(Stmt { kind, span: span_from(p, start) })
+    StmtId { ix: (p.ast.stmts.len() - 1).to_u32() }
+}
+
+/// Takes a `{` that opens nesting level `level + 1`.
+priv fn open_brace(mut p: Parser, level: u32) -> u32 fails { Error } {
+    let t = expect(mut p, '{')?
+    // https://www.w3.org/TR/WGSL/#limits
+    if level + 1 > 127 {
+        let e = error_at(t.span(), "brace nesting limit reached", "limit reached at this brace")
+        e.notes.push("nesting limit is currently set to 127")
+        fail e
+    }
+    level + 1
+}
+
+/// Statements up to and including the closing `}`.
+priv fn statements(mut p: Parser, level: u32) -> bnaga.Run fails { Error } {
+    let base = p.scratch.len()
+    while !accept(mut p, '}') { statement_onto(mut p, level)? }
+    commit(mut p, base)
+}
+
+/// Parses one statement and leaves it on `scratch`; a lone `;` leaves nothing.
+priv fn statement_onto(mut p: Parser, level: u32) fails { Error } {
+    if statement(mut p, level)? is .Some(s) { p.scratch.push(s.ix) }
+}
+
+/// A `{ .. }` with its own scope.
+priv fn block(mut p: Parser, level: u32) -> bnaga.Run fails { Error } {
+    if at_attribute(p) {
+        let filters = diagnostic_attributes(mut p)?
+        fail filters_unsupported(filters, "compound statements")
+    }
+    let inner = open_brace(mut p, level)?
+    open_scope(mut p)
+    let body = statements(mut p, inner)?
+    close_scope(mut p)
+    body
+}
+
+priv fn at_attribute(p: Parser) -> bool { peek(p).kind is .Attribute }
+
+priv fn statement(mut p: Parser, level: u32) -> Option<StmtId> fails { Error } {
+    enter(mut p)?
+    let t = peek(p)
+    let id: Option<StmtId> = if at_attribute(p) || at(p, '{') {
+        let body = block(mut p, level)?
+        .Some(push_stmt(mut p, .Block(body), t.start))
+    } else if accept(mut p, ';') {
+        .None
+    } else if t.kind is .Word && t.aux <= KW_WHILE {
+        .Some(keyword_statement(mut p, t, level)?)
+    } else {
+        let s = simple_statement(mut p, "statement")?
+        let _ = expect(mut p, ';')?
+        .Some(s)
+    }
+    leave(mut p)
+    id
+}
+
+/// A statement that starts with one of WGSL's keywords.
+priv fn keyword_statement(mut p: Parser, t: Token, level: u32) -> StmtId fails { Error } {
+    let kind: StmtKind = match t.aux {
+        k if k == KW_RETURN => {
+            p.pos += 1
+            let value: Option<ExprId> = if at(p, ';') { .None } else { .Some(expression(mut p)?) }
+            let _ = expect(mut p, ';')?
+            .Return(value)
+        }
+        k if k == KW_IF => {
+            p.pos += 1
+            if_statement(mut p, level)?
+        }
+        k if k == KW_SWITCH => {
+            p.pos += 1
+            switch_statement(mut p, level)?
+        }
+        k if k == KW_LOOP => {
+            p.pos += 1
+            loop_statement(mut p, level)?
+        }
+        k if k == KW_WHILE => {
+            p.pos += 1
+            let start = last_end(p)
+            let condition = expression(mut p)?
+            let head = while_head(p, start)
+            let open = peek(p).start
+            let body = block(mut p, level)?
+            .While { condition, head, body, block: span_from(p, open) }
+        }
+        k if k == KW_FOR => {
+            p.pos += 1
+            for_statement(mut p, level)?
+        }
+        k if k == KW_BREAK => {
+            p.pos += 1
+            let after = peek(p)
+            if is_word(after, KW_IF) {
+                let span = bnaga.Span { start: t.start, end: after.end }
+                fail error_at(span, "A break if is only allowed in a continuing block", "not in a continuing block")
+            }
+            let _ = expect(mut p, ';')?
+            .Break
+        }
+        k if k == KW_CONTINUE => {
+            p.pos += 1
+            let _ = expect(mut p, ';')?
+            .Continue
+        }
+        k if k == KW_DISCARD => {
+            p.pos += 1
+            let _ = expect(mut p, ';')?
+            .Discard
+        }
+        k if k == KW_CONST_ASSERT => {
+            p.pos += 1
+            .ConstAssert(const_assert(mut p)?)
+        }
+        _ => {
+            let s = simple_statement(mut p, "statement")?
+            let _ = expect(mut p, ';')?
+            return s
+        }
+    }
+    push_stmt(mut p, kind, t.start)
+}
+
+/// What follows `const_assert`, through the `;`. Parentheses are optional.
+priv fn const_assert(mut p: Parser) -> ExprId fails { Error } {
+    let paren = accept(mut p, '(')
+    let e = expression(mut p)?
+    if paren { let _ = expect(mut p, ')')? }
+    let _ = expect(mut p, ';')?
+    e
+}
+
+/// An `else if`, waiting for the rest of its chain.
+@derive(Copy)
+priv struct ElseIf { start: u32, condition: ExprId, accept: bnaga.Run }
+
+priv fn if_statement(mut p: Parser, level: u32) -> StmtKind fails { Error } {
+    let condition = expression(mut p)?
+    let accept_run = block(mut p, level)?
+    // A chain is a loop here, not a recursion. [[check_height]] limits its length.
+    let chain: Vec<ElseIf> = []
+    let reject = loop {
+        let start = peek(p).start
+        if !accept_word(mut p, KW_ELSE) { break bnaga.Run {} }
+        if !accept_word(mut p, KW_IF) { break block(mut p, level)? }
+        let c = expression(mut p)?
+        chain.push(ElseIf { start, condition: c, accept: block(mut p, level)? })
+    }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let e = chain[i]
+        let s = push_stmt(mut p, .If { condition: e.condition, accept: e.accept, reject }, e.start)
+        let base = p.scratch.len()
+        p.scratch.push(s.ix)
+        reject = commit(mut p, base)
+    }
+    .If { condition, accept: accept_run, reject }
+}
+
+/// Records a case and leaves it on `scratch`.
+priv fn push_case(mut p: Parser, c: Case) {
+    p.ast.cases.push(c)
+    p.scratch.push((p.ast.cases.len() - 1).to_u32())
+}
+
+priv fn switch_statement(mut p: Parser, level: u32) -> StmtKind fails { Error } {
+    let selector = expression(mut p)?
+    let inner = open_brace(mut p, level)?
+    let base = p.scratch.len()
+    while !accept(mut p, '}') {
+        let t = next(mut p)
+        let value: Option<ExprId> = .None
+        if is_word(t, KW_CASE) {
+            loop {
+                value = if accept_word(mut p, KW_DEFAULT) { .None } else { .Some(expression(mut p)?) }
+                // The list may end in a comma before the `:` or the body.
+                if !accept(mut p, ',') || at(p, ':') || at(p, '{') || at_attribute(p) { break }
+                push_case(mut p, Case { value, body: bnaga.Run {}, fall_through: true })
+            }
+        } else if !is_word(t, KW_DEFAULT) {
+            fail unexpected(p, t, "switch item (`case` or `default`) or a closing curly bracket to signify the end of the switch statement (`}`)")
+        }
+        let _ = accept(mut p, ':')
+        let body = block(mut p, inner)?
+        push_case(mut p, Case { value, body, fall_through: false })
+    }
+    .Switch { selector, cases: commit(mut p, base) }
+}
+
+priv fn loop_statement(mut p: Parser, level: u32) -> StmtKind fails { Error } {
+    let inner = open_brace(mut p, level)?
+    open_scope(mut p)
+    let base = p.scratch.len()
+    let continuing = bnaga.Run {}
+    let break_if: Option<ExprId> = .None
+    let body = loop {
+        if accept_word(mut p, KW_CONTINUING) {
+            let done = commit(mut p, base)
+            let deeper = open_brace(mut p, inner)?
+            // The continuing block nests in the body, so its names may shadow the body's.
+            open_scope(mut p)
+            let list = p.scratch.len()
+            loop {
+                if accept_word(mut p, KW_BREAK) {
+                    let t = peek(p)
+                    if !accept_word(mut p, KW_IF) { fail unexpected(p, t, "if") }
+                    break_if = .Some(expression(mut p)?)
+                    let _ = expect(mut p, ';')?
+                    let _ = expect(mut p, '}')?
+                    break
+                }
+                if accept(mut p, '}') { break }
+                statement_onto(mut p, deeper)?
+            }
+            continuing = commit(mut p, list)
+            close_scope(mut p)
+            let _ = expect(mut p, '}')?
+            break done
+        }
+        if accept(mut p, '}') { break commit(mut p, base) }
+        statement_onto(mut p, inner)?
+    }
+    close_scope(mut p)
+    .Loop { body, continuing, break_if }
+}
+
+priv fn for_statement(mut p: Parser, level: u32) -> StmtKind fails { Error } {
+    let _ = expect(mut p, '(')?
+    open_scope(mut p)
+    let init: Option<StmtId> = .None
+    if !accept(mut p, ';') {
+        init = .Some(simple_statement(mut p, FOR_INIT)?)
+        let _ = expect(mut p, ';')?
+    }
+    let condition: Option<ExprId> = .None
+    let start = last_end(p)
+    if !accept(mut p, ';') {
+        condition = .Some(expression(mut p)?)
+        let _ = expect(mut p, ';')?
+    }
+    let head = span_from(p, start)
+    let update: Option<StmtId> = .None
+    if !accept(mut p, ')') {
+        update = .Some(update_statement(mut p, FOR_UPDATE)?)
+        let _ = expect(mut p, ')')?
+    }
+    let open = peek(p).start
+    let body = block(mut p, level)?
+    close_scope(mut p)
+    .For { init, condition, head, update, body, block: span_from(p, open) }
+}
+
+/// The span of the condition of a `while`, which began at `start`. After a name or a literal naga's also
+/// takes in the blanks and comments that follow, and after `)`, `]` or a member's name it does not.
+priv fn while_head(p: Parser, start: u32) -> bnaga.Span {
+    let last = p.toks[p.pos - 1]
+    let open = last.kind is .Number || last.kind is .Word && !is_plain(p.toks[p.pos - 2], '.')
+    bnaga.Span { start, end: if open { peek(p).start } else { last_end(p) } }
+}
+
+/// A local declaration, a call or an update, without the `;` after it.
+priv fn simple_statement(mut p: Parser, expected: str) -> StmtId fails { Error } {
+    let t = peek(p)
+    if !(t.kind is .Word) { return update_statement(mut p, expected)? }
+    let kind: LocalKind = if t.aux == KW_LET {
+        .Let
+    } else if t.aux == KW_CONST {
+        .Const
+    } else if t.aux == KW_VAR {
+        .Var
+    } else {
+        return update_statement(mut p, expected)?
+    }
+    p.pos += 1
+    if kind is .Var && peek(p).kind is .TemplateStart {
+        p.pos += 1
+        let space = ident(mut p)?
+        if p.ast.text(space.span) != "function" {
+            fail naming(p, space.span, "invalid address space for local variable", "local variables can only use 'function' address space")
+        }
+        let end = peek(p)
+        if !(end.kind is .TemplateEnd) { fail unexpected(p, end, "template args end") }
+        p.pos += 1
+    }
+    let name = new_ident(mut p)?
+    let ty = optional_type(mut p)?
+    let init: Option<ExprId> = .None
+    if kind is .Var {
+        if accept(mut p, '=') { init = .Some(expression(mut p)?) }
+    } else {
+        let _ = expect(mut p, '=')?
+        init = .Some(expression(mut p)?)
+    }
+    // Its own initializer cannot see it, so the name binds last.
+    let id = add_local(mut p, Local { kind, name, ty, init })
+    bind_local(mut p, id)?
+    push_stmt(mut p, .Local(id), t.start)
+}
+
+/// `: type`, if it is there.
+priv fn optional_type(mut p: Parser) -> Option<NameId> fails { Error } {
+    if accept(mut p, ':') { .Some(type_name(mut p)?) } else { .None }
+}
+
+/// A call, an assignment, `x++` or `x--`, without the `;` after it.
+priv fn update_statement(mut p: Parser, expected: str) -> StmtId fails { Error } {
+    let t = next(mut p)
+    if t.kind is .Word {
+        let after = peek(p)
+        if after.kind is .TemplateStart || is_plain(after, '(') {
+            let callee = name_use(mut p, Word { sym: t.aux, span: t.span() })?
+            let args = arguments(mut p)?
+            return push_stmt(mut p, .Call { callee, args }, t.start)
+        }
+        if p.ast.text(t.span()) == "_" {
+            let _ = expect(mut p, '=')?
+            let value = expression(mut p)?
+            return push_stmt(mut p, .Phony(value), t.start)
+        }
+    }
+    let target = lhs_expression(mut p, t, expected)?
+    let how = next(mut p)
+    let kind: StmtKind = match how.kind {
+        .Operation if how.op == '=' => .Assign { target, op: .None, value: expression(mut p)? }
+        .Assign => .Assign { target, op: .Some(assign_op(how.op)), value: expression(mut p)? }
+        .Increment => .Increment(target)
+        .Decrement => .Decrement(target)
+        _ => fail unexpected(p, how, "assignment or increment/decrement")
+    }
+    push_stmt(mut p, kind, t.start)
+}
+
+/// The operator in a compound assignment that starts with `c`.
+priv fn assign_op(c: u8) -> bnaga.BinaryOp {
+    match c {
+        '<' => .ShiftLeft
+        '>' => .ShiftRight
+        '+' => .Add
+        '-' => .Subtract
+        '*' => .Multiply
+        '/' => .Divide
+        '%' => .Modulo
+        '&' => .And
+        '|' => .InclusiveOr
+        _ => .ExclusiveOr
+    }
+}

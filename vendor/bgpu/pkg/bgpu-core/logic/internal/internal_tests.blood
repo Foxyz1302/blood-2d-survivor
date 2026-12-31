@@ -1,0 +1,82 @@
+/// The internal pipelines compile, and what they need can be laid out. That the shaders are wgpu's is compared elsewhere.
+namespace bgpu_core
+
+priv fn required(p: InternalPipeline) -> str {
+    let made = try { p.compile()? } catch {
+        bnaga.wgsl.Error { message, .. } => return message.clone()
+        bnaga.ValidationError { chain, .. } => return std.text.join(chain, ": ")
+        e => return e.text()
+    }
+    let layout = PipelineLayoutEntries.new(p.immediate_size)
+    for g in p.groups { layout.push_group(LayoutEntries.from_slice([g.entry]) ?? LayoutEntries.new()) }
+    let resources = PipelineResources.from_layout(layout)
+    let interface = ShaderInterface.new(made.module, made.info)
+    let limits = bgpu_types.Limits { max_immediate_size: std.num.max(8, p.immediate_size), ..bgpu_types.Limits.defaults() }
+    try {
+        let _ = interface.check_stage(mut resources, limits, "main", .Compute, StageIo {}, .None)?
+        "ok"
+    } catch { e => "${e.text()}: ${e.source() ?? ""}" }
+}
+
+test "internal shaders fit their layouts" {
+    let limits = bgpu_types.Limits.defaults()
+    let first = required(IndirectDispatchValidation.for_dispatch(limits).pipeline)
+    assert first == "ok"
+    assert required(IndirectDispatchValidation.for_trace_rays(limits).pipeline) == "ok"
+    assert required(indirect_draw_validation(bgpu_types.Features.empty(), .Vulkan)) == "ok"
+    assert required(indirect_draw_validation(bgpu_types.Features.all(), .Dx12)) == "ok"
+    assert required(counted_draw_validation(bgpu_types.Features.all())) == "ok"
+    let .Some(t) = timestamp_normalization(0.76) else { return assert false }
+    assert required(t) == "ok" && timestamp_normalization(1.0).is_none()
+}
+
+/// As in wgpu-core's test: the size of the buffer, the greatest binding, the alignment, the offset, and what comes out.
+test "offsets of indirect draws" {
+    let mbus: u64 = 256 << 20
+    let mbis: u64 = 128 << 20
+    let cases: Vec<[u64; 6]> = [
+        [mbus, mbis, 32, 0, 0, 0], [mbus, mbis, 32, mbus - 16, mbis, mbis - 16], [mbus + 4, mbus, 32, mbus - 12, 32, mbus - 44],
+        [512, 256, 32, 240, 224, 16], [512, 256, 32, 248, 224, 24], [512, 256, 32, 256, 224, 32], [512, 256, 64, 240, 192, 48],
+        [512, 256, 64, 248, 192, 56], [512, 256, 64, 256, 192, 64], [512, 256, 128, 240, 128, 112], [512, 256, 128, 248, 128, 120],
+        [512, 256, 128, 256, 256, 0], [512, 256, 32, 236, 224, 12], [512, 256, 64, 252, 192, 60], [512, 256, 128, 252, 128, 124],
+        [514, 256, 1, 496, 260, 236],
+    ]
+    for c in cases {
+        let limits = bgpu_types.Limits { max_storage_buffer_binding_size: c[1], min_storage_buffer_offset_alignment: c[2].to_u32(), ..bgpu_types.Limits.defaults() }
+        assert IndirectDrawOffsets.new(c[0], limits, c[3]) == IndirectDrawOffsets { dynamic: c[4], rest: c[5] }
+    }
+}
+
+test "indirect draws are grouped" {
+    let limits = bgpu_types.Limits { max_storage_buffer_binding_size: 256, min_storage_buffer_offset_alignment: 32, ..bgpu_types.Limits.defaults() }
+    let b = IndirectDrawBatcher.new()
+    assert b.add(limits, 3, 512, 0, false, 16, 9, 9) == PoolPlace { buffer: 0, offset: 0 }
+    assert b.add(limits, 3, 512, 16, false, 16, 9, 9) == PoolPlace { buffer: 0, offset: 16 }
+    assert b.add(limits, 3, 512, 400, true, 20, 9, 9) == PoolPlace { buffer: 0, offset: 32 }
+    assert b.add(limits, 4, 512, 0, false, 16, 9, 9) == PoolPlace { buffer: 0, offset: 52 }
+    assert [x.entries.len() for x in b.batches] == [2u64, 1, 1]
+    let plan = b.plan()
+    assert plan.staging_sizes == [64u64] && plan.placements[2].staging.offset == 48 && plan.placements[1].metadata == PoolPlace { buffer: 0, offset: 32 }
+}
+
+test "timestamp fractions" {
+    for period in [0.01f32, 0.5, 1.0, 2.0, 2.7, 1000.7] {
+        let f = TimestampFraction.new(period)
+        let back = f.multiplier.to_f64() / (1u64 << f.shift).to_f64()
+        assert (period.to_f64() - back).abs() < 0.0000001
+    }
+}
+
+test "counted draws split at source and destination boundaries" {
+    let limits = bgpu_types.Limits { max_storage_buffer_binding_size: 256, min_storage_buffer_offset_alignment: 32, ..bgpu_types.Limits.defaults() }
+    let b = IndirectDrawBatcher.new()
+    let name = Name { index: 0, epoch: 0 }
+    let d = CountedDraws { buffer: name, offset: 208, count_buffer: name, count_offset: 244, max_count: 7, family: .Draw }
+    let _ = b.add(limits, 0, 512, 0, false, INDIRECT_DRAW_BUFFER_SIZE - 148, 0, 0)
+    let first = b.add_counted(limits, 0, 512, 1, 512, d, 0, 9, 9)
+    assert first.maximum == 3 && first.src_dynamic == 0 && first.count_dynamic == 224 && first.count_offset == 5
+    let second = b.add_counted(limits, 0, 512, 1, 512, d, 3, 9, 9)
+    assert second.maximum == 2 && second.dst.buffer == 0
+    let last = b.add_counted(limits, 0, 512, 1, 512, d, 5, 9, 9)
+    assert last.maximum == 2 && last.dst == PoolPlace { buffer: 1, offset: 0 }
+}

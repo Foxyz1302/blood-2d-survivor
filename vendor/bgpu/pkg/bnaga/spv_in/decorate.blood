@@ -1,0 +1,261 @@
+/// Decorations and names, which come before what they decorate.
+namespace bnaga.spv_in
+
+priv const NON_READABLE: u8 = 1
+priv const NON_WRITABLE: u8 = 2
+priv const COHERENT: u8 = 4
+priv const VOLATILE: u8 = 8
+
+priv struct Decoration {
+    name: Option<str> = .None
+    built_in: Option<u32> = .None
+    location: Option<u32> = .None
+    index: Option<u32> = .None
+    group: Option<u32> = .None
+    binding: Option<u32> = .None
+    constant_id: Option<u32> = .None
+    /// `BufferBlock`: a struct in the `Uniform` class is a storage buffer.
+    storage_buffer: bool = false
+    offset: Option<u32> = .None
+    /// These two are never 0.
+    array_stride: Option<u32> = .None
+    matrix_stride: Option<u32> = .None
+    row_major: bool = false
+    invariant: bool = false
+    interpolation: Option<bnaga.Interpolation> = .None
+    sampling: Option<bnaga.Sampling> = .None
+    flags: u8 = 0
+}
+
+/// A decoration as the module has it. `DECO_NAME` stands for a name, `value` then being its index.
+@derive(Copy)
+priv struct Raw { kind: u32, value: u32 = 0 }
+
+priv const DECO_NAME: u32 = 0xFFFF_FFFF
+
+/// One decoration of a member, and the next of the same struct.
+@derive(Copy)
+priv struct MemberDecoration { member: u32, raw: Raw, next: u32 = NONE }
+
+/// Reads the decoration that comes after `base` words of `i`.
+priv fn next_decoration(mut p: Parser, i: Inst, base: u32) -> Raw fails { Error } {
+    let kind = next(mut p)?
+    match kind {
+        DECO_BUILT_IN | DECO_LOCATION | DECO_INDEX | DECO_DESCRIPTOR_SET | DECO_BINDING | DECO_OFFSET | DECO_ARRAY_STRIDE
+            | DECO_MATRIX_STRIDE => {
+            expect(i, base + 2)?
+            Raw { kind, value: next(mut p)? }
+        }
+        DECO_SPEC_ID => Raw { kind, value: next(mut p)? }
+        DECO_BUFFER_BLOCK | DECO_INVARIANT | DECO_NO_PERSPECTIVE | DECO_FLAT | DECO_PER_VERTEX_KHR | DECO_CENTROID | DECO_SAMPLE
+            | DECO_NON_READABLE | DECO_NON_WRITABLE | DECO_COHERENT | DECO_VOLATILE | DECO_COL_MAJOR | DECO_ROW_MAJOR => Raw { kind }
+        _ => {
+            let known_ = false
+            for d in DECORATIONS { if d == kind { known_ = true } }
+            if !known_ { fail .InvalidDecoration(kind) }
+            if i.len > base + 1 { skip(mut p, i.len - base - 1)? }
+            Raw { kind }
+        }
+    }
+}
+
+priv fn nonzero(n: u32) -> Option<u32> { if n == 0 { .None } else { .Some(n) } }
+
+/// Adds `r` to what `d` says.
+priv fn apply(mut d: Decoration, r: Raw) {
+    match r.kind {
+        DECO_BUILT_IN => d.built_in = .Some(r.value)
+        DECO_LOCATION => d.location = .Some(r.value)
+        DECO_INDEX => d.index = .Some(r.value)
+        DECO_DESCRIPTOR_SET => d.group = .Some(r.value)
+        DECO_BINDING => d.binding = .Some(r.value)
+        DECO_OFFSET => d.offset = .Some(r.value)
+        DECO_ARRAY_STRIDE => d.array_stride = nonzero(r.value)
+        DECO_MATRIX_STRIDE => d.matrix_stride = nonzero(r.value)
+        DECO_SPEC_ID => d.constant_id = .Some(r.value)
+        DECO_BUFFER_BLOCK => d.storage_buffer = true
+        DECO_INVARIANT => d.invariant = true
+        DECO_NO_PERSPECTIVE => d.interpolation = .Some(.Linear)
+        DECO_FLAT => d.interpolation = .Some(.Flat)
+        DECO_PER_VERTEX_KHR => d.interpolation = .Some(.PerVertex)
+        DECO_CENTROID => d.sampling = .Some(.Centroid)
+        DECO_SAMPLE => d.sampling = .Some(.Sample)
+        DECO_NON_READABLE => d.flags |= NON_READABLE
+        DECO_NON_WRITABLE => d.flags |= NON_WRITABLE
+        DECO_COHERENT => d.flags |= COHERENT
+        DECO_VOLATILE => d.flags |= VOLATILE
+        DECO_COL_MAJOR => d.row_major = false
+        DECO_ROW_MAJOR => d.row_major = true
+        _ => {}
+    }
+}
+
+/// The access that storage has with these flags.
+priv fn storage_access(flags: u8) -> u32 {
+    let all = bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE
+    if flags & NON_READABLE != 0 { all &= ~bnaga.ACCESS_LOAD }
+    if flags & NON_WRITABLE != 0 { all &= ~bnaga.ACCESS_STORE }
+    all
+}
+
+priv fn memory_decorations(flags: u8) -> u8 {
+    let all: u8 = 0
+    if flags & COHERENT != 0 { all |= bnaga.MEMORY_COHERENT }
+    if flags & VOLATILE != 0 { all |= bnaga.MEMORY_VOLATILE }
+    all
+}
+
+priv fn resource_binding(d: Decoration) -> Option<bnaga.ResourceBinding> {
+    if d.group is .Some(group) && d.binding is .Some(binding) { .Some(bnaga.ResourceBinding { group, binding }) } else { .None }
+}
+
+/// The binding of an input or output.
+priv fn io_binding(d: Decoration) -> bnaga.Binding fails { Error } {
+    if d.built_in is .Some(b) {
+        if d.location.is_some() { fail .MissingLocation }
+        return .BuiltIn(built_in_of(b, d.invariant)?)
+    }
+    let .Some(location) = d.location else { fail .MissingLocation }
+    if d.index is .Some(index) {
+        return .Location { location, interpolation: .None, sampling: .None, blend_src: .Some(index), per_primitive: false }
+    }
+    .Location { location, interpolation: d.interpolation, sampling: d.sampling, blend_src: .None, per_primitive: false }
+}
+
+/// [[io_binding]], or `None` if there is no valid one. As in naga, that is not an error here.
+priv fn optional_binding(d: Decoration) -> Option<bnaga.Binding> fails { Error } {
+    if d.built_in.is_none() && d.location.is_none() { return .None }
+    try { .Some(io_binding(d)?) } catch { Error.MissingLocation | Error.UnsupportedBuiltIn(_) => .None, e => fail e }
+}
+
+priv fn built_in_of(b: u32, invariant: bool) -> bnaga.BuiltIn fails { Error } {
+    match b {
+        BUILTIN_POSITION | BUILTIN_FRAG_COORD => .Position { invariant }
+        BUILTIN_VIEW_INDEX => .ViewIndex
+        BUILTIN_BASE_INSTANCE => .BaseInstance
+        BUILTIN_BASE_VERTEX => .BaseVertex
+        BUILTIN_CLIP_DISTANCE => .ClipDistances
+        BUILTIN_CULL_DISTANCE => .CullDistance
+        BUILTIN_INSTANCE_INDEX => .InstanceIndex
+        BUILTIN_POINT_SIZE => .PointSize
+        BUILTIN_VERTEX_INDEX => .VertexIndex
+        BUILTIN_DRAW_INDEX => .DrawIndex
+        BUILTIN_FRAG_DEPTH => .FragDepth
+        BUILTIN_POINT_COORD => .PointCoord
+        BUILTIN_FRONT_FACING => .FrontFacing
+        BUILTIN_PRIMITIVE_ID => .PrimitiveIndex
+        BUILTIN_BARY_COORD_KHR => .Barycentric { perspective: true }
+        BUILTIN_BARY_COORD_NO_PERSP_KHR => .Barycentric { perspective: false }
+        BUILTIN_SAMPLE_ID => .SampleIndex
+        BUILTIN_SAMPLE_MASK => .SampleMask
+        BUILTIN_GLOBAL_INVOCATION_ID => .GlobalInvocationId
+        BUILTIN_LOCAL_INVOCATION_ID => .LocalInvocationId
+        BUILTIN_LOCAL_INVOCATION_INDEX => .LocalInvocationIndex
+        BUILTIN_WORKGROUP_ID => .WorkGroupId
+        BUILTIN_WORKGROUP_SIZE => .WorkGroupSize
+        BUILTIN_NUM_WORKGROUPS => .NumWorkGroups
+        BUILTIN_NUM_SUBGROUPS => .NumSubgroups
+        BUILTIN_SUBGROUP_ID => .SubgroupId
+        BUILTIN_SUBGROUP_SIZE => .SubgroupSize
+        BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID => .SubgroupInvocationId
+        _ => fail .UnsupportedBuiltIn(b)
+    }
+}
+
+// ---------------------------------------------------------------- by id
+
+/// Where the decorations of `id` are kept.
+priv fn decorations_at(mut p: Parser, id: u32) -> u64 {
+    let i = slot(mut p, id)
+    if p.items[i].decoration == NONE {
+        p.items[i].decoration = p.decorations.len().to_u32()
+        p.decorations.push(Decoration {})
+    }
+    p.items[i].decoration.to_u64()
+}
+
+/// Takes the decorations of `id`, which has none from then on.
+priv fn take_decoration(mut p: Parser, id: u32) -> Decoration {
+    let i = at(p, id)
+    let k = p.items[i].decoration
+    if k == NONE { return Decoration {} }
+    p.items[i].decoration = NONE
+    std.mem.replace(mut p.decorations[k.to_u64()], Decoration {})
+}
+
+/// The name of `id`, without its other decorations, which are dropped.
+priv fn take_name(mut p: Parser, id: u32) -> Option<str> {
+    let Decoration { name, .. } = take_decoration(mut p, id)
+    name
+}
+
+priv fn decorate_member(mut p: Parser, id: u32, member: u32, raw: Raw) {
+    let i = slot(mut p, id)
+    let new = p.member_decorations.len().to_u32()
+    p.member_decorations.push(MemberDecoration { member, raw })
+    let last = p.items[i].last_member
+    if last == NONE { p.items[i].first_member = new } else { p.member_decorations[last.to_u64()].next = new }
+    p.items[i].last_member = new
+}
+
+/// Takes the decorations of the first `count` members of struct `id`.
+priv fn take_members(mut p: Parser, id: u32, count: u32) -> Vec<Decoration> {
+    let out = Vec.with_capacity<Decoration>(count.to_u64())
+    for _ in 0..count { out.push(Decoration {}) }
+    let i = at(p, id)
+    let k = p.items[i].first_member
+    if k == NONE { return out }
+    p.items[i].first_member = NONE
+    p.items[i].last_member = NONE
+    while k != NONE {
+        let d = p.member_decorations[k.to_u64()]
+        k = d.next
+        if d.member >= count {
+            decorate_member(mut p, id, d.member, d.raw)
+        } else if d.raw.kind == DECO_NAME {
+            out[d.member.to_u64()].name = std.mem.replace(mut p.names[d.raw.value.to_u64()], .None)
+        } else {
+            apply(mut out[d.member.to_u64()], d.raw)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- instructions
+
+priv fn parse_name(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_NAME, i)?
+    let _ = at_least(i, 3)?
+    let id = next(mut p)?
+    let name = whole_string(mut p, i.len - 2)?
+    let k = decorations_at(mut p, id)
+    p.decorations[k].name = .Some(name)
+}
+
+priv fn parse_member_name(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_NAME, i)?
+    let _ = at_least(i, 4)?
+    let id = next(mut p)?
+    let member = next(mut p)?
+    let name = whole_string(mut p, i.len - 3)?
+    p.names.push(.Some(name))
+    decorate_member(mut p, id, member, Raw { kind: DECO_NAME, value: (p.names.len() - 1).to_u32() })
+}
+
+priv fn parse_decorate(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_ANNOTATION, i)?
+    let _ = at_least(i, 3)?
+    let id = next(mut p)?
+    let raw = next_decoration(mut p, i, 2)?
+    let k = decorations_at(mut p, id)
+    apply(mut p.decorations[k], raw)
+}
+
+priv fn parse_member_decorate(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_ANNOTATION, i)?
+    let _ = at_least(i, 4)?
+    let id = next(mut p)?
+    let member = next(mut p)?
+    let raw = next_decoration(mut p, i, 3)?
+    decorate_member(mut p, id, member, raw)
+}

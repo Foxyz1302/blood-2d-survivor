@@ -1,0 +1,50 @@
+/// What shaders print with `debugPrintf`.
+///
+/// Metal calls back on a thread of its own, where no service of Blood's can be reached. So it is written to the standard
+/// error as it comes, like the messages of the Vulkan back end. The validation layer of Metal is not ours to turn on: a
+/// program runs with it if `MTL_DEBUG_LAYER=1` is in its environment.
+namespace bgpu_hal.metal
+
+/// What Metal calls back.
+pub shareable extern service Callback {
+    @c_symbol("bgpu_hal_metal_log") priv fn log() -> std.ffi.CFn<fn(std.ffi.Ptr<u64>, u64, u64, i64, u64)>
+}
+
+/// A block of Objective-C's that captures nothing it would have to count: where it is, that it is global, what it runs,
+/// and what it is. The two words after that are ours: the address of `objc_msgSend`, and the number of `UTF8String`.
+priv const BLOCK_WORDS: u64 = 8
+priv const BLOCK_IS_GLOBAL: u64 = 1 << 28
+
+/// With a reference, or zero. The block lives as long as the program.
+fn Context.create_log_state(c: Context) -> u64 needs { bgpu_hal.Gpu, std.Log } {
+    let o = c.objc.clone()
+    let isa = bgpu_metal.symbol(c"_NSConcreteGlobalBlock")
+    if !c.caps.debug_printf || isa == 0 { return 0 }
+    let how = bgpu_metal.MTLLogStateDescriptor.new(o)
+    how.set_level(o, bgpu_metal.MTLLogLevel.Debug)
+    let error = bgpu_metal.NSError {}
+    let state = c.device.new_log_state_with_descriptor_error(o, how, mut error)
+    o.release(how.raw)
+    if state.is_null() {
+        std.Log.warn("Failed to create an MTLLogState, debugPrintf output will not be captured: ${error.text(o)}")
+        return 0
+    }
+    let block = bgpu_vk.Ptr.alloc_zeroed(BLOCK_WORDS * 8)
+    if block.is_null() { return state.raw }
+    let (send, utf8) = o.text_call()
+    // The descriptor is the last two words: nothing, and the size of the block.
+    let words: [u64; 8] = [isa, BLOCK_IS_GLOBAL, Callback.log().raw(), block.addr + 48, send, utf8, 0, 48]
+    bgpu_metal.Ptr { addr: block.addr }.write_words(words)
+    state.add_log_handler(o, bgpu_metal.Ptr { addr: block.addr })
+    state.raw
+}
+
+@c_fn("bgpu_hal_metal_log")
+pub fn log_callback(block: std.ffi.Ptr<u64>, _subsystem: u64, _category: u64, _level: i64, message: u64) {
+    provide { std.Unsafe } {
+        provide { bgpu_metal.Driver, bgpu_vk.Library } {
+            let text = bgpu_metal.text_with(block.read_at(4), block.read_at(5), message)
+            bgpu_vk.print_error(std.bytes.of_str("[shader debugPrintf] $text\n"))
+        }
+    }
+}

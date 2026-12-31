@@ -1,0 +1,179 @@
+/// Assignments and atomics.
+namespace bnaga.hlsl
+
+/// An index into a vector or matrix.
+@derive(Copy)
+priv enum Index { Expression(bnaga.ExprId), Static(u32) }
+
+priv fn put_index(mut w: Writer, c: Ctx, i: Index) fails { Error } {
+    match i {
+        .Expression(e) => put_expr(mut w, c, e)?
+        .Static(n) => number(mut w, n)
+    }
+}
+
+/// A place in a matrix: the pointer to the matrix, then the column and the row if there are any.
+@derive(Copy)
+priv struct MatrixPlace { matrix: bnaga.ExprId, column: Option<Index>, row: Option<Index> }
+
+priv fn matrix_place(c: Ctx, pointer: bnaga.ExprId) -> Option<MatrixPlace> {
+    let p = MatrixPlace { matrix: pointer, column: .None, row: .None }
+    loop {
+        let .Some(r) = inner(c, p.matrix).pointee() else { return .None }
+        let kind = c.m.types.resolve(r)
+        if kind is .Matrix { .. } { return .Some(p) }
+        if !(kind is .Scalar(_) | .Vector { .. }) { return .None }
+        let index: Index = .Static(0)
+        match c.f.exprs.get(p.matrix) {
+            .Access { base, index: i } => {
+                p.matrix = base
+                index = .Expression(i)
+            }
+            .AccessIndex { base, index: i } => {
+                p.matrix = base
+                index = .Static(i)
+            }
+            _ => return .None
+        }
+        if kind is .Scalar(_) { p.row = .Some(index) } else { p.column = .Some(index) }
+    }
+}
+
+priv fn put_store(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, value: bnaga.ExprId, level: u32) fails { Error } {
+    let ty = inner(c, pointer)
+    if is_atomic_pointer(c, ty) {
+        let dummy = w.namer.call("dummy")
+        put_at(mut w, level, "{ ")
+        put_inner(mut w, c, target_type(c, pointer))?
+        fill(mut w, " @ = 0; ", [dummy])
+        put_interlocked(mut w, c, pointer, "Exchange", "")?
+        put(mut w, ", ")
+        put_expr(mut w, c, value)?
+        return fill(mut w, ", @); }\n", [dummy])
+    }
+    if in_storage(c, pointer) {
+        let g = fill_chain(mut w, c, pointer)?
+        return put_storage_store(mut w, c, g, .Expression(value), level, .None)?
+    }
+    indent(mut w, level)
+    if matrix_place(c, pointer) is .Some(p) {
+        // Split matrices cannot be assigned to as a whole, nor indexed.
+        if c.f.exprs.get(p.matrix) is .AccessIndex { base, index } && target_type(c, base) is .Struct { members, .. }
+            && splits(c, c.m.types.member(members, index)) {
+            return put_split_store(mut w, c, p, base, index, value)?
+        }
+        if matrix_of_member(c, p.matrix, true) is .Some(k) && p.column is .Some(.Expression(column)) {
+            put(mut w, if p.row.is_some() { "__set_el_of_mat" } else { "__set_col_of_mat" })
+            put_split_suffix(mut w, k)
+            put_two(mut w, c, "(@, #", p.matrix, column)?
+            if p.row is .Some(row) {
+                put(mut w, ", ")
+                put_index(mut w, c, row)?
+            }
+            return put_with(mut w, c, ", @);\n", value)?
+        }
+    }
+    put_expr(mut w, c, pointer)?
+    put(mut w, " = ")
+    if matrix_of_member(c, pointer, false) is .Some(k) {
+        put(mut w, "(")
+        put_split_matrix(mut w, k)
+        if target_type(c, pointer) is .Array { base, size, .. } { put_array_size(mut w, c, base, size)? }
+        put(mut w, ")")
+    }
+    put_expr(mut w, c, value)?
+    put(mut w, ";\n")
+}
+
+/// Assigns to member `index` of the struct that `base` points at, a split matrix, or to a part of it.
+priv fn put_split_store(mut w: Writer, c: Ctx, p: MatrixPlace, base: bnaga.ExprId, index: u32, value: bnaga.ExprId) fails { Error } {
+    let ty: Option<bnaga.TypeId> = if inner(c, base) is .Pointer { base: b, .. } { .Some(b) } else { stored(c, base) }
+    let .Some(id) = ty else { fail unsupported("This matrix") }
+    let .Struct { members, .. } = c.m.types.inner(id) else { fail unsupported("This matrix") }
+    let field: view str = c.names.member(members, index)
+    if p.column is .Some(.Static(column)) {
+        put_expr(mut w, c, base)?
+        let n = "$column"
+        fill(mut w, ".@_#", [field, n])
+        if p.row is .Some(row) {
+            put(mut w, "[")
+            put_index(mut w, c, row)?
+            put(mut w, "]")
+        }
+        return put_with(mut w, c, " = @;\n", value)?
+    }
+    let what = if p.column.is_none() { "SetMat" } else if p.row.is_some() { "SetMatScalar" } else { "SetMatVec" }
+    fill(mut w, "@#On`(", [what, field, c.names.ty(id)])
+    put_two(mut w, c, "@, #", base, value)?
+    if p.column is .Some(column) {
+        put(mut w, ", ")
+        put_index(mut w, c, column)?
+        if p.row is .Some(row) {
+            put(mut w, ", ")
+            put_index(mut w, c, row)?
+        }
+    }
+    put(mut w, ");\n")
+}
+
+// ---------------------------------------------------------------- atomics
+
+priv fn atomic_suffix(f: bnaga.AtomicFunction) -> str {
+    match f {
+        .Add | .Subtract => "Add"
+        .And => "And"
+        .InclusiveOr => "Or"
+        .ExclusiveOr => "Xor"
+        .Min => "Min"
+        .Max => "Max"
+        .Exchange { compare: .None } => "Exchange"
+        .Exchange { .. } => "CompareExchange"
+    }
+}
+
+/// Writes the call to an atomic function up to its first argument. `width` is for storage buffers.
+priv fn put_interlocked(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, fun: str, width: str) fails { Error } {
+    match inner(c, pointer).space() {
+        .Some(.WorkGroup) => {
+            fill(mut w, "Interlocked@(", [fun])
+            put_expr(mut w, c, pointer)?
+        }
+        .Some(.Storage { .. }) => {
+            let g = fill_chain(mut w, c, pointer)?
+            fill(mut w, "@.Interlocked#`(", [c.names.global(g), fun, width])
+            put_chain(mut w, c)?
+        }
+        .Some(space) => fail .Custom("invalid address space ${bnaga.rust_debug("$space")} for atomic statement")
+        .None => fail unsupported("An atomic without a pointer")
+    }
+}
+
+priv fn put_atomic(
+    mut w: Writer, c: Ctx, pointer: bnaga.ExprId, fun: bnaga.AtomicFunction, value: bnaga.ExprId, result: Option<bnaga.ExprId>, level: u32,
+) fails { Error } {
+    indent(mut w, level)
+    if result is .Some(e) {
+        put_resolution(mut w, c, c.info.types[e.ix.to_u64()])?
+        put(mut w, " ")
+        put_name(mut w, e, BAKED)
+        put(mut w, "; ")
+        name_value(mut w, e, BAKED)
+    }
+    put_interlocked(mut w, c, pointer, atomic_suffix(fun), if inner(c, value) is .Scalar(s) && s.width == 8 { "64" } else { "" })?
+    let compare: Option<bnaga.ExprId> = if fun is .Exchange { compare: k } { k } else { .None }
+    if compare is .Some(k) { put_with(mut w, c, ", @", k)? }
+    put_with(mut w, c, if fun is .Subtract { ", -@" } else { ", @" }, value)?
+    if result is .Some(e) {
+        put(mut w, ", ")
+        put_name(mut w, e, BAKED)
+        if compare.is_some() { put(mut w, ".old_value") }
+    }
+    put(mut w, ");\n")
+    if result is .Some(e) && compare is .Some(k) {
+        indent(mut w, level)
+        put_name(mut w, e, BAKED)
+        put(mut w, ".exchanged = (")
+        put_name(mut w, e, BAKED)
+        put_with(mut w, c, ".old_value == @);\n", k)?
+    }
+}

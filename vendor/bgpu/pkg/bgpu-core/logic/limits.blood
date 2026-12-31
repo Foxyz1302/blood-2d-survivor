@@ -1,0 +1,259 @@
+/// Which adapters look alike to a web page: https://gpuweb.github.io/gpuweb/#privacy-considerations
+///
+/// The exact limits and features of a GPU help to tell its owner from others. With limit buckets, an adapter offers
+/// those of the best of a few buckets that it covers, which many GPUs share.
+namespace bgpu_core
+
+/// A limit that asks for more than there is.
+@derive(Eq) pub struct FailedLimit { pub name: str, pub requested: u64, pub allowed: u64 }
+
+pub fn FailedLimit.text(e: FailedLimit) -> str { "Limit '${e.name}' value ${e.requested} is better than allowed ${e.allowed}" }
+pub fn FailedLimit.webgpu_error_type(_: FailedLimit) -> bgpu_types.ErrorType { .Validation }
+
+/// Every limit of `requested` that `allowed` does not cover.
+pub fn check_limits(requested: bgpu_types.Limits, allowed: bgpu_types.Limits) -> Vec<FailedLimit> {
+    let failed: Vec<FailedLimit> = []
+    requested.check_limits_with_fail_fn(allowed, false) { (name, value, most) -> () =>
+        failed.push(FailedLimit { name: name.clone(), requested: value, allowed: most })
+    }
+    failed
+}
+
+pub struct Bucket {
+    pub name: str
+    pub limits: bgpu_types.Limits
+    /// Whether it is for adapters that run on the CPU.
+    pub is_fallback_adapter: bool = false
+    pub subgroup_min_size: u32 = 4
+    pub subgroup_max_size: u32 = 128
+    pub features: bgpu_types.Features
+}
+
+/// Features that buckets leave as they are, because external textures need them everywhere.
+pub fn exempt_features() -> bgpu_types.Features {
+    bgpu_types.Features.EXTERNAL_TEXTURE.union(bgpu_types.Features.TEXTURE_FORMAT_NV12).union(bgpu_types.Features.TEXTURE_FORMAT_P010).union(bgpu_types.Features.TEXTURE_FORMAT_16BIT_NORM)
+}
+
+/// Whether an adapter with these limits, info and features covers the bucket.
+pub fn Bucket.is_compatible(b: Bucket, limits: bgpu_types.Limits, info: bgpu_types.AdapterInfo, features: bgpu_types.Features) -> bool {
+    let subgroups = !b.features.contains(bgpu_types.Features.SUBGROUP) || info.subgroup_min_size >= b.subgroup_min_size && info.subgroup_max_size <= b.subgroup_max_size
+    b.limits.check_limits(limits) && (info.device_type is .Cpu) == b.is_fallback_adapter && subgroups && features.contains(b.features)
+}
+
+/// Lowers what an adapter offers to the first bucket it covers. `info.limit_bucket` keeps what it was. It answers false
+/// and changes nothing if there is no such bucket.
+pub fn apply_limit_buckets(mut limits: bgpu_types.Limits, mut info: bgpu_types.AdapterInfo, mut features: bgpu_types.Features) -> bool {
+    for b in limit_buckets() {
+        if !b.is_compatible(limits, info, features) { continue }
+        info.limit_bucket = .Some(bgpu_types.AdapterLimitBucketInfo {
+            name: b.name.clone(), raw_limits: limits.clone(), raw_features: features,
+            raw_subgroup_min_size: info.subgroup_min_size, raw_subgroup_max_size: info.subgroup_max_size,
+        })
+        limits = b.limits.clone()
+        features = features.intersection(exempt_features()).union(b.features)
+        // WebGPU wants these values where there are no subgroups.
+        let has_subgroups = b.features.contains(bgpu_types.Features.SUBGROUP)
+        info.subgroup_min_size = if has_subgroups { b.subgroup_min_size } else { bgpu_types.MINIMUM_SUBGROUP_MIN_SIZE }
+        info.subgroup_max_size = if has_subgroups { b.subgroup_max_size } else { bgpu_types.MAXIMUM_SUBGROUP_MAX_SIZE }
+        return true
+    }
+    false
+}
+
+/// What most buckets start from. It is none itself.
+fn uplevel_bucket() -> Bucket {
+    Bucket {
+        name: "uplevel-defaults",
+        limits: bgpu_types.Limits {
+            max_bind_groups: 8,
+            max_buffer_size: 1 << 30,
+            max_color_attachment_bytes_per_sample: 64,
+            max_compute_invocations_per_workgroup: 1024,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_workgroup_size_y: 1024,
+            max_compute_workgroup_storage_size: 32 << 10,
+            max_inter_stage_shader_variables: 28,
+            max_storage_textures_per_shader_stage: 8,
+            max_storage_textures_in_vertex_stage: 8,
+            max_storage_textures_in_fragment_stage: 8,
+            max_texture_array_layers: 2048,
+            max_texture_dimension_1d: 16384,
+            max_texture_dimension_2d: 16384,
+            max_vertex_attributes: 29,
+            ..bgpu_types.Limits.defaults()
+        },
+        features: bgpu_types.Features.CORE_FEATURES_AND_LIMITS
+            .union(bgpu_types.Features.DEPTH_CLIP_CONTROL)
+            .union(bgpu_types.Features.DEPTH32FLOAT_STENCIL8)
+            .union(bgpu_types.Features.TEXTURE_COMPRESSION_BC)
+            .union(bgpu_types.Features.TEXTURE_COMPRESSION_BC_SLICED_3D)
+            .union(bgpu_types.Features.TIMESTAMP_QUERY)
+            .union(bgpu_types.Features.INDIRECT_FIRST_INSTANCE)
+            .union(bgpu_types.Features.RG11B10UFLOAT_RENDERABLE)
+            .union(bgpu_types.Features.BGRA8UNORM_STORAGE)
+            .union(bgpu_types.Features.FLOAT32_FILTERABLE)
+            .union(bgpu_types.Features.FLOAT32_BLENDABLE)
+            .union(bgpu_types.Features.DUAL_SOURCE_BLENDING)
+            .union(bgpu_types.Features.PRIMITIVE_INDEX)
+            .union(bgpu_types.Features.SUBGROUP)
+            .union(bgpu_types.Features.IMMEDIATES),
+    }
+}
+
+/// The buckets from best to worst. Not every one covers those after it.
+pub fn limit_buckets() -> Vec<Bucket> {
+    let up = uplevel_bucket()
+    let f16 = up.features.union(bgpu_types.Features.SHADER_F16)
+    [
+        // e.g. Apple M Series
+        Bucket {
+            name: "m1",
+            limits: bgpu_types.Limits {
+                max_dynamic_uniform_buffers_per_pipeline_layout: 12,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffer_binding_size: 1 << 30,
+                max_storage_buffers_per_shader_stage: 9,
+                max_storage_buffers_in_vertex_stage: 9,
+                max_storage_buffers_in_fragment_stage: 9,
+                max_vertex_attributes: 31,
+                ..up.limits.clone()
+            },
+            subgroup_min_size: 4,
+            subgroup_max_size: 64,
+            features: f16.union(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC).union(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC_SLICED_3D).union(bgpu_types.Features.TEXTURE_COMPRESSION_ETC2).union(bgpu_types.Features.CLIP_DISTANCES),
+        },
+        // e.g. Radeon Vega
+        Bucket {
+            name: "a2",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_compute_workgroup_storage_size: 64 << 10,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffer_binding_size: 1 << 30,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                max_vertex_attributes: 30,
+                ..up.limits.clone()
+            },
+            subgroup_min_size: 64,
+            subgroup_max_size: 64,
+            features: f16,
+        },
+        // e.g. Intel Arc, UHD 600 Series, Iris Xe
+        Bucket {
+            name: "i1",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffer_binding_size: 1 << 29,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                ..up.limits.clone()
+            },
+            subgroup_min_size: 8,
+            subgroup_max_size: 32,
+            features: f16,
+        },
+        // e.g. GeForce GTX 1650, GeForce RTX 20, 30, 40, 50 Series
+        Bucket {
+            name: "n1",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_compute_workgroup_storage_size: 48 << 10,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffer_binding_size: 1 << 30,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                max_vertex_attributes: 30,
+                ..up.limits.clone()
+            },
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            features: f16,
+        },
+        // e.g. Radeon RX 6000, 7000, 9000 Series
+        Bucket {
+            name: "a1",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffer_binding_size: 1 << 30,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                max_vertex_attributes: 30,
+                ..up.limits.clone()
+            },
+            subgroup_min_size: 32,
+            subgroup_max_size: 64,
+            features: f16,
+        },
+        // e.g. GeForce GTX 1050, Radeon WX 5100
+        Bucket {
+            name: "no-f16",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_compute_workgroup_storage_size: 48 << 10,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffer_binding_size: 1 << 30,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                max_vertex_attributes: 30,
+                ..up.limits.clone()
+            },
+            subgroup_min_size: 32,
+            subgroup_max_size: 64,
+            features: up.features,
+        },
+        Bucket {
+            name: "llvmpipe",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                max_vertex_attributes: 32,
+                ..up.limits.clone()
+            },
+            is_fallback_adapter: true,
+            subgroup_min_size: 8,
+            subgroup_max_size: 8,
+            features: f16.union(bgpu_types.Features.CLIP_DISTANCES),
+        },
+        // a.k.a. Microsoft Basic Render Driver
+        Bucket {
+            name: "warp",
+            limits: bgpu_types.Limits {
+                max_color_attachment_bytes_per_sample: 128,
+                max_sampled_textures_per_shader_stage: 48,
+                max_storage_buffers_per_shader_stage: 16,
+                max_storage_buffers_in_vertex_stage: 16,
+                max_storage_buffers_in_fragment_stage: 16,
+                max_vertex_attributes: 30,
+                ..up.limits.clone()
+            },
+            is_fallback_adapter: true,
+            subgroup_min_size: 4,
+            subgroup_max_size: 128,
+            features: f16,
+        },
+        // WebGPU default limits, not a fallback adapter
+        Bucket {
+            name: "default",
+            limits: bgpu_types.Limits.defaults(),
+            features: bgpu_types.Features.CORE_FEATURES_AND_LIMITS,
+        },
+        // WebGPU default limits, is a fallback adapter
+        Bucket {
+            name: "fallback",
+            limits: bgpu_types.Limits.defaults(),
+            is_fallback_adapter: true,
+            features: bgpu_types.Features.CORE_FEATURES_AND_LIMITS,
+        },
+    ]
+}

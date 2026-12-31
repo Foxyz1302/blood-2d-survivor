@@ -1,0 +1,112 @@
+/// The connection to Metal, and the devices it finds.
+namespace bgpu_hal.metal
+
+struct Instance {
+    objc: bgpu_metal.Objc
+    /// An array that keeps the devices for the adapters.
+    devices: bgpu_metal.NSArray
+    clock: bgpu_metal.Clock
+    /// `InstanceFlags` bits.
+    flags: u32
+    options: bgpu_types.MetalBackendOptions
+}
+
+/// The instance keeps its device.
+struct Adapter { c: Context }
+
+fn Instance.init(desc: bgpu_hal.InstanceDescriptor) -> Instance needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let objc = try { bgpu_metal.Objc.load()? } catch { bgpu_metal.LoadError { .. } => fail bgpu_hal.InstanceError { message: "Metal is not on this system" } }
+    Instance { objc, devices: bgpu_metal.MTLDevice.copy_all(), clock: bgpu_metal.Clock.new(), flags: desc.flags, options: desc.backend_options.metal }
+}
+
+fn Instance.close(move i: Instance) needs { bgpu_hal.Gpu } { i.objc.release(i.devices.raw) }
+
+fn Instance.enumerate_adapters(i: Instance) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    let out: Vec<bgpu_hal.ExposedAdapter> = []
+    let pool = i.objc.open_pool()
+    let n = i.devices.count(i.objc)
+    // The fast ones first, and those without a screen last.
+    for rank in 0..4u32 {
+        for k in 0..n {
+            let device = bgpu_metal.MTLDevice { raw: i.devices.object_at_index(i.objc, k) }
+            let order: u32 = (if device.is_low_power(i.objc) { 2 } else { 0 }) + (if device.is_headless(i.objc) { 1 } else { 0 })
+            if order != rank { continue }
+            match i.expose_device(device) {
+                .Some(x) => out.push(move x),
+                .None => std.Log.warn("Skipping Metal adapter ${device.name(i.objc).to_str(i.objc)}: it does not take the version of the shading language that was asked for"),
+            }
+        }
+    }
+    i.objc.close_pool(move pool)
+    out
+}
+
+/// The adapter of a device, or `.None` if it does not take the version of the shading language that was asked for.
+fn Instance.expose_device(i: Instance, device: bgpu_metal.MTLDevice) -> Option<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu } {
+    let c = Context { objc: i.objc.clone(), device, flags: i.flags, clock: i.clock }
+    let .Some(q) = Query.ask(c, i.options) else { return .None }
+    .Some(expose(move c, q))
+}
+
+priv fn expose(move c: Context, q: Query) -> bgpu_hal.ExposedAdapter needs { bgpu_hal.Gpu } {
+    c.caps = q.caps
+    c.formats = q.formats
+    let info = bgpu_types.AdapterInfo.new(if q.caps.unified_memory { .IntegratedGpu } else { .DiscreteGpu }, .Metal)
+    info.name = c.device.name(c.objc).to_str(c.objc)
+    info.subgroup_min_size = 4
+    info.subgroup_max_size = 64
+    info.transient_saves_memory = .Some(q.caps.memoryless)
+    info.queue_families = [bgpu_types.QueueFamilyInfo { capabilities: bgpu_types.QueueFlags.ALL_BITS, num_queues: 1 }]
+    let capabilities = q.capabilities(c.flags)
+    let features = q.features(capabilities)
+    features.set(bgpu_types.Features.PIPELINE_CACHE, c.objc.responds(c.device.raw, c"newBinaryArchiveWithDescriptor:error:"))
+    bgpu_hal.ExposedAdapter { adapter: .Metal(Adapter { c: move c }), info: move info, features, capabilities: move capabilities }
+}
+
+fn Adapter.get_presentation_timestamp(a: Adapter) -> bgpu_types.PresentationTimestamp needs { bgpu_hal.Gpu } { bgpu_types.PresentationTimestamp { high: 0, low: a.c.clock.read() } }
+
+/// `TextureFormatCapabilities` bits, from Apple's table of features.
+fn FormatCaps.of(p: FormatCaps, format: bgpu_types.TextureFormat) -> u32 {
+    let linear = bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR
+    let store = bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY
+    let color = bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT
+    let blend = bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT_BLEND
+    let depth = bgpu_hal.TextureFormatCapabilities.DEPTH_STENCIL_ATTACHMENT
+    // Every Mac resolves them all.
+    let resolve = bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_RESOLVE
+    let atomic = if p.msl_3_1 { bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC } else { 0 }
+    let both_1 = if p.read_write_tier >= 1 { bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE } else { 0 }
+    let both_2 = if p.read_write_tier >= 2 { bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE } else { 0 }
+    let counts = p.sample_counts
+    let all = linear | store | color | blend | counts | resolve
+    let all_but_store = all & ~store
+    let extra: u32 = match format {
+        .R8Unorm | .R16Float | .Rgba8Unorm | .Rgba16Float => both_2 | all,
+        .R8Snorm | .Rg8Snorm | .Rgba8Snorm => if p.is_not_apple1 { all } else { all & ~resolve },
+        .R8Uint | .R8Sint | .R16Uint | .R16Sint | .Rgba8Uint | .Rgba8Sint | .Rgba16Uint | .Rgba16Sint | .Rgba32Uint | .Rgba32Sint => both_2 | store | color | counts,
+        .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm | .Rgba16Unorm | .Rgba16Snorm | .Rg8Unorm | .Rg16Float | .Bgra8Unorm | .Rg32Float => all,
+        .Rg8Uint | .Rg8Sint | .Rg16Uint | .Rg16Sint | .Rg32Uint | .Rg32Sint => store | color | counts,
+        .R32Uint | .R32Sint => both_1 | store | color | counts | atomic,
+        .R32Float => both_1 | all,
+        .Rgba8UnormSrgb | .Bgra8UnormSrgb => if p.format_rgba8_srgb_all { all } else { all_but_store },
+        .Rgb10a2Uint => color | counts | (if p.format_rgb10a2_uint_write { store } else { 0 }),
+        .Rgb10a2Unorm => if p.format_rgb10a2_unorm_all { all } else { all_but_store },
+        .Rg11b10Ufloat => if p.format_rg11b10_all { all } else { all_but_store },
+        .R64Uint => color | store | both_1 | (if p.int64_atomics { atomic } else { 0 }),
+        .Rgba32Float => both_2 | all,
+        .Stencil8 => all | depth,
+        .Depth16Unorm => depth | counts | resolve | (if p.format_depth16_filter { linear } else { 0 }),
+        .Depth32Float | .Depth32FloatStencil8 | .Depth24Plus | .Depth24PlusStencil8 => depth | counts | resolve | linear,
+        .NV12 | .P010 => {
+            let planes = p.of(format.aspect_specific_format(.Plane0) ?? .R8Unorm) & p.of(format.aspect_specific_format(.Plane1) ?? .R8Unorm)
+            return planes & (bgpu_hal.TextureFormatCapabilities.VALID_FOR_MULTI_PLANAR | bgpu_hal.TextureFormatCapabilities.COPY_SRC | bgpu_hal.TextureFormatCapabilities.COPY_DST)
+        }
+        .Rgb9e5Ufloat => if p.apple3 { all } else { linear },
+        .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc2RgbaUnorm | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb | .Bc4RUnorm | .Bc4RSnorm | .Bc5RgUnorm | .Bc5RgSnorm
+            | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Bc7RgbaUnorm | .Bc7RgbaUnormSrgb => linear,
+        .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb | .Etc2Rgba8Unorm | .Etc2Rgba8UnormSrgb | .EacR11Unorm | .EacR11Snorm
+            | .EacRg11Unorm | .EacRg11Snorm => if p.format_eac_etc { linear } else { 0 },
+        .Astc { .. } => if p.format_astc || p.format_astc_hdr { linear } else { 0 },
+    }
+    bgpu_hal.TextureFormatCapabilities.COPY_SRC | bgpu_hal.TextureFormatCapabilities.COPY_DST | bgpu_hal.TextureFormatCapabilities.SAMPLED | bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY | extra
+}

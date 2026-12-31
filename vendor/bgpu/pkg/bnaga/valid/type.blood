@@ -1,0 +1,383 @@
+/// Types: what each can be used for, and whether buffers can hold it.
+namespace bnaga
+
+/// Why a type cannot lie in a buffer as it is laid out.
+@derive(Copy)
+priv enum Disalignment {
+    ArrayStride { stride: u32, align: u32 }
+    StructSpan { span: u32, align: u32 }
+    MemberOffset { index: u32, offset: u32, align: u32 }
+    MemberOffsetAfterStruct { index: u32, offset: u32, expected: u32 }
+    UnsizedMember(u32)
+    NotHostShareable
+}
+
+@cold
+priv fn disalignment_text(d: Disalignment) -> str {
+    match d {
+        .ArrayStride { stride, align } => "The array stride $stride is not a multiple of the required alignment $align"
+        .StructSpan { span, align } => "The struct span $span, is not a multiple of the required alignment $align"
+        .MemberOffset { index, offset, align } => "The struct member[$index] offset $offset is not a multiple of the required alignment $align"
+        .MemberOffsetAfterStruct { index, offset, expected } => "The struct member[$index] offset $offset must be at least $expected"
+        .UnsizedMember(index) => "The struct member[$index] is not statically sized"
+        .NotHostShareable => "The type is not host-shareable"
+    }
+}
+
+/// The alignment a kind of buffer asks of a type, or why it cannot hold it.
+@derive(Copy)
+priv enum Fit {
+    Aligned(u32)
+    Bad { ty: TypeId, why: Disalignment }
+}
+
+/// Whether a type can be immediate data.
+@derive(Copy)
+priv enum ImmediateFit { Fits, BadScalar(Scalar), HasArray }
+
+@derive(Copy)
+priv struct TypeCheck {
+    flags: u8
+    uniform: Fit
+    storage: Fit
+    immediate: ImmediateFit = .Fits
+    /// How many types nest in it, one in another, counting itself.
+    levels: u32 = 1
+}
+
+/// How deep types may nest. Back ends go down them by recursion, so this decides how much stack they take.
+priv const MAX_TYPE_LEVELS: u32 = 1000
+
+priv const MIN_UNIFORM: u32 = 16
+
+priv const VALUE_FLAGS: u8 = TYPE_DATA | TYPE_SIZED | TYPE_COPY | TYPE_ARGUMENT | TYPE_CONSTRUCTIBLE | TYPE_CREATION_RESOLVED
+
+priv fn type_check(flags: u8, align: u32) -> TypeCheck { TypeCheck { flags, uniform: .Aligned(align), storage: .Aligned(align) } }
+
+/// Fails unless the module may use `s`. Answers whether immediates can hold it.
+priv fn check_width(caps: u64, s: Scalar) -> ImmediateFit fails { ValidationError } {
+    let needs: u64 = match s.kind {
+        .Bool => {
+            if s.width != 1 { fail bad_width(s) }
+            return .Fits
+        }
+        .AbstractInt | .AbstractFloat => fail invalid("Abstract types may only appear in constant expressions")
+        .Float => match s.width { 4 => return .Fits, 8 => CAP_FLOAT64, 2 => CAP_SHADER_FLOAT16, _ => fail bad_width(s) }
+        _ => match s.width { 4 => return .Fits, 8 => CAP_SHADER_INT64, 2 => CAP_SHADER_INT16, _ => fail bad_width(s) }
+    }
+    if caps & needs == 0 {
+        let flag = if needs == CAP_FLOAT64 { "FLOAT64" } else if needs == CAP_SHADER_FLOAT16 { "FLOAT16" } else if needs == CAP_SHADER_INT64 { "SHADER_INT64" } else { "SHADER_INT16" }
+        fail invalid("Using `${scalar_name(s)}` values requires the `naga::valid::Capabilities::$flag` flag")
+    }
+    if needs == CAP_SHADER_INT16 { .BadScalar(s) } else { .Fits }
+}
+
+@cold priv fn bad_width(s: Scalar) -> ValidationError { invalid("The ${debug("${s.kind}")} scalar width ${s.width} is not supported") }
+
+priv fn need(caps: u64, cap: u64) fails { ValidationError } {
+    if caps & cap != cap { fail invalid("Capability ${caps_debug(cap)} is required") }
+}
+
+priv fn fits_cooperative(o: ValidationOptions, columns: CooperativeSize, rows: CooperativeSize, scalar: Scalar, role: CooperativeRole) fails { ValidationError } {
+    if !(scalar.kind is .Float) || scalar.width != 2 && scalar.width != 4 { fail invalid("Matrix elements must always be floating-point types") }
+    if o.cooperative_matrices.is_none() { return }
+    for c in o.cooperative_matrices ?? [] {
+        let ok = match role {
+            .A => c.k == columns.count() && c.m == rows.count() && c.ab_scalar == scalar
+            .B => c.n == columns.count() && c.k == rows.count() && c.ab_scalar == scalar
+            .C => c.n == columns.count() && c.m == rows.count() && c.c_scalar == scalar
+        }
+        if ok { return }
+    }
+    fail invalid(
+        "cooperative matrix ${columns.count()}x${rows.count()} with component type ${debug("$scalar")} and role ${debug("$role")} is not part of a supported configuration",
+    )
+}
+
+/// Pointers to these can be passed to functions.
+priv fn pointer_flags(space: AddressSpace) -> u8 {
+    let argument = if space is .Function | .Private | .RayPayload | .IncomingRayPayload { TYPE_ARGUMENT } else { 0 }
+    argument | TYPE_SIZED | TYPE_COPY | TYPE_CREATION_RESOLVED
+}
+
+/// The number of elements of an array, once overrides are known. `None` is any number.
+pub fn Module.array_length(m: Module, size: ArraySize) -> Option<u32> {
+    match size {
+        .Constant(n) => .Some(n)
+        .Dynamic => .None
+        .Pending(o) => {
+            let n = override_length(m, o)
+            if n == 0 { .None } else { .Some(n) }
+        }
+    }
+}
+
+/// `have` with each requirement raised to that of an array of it.
+priv fn fit_stride(have: Fit, ty: TypeId, least: u32, stride: u32) -> Fit {
+    let .Aligned(a) = have else { return have }
+    let align = std.num.max(a, least)
+    if stride % align == 0 { .Aligned(align) } else { .Bad { ty, why: .ArrayStride { stride, align } } }
+}
+
+/// `whole`, a struct's requirement so far, with that of member `index` added.
+priv fn fit_member(whole: Fit, member: Fit, offset: u32, index: u32, ty: TypeId) -> Fit {
+    let .Aligned(a) = whole else { return whole }
+    let .Aligned(b) = member else { return member }
+    if offset % b == 0 { .Aligned(std.num.max(a, b)) } else { .Bad { ty, why: .MemberOffset { index, offset, align: b } } }
+}
+
+/// How many types nest in `ty`, counting itself. Those before it have been checked.
+priv fn type_levels(c: Checker, m: Module, ty: TypeInner) -> u32 {
+    match ty {
+        .Pointer { base, .. } | .Array { base, .. } | .BindingArray { base, .. } => c.types[base.ix.to_u64()].levels + 1
+        .Struct { members, .. } => {
+            let most = 0u32
+            for i in 0..members.len { most = std.num.max(most, c.types[m.types.member(members, i).ty.ix.to_u64()].levels) }
+            most + 1
+        }
+        _ => 1
+    }
+}
+
+/// Checks type `id`. Those before it have been checked.
+priv fn check_type(c: Checker, m: Module, id: TypeId) -> TypeCheck fails { ValidationError } {
+    let caps = c.o.capabilities
+    match m.types.inner(id) {
+        .Scalar(s) => check_number(caps, s, s.width.to_u32())?
+        .Vector { size, scalar } => check_number(caps, scalar, vector_align(size) * scalar.width.to_u32())?
+        .Matrix { rows, scalar, .. } => {
+            if !(scalar.kind is .Float) { fail invalid("Matrix elements must always be floating-point types") }
+            let immediate = check_width(caps, scalar)?
+            let t = type_check(VALUE_FLAGS | TYPE_HOST_SHAREABLE, vector_align(rows) * scalar.width.to_u32())
+            t.immediate = immediate
+            t
+        }
+        .CooperativeMatrix { columns, rows, scalar, role } => {
+            need(caps, CAP_COOPERATIVE_MATRIX)?
+            fits_cooperative(c.o, columns, rows, scalar, role)?
+            type_check(VALUE_FLAGS | TYPE_HOST_SHAREABLE, scalar.width.to_u32())
+        }
+        .Atomic(s) => {
+            if s.kind is .Sint | .Uint && s.width == 8 {
+                if caps & (CAP_SHADER_INT64_ATOMIC_ALL_OPS | CAP_SHADER_INT64_ATOMIC_MIN_MAX) == 0 { need(caps, CAP_SHADER_INT64_ATOMIC_ALL_OPS)? }
+            } else if s == F32 {
+                need(caps, CAP_SHADER_FLOAT32_ATOMIC)?
+            } else if s != I32 && s != U32 {
+                fail invalid("The ${debug("${s.kind}")} scalar width ${s.width} is not supported for an atomic")
+            }
+            type_check(TYPE_DATA | TYPE_SIZED | TYPE_HOST_SHAREABLE | TYPE_CREATION_RESOLVED, s.width.to_u32())
+        }
+        .Pointer { base, space } => {
+            let flags = c.types[base.ix.to_u64()].flags
+            if flags & TYPE_DATA == 0 { fail invalid("Invalid type for pointer target [${base.ix}]") }
+            if flags & TYPE_SIZED == 0 && !(space is .Storage { .. }) {
+                fail invalid("Unsized types like [${base.ix}] must be in the `Storage` address space, not `${debug("$space")}`")
+            }
+            type_check(pointer_flags(space), 1)
+        }
+        .ValuePointer { scalar, space, .. } => {
+            let _ = check_width(caps, scalar)?
+            type_check(pointer_flags(space), 1)
+        }
+        .Array { base, size, stride } => {
+            let b = c.types[base.ix.to_u64()]
+            let wanted = TYPE_DATA | TYPE_SIZED | TYPE_CREATION_RESOLVED
+            if b.flags & wanted != wanted || m.types.inner(base) is .HitObject { fail invalid("Base type [${base.ix}] for the array is invalid") }
+            if c.o.overrides_resolved && size is .Pending(_) && m.array_length(size).is_none() {
+                fail invalid("Override-sized array type [${id.ix}] does not have a positive size")
+            }
+            let align = c.layouts[base.ix.to_u64()].align
+            let mask = TYPE_DATA | TYPE_COPY | TYPE_HOST_SHAREABLE | match size {
+                .Constant(_) => TYPE_SIZED | TYPE_ARGUMENT | TYPE_CONSTRUCTIBLE | TYPE_CREATION_RESOLVED
+                .Pending(_) => TYPE_SIZED | TYPE_ARGUMENT
+                .Dynamic => TYPE_CREATION_RESOLVED
+            }
+            TypeCheck {
+                flags: b.flags & mask, uniform: fit_stride(b.uniform, id, std.num.max(align, MIN_UNIFORM), stride),
+                storage: fit_stride(b.storage, id, align, stride), immediate: .HasArray,
+            }
+        }
+        .Struct { members, span } => check_struct(c, m, id, members, span)?
+        .Image { dim, arrayed, class } => {
+            if arrayed && dim is .D3 || class is .External && (arrayed || !(dim is .D2)) {
+                let what = if arrayed { "Arrayed images" } else { "Images" }
+                fail invalid("$what of dimensionality ${debug("$dim")} and class ${debug("$class")} are not supported")
+            }
+            if arrayed && dim is .Cube { need(caps, CAP_CUBE_ARRAY_TEXTURES)? }
+            if class is .External { need(caps, CAP_TEXTURE_EXTERNAL)? }
+            type_check(TYPE_ARGUMENT | TYPE_CREATION_RESOLVED, 1)
+        }
+        .Sampler { .. } => type_check(TYPE_ARGUMENT | TYPE_CREATION_RESOLVED, 1)
+        .AccelerationStructure { vertex_return } => {
+            if caps & CAP_RAY_TRACING_PIPELINE == 0 { need(caps, CAP_RAY_QUERY)? }
+            if vertex_return { need(caps, CAP_RAY_HIT_VERTEX_POSITION)? }
+            type_check(TYPE_ARGUMENT | TYPE_CREATION_RESOLVED, 1)
+        }
+        .RayQuery { vertex_return } => {
+            need(caps, CAP_RAY_QUERY)?
+            if vertex_return { need(caps, CAP_RAY_HIT_VERTEX_POSITION)? }
+            type_check(TYPE_DATA | TYPE_CONSTRUCTIBLE | TYPE_SIZED | TYPE_CREATION_RESOLVED, 1)
+        }
+        .HitObject => {
+            need(caps, CAP_RAY_TRACING_INVOCATION_REORDER)?
+            type_check(TYPE_DATA | TYPE_CONSTRUCTIBLE | TYPE_SIZED | TYPE_CREATION_RESOLVED, 1)
+        }
+        .BindingArray { base, size } => {
+            let flags = c.types[base.ix.to_u64()].flags
+            let inner_ = m.types.inner(base)
+            if flags & TYPE_DATA != 0 && !(inner_ is .Struct { .. }) { fail invalid("The base handle [${base.ix}] has to be a struct") }
+            if inner_ is .Image { class: .External, .. } { fail invalid("Binding arrays of external textures are not yet supported") }
+            if flags & TYPE_CREATION_RESOLVED == 0 { fail invalid("Expected data type, found [${base.ix}]") }
+            let mask = TYPE_HOST_SHAREABLE | match size {
+                .Constant(_) => TYPE_SIZED | TYPE_CREATION_RESOLVED
+                .Pending(_) => TYPE_SIZED
+                .Dynamic => TYPE_CREATION_RESOLVED
+            }
+            type_check(flags & mask, 1)
+        }
+    }
+}
+
+priv fn check_number(caps: u64, s: Scalar, align: u32) -> TypeCheck fails { ValidationError } {
+    let immediate = check_width(caps, s)?
+    let shareable = if s.kind is .Bool { 0 } else { TYPE_IO_SHAREABLE | TYPE_HOST_SHAREABLE }
+    let t = type_check(VALUE_FLAGS | shareable, align)
+    t.immediate = immediate
+    t
+}
+
+@cold priv fn bad_blend_src(e: str) -> ValidationError { invalid("Invalid `@blend_src` structure: $e") }
+
+priv fn check_struct(c: Checker, m: Module, id: TypeId, members: Run, span: u32) -> TypeCheck fails { ValidationError } {
+    if members.len == 0 { fail invalid("Structure types must have at least one member") }
+    let blends: [Option<TypeId>; 2] = [.None, .None]
+    let other_location: Option<u32> = .None
+    let t = type_check(VALUE_FLAGS | TYPE_HOST_SHAREABLE, 1)
+    t.uniform = .Aligned(MIN_UNIFORM)
+    let end: u32 = 0
+    // The size and offset of the member before, if that is a struct.
+    let before: Option<(u32, u32)> = .None
+    for i in 0..members.len {
+        let f = m.types.member(members, i)
+        let b = c.types[f.ty.ix.to_u64()]
+        let inner_ = m.types.inner(f.ty)
+        let wanted = TYPE_DATA | TYPE_CREATION_RESOLVED
+        if b.flags & wanted != wanted || inner_ is .HitObject { fail invalid("Expected data type, found [${f.ty.ix}]") }
+        if b.flags & TYPE_HOST_SHAREABLE == 0 {
+            if t.uniform is .Aligned(_) { t.uniform = .Bad { ty: f.ty, why: .NotHostShareable } }
+            if t.storage is .Aligned(_) { t.storage = .Bad { ty: f.ty, why: .NotHostShareable } }
+        }
+        t.flags &= b.flags
+        if f.binding is .Some(.Location { location, blend_src, .. }) {
+            if blend_src is .Some(which) {
+                need(c.o.capabilities, CAP_DUAL_SOURCE_BLENDING)?
+                if location != 0 || which > 1 {
+                    fail bad_blend_src(
+                        "`@blend_src` can only be used at location 0, indices 0 and 1. Found `@location($location) @blend_src($which)`.",
+                    )
+                }
+                if blends[which.to_u64()].is_some() { fail bad_blend_src("Multiple bindings use the same `blend_src` $which") }
+                blends[which.to_u64()] = .Some(f.ty)
+            } else {
+                other_location = .Some(location)
+            }
+        }
+        if f.offset < end {
+            // Members may share offset 0, as GLSL lets them.
+            if f.offset != 0 { fail invalid("Structure member[$i] at ${f.offset} overlaps the previous member") }
+            t.flags &= ~TYPE_HOST_SHAREABLE
+        }
+        let size = c.layouts[f.ty.ix.to_u64()].size
+        end = f.offset + size
+        if end > span {
+            fail invalid("Structure member[$i] at ${f.offset} and size $size crosses the structure boundary of size $span")
+        }
+        t.uniform = fit_member(t.uniform, b.uniform, f.offset, i, id)
+        t.storage = fit_member(t.storage, b.storage, f.offset, i, id)
+        if !(b.immediate is .Fits) { t.immediate = b.immediate }
+        if before is .Some((s, at)) {
+            let least = round_up(MIN_UNIFORM, s)
+            if f.offset - at < least {
+                t.uniform = .Bad { ty: id, why: .MemberOffsetAfterStruct { index: i, offset: f.offset, expected: at + least } }
+            }
+        }
+        before = if inner_ is .Struct { span: s, .. } { .Some((s, f.offset)) } else { .None }
+        if b.flags & TYPE_SIZED == 0 {
+            if !(inner_ is .Array { .. }) || i + 1 != members.len {
+                fail invalid("Field '${f.name ?? ""}' can't be dynamically-sized, has type [${f.ty.ix}]")
+            }
+            if t.uniform is .Aligned(_) { t.uniform = .Bad { ty: id, why: .UnsizedMember(i) } }
+        }
+    }
+    if blends[0] is .Some(a) && blends[1] is .Some(b) {
+        if other_location is .Some(l) {
+            fail bad_blend_src(
+                "Structure using `@blend_src` may not specify `@location` on any other members. Found a binding at `@location($l)`.",
+            )
+        }
+        if canonical(m.types, m.types.inner(a)) != canonical(m.types, m.types.inner(b)) {
+            fail bad_blend_src(
+                "Both `@blend_src` structure members must have the same type. `blend_src(0)` has type [${a.ix}] and `blend_src(1)` has type [${b.ix}].",
+            )
+        }
+        if c.types[a.ix.to_u64()].flags & TYPE_IO_SHAREABLE == 0 { fail bad_blend_src(not_io_shareable(a)) }
+        t.flags |= TYPE_IO_SHAREABLE
+    } else if blends[0].is_some() || blends[1].is_some() {
+        let have: u32 = if blends[0].is_some() { 0 } else { 1 }
+        fail bad_blend_src(
+            "`@blend_src` structure must specify two sources. Found `@blend_src($have)` but not `@blend_src(${1 - have})`.",
+        )
+    }
+    let align = c.layouts[id.ix.to_u64()].align
+    if span % align != 0 {
+        t.uniform = .Bad { ty: id, why: .StructSpan { span, align } }
+        t.storage = t.uniform
+    }
+    t
+}
+
+@cold
+priv fn not_io_shareable(ty: TypeId) -> str {
+    "The type [${ty.ix}] cannot be used for user-defined entry point inputs or outputs. Only numeric scalars and vectors are allowed."
+}
+
+/// Whether components of these types build a value of type `ty`.
+priv fn check_compose(m: Module, ty: TypeId, parts_: Vec<Resolution>) fails { ValidationError } {
+    let t = m.types
+    let given = parts_.len().to_u32()
+    match t.inner(ty) {
+        .Vector { size, scalar } => {
+            let total: u32 = 0
+            for i in 0..parts_.len() {
+                let .Some(s) = sized(t.resolve(parts_[i])) else { fail bad_part(i) }
+                if s.scalar != scalar { fail bad_part(i) }
+                total += length_of(s)
+            }
+            if total != size.count() { fail bad_part_count(size.count(), total) }
+        }
+        .Matrix { columns, rows, scalar } => {
+            if given != columns.count() { fail bad_part_count(columns.count(), given) }
+            for i in 0..parts_.len() {
+                if t.resolve(parts_[i]) != (TypeInner.Vector { size: rows, scalar }) { fail bad_part(i) }
+            }
+        }
+        .Array { base, size: .Constant(n), .. } => {
+            if given != n { fail bad_part_count(n, given) }
+            for i in 0..parts_.len() {
+                if !same_type(t, .Stored(base), parts_[i]) { fail bad_part(i) }
+            }
+        }
+        .Struct { members, .. } => {
+            if given != members.len { fail bad_part_count(members.len, given) }
+            for i in 0..parts_.len() {
+                if !same_type(t, .Stored(t.member(members, i.to_u32()).ty), parts_[i]) { fail bad_part(i) }
+            }
+        }
+        _ => fail invalid("Composing of type [${ty.ix}] can't be done")
+    }
+}
+
+@cold priv fn bad_part(i: u64) -> ValidationError { invalid("Composing $i's component type is not expected") }
+@cold priv fn bad_part_count(expected: u32, given: u32) -> ValidationError {
+    invalid("Composing expects $expected components but $given were given")
+}

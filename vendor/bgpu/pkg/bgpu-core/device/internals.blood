@@ -1,0 +1,268 @@
+/// What a device makes for its own use.
+namespace bgpu_core
+
+struct Internals {
+    /// Everything there is, to destroy it.
+    buffers: Vec<bgpu_hal.Buffer> = []
+    groups: Vec<bgpu_hal.BindGroup> = []
+    pipelines: Vec<bgpu_hal.ComputePipeline> = []
+    pipeline_layouts: Vec<bgpu_hal.PipelineLayout> = []
+    modules: Vec<bgpu_hal.ShaderModule> = []
+    layouts: Vec<bgpu_hal.BindGroupLayout> = []
+
+    /// All zeros, to clear textures from.
+    zero_buffer: bgpu_hal.Buffer = bgpu_hal.Buffer {}
+    /// The layout of the groups that a pipeline does not use.
+    empty_layout: bgpu_hal.BindGroupLayout = bgpu_hal.BindGroupLayout {}
+    /// For external textures that are only a view.
+    params_buffer: bgpu_hal.Buffer = bgpu_hal.Buffer {}
+    /// Set if indirect calls are checked.
+    indirect: Option<IndirectValidation> = .None
+    /// What no command buffer uses now.
+    spare_draw_buffers: Vec<DrawBuffer> = []
+    spare_draw_metadata: Vec<DrawBuffer> = []
+    /// Set if timestamps have to be turned into nanoseconds.
+    normalizer: Option<Normalizer> = .None
+}
+
+@derive(Copy) struct InternalShader { layout: bgpu_hal.PipelineLayout, pipeline: bgpu_hal.ComputePipeline }
+
+/// What checks the arguments of indirect dispatches and draws.
+@derive(Copy) struct IndirectValidation {
+    dispatch: DispatchCheck
+    draw: InternalShader
+    counted: Option<InternalShader>
+    /// Set if rays can be traced with arguments from a buffer.
+    trace_rays: Option<DispatchCheck>
+    /// The layouts of [[ValidationGroups]].
+    dispatch_source: bgpu_hal.BindGroupLayout
+    draw_source: bgpu_hal.BindGroupLayout
+    /// Those of [[DrawBuffer]].
+    draw_metadata: bgpu_hal.BindGroupLayout
+    draw_destination: bgpu_hal.BindGroupLayout
+}
+
+/// `buffer` is where the arguments go that were checked, and `group` has it.
+@derive(Copy) struct DispatchCheck { shader: InternalShader, buffer: bgpu_hal.Buffer, group: bgpu_hal.BindGroup }
+
+@derive(Copy) struct Normalizer { shader: InternalShader, group_layout: bgpu_hal.BindGroupLayout }
+
+/// Makes them, in a device that has nothing yet. If it fails, [[Internals.destroy]] gets rid of what there is.
+fn State.set_up_internals(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
+    try { s.start_own_buffers(mut g)? } catch { e => fail RequestDeviceError.Device(e) }
+    try { s.set_up_normalizer(g)? } catch { e => fail RequestDeviceError.TimestampNormalizerInitFailed(move e) }
+    try { s.write_texture_params(mut g)? } catch { e => fail RequestDeviceError.Device(e) }
+}
+
+priv fn State.start_own_buffers(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    try { s.build_own_buffers(g)? } catch { e => fail DeviceError.from_hal(e) }
+    if s.checks_indirect_calls() { try { s.make_indirect_validation(g)? } catch { e => fail DeviceError.from_hal(e) } }
+
+    s.pending.encoder = try { acquire_encoder(mut s, mut g)? } catch { e => fail DeviceError.from_hal(e) }
+    let e = activate(mut s, mut g)?
+    let zero = s.internals.zero_buffer
+    g.encoders[e].transition_buffers([barrier_of(zero, 0, bgpu_types.BufferUses.COPY_DST)])
+    g.encoders[e].clear_buffer(zero, bgpu_hal.MemoryRange { start: 0, end: ZERO_BUFFER_SIZE })
+    g.encoders[e].transition_buffers([barrier_of(zero, bgpu_types.BufferUses.COPY_DST, bgpu_types.BufferUses.COPY_SRC)])
+}
+
+priv fn State.set_up_normalizer(mut s: State, g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { TimestampNormalizerInitError } {
+    let period = g.queue.get_timestamp_period()
+    if s.facts.flags & bgpu_types.InstanceFlags.AUTOMATIC_TIMESTAMP_NORMALIZATION != 0 {
+        if s.facts.downlevel & bgpu_types.DownlevelFlags.COMPUTE_SHADERS == 0 {
+            std.Log.error("Automatic timestamp normalization was requested, but compute shaders are not supported.")
+        } else if timestamp_normalization(period) is .Some(p) {
+            let normalizer = s.build_normalizer(g, p)?
+            s.internals.normalizer = .Some(normalizer)
+        }
+    }
+}
+
+priv fn State.write_texture_params(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    let e = activate(mut s, mut g)?
+    let params = external_texture_params(plain_external_texture())
+    let staging = new_staging(mut s, g, EXTERNAL_TEXTURE_PARAMS_BUFFER_SIZE)?
+    staging.mapping.write(0, params)
+    staging.mapping.clear(params.len(), staging.size - params.len())
+    staging.flush(g)
+    let to = s.internals.params_buffer
+    // `MAP_WRITE`, as wgpu has it.
+    g.encoders[e].transition_buffers([barrier_of(to, bgpu_types.BufferUses.MAP_WRITE, bgpu_types.BufferUses.COPY_DST)])
+    g.encoders[e].copy_buffer_to_buffer(staging.raw, to, [bgpu_hal.BufferCopy { size: staging.size }])
+    s.pending.staging.push(staging.raw)
+    g.encoders[e].transition_buffers([barrier_of(to, bgpu_types.BufferUses.COPY_DST, bgpu_types.BufferUses.UNIFORM)])
+}
+
+fn barrier_of(buffer: bgpu_hal.Buffer, from: u16, to: u16) -> bgpu_hal.BufferBarrier {
+    bgpu_hal.BufferBarrier { buffer, usage: bgpu_hal.StateTransition { from, to } }
+}
+
+priv fn State.build_own_buffers(mut s: State, g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let uses: u16 = bgpu_types.BufferUses.COPY_SRC | bgpu_types.BufferUses.COPY_DST
+    if s.facts.features.contains(bgpu_types.Features.EXPERIMENTAL_RAY_QUERY) { uses = uses | bgpu_types.BufferUses.TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT }
+    s.internals.zero_buffer = s.internal_buffer(g, "(wgpu internal) zero init buffer", ZERO_BUFFER_SIZE, uses)?
+    s.internals.empty_layout = g.hal.create_bind_group_layout(bgpu_hal.BindGroupLayoutDescriptor { entries: [] })?
+    s.internals.layouts.push(s.internals.empty_layout)
+    let label = "(wgpu internal) default external texture params buffer"
+    s.internals.params_buffer = s.internal_buffer(g, label, EXTERNAL_TEXTURE_PARAMS_BUFFER_SIZE, bgpu_types.BufferUses.COPY_DST | bgpu_types.BufferUses.UNIFORM)?
+}
+
+priv fn State.checks_indirect_calls(s: State) -> bool {
+    let needed = bgpu_types.DownlevelFlags.INDIRECT_EXECUTION | bgpu_types.DownlevelFlags.COMPUTE_SHADERS
+    // A browser can draw part of an out-of-bounds draw. Our validation shaders need eight bytes of immediates.
+    if s.facts.info.backend is .BrowserWebGpu && s.facts.adapter_limits.max_immediate_size < 8 { return false }
+    needs_indirect_validation(s.facts.info.backend, s.facts.flags) && s.facts.downlevel & needed == needed
+        && s.facts.adapter_limits.max_storage_buffers_per_shader_stage >= 2
+}
+
+priv fn State.make_indirect_validation(mut s: State, g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let v = IndirectDispatchValidation.for_dispatch(s.facts.limits)
+    let source = s.internal_layout(g, v.pipeline.groups[1])?
+    let dispatch = s.build_dispatch_check(g, v, source)?
+    let trace_rays: Option<DispatchCheck> = .None
+    if s.facts.features.contains(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT) {
+        trace_rays = .Some(s.build_dispatch_check(g, IndirectDispatchValidation.for_trace_rays(s.facts.limits), source)?)
+    }
+    let d = indirect_draw_validation(s.facts.features, s.facts.info.backend)
+    let draw_module = s.internal_module(g, d)?
+    let metadata = s.internal_layout(g, d.groups[0])?
+    // Both shaders read an array of words with a dynamic offset. On WebGPU even an unused draw
+    // group has to accept a 12-byte dispatch buffer. A draw still needs at least 16 bytes at validation.
+    let draw_source = if s.facts.info.backend is .BrowserWebGpu { source } else { s.internal_layout(g, d.groups[1])? }
+    let draw_destination = s.internal_layout(g, d.groups[2])?
+    let draw = s.internal_pipeline(g, d, draw_module, [.Some(metadata), .Some(draw_source), .Some(draw_destination)])?
+    let counted: Option<InternalShader> = .None
+    if s.facts.info.backend is .Dx12 && s.facts.features.contains(bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT) {
+        let p = counted_draw_validation(s.facts.features)
+        let module = s.internal_module(g, p)?
+        counted = .Some(s.internal_pipeline(g, p, module, [.Some(draw_source), .Some(draw_source), .Some(draw_destination)])?)
+    }
+    s.internals.indirect = .Some(IndirectValidation { dispatch, draw, counted, trace_rays, dispatch_source: source, draw_source, draw_metadata: metadata, draw_destination })
+}
+
+priv fn State.build_dispatch_check(mut s: State, g: Gear, v: IndirectDispatchValidation, source: bgpu_hal.BindGroupLayout) -> DispatchCheck needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let module = s.internal_module(g, v.pipeline)?
+    let destination = s.internal_layout(g, v.pipeline.groups[0])?
+    let shader = s.internal_pipeline(g, v.pipeline, module, [.Some(destination), .Some(source)])?
+    let buffer = s.internal_buffer(g, v.dst_buffer_label, v.dst_buffer_size, INDIRECT_DISPATCH_DST_USES)?
+    let group = internal_group(g, s.label(v.dst_bind_group_label), destination, buffer, v.dst_buffer_size)?
+    s.internals.groups.push(group)
+    DispatchCheck { shader, buffer, group }
+}
+
+priv fn State.internal_buffer(mut s: State, g: Gear, label: str, size: u64, usage: u16) -> bgpu_hal.Buffer needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let (raw, _) = g.hal.create_buffer(bgpu_hal.BufferDescriptor { label: s.label(label), size, usage })?
+    s.internals.buffers.push(raw)
+    raw
+}
+
+priv fn State.build_normalizer(mut s: State, g: Gear, p: InternalPipeline) -> Normalizer needs { bgpu_hal.Gpu, std.Log } fails { TimestampNormalizerInitError } {
+    let group_layout = try { s.internal_layout(g, p.groups[0])? } catch { x => fail TimestampNormalizerInitError.BindGroupLayout(s.hal_error(x)) }
+    let module = try { s.new_internal_module(g, p)? } catch { e => match e {
+        .Device(x) => fail TimestampNormalizerInitError.CreateShaderModule(CreateShaderModuleError.Device(s.hal_error(x))),
+        .Compilation(why) => {
+            std.Log.error("Shader error: $why")
+            fail TimestampNormalizerInitError.CreateShaderModule(CreateShaderModuleError.Generation)
+        }
+    } }
+    let layout = try { s.internal_pipeline_layout(g, p, [.Some(group_layout)])? } catch { x => fail TimestampNormalizerInitError.PipelineLayout(s.hal_error(x)) }
+    let pipeline = try { s.new_internal_pipeline(g, p, module, layout)? } catch { e => fail TimestampNormalizerInitError.ComputePipeline(s.pipeline_hal_error(e)) }
+    Normalizer { shader: InternalShader { layout, pipeline }, group_layout }
+}
+
+priv fn State.internal_layout(mut s: State, g: Gear, x: InternalGroup) -> bgpu_hal.BindGroupLayout needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let l = g.hal.create_bind_group_layout(bgpu_hal.BindGroupLayoutDescriptor { label: s.label(x.label), entries: [x.entry] })?
+    s.internals.layouts.push(l)
+    l
+}
+
+priv fn State.internal_module(mut s: State, g: Gear, p: InternalPipeline) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    try { s.new_internal_module(g, p)? } catch { e => match e {
+        .Device(x) => fail x,
+        .Compilation(why) => {
+            std.Log.error("Shader error: $why")
+            fail bgpu_hal.DeviceError.Lost
+        }
+    } }
+}
+
+priv fn State.new_internal_module(mut s: State, g: Gear, p: InternalPipeline) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    let compiled: Option<bnaga.Specialized> = try { p.compile()? }
+    let .Some(shader) = move compiled else { fail bgpu_hal.ShaderError.Compilation("a shader of wgpu's own is wrong: ${p.module_label}") }
+    let bnaga.Specialized { module, info } = move shader
+    let input = bgpu_hal.ShaderInput.Naga(bgpu_hal.NagaShader { module: move module, info: move info })
+    let desc = bgpu_hal.ShaderModuleDescriptor { label: s.label(p.module_label), runtime_checks: bgpu_types.ShaderRuntimeChecks.unchecked() }
+    let raw = g.hal.create_shader_module(desc, move input)?
+    s.internals.modules.push(raw)
+    raw
+}
+
+priv fn State.internal_pipeline(mut s: State, g: Gear, p: InternalPipeline, module: bgpu_hal.ShaderModule, layouts: [Option<bgpu_hal.BindGroupLayout>]) -> InternalShader needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let layout = s.internal_pipeline_layout(g, p, layouts)?
+    let pipeline = try { s.new_internal_pipeline(g, p, module, layout)? } catch { e => {
+        std.Log.error("Pipeline error: ${e.text()}")
+        fail (if e is .Device(x) { x } else { bgpu_hal.DeviceError.Lost })
+    } }
+    InternalShader { layout, pipeline }
+}
+
+priv fn State.internal_pipeline_layout(mut s: State, g: Gear, p: InternalPipeline, layouts: [Option<bgpu_hal.BindGroupLayout>]) -> bgpu_hal.PipelineLayout needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let layout = g.hal.create_pipeline_layout(bgpu_hal.PipelineLayoutDescriptor { label: s.label(p.layout_label), bind_group_layouts: layouts, immediate_size: p.immediate_size })?
+    s.internals.pipeline_layouts.push(layout)
+    layout
+}
+
+priv fn State.new_internal_pipeline(mut s: State, g: Gear, p: InternalPipeline, module: bgpu_hal.ShaderModule, layout: bgpu_hal.PipelineLayout) -> bgpu_hal.ComputePipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stage = bgpu_hal.ProgrammableStage { module, entry_point: "main", constants: [], zero_initialize_workgroup_memory: false }
+    let pipeline = g.hal.create_compute_pipeline(bgpu_hal.ComputePipelineDescriptor { label: s.label(p.pipeline_label), layout, stage })?
+    s.internals.pipelines.push(pipeline)
+    pipeline
+}
+
+/// A group with only a buffer at binding 0, from its start.
+fn internal_group(g: Gear, label: Option<view str>, layout: bgpu_hal.BindGroupLayout, buffer: bgpu_hal.Buffer, size: u64) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let entries = [bgpu_hal.BindGroupEntry { binding: 0, resource_index: 0 }]
+    g.hal.create_bind_group(bgpu_hal.BindGroupDescriptor {
+        label, layout, buffers: [bgpu_hal.BufferBinding { buffer, size }], samplers: [], textures: [], entries, acceleration_structures: [], external_textures: [],
+    })?
+}
+
+fn Internals.destroy(i: Internals, g: Gear) needs { bgpu_hal.Gpu } {
+    for all in [i.spare_draw_buffers.view_of(), i.spare_draw_metadata.view_of()] { for b in all {
+        g.hal.destroy_bind_group(b.group)
+        g.hal.destroy_buffer(b.raw)
+    } }
+    for x in i.groups { g.hal.destroy_bind_group(x) }
+    for x in i.pipelines { g.hal.destroy_compute_pipeline(x) }
+    for x in i.pipeline_layouts { g.hal.destroy_pipeline_layout(x) }
+    for x in i.modules { g.hal.destroy_shader_module(x) }
+    for x in i.layouts { g.hal.destroy_bind_group_layout(x) }
+    for x in i.buffers { g.hal.destroy_buffer(x) }
+}
+
+/// The group that a buffer needs so that timestamps in it can be normalized.
+fn normalization_group(mut s: State, g: Gear, raw: bgpu_hal.Buffer, label: str, size: u64, usage: u64) -> Option<bgpu_hal.BindGroup> needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    if usage & bgpu_types.BufferUsages.QUERY_RESOLVE == 0 { return .None }
+    let .Some(n) = s.internals.normalizer else { return .None }
+    if size > s.facts.adapter_limits.max_storage_buffer_binding_size { fail DeviceError.OutOfMemory }
+    let text = timestamp_bind_group_label(if label.is_empty() { .None } else { .Some(label.clone()) })
+    .Some(try { internal_group(g, s.label(text), n.group_layout, raw, size)? } catch { e => fail s.hal_error(e) })
+}
+
+/// The groups that a buffer needs so that the arguments of indirect calls in it can be checked.
+fn validation_groups(s: State, g: Gear, raw: bgpu_hal.Buffer, size: u64, usage: u64) -> Option<ValidationGroups> needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    if usage & bgpu_types.BufferUsages.INDIRECT == 0 || size == 0 { return .None }
+    let .Some(v) = s.internals.indirect else { return .None }
+    let web = s.facts.info.backend is .BrowserWebGpu
+    if web && size < INDIRECT_DISPATCH_SRC_SIZE { return .None }
+    // Storage bindings in WebGPU must end on a whole word. Arguments can never use the trailing bytes.
+    let mask = if web { ~3u64 } else { std.u64.MAX }
+    let dispatch_size = indirect_dispatch_binding_size(size, s.facts.limits) & mask
+    let dispatch = try { internal_group(g, s.label(INDIRECT_DISPATCH_SRC_BIND_GROUP_LABEL), v.dispatch_source, raw, dispatch_size)? } catch { e => fail DeviceError.from_hal(e) }
+    let draw_size = indirect_draw_binding_size(size, s.facts.adapter_limits) & mask
+    let draw = try { internal_group(g, s.label(INDIRECT_DRAW_SRC_BIND_GROUP_LABEL), v.draw_source, raw, draw_size)? } catch { e => {
+        g.hal.destroy_bind_group(dispatch)
+        fail DeviceError.from_hal(e)
+    } }
+    .Some(ValidationGroups { dispatch, draw })
+}

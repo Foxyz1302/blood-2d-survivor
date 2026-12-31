@@ -1,0 +1,298 @@
+/// Turning what a bundle encoder took down into a bundle: the same checks as in a pass, but what comes out is a list of
+/// calls to the hal without any that change nothing.
+namespace bgpu_core
+
+/// A call to the hal, with everything it needs. What it names is held by the bundle.
+@derive(Copy) enum BundleCall {
+    SetPipeline(bgpu_hal.RenderPipeline),
+    /// `offsets` is how many of [[RenderBundle.offsets]] are its. `at` is the group in its table.
+    SetGroup { layout: bgpu_hal.PipelineLayout, group: bgpu_hal.BindGroup, index: u32, offsets: u32, at: u32 },
+    /// `at` is the buffer in its table.
+    SetVertexBuffer { slot: u32, at: u32, binding: bgpu_hal.BufferBinding },
+    SetIndexBuffer { format: bgpu_types.IndexFormat, at: u32, binding: bgpu_hal.BufferBinding },
+    SetImmediates { layout: bgpu_hal.PipelineLayout, words: u32 },
+    Draw { first_vertex: u32, vertices: u32, first_instance: u32, instances: u32 },
+    DrawIndexed { first_index: u32, indices: u32, base_vertex: i32, first_instance: u32, instances: u32 },
+    DrawIndirect { at: u32, offset: u64, family: DrawCommandFamily, limit: u64, instance_limit: u64 },
+    PushGroup(u32),
+    PopGroup,
+    Marker(u32),
+}
+
+struct RenderBundle {
+    label: str = ""
+    target: BundleTarget = BundleTarget {}
+    calls: Vec<BundleCall> = []
+    offsets: Vec<u32> = []
+    words: Vec<u32> = []
+    text: str = ""
+    /// How it uses each buffer, and the textures of each bind group.
+    buffers: Vec<BufferUse> = []
+    textures: Vec<TextureUse> = []
+    /// What it reads that may never have been written.
+    buffer_inits: Vec<BufferInitAction> = []
+    texture_inits: Vec<TextureInitAction> = []
+    /// The acceleration structures that its shaders may read.
+    tlases: Vec<u32> = []
+    /// How many things had been destroyed when all that it names was last seen to be there. At first that was never: it may
+    /// have been made of what was already destroyed.
+    destroys: Option<u64> = .None
+    held: Held = Held {}
+}
+
+/// A bundle as it is made.
+priv struct BundleProgress {
+    out: RenderBundle
+    state: PassState
+    number: u64
+    pipeline: Option<u32> = .None
+    vertex: VertexSlots = VertexSlots {}
+    index: VertexSlot = VertexSlot {}
+    index_format: Option<bgpu_types.IndexFormat> = .None
+    is_index_dirty: bool = false
+    debug_depth: u32 = 0
+    offsets: u64 = 0
+    words: u64 = 0
+}
+
+priv fn make_bundle(mut s: State, g: Gear, label: str, target: BundleTarget, t: RenderTape, error: Option<RenderBundleError>) -> RenderBundle needs { bgpu_hal.Gpu } fails { RenderBundleError } {
+    if !s.valid { fail RenderBundleError { scope: .Bundle, inner: .Device(.Lost) } }
+    s.pass_number += 1
+    // Whatever is held by this one is marked with this number.
+    s.mark += 1
+    let p = BundleProgress { out: RenderBundle { label: label.clone(), target, text: t.more.text.clone() }, state: s.new_pass(), number: s.pass_number }
+    let failed: Option<RenderBundleError> = .None
+    let clock: u64 = 0
+    for c in t.commands {
+        if c is .Clock(now) {
+            clock = now
+            continue
+        }
+        try { add_bundle_command(mut s, g, mut p, t, c, clock)? } catch { inner => {
+            failed = .Some(RenderBundleError { scope: c.scope(t), inner: move inner })
+            break
+        } }
+    }
+    if failed.is_none() && error is .Some(e) { failed = .Some(e.clone()) }
+    if failed.is_none() && p.debug_depth != 0 { failed = .Some(RenderBundleError { scope: .Bundle, inner: .DebugGroup(.MissingPop) }) }
+    let BundleProgress { out, state, .. } = move p
+    if failed.is_none() {
+        for i in state.buffers.indices() {
+            out.buffers.push(BufferUse { index: i, state: state.buffers.get(i) })
+            out.held.buffers.push(i)
+        }
+        s.hold_held(out.held)
+    }
+    s.recycle_pass(move state)
+    if move failed is .Some(e) { fail e }
+    out
+}
+
+/// The index of what a command names, which has to be valid and of this device.
+priv fn named(s: State, g: Gear, t: RenderTape, kind: ResourceKind, n: Name, clock: u64) -> u32 fails { RenderBundleErrorInner } {
+    if s.is_good(kind, n, clock) { return n.index }
+    let at = t.more.ref_of(n, s.facts.tag)
+    if s.find_at(kind, at, clock) is .Some(i) { fail RenderBundleErrorInner.RenderCommand(.InvalidResource(InvalidResource { res: s.ident(kind, i) })) }
+    match s.bad_id(g, kind, at, .None, true) {
+        .Device(e) => fail RenderBundleErrorInner.Device(e),
+        .Invalid(e) => fail RenderBundleErrorInner.RenderCommand(.InvalidResource(e)),
+        .Destroyed(e) => fail RenderBundleErrorInner.RenderCommand(.InvalidResource(InvalidResource { res: e.res.clone() })),
+    }
+}
+
+@cold priv fn command_error(move e: RenderCommandError) -> RenderBundleErrorInner { RenderBundleErrorInner.RenderCommand(move e) }
+priv fn conflict(s: State, e: UsageConflict) -> RenderBundleErrorInner { command_error(.ResourceUsageCompatibility(s.usage_error(e))) }
+
+priv fn add_bundle_command(mut s: State, g: Gear, mut p: BundleProgress, t: RenderTape, c: RenderCommand, clock: u64) fails { RenderBundleErrorInner } {
+    match c {
+        .SetPipeline(n) => set_bundle_pipeline(mut s, g, mut p, t, n, clock)?,
+        .SetGroup { index, offsets, group } => {
+            try { s.check_group_index(index)? } catch { x => fail command_error(.BindGroupIndexOutOfRange(x)) }
+            let i = named(s, g, t, .BindGroup, group, clock)?
+            let from_ = p.offsets
+            p.offsets += offsets.to_u64()
+            try { s.check_dynamic_offsets(index, i, t.offsets.view_of()[from_..p.offsets])? } catch { x => fail RenderBundleErrorInner.Bind(move x) }
+            if s.groups.items[i.to_u64()].merged_in != p.number {
+                try { p.state.merge_group(s, i)? } catch { x => fail conflict(s, x) }
+                s.groups.items[i.to_u64()].merged_in = p.number
+                p.out.textures.append_copy(s.groups.items[i.to_u64()].textures)
+                p.out.held.groups.push(i)
+            }
+            let x = s.groups.items[i.to_u64()]
+            p.state.binder.assign_group(index, i, x.layout ?? 0, t.offsets.view_of()[from_..p.offsets], x.late_sizes)
+        }
+        .ClearGroup { index, offsets } => {
+            try { s.check_group_index(index)? } catch { x => fail command_error(.BindGroupIndexOutOfRange(x)) }
+            p.offsets += offsets.to_u64()
+            try { p.state.clear_group(index, offsets)? } catch { x => fail RenderBundleErrorInner.Bind(move x) }
+        }
+        .SetVertexBuffer { slot, buffer, offset } => set_bundle_vertex_buffer(s, g, mut p, t, slot, buffer, offset, .None, clock)?,
+        .SetVertexBufferPart { slot, buffer, offset, size } => set_bundle_vertex_buffer(s, g, mut p, t, slot, buffer, offset, .Some(size), clock)?,
+        .ClearVertexBuffer { slot, offset, size } => {
+            try { check_no_vertex_buffer(s, slot, offset, size)? } catch { x => fail command_error(move x) }
+            p.vertex.take_away(slot)
+        }
+        .SetIndexBuffer { is_wide, buffer, offset } => set_bundle_index_buffer(s, g, mut p, t, buffer, if is_wide { .Uint32 } else { .Uint16 }, offset, .None, clock)?,
+        .SetIndexBufferPart { is_wide, buffer, offset, size } => set_bundle_index_buffer(s, g, mut p, t, buffer, if is_wide { .Uint32 } else { .Uint16 }, offset, .Some(size), clock)?,
+        .SetImmediates { offset, words } => {
+            let from_ = p.words
+            p.words += words.to_u64()
+            try {
+                check_immediates_alignment(offset, words.to_u64() * 4)?
+                p.state.set_immediates(s.facts.limits.max_immediate_size, offset, t.words.view_of()[from_..p.words])?
+            } catch { x => fail command_error(.ImmediateData(x)) }
+        }
+        .Draw { first_vertex, vertices, first_instance, instances } => {
+            let i = check_bundle_draw(s, mut p, .Draw)?
+            try {
+                p.vertex.limits.check_vertices(first_vertex, vertices)?
+                p.vertex.limits.check_instances(first_instance, instances)?
+            } catch { x => fail RenderBundleErrorInner.Draw(.Limit(x)) }
+            if instances == 0 || vertices == 0 { return }
+            flush_bundle(mut s, mut p, i, true)
+            p.out.calls.push(.Draw { first_vertex, vertices, first_instance, instances })
+        }
+        .DrawIndexed { first_index, indices, base_vertex, first_instance, instances } => {
+            let i = check_bundle_draw(s, mut p, .DrawIndexed)?
+            try {
+                check_indices(p.index_limit(), first_index, indices)?
+                p.vertex.limits.check_instances(first_instance, instances)?
+            } catch { x => fail RenderBundleErrorInner.Draw(.Limit(x)) }
+            if base_vertex != 0 && s.lacks_downlevel(bgpu_types.DownlevelFlags.BASE_VERTEX) is .Some(m) { fail RenderBundleErrorInner.MissingDownlevelFlags(m) }
+            if instances == 0 || indices == 0 { return }
+            p.flush_index(s)
+            flush_bundle(mut s, mut p, i, true)
+            p.out.calls.push(.DrawIndexed { first_index, indices, base_vertex, first_instance, instances })
+        }
+        .DrawIndirect { buffer, offset, family, .. } => add_bundle_indirect(mut s, g, mut p, t, buffer, offset, family, clock)?,
+        .PushGroup(n) => {
+            p.debug_depth += 1
+            p.out.calls.push(.PushGroup(n))
+        }
+        .PopGroup => {
+            if p.debug_depth == 0 { fail RenderBundleErrorInner.DebugGroup(.InvalidPop) }
+            p.debug_depth -= 1
+            p.out.calls.push(.PopGroup)
+        }
+        .Marker(n) => p.out.calls.push(.Marker(n)),
+        // A bundle encoder has no way to take these down.
+        .Clock(_) | .SetBlendConstant(_) | .SetStencilReference(_) | .SetViewport { .. } | .SetScissor(_) | .DrawMeshTasks { .. } | .DrawIndirectCount(_) | .WriteTimestamp { .. }
+            | .BeginOcclusion(_) | .EndOcclusion | .BeginStatistics { .. } | .EndStatistics | .ExecuteBundle(_) => (),
+    }
+}
+
+priv fn set_bundle_pipeline(mut s: State, g: Gear, mut p: BundleProgress, t: RenderTape, n: Name, clock: u64) fails { RenderBundleErrorInner } {
+    let i = n.index
+    if !s.render_pipelines.is_good(n, clock) {
+        // One that was made with errors has no targets, and wgpu tells that first.
+        let at = t.more.ref_of(n, s.facts.tag)
+        if s.find_at(.RenderPipeline, at, clock) is .Some(bad) { try { check_pipeline_fits(s, p.out.target.context, ReadOnlyAspects {}, bad)? } catch { e => fail command_error(move e) } }
+        i = named(s, g, t, .RenderPipeline, n, clock)?
+    }
+    let k = i.to_u64()
+    if s.render_pipelines.items[k].fits_in != p.number {
+        try { check_pipeline_fits(s, p.out.target.context, ReadOnlyAspects { depth: p.out.target.is_depth_read_only, stencil: p.out.target.is_stencil_read_only }, i)? } catch { e => fail command_error(move e) }
+        s.render_pipelines.items[k].fits_in = p.number
+        p.out.held.render_pipelines.push(i)
+    }
+    p.pipeline = .Some(i)
+    p.out.calls.push(.SetPipeline(s.render_pipelines.items[k].raw))
+    p.state.change_layout(s, s.render_pipelines.items[k].layout)
+    p.vertex.is_stale = true
+}
+
+priv fn set_bundle_vertex_buffer(s: State, g: Gear, mut p: BundleProgress, t: RenderTape, slot: u32, n: Name, offset: u64, size: Option<u64>, clock: u64) fails { RenderBundleErrorInner } {
+    let max = s.max_vertex_buffers()
+    if slot >= max { fail command_error(.VertexBufferIndexOutOfRange { index: slot, max }) }
+    let i = named(s, g, t, .Buffer, n, clock)?
+    try { p.state.buffers.merge_single(i, bgpu_types.BufferUses.VERTEX)? } catch { e => fail conflict(s, e) }
+    let x = try { check_vertex_binding(s, slot, i, offset, size)? } catch { e => fail command_error(move e) }
+    p.note_init(s, i, x.start, x.start + x.size)
+    p.vertex.put(slot, x)
+}
+
+priv fn set_bundle_index_buffer(s: State, g: Gear, mut p: BundleProgress, t: RenderTape, n: Name, format: bgpu_types.IndexFormat, offset: u64, size: Option<u64>, clock: u64) fails { RenderBundleErrorInner } {
+    let i = named(s, g, t, .Buffer, n, clock)?
+    try { p.state.buffers.merge_single(i, bgpu_types.BufferUses.INDEX)? } catch { e => fail conflict(s, e) }
+    let x = try { check_index_binding(s, i, format, offset, size)? } catch { e => fail command_error(move e) }
+    p.note_init(s, i, x.start, x.start + x.size)
+    let is_same = p.index_format is .Some(f) && f == format && p.index.buffer == i && p.index.start == x.start && p.index.size == x.size
+    if is_same { return }
+    p.index = x
+    p.index_format = .Some(format)
+    p.is_index_dirty = true
+}
+
+/// What was once written stays so, and need not be looked at again when the bundle runs.
+priv fn BundleProgress.note_init(mut p: BundleProgress, s: State, i: u32, start: u64, end: u64) {
+    let action = BufferInitAction { index: i, range: bgpu_hal.MemoryRange { start, end }, kind: .NeedsInitializedMemory }
+    if s.buffers.items[i.to_u64()].init.check_action(action) is .Some(a) { p.out.buffer_inits.push(a) }
+}
+
+priv fn BundleProgress.index_limit(p: BundleProgress) -> u64 { if p.index_format is .Some(f) { p.index.size / f.byte_size().to_u64() } else { 0 } }
+
+priv fn check_bundle_draw(s: State, mut p: BundleProgress, family: DrawCommandFamily) -> u32 fails { RenderBundleErrorInner } {
+    let .Some(i) = p.pipeline else { fail RenderBundleErrorInner.Draw(.MissingPipeline) }
+    try { check_draw_ready(s, p.state, p.vertex, i, DrawNeeds { family, index_format: p.index_format, checks_family: false })? } catch { e => fail RenderBundleErrorInner.Draw(move e) }
+    p.vertex.refresh(s.render_pipelines.items[i.to_u64()].vertex_steps)
+    i
+}
+
+priv fn BundleProgress.flush_index(mut p: BundleProgress, s: State) {
+    if !p.is_index_dirty { return }
+    p.is_index_dirty = false
+    let .Some(format) = p.index_format else { return }
+    p.out.calls.push(.SetIndexBuffer { format, at: p.index.buffer, binding: p.index.binding(s) })
+}
+
+fn VertexSlot.binding(x: VertexSlot, s: State) -> bgpu_hal.BufferBinding { bgpu_hal.BufferBinding { buffer: s.buffers.items[x.buffer.to_u64()].raw, offset: x.start, size: x.size } }
+
+/// Adds the calls for what has changed since the last draw.
+priv fn flush_bundle(mut s: State, mut p: BundleProgress, pipeline: u32, with_vertex: bool) {
+    while with_vertex && p.vertex.dirty != 0 {
+        let slot = p.vertex.dirty.trailing_zeros()
+        p.vertex.dirty = p.vertex.dirty & (p.vertex.dirty - 1)
+        let x = p.vertex.slots[slot.to_u64()]
+        p.out.calls.push(.SetVertexBuffer { slot, at: x.buffer, binding: x.binding(s) })
+    }
+    let l = s.render_pipelines.items[pipeline.to_u64()].layout.to_u64()
+    let layout = s.pipeline_layouts.items[l].raw
+    for i in p.state.binder.take_rebind_start()..s.pipeline_layouts.items[l].group_count {
+        let .Some(group) = p.state.binder.valid_group(i) else { continue }
+        let k = group.to_u64()
+        if s.groups.items[k].flushed_in != p.number {
+            for a in s.groups.items[k].buffer_inits { if s.buffers.items[a.index.to_u64()].init.check_action(a) is .Some(less) { p.out.buffer_inits.push(less) } }
+            p.out.texture_inits.append_copy(s.groups.items[k].texture_inits)
+            p.out.tlases.append_copy(s.groups.items[k].tlases)
+            s.groups.items[k].flushed_in = p.number
+        }
+        let offsets = p.state.binder.dynamic_offsets(i)
+        for o in offsets { p.out.offsets.push(o) }
+        p.out.calls.push(.SetGroup { layout, group: s.groups.items[k].raw, index: i, offsets: offsets.len().to_u32(), at: group })
+    }
+    if !p.state.immediates_dirty { return }
+    p.state.immediates_dirty = false
+    let n = std.num.min(p.state.immediates.len(), (s.pipeline_layouts.items[l].bound.immediate_size / 4).to_u64())
+    if n == 0 { return }
+    for i in 0..n { p.out.words.push(p.state.immediates[i]) }
+    p.out.calls.push(.SetImmediates { layout, words: n.to_u32() })
+}
+
+priv fn add_bundle_indirect(mut s: State, g: Gear, mut p: BundleProgress, t: RenderTape, n: Name, offset: u64, family: DrawCommandFamily, clock: u64) fails { RenderBundleErrorInner } {
+    let pipeline = check_bundle_draw(s, mut p, family)?
+    if s.lacks_downlevel(bgpu_types.DownlevelFlags.INDIRECT_EXECUTION) is .Some(m) { fail RenderBundleErrorInner.MissingDownlevelFlags(m) }
+    let i = named(s, g, t, .Buffer, n, clock)?
+    try { s.check_buffer_usage(i, bgpu_types.BufferUsages.INDIRECT)? } catch { e => fail command_error(.MissingBufferUsage(move e)) }
+    if offset % 4 != 0 { fail command_error(.UnalignedIndirectBufferOffset(offset)) }
+    let size = try { s.indirect_args_size(i, offset, 1, 1, family)? } catch { e => fail command_error(move e) }
+    p.note_init(s, i, offset, offset + size)
+    let limit = p.vertex.limits.vertex_limit
+    if family is .DrawIndexed {
+        p.flush_index(s)
+        limit = p.index_limit()
+    }
+    let state: u16 = if s.checks_draws(family) { bgpu_types.BufferUses.STORAGE_READ_ONLY } else { bgpu_types.BufferUses.INDIRECT }
+    try { p.state.buffers.merge_single(i, state)? } catch { e => fail conflict(s, e) }
+    flush_bundle(mut s, mut p, pipeline, true)
+    p.out.calls.push(.DrawIndirect { at: i, offset, family, limit, instance_limit: p.vertex.limits.instance_limit })
+}

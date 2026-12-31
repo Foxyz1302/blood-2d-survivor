@@ -1,0 +1,76 @@
+/// SPIR-V output. That it is what naga writes is checked by `tools/parity.sh`.
+namespace bnaga
+
+/// The words of `src`, or the text of the error.
+priv fn spirv(src: str, move o: bnaga.spv.Options, move entry: Option<EntryPointName>) -> Result<Vec<u32>, str> {
+    let m = try { lower(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)? } catch { e => return .Err(e.render(src, "test")) }
+    let info = try { validate(m, ValidationOptions { capabilities: CAP_ALL })? } catch { e => return .Err(e.report().render(src, "test")) }
+    try { .Ok(bnaga.spv.write(m, info, o, entry)?) } catch { e => .Err(e.text()) }
+}
+
+/// How many instructions `words` have with opcode `op`.
+priv fn count_op(words: Vec<u32>, op: u32) -> u32 {
+    let n: u32 = 0
+    let at: u64 = 5
+    while at < words.len() {
+        if words[at] & 0xFFFF == op { n += 1 }
+        at += (words[at] >> 16).to_u64()
+    }
+    n
+}
+
+priv const TRIANGLE: str = """
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i) - 1.0, f32(i & 1u), 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f { return vec4f(0.8, 0.0, 0.1, 1.0); }
+"""
+
+test "spirv has a header and every entry point" {
+    let .Ok(words) = spirv(TRIANGLE, bnaga.spv.Options { minor: 3 }, .None) else { return assert false }
+    assert words[0] == 0x0723_0203 && words[1] == 0x0001_0300 && words[4] == 0
+    // OpEntryPoint and OpFunction.
+    assert count_op(words, 15) == 2 && count_op(words, 54) == 2
+    // Ids start at 1 and stay below the bound.
+    assert words[3] > 1
+}
+
+test "spirv of one entry point leaves the other out" {
+    let entry = EntryPointName { stage: .Fragment, name: "fs" }
+    let .Ok(words) = spirv(TRIANGLE, bnaga.spv.Options {}, .Some(entry)) else { return assert false }
+    assert count_op(words, 15) == 1 && count_op(words, 54) == 1
+    let missing = spirv(TRIANGLE, bnaga.spv.Options {}, .Some(EntryPointName { stage: .Compute, name: "fs" }))
+    assert missing == Result<Vec<u32>, str>.Err("The requested entry point couldn't be found")
+}
+
+test "spirv checks bounds as asked" {
+    let src = """
+@group(0) @binding(0) var<storage, read_write> list: array<u32>;
+@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { list[i] = 1u; }
+"""
+    let checks = bnaga.back.BoundsChecks { buffer: .Restrict }
+    let .Ok(restricted) = spirv(src, bnaga.spv.Options { bounds: checks }, .None) else { return assert false }
+    let .Ok(trusted) = spirv(src, bnaga.spv.Options {}, .None) else { return assert false }
+    // OpArrayLength.
+    assert count_op(restricted, 68) == 1 && count_op(trusted, 68) == 0
+}
+
+test "spirv errors say what is missing" {
+    let src = """
+@group(1) @binding(2) var<uniform> x: vec4f;
+@compute @workgroup_size(1) fn main() { _ = x; }
+"""
+    assert spirv(src, bnaga.spv.Options { fake_missing_bindings: false }, .None)
+        == Result<Vec<u32>, str>.Err("mapping of ResourceBinding { group: 1, binding: 2 } is missing")
+    let halves = "enable f16; @compute @workgroup_size(1) fn main() { var x: f16; }"
+    assert spirv(halves, bnaga.spv.Options { capabilities: .Some([bnaga.spv.CAP_SHADER]) }, .None)
+        == Result<Vec<u32>, str>.Err("using 16 bit floating-point requires at least one of the capabilities [Float16], but none are available")
+}
+
+test "spirv refuses pointers it cannot pass" {
+    let src = """
+fn f(p: ptr<function, u32>) {}
+@compute @workgroup_size(1) fn main() { var x: array<u32, 4>; f(&x[1]); }
+"""
+    assert spirv(src, bnaga.spv.Options {}, .None) == Result<Vec<u32>, str>.Err("unimplemented pointers to part of a variable as function arguments")
+}

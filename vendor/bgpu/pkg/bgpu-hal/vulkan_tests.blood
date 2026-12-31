@@ -1,0 +1,240 @@
+/// The parts of the Vulkan back end that the examples do not reach. Those that need an adapter pass without one.
+namespace bgpu_hal.vulkan
+
+/// The pieces of a list, checked for holes and overlaps, and how many are in use.
+priv fn check_pieces(l: FreeList) -> u64 {
+    let used: u64 = 0
+    let allocated: u64 = 0
+    let covered: u64 = 0
+    for i in 0..l.chunks.len() {
+        if l.chunks[i].size == 0 { continue }
+        covered += l.chunks[i].size
+        if l.chunks[i].use_ != ChunkUse.Free {
+            used += 1
+            allocated += l.chunks[i].size
+        } else {
+            assert l.free.contains(i.to_u32())
+        }
+        let next = l.chunks[i].next
+        if next != 0 {
+            let n = next.to_u64() - 1
+            assert l.chunks[n].prev == i.to_u32() + 1
+            assert l.chunks[n].offset == l.chunks[i].offset + l.chunks[i].size
+        }
+    }
+    assert covered == l.size
+    assert allocated == l.allocated
+    used
+}
+
+test "a free list keeps its pieces apart and joins them again" {
+    let l = FreeList.new(1 << 20)
+    let live: Vec<Piece> = []
+    let sizes: Vec<u64> = []
+    let seed: u64 = 7
+    for step in 0..2000 {
+        seed = (seed * 1_103_515_245 + 12345) % 2_147_483_648
+        if seed % 5 < 3 || live.is_empty() {
+            let size = seed / 7 % 9000 + 1
+            let alignment: u64 = 1u64 << (seed / 13 % 9).to_u32()
+            let use_: ChunkUse = if seed / 3 % 2 == 0 { .Linear } else { .NonLinear }
+            let .Some(p) = l.take(size, alignment, use_, 1024, "x") else { continue }
+            assert p.offset % alignment == 0
+            for k in 0..live.len() { assert p.offset + size <= live[k].offset || live[k].offset + sizes[k] <= p.offset }
+            live.push(p)
+            sizes.push(size)
+        } else {
+            let at = seed / 11 % live.len()
+            l.release(live[at].chunk)
+            bgpu_hal.take_at(mut live, at)
+            bgpu_hal.take_at(mut sizes, at)
+        }
+        if step % 50 == 0 { assert check_pieces(l) == live.len() }
+    }
+    for p in live { l.release(p.chunk) }
+    assert l.is_empty() && check_pieces(l) == 0 && l.free.len() == 1
+}
+
+test "buffers and images do not share a page" {
+    let l = FreeList.new(4096)
+    let .Some(a) = l.take(100, 4, .Linear, 1024, "buffer") else { return assert false }
+    let .Some(b) = l.take(100, 4, .NonLinear, 1024, "image") else { return assert false }
+    let .Some(c) = l.take(100, 4, .NonLinear, 1024, "image") else { return assert false }
+    assert a.offset == 0 && b.offset == 1024 && c.offset == 1124
+    assert l.take(4000, 4, .Linear, 1024, "too much") is .None
+}
+
+test "block sizes follow the hints, in steps of 4 MB" {
+    provide { std.Log.Null } {
+        let p = AllocationSizes.from_memory_hints(.Performance)
+        assert p.block_size(false, 0) == 128 * MB && p.block_size(false, 1) == 256 * MB && p.block_size(false, 9) == 256 * MB
+        assert p.block_size(true, 0) == 64 * MB && p.block_size(true, 5) == 128 * MB
+        assert p.for_transient().block_size(false, 0) == 32 * MB && p.for_transient().block_size(false, 3) == 256 * MB
+        let m = AllocationSizes.from_memory_hints(.Manual { suballocated_device_memory_block_size: bgpu_types.U64Range { start: 10 * MB, end: 1000 * MB } })
+        assert m.block_size(false, 0) == 12 * MB && m.block_size(false, 7) == 256 * MB && m.block_size(true, 0) == 8 * MB && m.block_size(true, 7) == 256 * MB
+    }
+}
+
+test "semaphores of both kinds go together" {
+    let l = SemaphoreList {}
+    let stage = bgpu_vk.PipelineStageFlags.TOP_OF_PIPE
+    l.push(bgpu_vk.Semaphore { raw: 1 }, .None, stage)
+    assert !l.has_values
+    let other = SemaphoreList {}
+    other.push(bgpu_vk.Semaphore { raw: 2 }, .Some(5), stage)
+    l.append(mut other)
+    assert other.semaphores.is_empty() && l.has_values && l.values.len() == 2 && l.values[1] == 5
+    assert l.remove(bgpu_vk.Semaphore { raw: 1 }) && !l.remove(bgpu_vk.Semaphore { raw: 1 })
+    assert l.semaphores.len() == 1 && l.values[0] == 5
+}
+
+test "versions of drivers are understood" {
+    assert is_mesa_before_21_2("Mesa 21.1.4") && is_mesa_before_21_2("Mesa 9") && is_mesa_before_21_2("Mesa x.y")
+    assert !is_mesa_before_21_2("Mesa 21.2.0-devel") && !is_mesa_before_21_2("Mesa 24.0.1") && !is_mesa_before_21_2("535.1")
+    assert arm_driver_leaks_timeline_semaphores("v1.r45p0-01eac0") && !arm_driver_leaks_timeline_semaphores("v1.r46p0-01eac0")
+    assert arm_driver_leaks_timeline_semaphores("v1.g13p0-01eac0") && !arm_driver_leaks_timeline_semaphores("v1.g24p0-00eac0")
+    assert arm_driver_leaks_timeline_semaphores("something else")
+}
+
+priv fn test_instance() -> Option<bgpu_hal.Instance> needs { bgpu_hal.Gpu, std.Log } {
+    let options = bgpu_types.BackendOptions {}
+    let desc = bgpu_hal.InstanceDescriptor { name: "test", flags: bgpu_types.InstanceFlags.VALIDATION, memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds {}, backend_options: options }
+    try { .Some(bgpu_hal.Instance.init(.Vulkan, desc)?) } catch { bgpu_hal.InstanceError { .. } => .None }
+}
+
+/// Opens the first adapter, with or without timeline semaphores.
+priv fn test_device(i: bgpu_hal.Instance, timeline: bool) -> Option<(Device, Queue)> needs { bgpu_hal.Gpu, std.Log } {
+    let .Vulkan(v) = i else { return .None }
+    let physical = try { v.shared.raw.enumerate_physical_devices()? } catch { bgpu_vk.Error { .. } => return .None }
+    if physical.is_empty() { return .None }
+    let .Some((adapter, described)) = v.shared.expose_adapter(physical[0]) else { return .None }
+    if !timeline { adapter.private_caps.timeline_semaphores = false }
+    try { .Some(adapter.open_device(described.features, described.capabilities.limits, .MemoryUsage, 0, Additions {})?) } catch {
+        e => {
+            std.Log.error(e.text())
+            .None
+        }
+    }
+}
+
+/// Submits nothing 100 times, with waits in between. Gives what the fence has reached.
+priv fn count_on(device: Device, queue: Queue, timeline: bool) -> u64 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let fence = device.create_fence()?
+    assert (fence.entry == 0) == timeline
+    let commands: [bgpu_hal.CommandBuffer; 0] = []
+    let textures: [bgpu_hal.SurfaceTexture; 0] = []
+    for value in 1u64..101 {
+        queue.submit(commands, textures, fence, value)?
+        if value % 7 == 0 { assert device.wait(fence, value - 3, .None)? }
+    }
+    assert device.wait(fence, 100, .None)? && device.wait(fence, 1, .Some(std.time.nanos(0)))?
+    let reached = device.get_fence_value(fence)?
+    queue.wait_for_idle()?
+    device.destroy_fence(fence)
+    reached
+}
+
+/// The same on a device of either kind, or `.None` without Vulkan.
+priv fn count_submissions(timeline: bool) -> Option<u64> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(i) = test_instance() else { return .None }
+    let reached: Result<u64, bgpu_hal.DeviceError> = .Ok(100)
+    match test_device(i, timeline) {
+        .None => ()
+        .Some(o) => {
+            let (device, queue) = move o
+            reached = try count_on(device, queue, timeline)
+            Queue.close(move queue)
+            Device.close(move device)
+        }
+    }
+    bgpu_hal.Instance.close(move i)
+    .Some((move reached)?)
+}
+
+test "fences count with timeline semaphores and without them" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        assert (count_submissions(true)? ?? 100) == 100
+        assert (count_submissions(false)? ?? 100) == 100
+    } }
+}
+
+/// Makes and frees many bind groups in no order, and samplers alike.
+priv fn churn(d: Device) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let entries: [bgpu_types.BindGroupLayoutEntry; 1] = [bgpu_types.BindGroupLayoutEntry { binding: 3, visibility: bgpu_types.ShaderStages.FRAGMENT, ty: .Sampler(.Filtering) }]
+    let layout = d.create_bind_group_layout(bgpu_hal.BindGroupLayoutDescriptor { entries })?
+    let twin = d.create_bind_group_layout(bgpu_hal.BindGroupLayoutDescriptor { entries })?
+    let sampler = d.create_sampler(bgpu_hal.SamplerDescriptor {})?
+    let same = d.create_sampler(bgpu_hal.SamplerDescriptor {})?
+    let other = d.create_sampler(bgpu_hal.SamplerDescriptor { mag_filter: .Linear })?
+    if sampler.entry != 0 { assert sampler == same && sampler.raw != other.raw }
+
+    let samplers: [bgpu_hal.Sampler; 1] = [sampler]
+    let bound: [bgpu_hal.BindGroupEntry; 1] = [bgpu_hal.BindGroupEntry { binding: 3, resource_index: 0 }]
+    let buffers: [bgpu_hal.BufferBinding; 0] = []
+    let textures: [bgpu_hal.TextureBinding; 0] = []
+    let structures: [bgpu_hal.AccelerationStructure; 0] = []
+    let external: [bgpu_hal.ExternalTextureBinding; 0] = []
+    let desc = bgpu_hal.BindGroupDescriptor { layout, buffers, samplers, textures, entries: bound, acceleration_structures: structures, external_textures: external }
+    let live: Vec<bgpu_hal.BindGroup> = []
+    let seed: u64 = 3
+    for step in 0..3000 {
+        seed = (seed * 1_103_515_245 + 12345) % 2_147_483_648
+        // It grows for the first half, and shrinks for the second.
+        if live.is_empty() || (seed / 5 % 10 < 8) == (step < 1500) {
+            live.push(d.create_bind_group(desc)?)
+        } else {
+            let at = seed / 11 % live.len()
+            d.destroy_bind_group(live[at])
+            bgpu_hal.take_at(mut live, at)
+        }
+        let n = live.len().to_u32()
+        std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| {
+            assert a.buckets.len() == 1 && a.buckets[0].layouts == 2 && a.buckets[0].allocated_sets == n
+            let available: u32 = 0
+            for p in a.buckets[0].pools { available += a.pools[p.to_u64()].available }
+            assert a.buckets[0].available_sets == available
+        })
+    }
+    for g in live { d.destroy_bind_group(g) }
+    std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| { assert a.buckets[0].pools.len() == 1 })
+    for x in [sampler, same, other] { d.destroy_sampler(x) }
+    std.sync.Shared.with_mutex(d.samplers, |mut c: SamplerCache| { assert c.samplers.len() == 0 && c.keys.len() == 0 })
+    d.destroy_bind_group_layout(layout)
+    d.destroy_bind_group_layout(twin)
+    std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| { assert a.keys.len() == 0 && a.free_pools.len() == a.pools.len() })
+}
+
+/// Whether `churn` goes well on this machine, or there is no Vulkan to try it with.
+priv fn churns() -> bool needs { bgpu_hal.Gpu, std.Log } {
+    let .Some(i) = test_instance() else { return true }
+    let done: Result<(), bgpu_hal.DeviceError> = .Ok(())
+    match test_device(i, true) {
+        .None => ()
+        .Some(o) => {
+            let (device, queue) = move o
+            done = try churn(device)
+            Queue.close(move queue)
+            Device.close(move device)
+        }
+    }
+    bgpu_hal.Instance.close(move i)
+    done is .Ok(_)
+}
+
+test "descriptor pools grow and shrink, and samplers are shared" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } { assert churns() } }
+}
+
+test "SPIR-V runtime checks preserve device bounds and task limits unless disabled" {
+    let limits = bnaga.back.TaskDispatchLimits { max_mesh_workgroups_per_dim: 9, max_mesh_workgroups_total: 12 }
+    let o = bnaga.spv.Options { bounds: bnaga.back.BoundsChecks { index: .Restrict }, task_dispatch_limits: .Some(limits) }
+    apply_runtime_checks(mut o, bgpu_types.ShaderRuntimeChecks.checked())
+    assert o.bounds.index is .Restrict && o.task_dispatch_limits == .Some(limits)
+    assert o.force_loop_bounding && o.int_div_checks && o.ray_query_initialization_tracking
+    apply_runtime_checks(mut o, bgpu_types.ShaderRuntimeChecks { force_loop_bounding: false, int_div_checks: false })
+    assert !o.force_loop_bounding && !o.int_div_checks && o.ray_query_initialization_tracking
+    assert o.bounds.index is .Restrict && o.task_dispatch_limits == .Some(limits)
+    apply_runtime_checks(mut o, bgpu_types.ShaderRuntimeChecks.unchecked())
+    assert o.bounds.index is .Unchecked && o.task_dispatch_limits.is_none()
+    assert !o.force_loop_bounding && !o.int_div_checks && !o.ray_query_initialization_tracking
+}

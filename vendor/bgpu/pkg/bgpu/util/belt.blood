@@ -1,0 +1,119 @@
+/// A staging belt: memory to send data to buffers with, used again and again.
+namespace bgpu
+
+/// Writes to buffers from inside an encoder, so that each write comes after the commands before it, unlike
+/// [[Device.write_buffer]]. Its memory is kept from one submission to the next.
+///
+/// ```blood
+/// belt.write_buffer(device, mut encoder, uniforms, 0, data)
+/// belt.finish(device)
+/// device.submit([encoder.finish()])
+/// belt.recall(device)
+/// ```
+pub struct StagingBelt {
+    priv chunk_size: u64
+    priv usage: u64
+    /// Mapped, and with some room left.
+    priv active: Vec<Chunk> = []
+    /// To be submitted.
+    priv closed: Vec<Chunk> = []
+    /// Waiting for the GPU to finish with them.
+    priv recalled: Vec<Chunk> = []
+    /// Mapped and empty.
+    priv free: Vec<Chunk> = []
+    priv grew_since_recall: bool = false
+}
+@derive(Copy) priv struct Chunk { buffer: Buffer, offset: u64 = 0, used_since_recall: bool = false }
+
+/// `chunk_size` is best a few times what is written between submissions, and as large as the largest write. A `usage`
+/// other than `COPY_SRC` needs `Features.MAPPABLE_PRIMARY_BUFFERS`.
+pub fn StagingBelt.new(chunk_size: u64, usage: u64 = bgpu_types.BufferUsages.COPY_SRC) -> StagingBelt { StagingBelt { chunk_size, usage: usage | bgpu_types.BufferUsages.MAP_WRITE } }
+
+/// Writes `data` to `target` when the encoder gets here. `offset` and the length are multiples of 4.
+pub fn StagingBelt.write_buffer(mut b: StagingBelt, d: Device, mut e: CommandEncoder, target: Buffer, offset: u64, data: [u8]) needs { Gpu, std.Log } {
+    let (buffer, start) = b.allocate(d, data.len())
+    // It can only fail if the buffer could not be made, and that was told.
+    try { d.write_mapped(buffer, start, data)? } catch { why => std.Log.debug(why.message) }
+    e.copy_buffer_to_buffer(buffer, start, target, offset, .Some(data.len()))
+}
+
+/// Gives `size` bytes to write with [[Device.write_mapped]] and use until the next [[StagingBelt.finish]], as a buffer
+/// and an offset. `alignment` is a power of two.
+pub fn StagingBelt.allocate(mut b: StagingBelt, d: Device, size: u64, alignment: u64 = 4) -> (Buffer, u64) needs { Gpu, std.Log } {
+    if size == 0 || size % 4 != 0 { stop("StagingBelt allocation size $size must be a multiple of `COPY_BUFFER_ALIGNMENT`") }
+    if alignment == 0 || alignment & (alignment - 1) != 0 { stop("alignment must be a power of two, not $alignment") }
+    let align = std.num.max(alignment, 8)
+    for i in 0..b.active.len() {
+        if b.active[i].allocate(size, align) is .Some(at) { return (b.active[i].buffer, at) }
+    }
+    b.receive(d)
+    let chunk: Option<Chunk> = .None
+    for i in 0..b.free.len() {
+        if b.free[i].buffer.size >= size {
+            chunk = take_chunk(mut b.free, i)
+            break
+        }
+    }
+    let c = chunk ?? {
+        b.grew_since_recall = true
+        Chunk { buffer: d.create_buffer(label: "(wgpu internal) StagingBelt staging buffer", size: std.num.max(b.chunk_size, size), usage: b.usage, mapped_at_creation: true) }
+    }
+    let at = c.allocate(size, align) ?? 0
+    b.active.push(c)
+    (c.buffer, at)
+}
+
+priv fn Chunk.allocate(mut c: Chunk, size: u64, align: u64) -> Option<u64> {
+    let start = (c.offset + align - 1) & ~(align - 1)
+    if start + size > c.buffer.size { return .None }
+    c.offset = start + size
+    c.used_since_recall = true
+    .Some(start)
+}
+
+/// Makes what was written ready. To be done before the encoders that use it are submitted.
+pub fn StagingBelt.finish(mut b: StagingBelt, d: Device) needs { Gpu, std.Log } {
+    for c in b.active { d.unmap(c.buffer) }
+    b.closed.append_move(std.mem.take(mut b.active))
+}
+
+/// Does as [[StagingBelt.finish]], and asks for the memory back when the command buffer of `e` is submitted, so that
+/// [[StagingBelt.recall]] is not needed. All that uses the memory has to be in `e`, or in what is submitted before.
+pub fn StagingBelt.finish_and_recall_on_submit(mut b: StagingBelt, d: Device, mut e: CommandEncoder) needs { Gpu, std.Log } {
+    b.finish(d)
+    b.receive(d)
+    for c in b.closed { e.map_buffer_on_submit(c.buffer, .Write) }
+    b.recalled.append_move(std.mem.take(mut b.closed))
+}
+
+/// Asks for the memory back. To be done after those encoders are submitted.
+pub fn StagingBelt.recall(mut b: StagingBelt, d: Device) needs { Gpu, std.Log } {
+    b.receive(d)
+    for c in b.closed { let _ = d.map_async(c.buffer, .Write) }
+    b.recalled.append_move(std.mem.take(mut b.closed))
+}
+
+priv fn StagingBelt.receive(mut b: StagingBelt, d: Device) {
+    let i: u64 = 0
+    while i < b.recalled.len() {
+        if d.map_status(b.recalled[i].buffer) is .Mapped(_) {
+            let .Some(c) = take_chunk(mut b.recalled, i) else { return }
+            c.offset = 0
+            b.free.push(c)
+        } else { i += 1 }
+    }
+}
+
+/// Takes one out, and puts the last in its place.
+priv fn take_chunk(mut all: Vec<Chunk>, i: u64) -> Option<Chunk> { try { .Some(all.swap_remove(i)?) } catch { std.NotFound => .None } }
+
+/// Lets go of the memory that was not needed since the last time this was called, if some had to be made meanwhile.
+pub fn StagingBelt.discard_free_chunks(mut b: StagingBelt, d: Device) needs { Gpu } {
+    b.receive(d)
+    let kept: Vec<Chunk> = []
+    for c in b.free {
+        if b.grew_since_recall && !c.used_since_recall { d.drop(c.buffer) } else { kept.push(Chunk { buffer: c.buffer, offset: c.offset }) }
+    }
+    b.free = move kept
+    b.grew_since_recall = false
+}

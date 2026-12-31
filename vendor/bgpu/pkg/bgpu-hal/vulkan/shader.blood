@@ -1,0 +1,170 @@
+/// Shader modules, and the SPIR-V that pipelines are made from.
+namespace bgpu_hal.vulkan
+
+/// A module that waits for a pipeline to say which entry point it needs, and with what constants.
+struct ShaderSource { shader: bgpu_hal.NagaShader, checks: bgpu_types.ShaderRuntimeChecks }
+
+/// The modules that wait. Each is shared, so that it can be compiled without holding the lock.
+linear struct ShaderTable { items: Vec<Option<std.sync.Shared<ShaderSource>>>, free: Vec<u32> }
+
+priv fn release_source(move s: Option<std.sync.Shared<ShaderSource>>) {
+    match move s {
+        .Some(x) => std.sync.Shared.release(move x),
+        .None => (),
+    }
+}
+
+fn ShaderTable.new() -> ShaderTable { ShaderTable { items: Vec.new_linear(), free: [] } }
+
+fn ShaderTable.close(move t: ShaderTable) {
+    let ShaderTable { items, .. } = move t
+    items.drain_with(|move x: Option<std.sync.Shared<ShaderSource>>| { release_source(move x) })
+}
+
+fn ShaderTable.insert(mut t: ShaderTable, move s: ShaderSource) -> u32 {
+    let shared = std.sync.Shared.new(move s)
+    if t.free.try_pop() is .Some(at) {
+        release_source(std.mem.replace(mut t.items[at.to_u64()], .Some(move shared)))
+        return at + 1
+    }
+    t.items.push_linear(.Some(move shared))
+    t.items.len().to_u32()
+}
+
+fn ShaderTable.get(t: ShaderTable, entry: u32) -> Option<std.sync.Shared<ShaderSource>> {
+    if t.items[entry.to_u64() - 1] is .Some(s) { return .Some(s.share()) }
+    .None
+}
+
+fn ShaderTable.remove(mut t: ShaderTable, entry: u32) {
+    release_source(std.mem.replace(mut t.items[entry.to_u64() - 1], .None))
+    t.free.push(entry - 1)
+}
+
+fn Context.create_shader_module(c: Context, words: [u32], label: Option<view str>) -> bgpu_vk.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let info = bgpu_vk.ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: bgpu_vk.At.u32_slice(words) }
+    let raw = try { c.raw.create_shader_module(info)? } catch { e => fail oom_error(e) }
+    c.set_label(bgpu_vk.ObjectType.SHADER_MODULE, raw.raw, label)
+    raw
+}
+
+/// How to write `s`, before a pipeline has its say.
+priv fn Device.options_for(d: Device, s: bgpu_hal.NagaShader, checks: bgpu_types.ShaderRuntimeChecks) -> bnaga.spv.Options {
+    let o = d.naga_options.clone()
+    if s.debug_source is .Some(text) { o.source = .Some(bnaga.spv.Source { file_name: text.file_name.clone(), text: text.source_code.clone() }) }
+    apply_runtime_checks(mut o, checks)
+    o
+}
+
+/// Both eager and per-entry-point compilation start with the device's robustness settings.
+fn apply_runtime_checks(mut o: bnaga.spv.Options, checks: bgpu_types.ShaderRuntimeChecks) {
+    if !checks.bounds_checks { o.bounds = bnaga.back.BoundsChecks {} }
+    o.force_loop_bounding = checks.force_loop_bounding
+    o.int_div_checks = checks.int_div_checks
+    o.ray_query_initialization_tracking = checks.ray_query_initialization_tracking
+    if !checks.task_shader_dispatch_tracking { o.task_dispatch_limits = .None }
+}
+
+fn Device.create_shader_module(d: Device, desc: bgpu_hal.ShaderModuleDescriptor, move shader: bgpu_hal.ShaderInput) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    match move shader {
+        .Naga(s) => {
+            if d.c.workarounds.separate_entry_points || !s.module.overrides.is_empty() {
+                let source = ShaderSource { shader: move s, checks: desc.runtime_checks }
+                let entry = std.sync.Shared.with_mutex(d.shaders, |mut t: ShaderTable| -> u32 { t.insert(move source) })
+                return bgpu_hal.ShaderModule { entry }
+            }
+            let words = try { bnaga.spv.write(s.module, s.info, d.options_for(s, desc.runtime_checks), .None)? } catch { e => fail bgpu_hal.ShaderError.Compilation(e.text()) }
+            let raw = try { d.c.create_shader_module(words, desc.label)? } catch { e => fail bgpu_hal.ShaderError.Device(e) }
+            bgpu_hal.ShaderModule { raw: raw.raw }
+        }
+        .SpirV(words) => {
+            let raw = try { d.c.create_shader_module(words, desc.label)? } catch { e => fail bgpu_hal.ShaderError.Device(e) }
+            bgpu_hal.ShaderModule { raw: raw.raw }
+        }
+        _ => {
+            usage_error("Vulkan takes shaders from naga or as SPIR-V")
+            fail bgpu_hal.ShaderError.Device(.Unexpected)
+        }
+    }
+}
+
+fn Device.destroy_shader_module(d: Device, module: bgpu_hal.ShaderModule) needs { bgpu_hal.Gpu } {
+    if module.entry != 0 {
+        std.sync.Shared.with_mutex(d.shaders, |mut t: ShaderTable| { t.remove(module.entry) })
+    } else {
+        d.c.raw.destroy_shader_module(bgpu_vk.ShaderModule { raw: module.raw })
+    }
+}
+
+/// The stages of a pipeline while it is made. `CStrings` keeps their names, and `temporary` the modules only this
+/// pipeline uses.
+struct Stages {
+    infos: Vec<bgpu_vk.PipelineShaderStageCreateInfo> = []
+    names: bgpu_vk.CStrings
+    temporary: Vec<bgpu_vk.ShaderModule> = []
+    bindings: Vec<bnaga.spv.Remapping>
+}
+
+/// Stages whose shaders use the bindings of `layout`.
+fn Device.stages(d: Device, layout: bgpu_hal.PipelineLayout) -> Stages {
+    let bindings = std.sync.Shared.with_mutex(d.pipeline_layouts, |mut s: bgpu_hal.Slab<Vec<bnaga.spv.Remapping>>| -> Vec<bnaga.spv.Remapping> {
+        if s.items[layout.entry.to_u64() - 1] is .Some(b) { b.clone() } else { [] }
+    })
+    Stages { names: bgpu_vk.CStrings.new(), bindings: move bindings }
+}
+
+/// Destroys what only the making of the pipeline needed.
+fn Stages.destroy(s: Stages, c: Context) needs { bgpu_hal.Gpu } {
+    for m in s.temporary { c.raw.destroy_shader_module(m) }
+    bgpu_vk.keep(s.names)
+}
+
+/// Writes the names' addresses, once there are no more to come, and gives the address of the first stage.
+fn Stages.finish(mut s: Stages) -> bgpu_vk.PipelineShaderStageCreateInfoPtr needs { bgpu_hal.Gpu } {
+    for i in 0..s.infos.len() { s.infos[i].p_name = s.names.at(i) }
+    bgpu_vk.At.pipeline_shader_stage_create_info_slice(s.infos)
+}
+
+/// The SPIR-V of one entry point.
+priv fn Device.compile_source(d: Device, source: ShaderSource, stage: bgpu_hal.ProgrammableStage, kind: bnaga.ShaderStage, bindings: Vec<bnaga.spv.Remapping>) -> Vec<u32> fails { bgpu_hal.PipelineError } {
+    let o = d.options_for(source.shader, source.checks)
+    if !bindings.is_empty() { o.bindings = bindings.clone() }
+    if !stage.zero_initialize_workgroup_memory {
+        o.zero_initialize = .None
+    } else if kind is .Task | .Mesh && d.c.workarounds.polyfill_mesh_task_workgroup_zero_init && o.zero_initialize == bnaga.spv.ZeroInitialize.Native {
+        o.zero_initialize = .Polyfill
+    }
+
+    let stages = bgpu_hal.map_naga_stage(kind)
+    let entry = bnaga.EntryPointName { stage: kind, name: stage.entry_point.to_owned() }
+    let special = try { bnaga.specialize(source.shader.module, .Some(entry.clone()), stage.constants)? } catch {
+        e => fail bgpu_hal.PipelineError.PipelineConstants { stages, why: e.text() }
+    }
+    try {
+        match special {
+            .Some(s) => bnaga.spv.write(s.module, s.info, move o, .Some(move entry))?,
+            .None => bnaga.spv.write(source.shader.module, source.shader.info, move o, .Some(move entry))?,
+        }
+    } catch { e => fail bgpu_hal.PipelineError.Linkage { stages, why: e.text() } }
+}
+
+/// Compiles a stage, if it has not been, and adds it. Gives its place among the stages.
+fn Stages.add(mut s: Stages, d: Device, stage: bgpu_hal.ProgrammableStage, kind: bnaga.ShaderStage) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let module = bgpu_vk.ShaderModule { raw: stage.module.raw }
+    if stage.module.entry != 0 {
+        let found = std.sync.Shared.with_mutex(d.shaders, |mut t: ShaderTable| -> Option<std.sync.Shared<ShaderSource>> { t.get(stage.module.entry) })
+        let .Some(shared) = move found else { fail bgpu_hal.PipelineError.Device(.Unexpected) }
+        let result = std.sync.Shared.with(shared, |source: ShaderSource| -> Result<Vec<u32>, bgpu_hal.PipelineError> {
+            try d.compile_source(source, stage, kind, s.bindings)
+        })
+        std.sync.Shared.release(move shared)
+        let words = (move result)?
+        module = try { d.c.create_shader_module(words, .None)? } catch { e => fail bgpu_hal.PipelineError.Device(e) }
+        s.temporary.push(module)
+    }
+    let info = bgpu_vk.PipelineShaderStageCreateInfo { stage: map_shader_stage(bgpu_hal.map_naga_stage(kind)), module }
+    if has(d.c.features, bgpu_types.Features.SUBGROUP) { info.flags = bgpu_vk.PipelineShaderStageCreateFlags.ALLOW_VARYING_SUBGROUP_SIZE }
+    s.names.push(stage.entry_point)
+    s.infos.push(info)
+    s.infos.len().to_u32() - 1
+}

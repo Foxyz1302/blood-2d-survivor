@@ -1,0 +1,79 @@
+/// The errors of every part of bnaga as naga shows them on top of their source.
+namespace bnaga
+
+/// A span as a person counts it: see [[Span.location]].
+@derive(Copy, Eq, Show)
+pub struct SourceLocation {
+    /// From 1.
+    pub line_number: u32
+    /// The byte of the line, from 1.
+    pub line_position: u32
+    /// The byte of the source, from 0.
+    pub offset: u32
+    /// In bytes.
+    pub length: u32
+}
+
+/// Where a span of `source` is.
+pub fn Span.location(s: Span, source: view str) -> SourceLocation requires s.start.to_u64() <= source.len() {
+    let line: u32 = 1
+    let line_start: u32 = 0
+    for i in 0..s.start {
+        if source.byte(i.to_u64()) == '\n' {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    SourceLocation { line_number: line, line_position: s.start - line_start + 1, offset: s.start, length: s.end - s.start }
+}
+
+/// What went wrong with a shader, whatever read it.
+pub enum ShaderFault {
+    Wgsl(bnaga.wgsl.Error)
+    Glsl(bnaga.glsl_in.ParseErrors)
+    Spirv(bnaga.spv_in.Error)
+    Validation(ValidationError)
+}
+
+/// An error of a shader with what it takes to show it.
+pub struct ShaderError {
+    pub source: str
+    pub label: Option<str> = .None
+    pub inner: ShaderFault
+}
+
+/// The message wgpu gives for it.
+pub fn ShaderError.text(e: ShaderError) -> str {
+    let label: str = if e.label is .Some(l) { l.clone() } else { "" }
+    match e.inner {
+        .Wgsl(x) => "\nShader '$label' parsing ${x.emit_to_string(e.source)}"
+        .Glsl(x) => "\nShader '$label' parsing ${x.emit_to_string(e.source)}"
+        .Spirv(x) => "\nShader '$label' parsing ${x.emit_to_string(e.source)}"
+        .Validation(x) => "\nShader validation ${x.emit_to_string_with_path(e.source, label)}"
+    }
+}
+
+/// The first place the error points at, if it points anywhere.
+pub fn ValidationError.location(e: ValidationError, source: view str) -> Option<SourceLocation> {
+    if source.is_empty() { return .None }
+    for l in e.labels {
+        if l.span != (Span {}) && l.span.start.to_u64() <= source.len() { return .Some(l.span.location(source)) }
+    }
+    .None
+}
+
+pub fn ValidationError.emit_to_string(e: ValidationError, source: view str) -> str { e.emit_to_string_with_path(source, "wgsl") }
+
+/// `path` is what the source is called.
+pub fn ValidationError.emit_to_string_with_path(e: ValidationError, source: view str, path: view str) -> str {
+    let labels = [bnaga.wgsl.Label { span: l.span, text: as_naga_names(l.text) } for l in e.labels]
+    bnaga.diag.emit(e.chain[0], labels, e.chain.slice(1, e.chain.len()), source, path)
+}
+
+/// A label that names a thing of the module, `Type [3]`, with the path naga gives it.
+priv fn as_naga_names(text: str) -> str {
+    for kind in ["Type [", "GlobalVariable [", "Expression [", "LocalVariable [", "Constant [", "Override [", "Function ["] {
+        if text.starts_with(kind) && text.ends_with("]") { return "naga::ir::$text" }
+    }
+    text.clone()
+}

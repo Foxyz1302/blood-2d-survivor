@@ -1,0 +1,306 @@
+/// What the interface says, as Metal says it.
+namespace bgpu_hal.metal
+
+fn map_texture_usage(format: bgpu_types.TextureFormat, usage: u32) -> bgpu_metal.MTLTextureUsage {
+    let out = bgpu_metal.MTLTextureUsage.Unknown
+    let targets = bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_READ | bgpu_types.TextureUses.STENCIL_WRITE
+    if usage & targets != 0 { out = out.or(bgpu_metal.MTLTextureUsage.RenderTarget) }
+    if usage & (bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE) != 0 { out = out.or(bgpu_metal.MTLTextureUsage.ShaderRead) }
+    if usage & (bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE) != 0 { out = out.or(bgpu_metal.MTLTextureUsage.ShaderWrite) }
+    // Its aspects are seen through views of other formats.
+    if format.is_combined_depth_stencil_format() { out = out.or(bgpu_metal.MTLTextureUsage.PixelFormatView) }
+    if usage & bgpu_types.TextureUses.STORAGE_ATOMIC != 0 { out = out.or(bgpu_metal.MTLTextureUsage.ShaderAtomic) }
+    out
+}
+
+fn map_texture_view_dimension(d: bgpu_types.TextureViewDimension) -> bgpu_metal.MTLTextureType {
+    match d {
+        .D1 => bgpu_metal.MTLTextureType.Type1D,
+        .D2 => bgpu_metal.MTLTextureType.Type2D,
+        .D2Array => bgpu_metal.MTLTextureType.Type2DArray,
+        .D3 => bgpu_metal.MTLTextureType.Type3D,
+        .Cube => bgpu_metal.MTLTextureType.TypeCube,
+        .CubeArray => bgpu_metal.MTLTextureType.TypeCubeArray,
+    }
+}
+
+fn map_compare_function(f: bgpu_types.CompareFunction) -> bgpu_metal.MTLCompareFunction {
+    match f {
+        .Never => bgpu_metal.MTLCompareFunction.Never,
+        .Less => bgpu_metal.MTLCompareFunction.Less,
+        .LessEqual => bgpu_metal.MTLCompareFunction.LessEqual,
+        .Equal => bgpu_metal.MTLCompareFunction.Equal,
+        .GreaterEqual => bgpu_metal.MTLCompareFunction.GreaterEqual,
+        .Greater => bgpu_metal.MTLCompareFunction.Greater,
+        .NotEqual => bgpu_metal.MTLCompareFunction.NotEqual,
+        .Always => bgpu_metal.MTLCompareFunction.Always,
+    }
+}
+
+fn map_filter_mode(f: bgpu_types.FilterMode) -> bgpu_metal.MTLSamplerMinMagFilter {
+    match f {
+        .Nearest => bgpu_metal.MTLSamplerMinMagFilter.Nearest,
+        .Linear => bgpu_metal.MTLSamplerMinMagFilter.Linear,
+    }
+}
+
+fn map_address_mode(a: bgpu_types.AddressMode) -> bgpu_metal.MTLSamplerAddressMode {
+    match a {
+        .Repeat => bgpu_metal.MTLSamplerAddressMode.Repeat,
+        .MirrorRepeat => bgpu_metal.MTLSamplerAddressMode.MirrorRepeat,
+        .ClampToEdge => bgpu_metal.MTLSamplerAddressMode.ClampToEdge,
+        .ClampToBorder => bgpu_metal.MTLSamplerAddressMode.ClampToBorderColor,
+    }
+}
+
+fn map_border_color(b: bgpu_types.SamplerBorderColor) -> bgpu_metal.MTLSamplerBorderColor {
+    match b {
+        .TransparentBlack => bgpu_metal.MTLSamplerBorderColor.TransparentBlack,
+        .OpaqueBlack => bgpu_metal.MTLSamplerBorderColor.OpaqueBlack,
+        .OpaqueWhite => bgpu_metal.MTLSamplerBorderColor.OpaqueWhite,
+        // `ADDRESS_MODE_CLAMP_TO_ZERO` is clamping to an edge that is transparent.
+        .Zero => bgpu_metal.MTLSamplerBorderColor.TransparentBlack,
+    }
+}
+
+fn map_primitive_topology(t: bgpu_types.PrimitiveTopology) -> (bgpu_metal.MTLPrimitiveTopologyClass, bgpu_metal.MTLPrimitiveType) {
+    match t {
+        .PointList => (bgpu_metal.MTLPrimitiveTopologyClass.Point, bgpu_metal.MTLPrimitiveType.Point),
+        .LineList => (bgpu_metal.MTLPrimitiveTopologyClass.Line, bgpu_metal.MTLPrimitiveType.Line),
+        .LineStrip => (bgpu_metal.MTLPrimitiveTopologyClass.Line, bgpu_metal.MTLPrimitiveType.LineStrip),
+        .TriangleList => (bgpu_metal.MTLPrimitiveTopologyClass.Triangle, bgpu_metal.MTLPrimitiveType.Triangle),
+        .TriangleStrip => (bgpu_metal.MTLPrimitiveTopologyClass.Triangle, bgpu_metal.MTLPrimitiveType.TriangleStrip),
+    }
+}
+
+fn map_color_write(mask: u32) -> bgpu_metal.MTLColorWriteMask {
+    let out = bgpu_metal.MTLColorWriteMask {}
+    if mask & bgpu_types.ColorWrites.RED != 0 { out = out.or(bgpu_metal.MTLColorWriteMask.Red) }
+    if mask & bgpu_types.ColorWrites.GREEN != 0 { out = out.or(bgpu_metal.MTLColorWriteMask.Green) }
+    if mask & bgpu_types.ColorWrites.BLUE != 0 { out = out.or(bgpu_metal.MTLColorWriteMask.Blue) }
+    if mask & bgpu_types.ColorWrites.ALPHA != 0 { out = out.or(bgpu_metal.MTLColorWriteMask.Alpha) }
+    out
+}
+
+fn map_blend_factor(f: bgpu_types.BlendFactor) -> bgpu_metal.MTLBlendFactor {
+    match f {
+        .Zero => bgpu_metal.MTLBlendFactor.Zero,
+        .One => bgpu_metal.MTLBlendFactor.One,
+        .Src => bgpu_metal.MTLBlendFactor.SourceColor,
+        .OneMinusSrc => bgpu_metal.MTLBlendFactor.OneMinusSourceColor,
+        .Dst => bgpu_metal.MTLBlendFactor.DestinationColor,
+        .OneMinusDst => bgpu_metal.MTLBlendFactor.OneMinusDestinationColor,
+        .SrcAlpha => bgpu_metal.MTLBlendFactor.SourceAlpha,
+        .OneMinusSrcAlpha => bgpu_metal.MTLBlendFactor.OneMinusSourceAlpha,
+        .DstAlpha => bgpu_metal.MTLBlendFactor.DestinationAlpha,
+        .OneMinusDstAlpha => bgpu_metal.MTLBlendFactor.OneMinusDestinationAlpha,
+        .Constant => bgpu_metal.MTLBlendFactor.BlendColor,
+        .OneMinusConstant => bgpu_metal.MTLBlendFactor.OneMinusBlendColor,
+        .SrcAlphaSaturated => bgpu_metal.MTLBlendFactor.SourceAlphaSaturated,
+        .Src1 => bgpu_metal.MTLBlendFactor.Source1Color,
+        .OneMinusSrc1 => bgpu_metal.MTLBlendFactor.OneMinusSource1Color,
+        .Src1Alpha => bgpu_metal.MTLBlendFactor.Source1Alpha,
+        .OneMinusSrc1Alpha => bgpu_metal.MTLBlendFactor.OneMinusSource1Alpha,
+    }
+}
+
+fn map_blend_op(o: bgpu_types.BlendOperation) -> bgpu_metal.MTLBlendOperation {
+    match o {
+        .Add => bgpu_metal.MTLBlendOperation.Add,
+        .Subtract => bgpu_metal.MTLBlendOperation.Subtract,
+        .ReverseSubtract => bgpu_metal.MTLBlendOperation.ReverseSubtract,
+        .Min => bgpu_metal.MTLBlendOperation.Min,
+        .Max => bgpu_metal.MTLBlendOperation.Max,
+    }
+}
+
+fn map_vertex_format(f: bgpu_types.VertexFormat) -> bgpu_metal.MTLVertexFormat {
+    match f {
+        .Unorm8 => bgpu_metal.MTLVertexFormat.UCharNormalized,
+        .Snorm8 => bgpu_metal.MTLVertexFormat.CharNormalized,
+        .Uint8 => bgpu_metal.MTLVertexFormat.UChar,
+        .Sint8 => bgpu_metal.MTLVertexFormat.Char,
+        .Unorm8x2 => bgpu_metal.MTLVertexFormat.UChar2Normalized,
+        .Snorm8x2 => bgpu_metal.MTLVertexFormat.Char2Normalized,
+        .Uint8x2 => bgpu_metal.MTLVertexFormat.UChar2,
+        .Sint8x2 => bgpu_metal.MTLVertexFormat.Char2,
+        .Unorm8x4 => bgpu_metal.MTLVertexFormat.UChar4Normalized,
+        .Snorm8x4 => bgpu_metal.MTLVertexFormat.Char4Normalized,
+        .Uint8x4 => bgpu_metal.MTLVertexFormat.UChar4,
+        .Sint8x4 => bgpu_metal.MTLVertexFormat.Char4,
+        .Unorm16 => bgpu_metal.MTLVertexFormat.UShortNormalized,
+        .Snorm16 => bgpu_metal.MTLVertexFormat.ShortNormalized,
+        .Uint16 => bgpu_metal.MTLVertexFormat.UShort,
+        .Sint16 => bgpu_metal.MTLVertexFormat.Short,
+        .Float16 => bgpu_metal.MTLVertexFormat.Half,
+        .Unorm16x2 => bgpu_metal.MTLVertexFormat.UShort2Normalized,
+        .Snorm16x2 => bgpu_metal.MTLVertexFormat.Short2Normalized,
+        .Uint16x2 => bgpu_metal.MTLVertexFormat.UShort2,
+        .Sint16x2 => bgpu_metal.MTLVertexFormat.Short2,
+        .Float16x2 => bgpu_metal.MTLVertexFormat.Half2,
+        .Unorm16x4 => bgpu_metal.MTLVertexFormat.UShort4Normalized,
+        .Snorm16x4 => bgpu_metal.MTLVertexFormat.Short4Normalized,
+        .Uint16x4 => bgpu_metal.MTLVertexFormat.UShort4,
+        .Sint16x4 => bgpu_metal.MTLVertexFormat.Short4,
+        .Float16x4 => bgpu_metal.MTLVertexFormat.Half4,
+        .Uint32 => bgpu_metal.MTLVertexFormat.UInt,
+        .Sint32 => bgpu_metal.MTLVertexFormat.Int,
+        .Float32 => bgpu_metal.MTLVertexFormat.Float,
+        .Uint32x2 => bgpu_metal.MTLVertexFormat.UInt2,
+        .Sint32x2 => bgpu_metal.MTLVertexFormat.Int2,
+        .Float32x2 => bgpu_metal.MTLVertexFormat.Float2,
+        .Uint32x3 => bgpu_metal.MTLVertexFormat.UInt3,
+        .Sint32x3 => bgpu_metal.MTLVertexFormat.Int3,
+        .Float32x3 => bgpu_metal.MTLVertexFormat.Float3,
+        .Uint32x4 => bgpu_metal.MTLVertexFormat.UInt4,
+        .Sint32x4 => bgpu_metal.MTLVertexFormat.Int4,
+        .Float32x4 => bgpu_metal.MTLVertexFormat.Float4,
+        .Unorm10_10_10_2 => bgpu_metal.MTLVertexFormat.UInt1010102Normalized,
+        .Snorm10_10_10_2 => bgpu_metal.MTLVertexFormat.Int1010102Normalized,
+        .Unorm8x4Bgra => bgpu_metal.MTLVertexFormat.UChar4Normalized_BGRA,
+        // No version of Metal has them, and the feature is never offered.
+        .Float64 | .Float64x2 | .Float64x3 | .Float64x4 => bgpu_metal.MTLVertexFormat.Invalid,
+    }
+}
+
+fn map_stencil_op(o: bgpu_types.StencilOperation) -> bgpu_metal.MTLStencilOperation {
+    match o {
+        .Keep => bgpu_metal.MTLStencilOperation.Keep,
+        .Zero => bgpu_metal.MTLStencilOperation.Zero,
+        .Replace => bgpu_metal.MTLStencilOperation.Replace,
+        .IncrementClamp => bgpu_metal.MTLStencilOperation.IncrementClamp,
+        .IncrementWrap => bgpu_metal.MTLStencilOperation.IncrementWrap,
+        .DecrementClamp => bgpu_metal.MTLStencilOperation.DecrementClamp,
+        .DecrementWrap => bgpu_metal.MTLStencilOperation.DecrementWrap,
+        .Invert => bgpu_metal.MTLStencilOperation.Invert,
+    }
+}
+
+/// How large an index is, and its type.
+@inline fn map_index_format(f: bgpu_types.IndexFormat) -> (u64, bgpu_metal.MTLIndexType) {
+    match f {
+        .Uint16 => (2, bgpu_metal.MTLIndexType.UInt16),
+        .Uint32 => (4, bgpu_metal.MTLIndexType.UInt32),
+    }
+}
+
+fn map_cull_mode(face: Option<bgpu_types.Face>) -> bgpu_metal.MTLCullMode {
+    match face {
+        .None => bgpu_metal.MTLCullMode.None,
+        .Some(.Front) => bgpu_metal.MTLCullMode.Front,
+        .Some(.Back) => bgpu_metal.MTLCullMode.Back,
+    }
+}
+
+@inline fn map_copy_extent(e: bgpu_hal.CopyExtent) -> bgpu_metal.MTLSize { bgpu_metal.MTLSize { width: e.width.to_u64(), height: e.height.to_u64(), depth: e.depth.to_u64() } }
+@inline fn map_origin(o: bgpu_types.Origin3d) -> bgpu_metal.MTLOrigin { bgpu_metal.MTLOrigin { x: o.x.to_u64(), y: o.y.to_u64(), z: o.z.to_u64() } }
+
+/// `ops` are `AttachmentOps` bits.
+fn map_store_action(ops: u8, resolves: bool) -> bgpu_metal.MTLStoreAction {
+    let stores = ops & bgpu_hal.AttachmentOps.STORE != 0
+    if resolves {
+        if stores { bgpu_metal.MTLStoreAction.StoreAndMultisampleResolve } else { bgpu_metal.MTLStoreAction.MultisampleResolve }
+    } else {
+        if stores { bgpu_metal.MTLStoreAction.Store } else { bgpu_metal.MTLStoreAction.DontCare }
+    }
+}
+
+/// `ops` are `AttachmentOps` bits.
+fn map_load_action(ops: u8) -> bgpu_metal.MTLLoadAction {
+    if ops & bgpu_hal.AttachmentOps.LOAD != 0 { return bgpu_metal.MTLLoadAction.Load }
+    if ops & bgpu_hal.AttachmentOps.LOAD_CLEAR != 0 { bgpu_metal.MTLLoadAction.Clear } else { bgpu_metal.MTLLoadAction.DontCare }
+}
+
+/// Copies of one aspect of a texture that has depth and stencil must say which.
+fn blit_option(format: bgpu_types.TextureFormat, aspect: u8) -> bgpu_metal.MTLBlitOption {
+    if !format.is_combined_depth_stencil_format() { return bgpu_metal.MTLBlitOption.None }
+    if aspect == bgpu_hal.FormatAspects.DEPTH { bgpu_metal.MTLBlitOption.DepthFromDepthStencil } else { bgpu_metal.MTLBlitOption.StencilFromDepthStencil }
+}
+
+fn map_render_stages(stages: u64) -> bgpu_metal.MTLRenderStages {
+    let out = bgpu_metal.MTLRenderStages {}
+    if stages & bgpu_types.ShaderStages.VERTEX != 0 { out = out.or(bgpu_metal.MTLRenderStages.Vertex) }
+    if stages & bgpu_types.ShaderStages.FRAGMENT != 0 { out = out.or(bgpu_metal.MTLRenderStages.Fragment) }
+    if stages & bgpu_types.ShaderStages.TASK != 0 { out = out.or(bgpu_metal.MTLRenderStages.Object) }
+    if stages & bgpu_types.ShaderStages.MESH != 0 { out = out.or(bgpu_metal.MTLRenderStages.Mesh) }
+    out
+}
+
+/// What shaders do with a resource that they find through an argument buffer.
+fn map_resource_usage(ty: bgpu_types.BindingType) -> bgpu_metal.MTLResourceUsage {
+    let both = bgpu_metal.MTLResourceUsage.Read.or(bgpu_metal.MTLResourceUsage.Write)
+    match ty {
+        .Texture { .. } => bgpu_metal.MTLResourceUsage.Sample,
+        .StorageTexture { access, .. } => match access {
+            .WriteOnly => bgpu_metal.MTLResourceUsage.Write,
+            .ReadOnly => bgpu_metal.MTLResourceUsage.Read,
+            .ReadWrite | .Atomic => both,
+        },
+        .Buffer { ty: .Storage { read_only: false }, .. } => both,
+        .Buffer { .. } | .AccelerationStructure { .. } => bgpu_metal.MTLResourceUsage.Read,
+        .Sampler(_) | .ExternalTexture => bgpu_metal.MTLResourceUsage {},
+    }
+}
+
+fn map_component_swizzle(s: bgpu_types.ComponentSwizzle) -> bgpu_metal.MTLTextureSwizzle {
+    match s {
+        .Zero => bgpu_metal.MTLTextureSwizzle.Zero,
+        .One => bgpu_metal.MTLTextureSwizzle.One,
+        .R => bgpu_metal.MTLTextureSwizzle.Red,
+        .G => bgpu_metal.MTLTextureSwizzle.Green,
+        .B => bgpu_metal.MTLTextureSwizzle.Blue,
+        .A => bgpu_metal.MTLTextureSwizzle.Alpha,
+    }
+}
+
+/// The same format for naga, which reads vertices itself.
+fn naga_vertex_format(f: bgpu_types.VertexFormat) -> bnaga.msl.VertexFormat {
+    match f {
+        .Uint8 => .Uint8,
+        .Uint8x2 => .Uint8x2,
+        .Uint8x4 => .Uint8x4,
+        .Sint8 => .Sint8,
+        .Sint8x2 => .Sint8x2,
+        .Sint8x4 => .Sint8x4,
+        .Unorm8 => .Unorm8,
+        .Unorm8x2 => .Unorm8x2,
+        .Unorm8x4 => .Unorm8x4,
+        .Snorm8 => .Snorm8,
+        .Snorm8x2 => .Snorm8x2,
+        .Snorm8x4 => .Snorm8x4,
+        .Uint16 => .Uint16,
+        .Uint16x2 => .Uint16x2,
+        .Uint16x4 => .Uint16x4,
+        .Sint16 => .Sint16,
+        .Sint16x2 => .Sint16x2,
+        .Sint16x4 => .Sint16x4,
+        .Unorm16 => .Unorm16,
+        .Unorm16x2 => .Unorm16x2,
+        .Unorm16x4 => .Unorm16x4,
+        .Snorm16 => .Snorm16,
+        .Snorm16x2 => .Snorm16x2,
+        .Snorm16x4 => .Snorm16x4,
+        .Float16 => .Float16,
+        .Float16x2 => .Float16x2,
+        .Float16x4 => .Float16x4,
+        .Float32 => .Float32,
+        .Float32x2 => .Float32x2,
+        .Float32x3 => .Float32x3,
+        .Float32x4 => .Float32x4,
+        .Uint32 => .Uint32,
+        .Uint32x2 => .Uint32x2,
+        .Uint32x3 => .Uint32x3,
+        .Uint32x4 => .Uint32x4,
+        .Sint32 => .Sint32,
+        .Sint32x2 => .Sint32x2,
+        .Sint32x3 => .Sint32x3,
+        .Sint32x4 => .Sint32x4,
+        .Unorm10_10_10_2 => .Unorm10_10_10_2,
+        .Snorm10_10_10_2 => .Snorm10_10_10_2,
+        .Unorm8x4Bgra => .Unorm8x4Bgra,
+        .Float64 => .Float64,
+        .Float64x2 => .Float64x2,
+        .Float64x3 => .Float64x3,
+        .Float64x4 => .Float64x4,
+    }
+}

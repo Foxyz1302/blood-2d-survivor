@@ -1,0 +1,148 @@
+/// What a texture may be like.
+namespace bgpu_core
+
+fn check_texture_dimension_size(dimension: bgpu_types.TextureDimension, size: bgpu_types.Extent3d, samples: u32, limits: bgpu_types.Limits) fails { TextureDimensionError } {
+    let (most, most_samples): ([u32; 3], u32) = match dimension {
+        .D1 => ([limits.max_texture_dimension_1d, 1, 1], 1),
+        .D2 => ([limits.max_texture_dimension_2d, limits.max_texture_dimension_2d, limits.max_texture_array_layers], 32),
+        .D3 => ([limits.max_texture_dimension_3d, limits.max_texture_dimension_3d, limits.max_texture_dimension_3d], 1),
+    }
+    let given: [u32; 3] = [size.width, size.height, size.depth_or_array_layers]
+    let dims: [TextureErrorDimension; 3] = [.X, .Y, .Z]
+    for i in 0..3 {
+        if given[i] == 0 { fail TextureDimensionError.Zero(dims[i]) }
+        if given[i] > most[i] { fail TextureDimensionError.LimitExceeded { dim: dims[i], given: given[i], limit: most[i] } }
+    }
+    if samples > most_samples || !is_power_of_two(samples) { fail TextureDimensionError.InvalidSampleCount(samples) }
+}
+
+/// What its format can do, and the view formats that the hal has to know of.
+fn check_texture(s: State, desc: bgpu_types.TextureDescriptor) -> (bgpu_types.TextureFormatFeatures, Vec<bgpu_types.TextureFormat>) needs { bgpu_hal.Gpu } fails { CreateTextureError } {
+    if !s.valid { fail CreateTextureError.Device(.Lost) }
+    let usage = desc.usage
+    if usage == 0 || usage & ~bgpu_types.TextureUsages.ALL_BITS != 0 { fail CreateTextureError.InvalidUsage(usage) }
+    try { check_texture_dimension_size(desc.dimension, desc.size, desc.sample_count, s.facts.limits)? } catch { e => fail CreateTextureError.InvalidDimension(e) }
+    check_shape(s, desc)?
+    check_mips(desc)?
+    if usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 { check_transient(desc)? }
+    let features = try { s.describe_format(desc.format)? } catch { e => fail CreateTextureError.MissingFeatures(desc.format, e) }
+    if desc.format.planes() is .Some(planes) {
+        for p in 0..planes {
+            let .Some(aspect) = bgpu_types.TextureAspect.from_plane(p) else { continue }
+            let .Some(plane) = desc.format.aspect_specific_format(aspect) else { continue }
+            if s.lacks(plane.required_features()) is .Some(m) { fail CreateTextureError.MissingFeatures(desc.format, m) }
+        }
+    }
+    if desc.sample_count > 1 { check_multisampled(s, desc, features)? }
+    let missing = usage & ~features.allowed_usages
+    if missing != 0 {
+        let promised = desc.format.guaranteed_format_features(s.facts.features).allowed_usages
+        fail CreateTextureError.InvalidFormatUsages(missing, desc.format, usage & ~promised == 0)
+    }
+    let view_formats: Vec<bgpu_types.TextureFormat> = []
+    for f in desc.view_formats {
+        if s.lacks(f.required_features()) is .Some(m) { fail CreateTextureError.MissingFeatures(f, m) }
+        if desc.format == f { continue }
+        if desc.format.remove_srgb_suffix() != f.remove_srgb_suffix() { fail CreateTextureError.InvalidViewFormat(f, desc.format) }
+        view_formats.push(f)
+    }
+    if !view_formats.is_empty() {
+        if s.lacks_downlevel(bgpu_types.DownlevelFlags.VIEW_FORMATS) is .Some(m) { fail CreateTextureError.MissingDownlevelFlags(m) }
+    }
+    if s.facts.downlevel & bgpu_types.DownlevelFlags.ARBITRARY_BINDING_VIEW_DIMENSIONS == 0 { check_binding_dimension(s, desc)? }
+    (features, view_formats)
+}
+
+/// What goes with each number of dimensions.
+priv fn check_shape(s: State, desc: bgpu_types.TextureDescriptor) fails { CreateTextureError } {
+    let format = desc.format
+    if !(desc.dimension is .D2) {
+        if format.is_depth_stencil_format() { fail CreateTextureError.InvalidDepthDimension(desc.dimension, format) }
+        if desc.usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 {
+            fail CreateTextureError.InvalidDimensionUsages(bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT, desc.dimension)
+        }
+    }
+    if desc.dimension is .D1 {
+        if format.is_compressed() { fail CreateTextureError.InvalidCompressedDimension(desc.dimension, format) }
+        if desc.usage & bgpu_types.TextureUsages.RENDER_ATTACHMENT != 0 {
+            fail CreateTextureError.InvalidDimensionUsages(bgpu_types.TextureUsages.RENDER_ATTACHMENT, desc.dimension)
+        }
+    }
+    if !format.is_compressed() { return }
+    let (block_width, block_height) = format.block_dimensions()
+    if desc.size.width % block_width != 0 {
+        fail CreateTextureError.InvalidDimension(TextureDimensionError.NotMultipleOfBlockWidth { width: desc.size.width, block_width, format })
+    }
+    if desc.size.height % block_height != 0 {
+        fail CreateTextureError.InvalidDimension(TextureDimensionError.NotMultipleOfBlockHeight { height: desc.size.height, block_height, format })
+    }
+    if desc.dimension is .D3 {
+        let needed = if format.is_bcn() {
+            bgpu_types.Features.TEXTURE_COMPRESSION_BC_SLICED_3D
+        } else if format.is_astc() {
+            bgpu_types.Features.TEXTURE_COMPRESSION_ASTC_SLICED_3D
+        } else {
+            fail CreateTextureError.InvalidCompressedDimension(desc.dimension, format)
+        }
+        if s.lacks(needed) is .Some(m) { fail CreateTextureError.MissingFeatures(format, m) }
+    }
+}
+
+priv fn check_mips(desc: bgpu_types.TextureDescriptor) fails { CreateTextureError } {
+    let mips = desc.mip_level_count
+    let most = std.num.min(desc.size.max_mips(desc.dimension), bgpu_hal.MAX_MIP_LEVELS)
+    if mips == 0 || mips > most { fail CreateTextureError.InvalidMipLevelCount { requested: mips, maximum: most } }
+    let (width_multiple, height_multiple) = desc.format.size_multiple_requirement()
+    if desc.format.is_multi_planar_format() {
+        // Every mip level must have whole planes.
+        width_multiple = width_multiple << (mips - 1)
+        height_multiple = height_multiple << (mips - 1)
+    }
+    if desc.size.width % width_multiple != 0 {
+        fail CreateTextureError.InvalidDimension(TextureDimensionError.WidthNotMultipleOf { width: desc.size.width, multiple: width_multiple, format: desc.format })
+    }
+    if desc.size.height % height_multiple != 0 {
+        fail CreateTextureError.InvalidDimension(TextureDimensionError.HeightNotMultipleOf { height: desc.size.height, multiple: height_multiple, format: desc.format })
+    }
+}
+
+priv fn check_transient(desc: bgpu_types.TextureDescriptor) fails { CreateTextureError } {
+    if desc.usage != bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT | bgpu_types.TextureUsages.RENDER_ATTACHMENT { fail CreateTextureError.InvalidTransientTextureUsage(desc.usage) }
+    if desc.mip_level_count != 1 { fail CreateTextureError.InvalidTransientTextureMipLevelCount(desc.mip_level_count) }
+    if desc.size.depth_or_array_layers != 1 { fail CreateTextureError.InvalidTransientTextureLayerCount(desc.size.depth_or_array_layers) }
+    if !desc.view_formats.is_empty() { fail CreateTextureError.InvalidTransientTextureViewFormats }
+}
+
+priv fn check_multisampled(s: State, desc: bgpu_types.TextureDescriptor, features: bgpu_types.TextureFormatFeatures) needs { bgpu_hal.Gpu } fails { CreateTextureError } {
+    if desc.mip_level_count != 1 { fail CreateTextureError.InvalidMipLevelCount { requested: desc.mip_level_count, maximum: 1 } }
+    if desc.size.depth_or_array_layers != 1 && !s.facts.features.contains(bgpu_types.Features.MULTISAMPLE_ARRAY) {
+        fail CreateTextureError.InvalidDimension(TextureDimensionError.MultisampledDepthOrArrayLayer(desc.size.depth_or_array_layers))
+    }
+    if desc.usage & bgpu_types.TextureUsages.STORAGE_BINDING != 0 { fail CreateTextureError.InvalidMultisampledStorageBinding }
+    if desc.usage & bgpu_types.TextureUsages.RENDER_ATTACHMENT == 0 { fail CreateTextureError.MultisampledNotRenderAttachment }
+    let any = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X2 | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4
+        | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X8 | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X16
+    if features.flags & any == 0 { fail CreateTextureError.InvalidMultisampledFormat(desc.format) }
+    if !bgpu_types.TextureFormatFeatureFlags.sample_count_supported(features.flags, desc.sample_count) {
+        let (promised, has) = s.sample_counts(desc.format)
+        fail CreateTextureError.InvalidSampleCount(desc.sample_count, desc.format, promised, has)
+    }
+}
+
+priv fn check_binding_dimension(s: State, desc: bgpu_types.TextureDescriptor) fails { CreateTextureError } {
+    let .Some(dimension) = desc.texture_binding_view_dimension else { return }
+    let layers = desc.size.depth_or_array_layers
+    match dimension {
+        .D2 | .Cube => {
+            let required: u32 = if dimension is .D2 { 1 } else { 6 }
+            if layers != required {
+                fail CreateTextureError.InvalidTextureBindingViewDimension(TextureBindingViewDimensionError.InvalidLayerCount { dimension, required, actual: layers })
+            }
+        }
+        .CubeArray => {
+            if s.lacks_downlevel(bgpu_types.DownlevelFlags.CUBE_ARRAY_TEXTURES) is .Some(m) { fail CreateTextureError.MissingDownlevelFlags(m) }
+            if layers % 6 != 0 { fail CreateTextureError.InvalidTextureBindingViewDimension(TextureBindingViewDimensionError.InvalidCubeArrayLayerCount(layers)) }
+        }
+        .D1 | .D2Array | .D3 => (),
+    }
+}

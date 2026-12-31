@@ -1,0 +1,141 @@
+/// The OpenGL back end, for OpenGL ES and desktop OpenGL, ported from wgpu-hal's.
+///
+/// OpenGL has no command lists, and one thread at a time may use a context. So an encoder only writes down what to do, and
+/// the queue does it when it is submitted, with the context to itself. See `words.blood` for how commands are kept.
+///
+/// What a handle's `raw` is depends on the resource. Buffers, textures, views and samplers are the name OpenGL gave them, with
+/// a few bits of what recording must know beside it. Others need more, so their `raw` is the address of a block in C's heap,
+/// which nothing changes once it is made: recording reads it without a lock.
+namespace bgpu_hal.gles
+
+// OpenGL has room for more, if they are not all used at once.
+const MAX_TEXTURE_SLOTS: u64 = 16
+const MAX_SAMPLERS: u64 = 16
+const MAX_VERTEX_ATTRIBUTES: u64 = 16
+/// In bytes: the size of the buffer that clears are copied from.
+const ZERO_BUFFER_SIZE: u64 = 256 << 10
+/// In words.
+const MAX_IMMEDIATES: u64 = 64
+
+/// What a context can do that the interface does not say, but the code here depends on. `PrivateCapabilities` bits.
+@derive(Copy) struct PrivateCapabilities {}
+/// `glBufferStorage`.
+const PrivateCapabilities.BUFFER_ALLOCATION: u32 = 1 << 0
+/// A shader can say where its bindings are.
+const PrivateCapabilities.SHADER_BINDING_LAYOUT: u32 = 1 << 1
+const PrivateCapabilities.SHADER_TEXTURE_SHADOW_LOD: u32 = 1 << 2
+const PrivateCapabilities.MEMORY_BARRIERS: u32 = 1 << 3
+/// The layout of vertex buffers is set apart from the buffers.
+const PrivateCapabilities.VERTEX_BUFFER_LAYOUT: u32 = 1 << 4
+/// An index buffer can also be bound as anything else.
+const PrivateCapabilities.INDEX_BUFFER_ROLE_CHANGE: u32 = 1 << 5
+const PrivateCapabilities.GET_BUFFER_SUB_DATA: u32 = 1 << 7
+const PrivateCapabilities.COLOR_BUFFER_HALF_FLOAT: u32 = 1 << 8
+const PrivateCapabilities.COLOR_BUFFER_FLOAT: u32 = 1 << 9
+/// The results of queries can be written to a buffer.
+const PrivateCapabilities.QUERY_BUFFERS: u32 = 1 << 11
+const PrivateCapabilities.QUERY_64BIT: u32 = 1 << 12
+/// `glTexStorage2D` and the like.
+const PrivateCapabilities.TEXTURE_STORAGE: u32 = 1 << 13
+/// Debug groups, markers and labels.
+const PrivateCapabilities.DEBUG_FNS: u32 = 1 << 14
+const PrivateCapabilities.INVALIDATE_FRAMEBUFFER: u32 = 1 << 15
+/// Draws take a first instance, and shaders see it. Otherwise it is a uniform, and vertex buffers are bound further on.
+const PrivateCapabilities.FULLY_FEATURED_INSTANCING: u32 = 1 << 16
+/// Drawing with several samples to a texture that has one.
+const PrivateCapabilities.MULTISAMPLED_RENDER_TO_TEXTURE: u32 = 1 << 17
+const PrivateCapabilities.TEXTURE_FORMAT_NORM16: u32 = 1 << 18
+const PrivateCapabilities.TEXTURE_FORMAT_SNORM16_RENDERABLE: u32 = 1 << 19
+const PrivateCapabilities.TEXTURE_FORMAT_NORM16_STORAGE: u32 = 1 << 20
+const PrivateCapabilities.EGL_IMAGE_DMA_BUF_IMPORT: u32 = 1 << 21
+const PrivateCapabilities.EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS: u32 = 1 << 22
+
+/// What to do in another way on this context. `Workarounds` bits.
+@derive(Copy) struct Workarounds {}
+/// Clear sRGB textures by drawing on them.
+const Workarounds.SRGB_SHADER_CLEAR: u32 = 1 << 0
+/// Keep the bytes of mapped buffers in the CPU's memory.
+const Workarounds.EMULATE_BUFFER_MAP: u32 = 1 << 1
+
+/// What all that is made from an adapter knows of it.
+struct Common {
+    context: AdapterContext
+    gl: bgpu_gl.Gl
+    /// `PrivateCapabilities` bits.
+    caps: u32
+    /// `Workarounds` bits.
+    workarounds: u32
+    features: bgpu_types.Features
+    options: bgpu_types.GlBackendOptions
+    version: ContextVersion
+    glsl: bnaga.glsl_out.Version
+    max_msaa_samples: i32
+    /// The conversion to sRGB can be turned on and off.
+    has_srgb_control: bool
+    max_color_attachments: u32
+}
+
+// `let g = c.gl` would copy the table of functions, which has more than 700. These lend it, and what surrounds it.
+@inline fn Common.calls(c: Common) -> view bgpu_gl.Gl { c.gl }
+@inline fn Adapter.base(a: Adapter) -> view Common { a.common }
+@inline fn Device.base(d: Device) -> view Common { d.common }
+@inline fn Queue.base(q: Queue) -> view Common { q.common }
+
+@inline fn Common.can(c: Common, cap: u32) -> bool { c.caps & cap != 0 }
+
+/// The version of OpenGL a context has.
+@derive(Copy, Eq) struct ContextVersion { is_es: bool = false, major: u32 = 0, minor: u32 = 0 }
+
+fn ContextVersion.at_least(v: ContextVersion, major: u32, minor: u32) -> bool { v.major > major || (v.major == major && v.minor >= minor) }
+
+/// Whether it is at least the first version if it is OpenGL ES, or the second if it is not.
+fn ContextVersion.has(v: ContextVersion, es: (u32, u32), desktop: (u32, u32)) -> bool {
+    let (major, minor) = if v.is_es { es } else { desktop }
+    v.at_least(major, minor)
+}
+
+@inline fn vk_ptr(p: bgpu_gl.Ptr) -> bgpu_vk.Ptr { bgpu_vk.Ptr { addr: p.addr } }
+@inline fn gl_ptr(p: bgpu_vk.Ptr) -> bgpu_gl.Ptr { bgpu_gl.Ptr { addr: p.addr } }
+/// `GLboolean`.
+@inline fn gl_bool(b: bool) -> u8 { if b { 1 } else { 0 } }
+
+/// What the back end needs of the system besides OpenGL.
+pub shareable extern service System {
+    @c_symbol("bgpu_hal_gl_debug_callback")
+    fn debug() -> std.ffi.CFn<fn(u32, u32, u32, u32, i32, u64, u64)>
+    @c_symbol("bgpu_hal_egl_debug_callback")
+    fn egl_debug() -> std.ffi.CFn<fn(u32, u64, u32, u64, u64, u64)>
+    @c_symbol("bgpu_hal_wgl_thread")
+    fn window_thread() -> std.ffi.CFn<fn(u64) -> u32>
+    fn put_words(to: bgpu_vk.Ptr, @ptr xs: [u64], bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_words(@ptr mut xs: [u64], from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_word(mut x: u32, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    @target(os: "linux", os: "macos") fn mutex_init(mutex: bgpu_vk.Ptr, attributes: bgpu_vk.Ptr) -> i32 = "pthread_mutex_init"
+    @target(os: "linux", os: "macos") fn mutex_lock(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_lock"
+    @target(os: "linux", os: "macos") fn mutex_unlock(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_unlock"
+    @target(os: "linux", os: "macos") fn mutex_destroy(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_destroy"
+    @target(os: "linux") fn sem_open(name: bgpu_gl.CStrPtr, flags: i32, mode: u32, value: u32) -> bgpu_vk.Ptr = "sem_open"
+    @target(os: "linux") fn sem_post(semaphore: bgpu_vk.Ptr) -> i32 = "sem_post"
+    @target(os: "linux") fn sem_trywait(semaphore: bgpu_vk.Ptr) -> i32 = "sem_trywait"
+    @target(os: "linux") fn sem_getvalue(semaphore: bgpu_vk.Ptr, @ptr mut value: [i32]) -> i32 = "sem_getvalue"
+    @target(os: "linux") fn sem_close(semaphore: bgpu_vk.Ptr) -> i32 = "sem_close"
+    @target(os: "linux") fn sem_unlink(name: bgpu_gl.CStrPtr) -> i32 = "sem_unlink"
+    @target(os: "linux") fn getpid() -> i32 = "getpid"
+    // Functions of OpenGL with a parameter as only this back end has it.
+    @indirect fn set_uniform(fp: u64, location: i32, count: i32, @ptr value: [u32])
+    @indirect fn query_to(fp: u64, query: u32, parameter: u32, to: bgpu_gl.Ptr)
+    // Functions of extensions of EGL, and of libwayland-egl, by address.
+    @indirect fn egl_debug_control(fp: u64, callback: bgpu_gl.Pfn, @ptr attributes: [u64]) -> i32
+    @indirect fn egl_swap_with_damage(fp: u64, display: bgpu_gl.EglDisplay, surface: bgpu_gl.EglSurface, @ptr rects: [i32], count: i32) -> u32
+    @indirect fn egl_create_image(fp: u64, display: bgpu_gl.EglDisplay, context: bgpu_gl.EglContext, target: u32, buffer: bgpu_gl.Ptr, @ptr attributes: [i32]) -> bgpu_gl.EglImage
+    @indirect fn egl_destroy_image(fp: u64, display: bgpu_gl.EglDisplay, image: bgpu_gl.EglImage) -> u32
+    @indirect fn egl_image_target_texture(fp: u64, target: u32, image: bgpu_gl.EglImage)
+    @indirect fn wl_window_create(fp: u64, surface: bgpu_gl.Ptr, width: i32, height: i32) -> bgpu_gl.Ptr
+    @indirect fn wl_window_resize(fp: u64, window: bgpu_gl.Ptr, width: i32, height: i32, dx: i32, dy: i32)
+    @indirect fn wl_window_destroy(fp: u64, window: bgpu_gl.Ptr)
+    @indirect fn objc_selector(fp: u64, name: bgpu_gl.CStrPtr) -> u64
+    @indirect fn objc_send(fp: u64, object: u64, selector: u64) -> u64
+    // RenderDoc's.
+    @indirect fn renderdoc_get_api(fp: u64, version: i32, mut api: bgpu_gl.Ptr) -> i32
+    @indirect fn renderdoc_capture(fp: u64, device: bgpu_gl.Ptr, window: bgpu_gl.Ptr) -> u32
+}

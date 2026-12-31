@@ -1,0 +1,183 @@
+/// The Metal Shading Language back end, ported from naga's:
+/// https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
+///
+/// Text goes straight into one buffer. Arrays are written as structs with a member `inner`, because
+/// Metal passes bare arrays by reference. Variables of the module become parameters of the functions
+/// that use them. A helper such as `naga_div` is written once, before the first function that calls it.
+namespace bnaga.msl
+
+/// How the value of an expression that has a variable is named.
+@derive(Copy)
+priv enum Held {
+    /// It has no variable: it is written out wherever it is used.
+    No
+    /// `_e` and its id.
+    Number
+    /// An index into [[Writer]]`.held_names`.
+    Named(u32)
+}
+
+/// The variable of a type that pointers out of bounds point to.
+priv struct Stray { ty: bnaga.TypeId, name: str }
+
+priv struct Writer {
+    out: str = ""
+    names: bnaga.back.Names
+    namer: bnaga.back.Namer
+    /// Knows the names of the module and nothing else, if an entry point needs that.
+    varyings: Option<bnaga.back.Namer> = .None
+    /// The helpers written so far.
+    helpers: Vec<Helper> = []
+    /// The padding in bytes before each member of [[bnaga.Types]]`.members`, and after the last
+    /// member of each type.
+    pads: Vec<u32>
+    tail_pads: Vec<u32>
+    /// Mesh and task shaders must also order writes to the task payload.
+    object_barriers: bool = false
+    // What follows is about the function being written, by expression.
+    held: Vec<Held> = []
+    held_names: Vec<str> = []
+    /// Declared ahead of a loop, and yet to be assigned in its body.
+    hoisted: Vec<bool> = []
+    /// Whether it gets a variable when it is evaluated.
+    bakes: Vec<bool> = []
+    /// Its name in the source, as an index into the function's `named` plus one.
+    source_names: Vec<u32> = []
+    strays: Vec<Stray> = []
+    /// Whether it reads how far a ray query may still go.
+    reads_t_max: bool = false
+    /// The struct an entry point returns.
+    result_struct: Option<str> = .None
+}
+
+/// The function being written. At module scope `f` is empty.
+@derive(Copy)
+priv struct Ctx {
+    m: view bnaga.Module
+    info: view bnaga.ModuleInfo
+    o: view Options
+    p: view PipelineOptions
+    owner: bnaga.back.Owner
+    f: view bnaga.Function
+    i: view bnaga.FunctionInfo
+    /// No access is checked.
+    trusting: bool
+}
+
+/// Words that would be taken for the names this writer makes.
+priv const PREFIXES: [str; 5] = [
+    "clamped_lod_e", "ray_query_get_intersection", "ray_query_get_current_t_max", "naga_query_init_tracker_for_", "naga_query_tmax_tracker_for_",
+]
+
+priv fn number(mut out: str, n: u32) { std.text.push_u64(mut out, n.to_u64()) }
+
+priv const SPACES: str = "                                                                "
+
+priv fn indent(mut out: str, level: u32) {
+    let n = level.to_u64() * 4
+    while n > 64 {
+        out.push(SPACES)
+        n -= 64
+    }
+    out.push(SPACES[0..n])
+}
+
+priv fn type_at(c: Ctx, e: bnaga.ExprId) -> bnaga.TypeInner { c.m.types.resolve(c.i.types[e.ix.to_u64()]) }
+
+priv fn older(c: Ctx, major: u8, minor: u8) -> bool { c.o.lang_version.before(major, minor) }
+
+/// Writes `m`, whose overrides [[bnaga.specialize]] has replaced. `info` is what validation found out
+/// about it.
+pub fn write(m: bnaga.Module, info: bnaga.ModuleInfo, o: Options, p: PipelineOptions) -> Output fails { Error } {
+    let namer = bnaga.back.Namer.new(.Metal, PREFIXES.to_vec())
+    let names = namer.name_module(m)
+    let varyings = varyings_namer(m, names, namer)
+    let w = Writer { names, namer, varyings, pads: Vec.filled(m.types.members.len(), 0), tail_pads: Vec.filled(m.types.items.len(), 0) }
+    let no_function = bnaga.Function {}
+    let no_info = bnaga.FunctionInfo { flags: 0, global_uses: [] }
+    let c = Ctx { m, info, o, p, owner: .Entry(0), f: no_function, i: no_info, trusting: trusts(o.bounds_checks) }
+    w.out.push("// language: metal${o.lang_version.major}.${o.lang_version.minor}\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n")
+    if uses_mesh_shaders(m) && o.lang_version.before(3, 0) { fail .UnsupportedMeshShader }
+    for e in m.entry_points { if e.stage is .Task && e.task_payload.is_some() { w.object_barriers = true } }
+    if (m.special.ray_desc.is_some() || m.special.ray_intersection.is_some()) && o.lang_version.before(2, 4) { fail .UnsupportedRayTracing }
+    let b = o.bounds_checks
+    if b.index is .ReadZeroSkipWrite || b.buffer is .ReadZeroSkipWrite || b.image_load is .ReadZeroSkipWrite {
+        w.out.push("struct DefaultConstructible {\n    template<typename T>\n    operator T() && {\n        return T {};\n    }\n};\n")
+    }
+    w.out.push("\n")
+    put_buffer_sizes(mut w, c)
+    put_type_definitions(mut w, c)?
+    for i in 0..m.constants.len() {
+        let k = m.constants[i]
+        if k.name.is_none() { continue }
+        w.out.push("constant ")
+        put_type(mut w.out, w.names, m, k.ty)?
+        w.out.push(" ")
+        w.out.push(w.names.constants[i])
+        w.out.push(" = ")
+        put_const(mut w, c, k.init)?
+        w.out.push(";\n")
+    }
+    let made = put_functions(mut w, c)?
+    let Writer { out, .. } = move w
+    Output { text: out, info: made }
+}
+
+priv fn trusts(b: bnaga.back.BoundsChecks) -> bool { b == bnaga.back.BoundsChecks {} }
+
+/// Whether the module has anything only mesh and task shaders can use.
+priv fn uses_mesh_shaders(m: bnaga.Module) -> bool {
+    for f in m.types.members { if is_mesh_binding(f.binding) { return true } }
+    for e in m.entry_points {
+        if e.stage is .Mesh | .Task { return true }
+        for a in e.function.arguments { if is_mesh_binding(a.binding) { return true } }
+        if e.function.result is .Some(r) && is_mesh_binding(r.binding) { return true }
+    }
+    false
+}
+
+priv fn is_mesh_binding(b: Option<bnaga.Binding>) -> bool {
+    match b {
+        .Some(.BuiltIn(x)) => x is .MeshTaskSize | .CullPrimitive | .PointIndex | .LineIndices | .TriangleIndices | .VertexCount | .Vertices
+            | .PrimitiveCount | .Primitives
+        .Some(.Location { per_primitive, .. }) => per_primitive
+        .None => false
+    }
+}
+
+/// Whether shaders need to be told how many bytes a buffer of type `ty` has.
+pub fn needs_size(t: bnaga.Types, ty: bnaga.TypeId) -> bool {
+    match t.inner(ty) {
+        .Struct { members, .. } => members.len > 0 && t.inner(t.member(members, members.len - 1).ty) is .Array { size: .Dynamic, .. }
+        .Array { size: .Dynamic, .. } => true
+        .BindingArray { base, .. } => needs_size(t, base)
+        _ => false
+    }
+}
+
+/// The struct with the size of each buffer whose length matters.
+priv fn put_buffer_sizes(mut w: Writer, c: Ctx) {
+    let any = !c.p.vertex_buffer_mappings.is_empty()
+    for v in c.m.globals { if needs_size(c.m.types, v.ty) { any = true } }
+    if !any { return }
+    w.out.push("struct _mslBufferSizes {\n")
+    for i in 0..c.m.globals.len() {
+        let v = c.m.globals[i]
+        if !needs_size(c.m.types, v.ty) { continue }
+        w.out.push("    uint size$i")
+        if c.m.types.inner(v.ty) is .BindingArray { .. } { w.out.push("[${binding_array_length(c, i)}]") }
+        w.out.push(";\n")
+    }
+    for b in c.p.vertex_buffer_mappings { w.out.push("    uint buffer_size${b.id};\n") }
+    w.out.push("};\n\n")
+}
+
+/// How many elements variable `i`, a `binding_array`, has at most.
+priv fn binding_array_length(c: Ctx, i: u64) -> u32 {
+    let v = c.m.globals[i]
+    let n: u32 = 1
+    if c.m.types.inner(v.ty) is .BindingArray { size: .Constant(k), .. } { n = std.num.max(n, k) }
+    let .Some(b) = v.binding else { return n }
+    for l in c.p.binding_array_lengths { if l.binding == b { n = std.num.max(n, l.count) } }
+    n
+}

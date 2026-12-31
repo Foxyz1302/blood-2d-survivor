@@ -1,0 +1,440 @@
+/// Contexts of EGL: OpenGL or OpenGL ES on Linux, and OpenGL ES through ANGLE elsewhere.
+namespace bgpu_hal.gles
+
+const EGL_CONTEXT_FLAGS_KHR: i32 = 0x30FC
+const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001
+const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF
+const EGL_GL_COLORSPACE_KHR: i32 = 0x309D
+const EGL_GL_COLORSPACE_SRGB_KHR: i32 = 0x3089
+
+/// A context, and the surface it is current on when nothing is shown: one of a single texel, or none if it needs none.
+@derive(Copy) struct EglContext {
+    calls: bgpu_gl.Egl = bgpu_gl.Egl {}
+    display: bgpu_gl.EglDisplay = bgpu_gl.EglDisplay {}
+    raw: bgpu_gl.EglContext = bgpu_gl.EglContext {}
+    pbuffer: bgpu_gl.EglSurface = bgpu_gl.EglSurface {}
+}
+
+fn EglContext.set_current(e: EglContext, surface: bgpu_gl.EglSurface) -> bool needs { bgpu_hal.Gpu } { e.calls.make_current(e.display, surface, surface, e.raw) != 0 }
+
+fn EglContext.unset_current(e: EglContext) -> bool needs { bgpu_hal.Gpu } {
+    let none = bgpu_gl.EglSurface {}
+    e.calls.make_current(e.display, none, none, bgpu_gl.EglContext {}) != 0
+}
+
+/// How a surface says that its colors are sRGB.
+@derive(Copy, Eq) enum SrgbKind {
+    None
+    /// As EGL 1.5 does.
+    Core
+    /// As `EGL_KHR_gl_colorspace` does.
+    Khr
+}
+
+@derive(Copy, Eq) enum WindowKind { Wayland, X11, AngleX11, Unknown }
+
+/// What a surface needs to know of the instance it is from.
+@derive(Copy) struct EglPlatform {
+    kind: WindowKind = .Unknown
+    config: bgpu_gl.EglConfig = bgpu_gl.EglConfig {}
+    srgb_kind: SrgbKind = .None
+    /// The configuration can present to a window.
+    supports_native_window: bool = false
+    /// `eglSwapBuffersWithDamage`, or zero.
+    swap_with_damage: u64 = 0
+    /// The library is of EGL 1.5, though the display may not be.
+    is_1_5: bool = false
+    /// Turning the conversion to sRGB on and off is an error in OpenGL ES without an extension.
+    has_srgb_control: bool = false
+    wayland: WaylandEgl = WaylandEgl {}
+}
+
+/// The functions of libwayland-egl, or zeros.
+@derive(Copy) struct WaylandEgl { create: u64 = 0, resize: u64 = 0, destroy: u64 = 0 }
+
+fn WaylandEgl.load(l: bgpu_gl.DynamicLibrary) -> WaylandEgl needs { bgpu_hal.Gpu } {
+    WaylandEgl { create: l.symbol(c"wl_egl_window_create"), resize: l.symbol(c"wl_egl_window_resize"), destroy: l.symbol(c"wl_egl_window_destroy") }
+}
+
+struct EglInstance {
+    library: bgpu_gl.DynamicLibrary
+    wayland_library: Option<bgpu_gl.DynamicLibrary> = .None
+    context: AdapterContext
+    platform: EglPlatform
+}
+
+/// The name of an error of EGL.
+fn egl_error_name(code: i32) -> str {
+    match code {
+        bgpu_gl.EGL_SUCCESS => "EGL_SUCCESS",
+        bgpu_gl.EGL_NOT_INITIALIZED => "EGL_NOT_INITIALIZED",
+        bgpu_gl.EGL_BAD_ACCESS => "EGL_BAD_ACCESS",
+        bgpu_gl.EGL_BAD_ALLOC => "EGL_BAD_ALLOC",
+        bgpu_gl.EGL_BAD_ATTRIBUTE => "EGL_BAD_ATTRIBUTE",
+        bgpu_gl.EGL_BAD_CONTEXT => "EGL_BAD_CONTEXT",
+        bgpu_gl.EGL_BAD_CONFIG => "EGL_BAD_CONFIG",
+        bgpu_gl.EGL_BAD_CURRENT_SURFACE => "EGL_BAD_CURRENT_SURFACE",
+        bgpu_gl.EGL_BAD_DISPLAY => "EGL_BAD_DISPLAY",
+        bgpu_gl.EGL_BAD_SURFACE => "EGL_BAD_SURFACE",
+        bgpu_gl.EGL_BAD_MATCH => "EGL_BAD_MATCH",
+        bgpu_gl.EGL_BAD_PARAMETER => "EGL_BAD_PARAMETER",
+        bgpu_gl.EGL_BAD_NATIVE_PIXMAP => "EGL_BAD_NATIVE_PIXMAP",
+        bgpu_gl.EGL_BAD_NATIVE_WINDOW => "EGL_BAD_NATIVE_WINDOW",
+        bgpu_gl.EGL_CONTEXT_LOST => "EGL_CONTEXT_LOST",
+        _ => "error 0x${hex(code.to_u32())}",
+    }
+}
+
+/// `what`, and the error EGL has kept.
+@cold priv fn egl_failed(calls: bgpu_gl.Egl, what: str) -> bgpu_hal.InstanceError needs { bgpu_hal.Gpu } { bgpu_hal.InstanceError { message: "$what: ${egl_error_name(calls.get_error())}" } }
+
+// ---------------------------------------------------------------- displays
+
+priv const PLATFORM_WAYLAND: u32 = 0x31D8
+priv const PLATFORM_X11: u32 = 0x31D5
+priv const PLATFORM_XCB: u32 = 0x31DC
+priv const PLATFORM_XCB_SCREEN: u64 = 0x31DE
+priv const PLATFORM_SURFACELESS: u32 = 0x31DD
+priv const PLATFORM_ANGLE: u32 = 0x3202
+priv const PLATFORM_ANGLE_NATIVE_TYPE: u64 = 0x348F
+priv const PLATFORM_ANGLE_DEBUG_LAYERS: u64 = 0x3451
+priv const PLATFORM_ANGLE_TYPE: u64 = 0x3203
+priv const PLATFORM_ANGLE_TYPE_D3D11: u64 = 0x3208
+
+/// One of the ways to get a display.
+priv struct PlatformChoice { platform: u32, native: u64, attributes: Vec<u64>, kind: WindowKind, name: str }
+
+/// Which platform to use, by the window system the caller named and by what EGL knows. `.None` for the default display.
+priv fn choose_platform(display: Option<bgpu_types.RawDisplayHandle>, extensions: Vec<str>, is_1_5: bool, validates: bool) -> Option<PlatformChoice> {
+    let end = bgpu_gl.EGL_ATTRIB_NONE
+    let layers = if validates { 1u64 } else { 0 }
+    if is_1_5 {
+        let may_be_angle = std.os.target() is std.os.Os.Windows && (display is .None || display is .Some(.Windows))
+        if may_be_angle && extensions.contains("EGL_ANGLE_platform_angle") && extensions.contains("EGL_ANGLE_platform_angle_d3d") {
+            let attributes = [PLATFORM_ANGLE_TYPE, PLATFORM_ANGLE_TYPE_D3D11, PLATFORM_ANGLE_DEBUG_LAYERS, layers, end]
+            return .Some(PlatformChoice { platform: PLATFORM_ANGLE, native: 0, attributes: attributes.to_vec(), kind: .Unknown, name: "Angle D3D11" })
+        }
+        match display {
+            .Some(.Wayland { display: native }) => if extensions.contains("EGL_EXT_platform_wayland") {
+                return .Some(PlatformChoice { platform: PLATFORM_WAYLAND, native, attributes: [end], kind: .Wayland, name: "Wayland" })
+            },
+            .Some(.Xlib { display: native, .. }) => {
+                if extensions.contains("EGL_EXT_platform_x11") { return .Some(PlatformChoice { platform: PLATFORM_X11, native, attributes: [end], kind: .X11, name: "X11" }) }
+                if extensions.contains("EGL_ANGLE_platform_angle") {
+                    let attributes = [PLATFORM_ANGLE_NATIVE_TYPE, PLATFORM_X11.to_u64(), PLATFORM_ANGLE_DEBUG_LAYERS, layers, end]
+                    return .Some(PlatformChoice { platform: PLATFORM_ANGLE, native, attributes: attributes.to_vec(), kind: .AngleX11, name: "Angle" })
+                }
+            }
+            .Some(.Xcb { connection: native, screen }) => if extensions.contains("EGL_EXT_platform_xcb") {
+                return .Some(PlatformChoice { platform: PLATFORM_XCB, native, attributes: [PLATFORM_XCB_SCREEN, screen.to_u64(), end], kind: .X11, name: "XCB" })
+            },
+            _ => (),
+        }
+        if extensions.contains("EGL_MESA_platform_surfaceless") {
+            return .Some(PlatformChoice { platform: PLATFORM_SURFACELESS, native: 0, attributes: [end], kind: .Unknown, name: "MESA surfaceless" })
+        }
+    }
+    .None
+}
+
+// EGL gives every instance in the program the same display for the same connection, and the first that ends it ends it for
+// all. So a named semaphore of the system, which any instance can find, has how many use it.
+
+priv const O_CREAT: i32 = 0x40
+
+priv fn display_counter(display: bgpu_gl.EglDisplay) -> bgpu_vk.Ptr needs { bgpu_hal.Gpu } {
+    if !(std.os.target() is std.os.Os.Linux) { return bgpu_vk.Ptr {} }
+    let name = counter_name(display)
+    let found = System.sem_open(bgpu_gl.CStrPtr { addr: bgpu_gl.At.bytes(name).addr }, O_CREAT, 0x180, 0)
+    bgpu_gl.keep(name)
+    found
+}
+
+priv fn counter_name(display: bgpu_gl.EglDisplay) -> Vec<u8> needs { bgpu_hal.Gpu } {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(display.raw, 1, std.enc.Case.Lower)
+    let process = if std.os.target() is std.os.Os.Linux { System.getpid() } else { 0 }
+    bgpu_gl.zero_ended("/bgpu-egl-$process-${digits.to_str() ?? ""}")
+}
+
+priv fn count_display(display: bgpu_gl.EglDisplay) needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Linux {
+        let counter = display_counter(display)
+        if counter.is_null() { return }
+        let _ = System.sem_post(counter)
+        let _ = System.sem_close(counter)
+    }
+}
+
+/// Counts one user less of a display, and ends it if that was the last.
+priv fn EglContext.terminate(e: EglContext) needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Linux {
+        let counter = display_counter(e.display)
+        if !counter.is_null() {
+            let _ = System.sem_trywait(counter)
+            let left: [i32; 1] = [0]
+            let _ = System.sem_getvalue(counter, mut left)
+            let _ = System.sem_close(counter)
+            if left[0] > 0 { return }
+            let name = counter_name(e.display)
+            let _ = System.sem_unlink(bgpu_gl.CStrPtr { addr: bgpu_gl.At.bytes(name).addr })
+            bgpu_gl.keep(name)
+        }
+    }
+    if e.calls.terminate(e.display) == 0 { bgpu_vk.print_error("WARN Error in terminate: ${egl_error_name(e.calls.get_error())}\n") }
+}
+
+// ---------------------------------------------------------------- configurations
+
+/// The first configuration with these attributes, or null.
+priv fn EglContext.first_config(e: EglContext, attributes: Vec<i32>) -> bgpu_gl.EglConfig needs { bgpu_hal.Gpu, std.Log } {
+    let found: [bgpu_gl.EglConfig; 1] = [bgpu_gl.EglConfig {}]
+    let count: [i32; 1] = [0]
+    if e.calls.choose_config(e.display, attributes, mut found, 1, mut count) == 0 {
+        std.Log.error("error in choose_first_config: ${egl_error_name(e.calls.get_error())}")
+        return bgpu_gl.EglConfig {}
+    }
+    if count[0] == 0 { bgpu_gl.EglConfig {} } else { found[0] }
+}
+
+/// One of these attributes and the surfaces of `surfaces`, preferably with 8 bits of each color. Without asking for that, one
+/// with 16 bits in all may come first.
+priv fn EglContext.config_for(e: EglContext, wanted: Vec<i32>, surfaces: i32) -> bgpu_gl.EglConfig needs { bgpu_hal.Gpu, std.Log } {
+    let attributes = wanted.clone()
+    // Once, with all its bits: EGL does not say what an attribute that is there twice means.
+    attributes.append_copy([bgpu_gl.EGL_SURFACE_TYPE, surfaces])
+    let deep = attributes.clone()
+    deep.append_copy([bgpu_gl.EGL_RED_SIZE, 8, bgpu_gl.EGL_GREEN_SIZE, 8, bgpu_gl.EGL_BLUE_SIZE, 8, bgpu_gl.EGL_NONE])
+    attributes.push(bgpu_gl.EGL_NONE)
+    let config = e.first_config(deep)
+    if config.raw == 0 { e.first_config(attributes) } else { config }
+}
+
+/// The best configuration, and whether it can present to a window. Each tier asks for all that the ones before it do, but that
+/// a context which needs no surface can do without the one that is not a window, which Wayland has none of.
+priv fn EglContext.choose_config(e: EglContext, srgb: SrgbKind, is_surfaceless: bool) -> (bgpu_gl.EglConfig, bool) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let names: [str; 3] = ["off-screen", "presentation", "native-render"]
+    for back in 0..3u64 {
+        let tier = 2 - back
+        std.Log.debug("\tTrying ${names[tier]}")
+        let wanted: Vec<i32> = [bgpu_gl.EGL_RENDERABLE_TYPE, bgpu_gl.EGL_OPENGL_ES2_BIT]
+        if tier == 2 { wanted.append_copy([bgpu_gl.EGL_NATIVE_RENDERABLE, bgpu_gl.EGL_TRUE.to_i32()]) }
+        if srgb != SrgbKind.None { wanted.append_copy([bgpu_gl.EGL_ALPHA_SIZE, 8]) }
+        let window = if tier == 0 { 0 } else { bgpu_gl.EGL_WINDOW_BIT }
+        let config = e.config_for(wanted, bgpu_gl.EGL_PBUFFER_BIT | window)
+        if config.raw == 0 && is_surfaceless && tier != 0 { config = e.config_for(wanted, window) }
+        if config.raw == 0 {
+            std.Log.debug("No config found!")
+            continue
+        }
+        if tier == 1 { std.Log.info("EGL says it can present to the window but not natively") }
+        return (config, tier >= if std.os.target() is std.os.Os.Windows { 1 } else { 2 })
+    }
+    fail bgpu_hal.InstanceError { message: "unable to find an acceptable EGL framebuffer configuration" }
+}
+
+// ---------------------------------------------------------------- the context
+
+/// Makes a context of `api`. It tries first for one that checks the bounds of buffers.
+priv fn EglContext.create(e: EglContext, api: u32, config: bgpu_gl.EglConfig, base: Vec<i32>, is_core: bool, has_ext: bool) -> Result<bgpu_gl.EglContext, i32> needs { bgpu_hal.Gpu, std.Log } {
+    if e.calls.bind_api(api) == 0 { return .Err(e.calls.get_error()) }
+    let ways: Vec<i32> = []
+    if is_core { ways.push(bgpu_gl.EGL_CONTEXT_OPENGL_ROBUST_ACCESS) }
+    if has_ext { ways.push(EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT) }
+    ways.push(0)
+    let error = 0
+    for way in ways {
+        let attributes = base.clone()
+        if way != 0 {
+            attributes.push(way)
+            attributes.push(bgpu_gl.EGL_TRUE.to_i32())
+        }
+        attributes.push(bgpu_gl.EGL_NONE)
+        let made = e.calls.create_context(e.display, config, bgpu_gl.EglContext {}, attributes)
+        if made.raw != 0 {
+            std.Log.debug(if way == 0 { "\tEGL context: -robust access" } else { "\tEGL context: +robust access" })
+            return .Ok(made)
+        }
+        error = e.calls.get_error()
+        if error != bgpu_gl.EGL_BAD_ATTRIBUTE && error != bgpu_gl.EGL_BAD_MATCH && error != bgpu_gl.EGL_BAD_CONFIG { break }
+    }
+    .Err(error)
+}
+
+/// The attributes of a context, before its version.
+priv fn debug_attributes(is_1_5: bool, has_khr: bool) -> Vec<i32> {
+    if is_1_5 { return [bgpu_gl.EGL_CONTEXT_OPENGL_DEBUG, bgpu_gl.EGL_TRUE.to_i32()] }
+    if has_khr { [EGL_CONTEXT_FLAGS_KHR, EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR] } else { [] }
+}
+
+/// Makes the context of an initialized display. What it made is in `e` even if it fails.
+priv fn EglContext.open(mut e: EglContext, mut p: EglPlatform, version: (i32, i32), desc: bgpu_hal.InstanceDescriptor) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let (major, minor) = version
+    let is_1_5 = major > 1 || (major == 1 && minor >= 5)
+    let vendor = e.calls.query_string(e.display, bgpu_gl.EGL_VENDOR).to_str()
+    let extensions = e.calls.query_string(e.display, bgpu_gl.EGL_EXTENSIONS).to_str().split(" ")
+    std.Log.debug("Display vendor $vendor, version $major.$minor")
+    p.srgb_kind = if is_1_5 { .Core } else if extensions.contains("EGL_KHR_gl_colorspace") { .Khr } else { .None }
+    if extensions.contains("EGL_KHR_swap_buffers_with_damage") {
+        p.swap_with_damage = e.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglSwapBuffersWithDamageKHR")).addr
+    } else if extensions.contains("EGL_EXT_swap_buffers_with_damage") {
+        p.swap_with_damage = e.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglSwapBuffersWithDamageEXT")).addr
+    }
+    let is_surfaceless = is_1_5 || extensions.contains("EGL_KHR_surfaceless_context")
+    let (config, supports_native_window) = e.choose_config(p.srgb_kind, is_surfaceless)?
+    p.config = config
+    p.supports_native_window = supports_native_window
+
+    let knows_desktop = (is_1_5 || (major == 1 && minor >= 4)) && e.calls.query_string(e.display, bgpu_gl.EGL_CLIENT_APIS).to_str().split(" ").contains("OpenGL")
+    let more = if desc.flags & bgpu_types.InstanceFlags.DEBUG != 0 { debug_attributes(is_1_5, extensions.contains("EGL_KHR_create_context")) } else { [] }
+    let has_ext = extensions.contains("EGL_EXT_create_context_robustness")
+    let wanted = desc.backend_options.gl.gles_minor_version
+    let made: Result<bgpu_gl.EglContext, i32> = .Err(0)
+    if knows_desktop {
+        if !(wanted is .Automatic) { std.Log.warn("Ignoring specified GLES minor version as OpenGL is used") }
+        let attributes: Vec<i32> = [bgpu_gl.EGL_CONTEXT_MAJOR_VERSION, 3, bgpu_gl.EGL_CONTEXT_MINOR_VERSION, 3]
+        attributes.append_copy(more)
+        made = e.create(bgpu_gl.EGL_OPENGL_API, config, attributes, is_1_5, has_ext)
+        if made is .Err(code) { std.Log.debug("Failed to create desktop OpenGL context: ${egl_error_name(code)}, falling back to OpenGL ES") }
+    }
+    if made is .Err(_) {
+        // 3.0 or any later one.
+        let attributes: Vec<i32> = [bgpu_gl.EGL_CONTEXT_MAJOR_VERSION, 3]
+        let forced: Option<i32> = match wanted {
+            .Automatic => .None,
+            .Version0 => .Some(0),
+            .Version1 => .Some(1),
+            .Version2 => .Some(2),
+        }
+        if forced is .Some(n) {
+            attributes.push(bgpu_gl.EGL_CONTEXT_MINOR_VERSION)
+            attributes.push(n)
+        }
+        attributes.append_copy(more)
+        made = e.create(bgpu_gl.EGL_OPENGL_ES_API, config, attributes, is_1_5, has_ext)
+    }
+    match made {
+        .Ok(raw) => { e.raw = raw }
+        .Err(code) => fail bgpu_hal.InstanceError { message: "unable to create OpenGL or GLES 3.x context: ${egl_error_name(code)}" }
+    }
+    if is_surfaceless { return }
+    let one: [i32; 5] = [bgpu_gl.EGL_WIDTH, 1, bgpu_gl.EGL_HEIGHT, 1, bgpu_gl.EGL_NONE]
+    e.pbuffer = e.calls.create_pbuffer_surface(e.display, config, one)
+    if e.pbuffer.raw == 0 { fail egl_failed(e.calls, "error in create_pbuffer_surface") }
+}
+
+/// Has EGL tell `egl_debug_callback` of its errors, or no longer tell anyone.
+priv fn listen_to_egl(calls: bgpu_gl.Egl, listens: bool) needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let control = calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglDebugMessageControlKHR")).addr
+    if control == 0 { fail bgpu_hal.InstanceError { message: "failed to get `eglDebugMessageControlKHR` proc address" } }
+    let attributes: [u64; 9] = [
+        EGL_DEBUG_MSG_CRITICAL_KHR.to_u64(), 1, EGL_DEBUG_MSG_ERROR_KHR.to_u64(), 1, EGL_DEBUG_MSG_WARN_KHR.to_u64(), 1, EGL_DEBUG_MSG_INFO_KHR.to_u64(), 1,
+        bgpu_gl.EGL_ATTRIB_NONE,
+    ]
+    let _ = System.egl_debug_control(control, if listens { bgpu_gl.Pfn.of(System.egl_debug()) } else { bgpu_gl.Pfn {} }, attributes)
+}
+
+/// Connects to the display and makes the context.
+priv fn EglContext.start(mut e: EglContext, mut p: EglPlatform, desc: bgpu_hal.InstanceDescriptor) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let major: [i32; 1] = [0]
+    let minor: [i32; 1] = [0]
+    if e.calls.initialize(e.display, mut major, mut minor) == 0 { fail egl_failed(e.calls, "failed to initialize EGL display connection") }
+    e.open(mut p, (major[0], minor[0]), desc)?
+}
+
+priv fn open_egl() -> Option<bgpu_gl.DynamicLibrary> needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Windows { return bgpu_gl.DynamicLibrary.open("libEGL.dll") }
+    if std.os.target() is std.os.Os.MacOs { return bgpu_gl.DynamicLibrary.open("libEGL.dylib") }
+    let found = bgpu_gl.DynamicLibrary.open("libEGL.so.1")
+    if found is .Some { found } else { bgpu_gl.DynamicLibrary.open("libEGL.so") }
+}
+
+/// Loads EGL, chooses a display and makes a context on it.
+fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let .Some(library) = open_egl() else { fail bgpu_hal.InstanceError { message: "unable to open libEGL" } }
+    let calls = bgpu_gl.Egl.load(|name: std.ffi.CStr| -> u64 { library.symbol(name) })
+    if calls.version() < 14 {
+        library.close()
+        fail bgpu_hal.InstanceError { message: "unable to open libEGL: it is older than EGL 1.4" }
+    }
+    let e = EglContext { calls }
+    let wayland: Option<bgpu_gl.DynamicLibrary> = .None
+    let is_counted = false
+    try {
+        let validates = desc.flags & bgpu_types.InstanceFlags.VALIDATION != 0
+        // Null if EGL cannot say anything without a display.
+        let extensions = calls.query_string(bgpu_gl.EglDisplay {}, bgpu_gl.EGL_EXTENSIONS).to_str().split(" ")
+        let p = EglPlatform { is_1_5: calls.version() >= 15 }
+        if choose_platform(desc.display, extensions, p.is_1_5, validates) is .Some(choice) {
+            std.Log.debug("Using ${choice.name} platform")
+            p.kind = choice.kind
+            e.display = calls.get_platform_display(choice.platform, bgpu_gl.Ptr { addr: choice.native }, choice.attributes)
+            if e.display.raw == 0 { fail egl_failed(calls, "failed to get ${choice.name} display") }
+        } else {
+            std.Log.debug("No (or unknown) windowing system and EGL_MESA_platform_surfaceless not available. Using default platform")
+            e.display = calls.get_display(bgpu_gl.Ptr {})
+            if e.display.raw == 0 { fail bgpu_hal.InstanceError { message: "Failed to get default display" } }
+        }
+        if p.kind == WindowKind.Wayland {
+            wayland = bgpu_gl.DynamicLibrary.open("libwayland-egl.so.1")
+            if wayland is .Some(l) { p.wayland = WaylandEgl.load(l) }
+        }
+        count_display(e.display)
+        is_counted = true
+        // EGL tries one thing after another, and what does not work on the way to a context is no error. So it is only heard
+        // if there is none in the end.
+        let listens = validates && extensions.contains("EGL_KHR_debug")
+        if listens { listen_to_egl(calls, false)? }
+        let started = try e.start(mut p, desc)
+        if listens { listen_to_egl(calls, true)? }
+        if started is .Err(_) {
+            if listens {
+                e.destroy()
+                e.raw = bgpu_gl.EglContext {}
+                e.pbuffer = bgpu_gl.EglSurface {}
+                started = try e.start(mut p, desc)
+            }
+        }
+        (move started)?
+        let context = AdapterContext { kind: .Egl, egl: e }
+        if std.os.target() is std.os.Os.Windows { context.windows = bgpu_gl.Windows.load() ?? bgpu_gl.Windows {} }
+        context.init_lock()
+        EglInstance { library, wayland_library: wayland, context, platform: p }
+    } catch {
+        x => {
+            e.destroy()
+            if is_counted { e.terminate() }
+            if wayland is .Some(l) { l.close() }
+            library.close()
+            fail x
+        }
+    }
+}
+
+priv fn EglContext.destroy(e: EglContext) needs { bgpu_hal.Gpu } {
+    if e.pbuffer.raw != 0 { let _ = e.calls.destroy_surface(e.display, e.pbuffer) }
+    if e.raw.raw != 0 && e.calls.destroy_context(e.display, e.raw) == 0 { bgpu_vk.print_error("WARN Error in destroy_context: ${egl_error_name(e.calls.get_error())}\n") }
+}
+
+fn EglInstance.close(move i: EglInstance) needs { bgpu_hal.Gpu } {
+    let EglInstance { library, wayland_library, context, .. } = move i
+    context.egl.destroy()
+    context.egl.terminate()
+    context.free_lock()
+    if std.os.target() is std.os.Os.Windows { context.windows.close() }
+    if wayland_library is .Some(l) { l.close() }
+    library.close()
+}
+
+/// Loads the functions of the context and sets it up. `.None` if the driver gives none.
+fn EglInstance.load(i: EglInstance, flags: u32) -> Option<bgpu_gl.Context> needs { bgpu_hal.Gpu, std.Log } {
+    let calls = i.context.egl.calls
+    let gl = bgpu_gl.Context.load(|name: std.ffi.CStr| -> u64 { calls.get_proc_address(bgpu_gl.CStrPtr.of(name)).addr })?
+    // Unlike OpenGL ES, desktop OpenGL converts to sRGB only when it is told to.
+    if i.platform.srgb_kind != SrgbKind.None && has_srgb_control(gl) { gl.gl.enable(bgpu_gl.FRAMEBUFFER_SRGB) }
+    if flags & bgpu_types.InstanceFlags.VALIDATION != 0 { listen(gl) }
+    .Some(move gl)
+}
+
+/// Whether the conversion to sRGB can be turned on and off.
+fn has_srgb_control(c: bgpu_gl.Context) -> bool { !c.version.is_embedded || c.has("GL_EXT_sRGB_write_control") }

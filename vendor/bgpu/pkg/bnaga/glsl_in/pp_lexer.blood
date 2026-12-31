@@ -1,0 +1,497 @@
+/// The preprocessor's lexer, ported from `lexer.rs` of pp-rs 0.2.1.
+///
+/// pp-rs is Copyright (c) 2020, Corentin Wallez, under the BSD 3-Clause License: redistributions
+/// must keep that notice, its conditions and its disclaimer, and may not use the holder's or the
+/// contributors' names to endorse derived products. See https://github.com/Kangz/glslpp-rs.
+namespace bnaga.glsl_in
+
+/// A byte range of the source, and the line its first byte is on.
+@derive(Copy)
+priv struct Location {
+    start: u32 = 0
+    end: u32 = 0
+    line: u32 = 1
+}
+
+@derive(Copy, Eq)
+priv enum Punct {
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    LeftShiftAssign
+    RightShiftAssign
+    AndAssign
+    XorAssign
+    OrAssign
+    Increment
+    Decrement
+    LogicalAnd
+    LogicalOr
+    LogicalXor
+    LessEqual
+    GreaterEqual
+    EqualEqual
+    NotEqual
+    LeftShift
+    RightShift
+    LeftBrace
+    RightBrace
+    LeftParen
+    RightParen
+    LeftBracket
+    RightBracket
+    LeftAngle
+    RightAngle
+    Semicolon
+    Comma
+    Colon
+    Dot
+    Equal
+    Bang
+    Minus
+    Tilde
+    Plus
+    Star
+    Slash
+    Percent
+    Pipe
+    Caret
+    Ampersand
+    Question
+}
+
+/// What a token is. Identifiers are numbers into the lexer's table of names.
+@derive(Copy)
+priv enum PpValue {
+    Hash
+    NewLine
+    Ident(u32)
+    Integer { value: u64, signed: bool, width: i32 }
+    Float { value: f32, width: i32 }
+    Punct(Punct)
+    /// A directive the preprocessor passes on, numbered into its list of them.
+    Version(u32)
+    Extension(u32)
+    Pragma(u32)
+}
+
+@derive(Copy)
+priv struct PpToken {
+    value: PpValue
+    at: Location
+}
+
+@derive(Copy)
+priv struct LexToken {
+    value: PpValue
+    at: Location
+    leading_whitespace: bool
+    start_of_line: bool
+}
+
+/// Every name of a source, once.
+priv struct Names {
+    text: Vec<str> = []
+    ids: Map<str, u32> = Map.new()
+}
+
+priv fn intern_name(mut n: Names, s: str) -> u32 {
+    if n.ids.lookup(s) is .Some(id) { return id }
+    let id = n.text.len().to_u32()
+    n.text.push(s.clone())
+    let _ = n.ids.insert(s.clone(), id)
+    id
+}
+
+priv fn name_text(n: Names, id: u32) -> str { n.text[id.to_u64()].clone() }
+
+/// A character with the line it is on, or nothing at the end.
+@derive(Copy)
+priv struct Char {
+    c: u32
+    line: u32
+    /// Where reading for it began, which skipped `\` line breaks are part of.
+    at: u64
+    present: bool
+}
+
+/// `lexer.rs` stacks iterators: line ends, then `\` line breaks, then comments.
+priv struct Reader {
+    src: str
+    pos: u64 = 0
+    line: u32 = 1
+    peeked: Char = Char { c: 0, line: 0, at: 0, present: false }
+    last: Char = Char { c: COMMENT, line: 0, at: 0, present: true }
+}
+
+priv const COMMENT: u32 = 13
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// The character at `pos`, and how many bytes it takes. The source is valid UTF-8.
+priv fn decode(src: str, pos: u64) -> (u32, u64) {
+    let b = src.byte(pos).to_u32()
+    if b < 0x80 { return (b, 1) }
+    let n: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+    let c = b & (0x7Fu32 >> n.to_u32())
+    for i in 1..n {
+        if pos + i >= src.len() { return (0xFFFD, 1) }
+        c = (c << 6) | (src.byte(pos + i).to_u32() & 0x3F)
+    }
+    (c, n)
+}
+
+/// A character with `\n`, `\r\n`, `\n\r` and `\r` all read as `\n`.
+priv fn Reader.line_char(mut r: Reader) -> Option<(u32, u32)> {
+    if r.pos >= r.src.len() { return .None }
+    let (c, n) = decode(r.src, r.pos)
+    r.pos += n
+    if c != '\n' && c != '\r' { return .Some((c, r.line)) }
+    let other: u32 = if c == '\n' { '\r' } else { '\n' }
+    if r.pos < r.src.len() && r.src.byte(r.pos).to_u32() == other { r.pos += 1 }
+    let line = r.line
+    r.line = line.wrapping_add(1)
+    .Some(('\n', line))
+}
+
+priv fn Reader.spliced_char(mut r: Reader) -> Option<(u32, u32)> {
+    loop {
+        let .Some((c, line)) = r.line_char() else { return .None }
+        if c != '\\' { return .Some((c, line)) }
+        let pos = r.pos
+        let at = r.line
+        if r.line_char() is .Some(next) && next.0 == '\n' { continue }
+        r.pos = pos
+        r.line = at
+        return .Some((c, line))
+    }
+}
+
+/// The next character, with each comment as one [[COMMENT]].
+priv fn Reader.read(mut r: Reader) -> Option<(u32, u32)> {
+    let .Some((c, line)) = r.spliced_char() else { return .None }
+    if c != '/' { return .Some((c, line)) }
+    let pos = r.pos
+    let at = r.line
+    let next: u32 = if r.spliced_char() is .Some(n) { n.0 } else { 0 }
+    if next == '/' {
+        loop {
+            let p = r.pos
+            let l = r.line
+            let .Some((d, _)) = r.spliced_char() else { break }
+            if d == '\n' {
+                r.pos = p
+                r.line = l
+                break
+            }
+        }
+        return .Some((COMMENT, line))
+    }
+    if next == '*' {
+        let star = false
+        loop {
+            let .Some((d, _)) = r.spliced_char() else { break }
+            if star && d == '/' { break }
+            star = d == '*'
+        }
+        return .Some((COMMENT, line))
+    }
+    r.pos = pos
+    r.line = at
+    .Some((c, line))
+}
+
+priv fn Reader.fetch(mut r: Reader) -> Char {
+    let at = r.pos
+    if r.read() is .Some(v) { Char { c: v.0, line: v.1, at, present: true } } else { Char { c: 0, line: 0, at, present: false } }
+}
+
+/// The next character without taking it, or 0 at the end.
+priv fn Reader.peek(mut r: Reader) -> u32 {
+    if r.peeked.present { return r.peeked.c }
+    let got = r.fetch()
+    if !got.present { return 0 }
+    r.peeked = got
+    got.c
+}
+
+priv fn Reader.at_end(mut r: Reader) -> bool { !r.peeked.present && r.peek() == 0 && !r.peeked.present }
+
+priv fn Reader.next(mut r: Reader) -> u32 {
+    if r.peeked.present {
+        r.last = r.peeked
+        r.peeked.present = false
+        return r.last.c
+    }
+    let got = r.fetch()
+    if !got.present { return 0 }
+    r.last = got
+    got.c
+}
+
+priv fn Reader.seen(r: Reader) -> Char { if r.peeked.present { r.peeked } else { r.last } }
+priv fn Reader.consumed_end(r: Reader) -> u64 { r.last.at + utf8_len(r.last.c) }
+
+priv struct Scanner {
+    r: Reader
+    leading_whitespace: bool = true
+    start_of_line: bool = true
+    had_comments: bool = false
+}
+
+priv fn new_scanner(src: str) -> Scanner { Scanner { r: Reader { src: src.clone() } } }
+
+/// A token, an error, or nothing at the end.
+@derive(Copy)
+priv enum Scanned {
+    Token(LexToken)
+    Error(PpError)
+    End
+}
+
+priv fn scan_token(mut s: Scanner, mut names: Names) -> Scanned {
+    loop {
+        if s.r.at_end() { break }
+        let current = s.r.peek()
+        let had_space = s.leading_whitespace
+        s.leading_whitespace = false
+        let at = Location { line: s.r.seen().line, start: s.r.seen().at.to_u32(), end: 0 }
+        let was_start = s.start_of_line
+        s.start_of_line = false
+        let value: PpValue = .NewLine
+        let error: Option<PpError> = .None
+        if current == ' ' || current == '\t' || current == 11 || current == 12 || current == COMMENT {
+            if current == COMMENT { s.had_comments = true }
+            s.start_of_line = was_start
+            s.leading_whitespace = true
+            let _ = s.r.next()
+            continue
+        } else if current == '\n' {
+            s.leading_whitespace = true
+            s.start_of_line = true
+            let _ = s.r.next()
+        } else if current >= '0' && current <= '9' {
+            let _ = s.r.next()
+            try { value = scan_number(mut s, current)? } catch { e => error = .Some(e) }
+        } else if current == '.' {
+            let _ = s.r.next()
+            let after = s.r.peek()
+            if after >= '0' && after <= '9' {
+                try { value = scan_number(mut s, '.')? } catch { e => error = .Some(e) }
+            } else {
+                value = .Punct(.Dot)
+            }
+        } else if current == '_' || is_xid_start(current) {
+            value = .Ident(scan_name(mut s, mut names))
+        } else {
+            try { value = scan_punct(mut s)? } catch { e => error = .Some(e) }
+        }
+        at.end = s.r.consumed_end().to_u32()
+        if error is .Some(e) { return .Error(move e) }
+        return .Token(LexToken { value, at, leading_whitespace: had_space, start_of_line: was_start })
+    }
+    if s.start_of_line { return .End }
+    s.start_of_line = true
+    let end = s.r.consumed_end().to_u32()
+    .Token(LexToken {
+        value: .NewLine, at: Location { line: s.r.seen().line, start: end, end }, leading_whitespace: s.leading_whitespace,
+        start_of_line: false,
+    })
+}
+
+priv fn scan_name(mut s: Scanner, mut names: Names) -> u32 {
+    let out: Vec<u8> = []
+    push_char(mut out, s.r.next())
+    loop {
+        let c = s.r.peek()
+        if !is_xid_continue(c) { break }
+        push_char(mut out, s.r.next())
+    }
+    let text = text_of(out)
+    intern_name(mut names, text)
+}
+
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// The bytes of a token come from a `str` cut at ASCII bytes, so this is not reached.
+priv fn not_text(e: std.Malformed) -> str { "${e}" }
+
+priv fn text_of(bytes: Vec<u8>) -> str {
+    try { std.text.from_utf8(bytes)? } catch { e => not_text(e) }
+}
+
+priv fn hex_digit(c: u32) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn take_digits(mut s: Scanner, mut raw: Vec<u8>, hex: bool) {
+    loop {
+        let c = s.r.peek()
+        let digit = if hex { hex_digit(c).is_some() } else { c >= '0' && c <= '9' }
+        if !digit { break }
+        raw.push(s.r.next().to_u8())
+    }
+}
+
+priv fn scan_number(mut s: Scanner, first: u32) -> PpValue fails { PpError } {
+    let float = false
+    let radix: u64 = 10
+    let raw: Vec<u8> = [first.to_u8()]
+    if first == '0' {
+        let c = s.r.peek()
+        if c == 'x' || c == 'X' {
+            let _ = s.r.next()
+            take_digits(mut s, mut raw, true)
+            radix = 16
+        } else if c >= '0' && c <= '9' {
+            radix = 8
+        }
+    }
+    if first == '.' {
+        float = true
+    } else {
+        take_digits(mut s, mut raw, false)
+        if s.r.peek() == '.' {
+            let _ = s.r.next()
+            raw.push('.')
+            float = true
+        }
+    }
+    if float { take_digits(mut s, mut raw, false) }
+    if (float || radix == 8 || radix == 10) && (s.r.peek() == 'e' || s.r.peek() == 'E') {
+        let _ = s.r.next()
+        raw.push('e')
+        float = true
+        let sign = s.r.peek()
+        if sign == '+' || sign == '-' { raw.push(s.r.next().to_u8()) }
+        take_digits(mut s, mut raw, false)
+    }
+    if float {
+        let c = s.r.peek()
+        if c == 'l' || c == 'L' { fail .NotSupported64BitLiteral }
+        if c == 'h' || c == 'H' { fail .NotSupported16BitLiteral }
+        if c == 'f' || c == 'F' { let _ = s.r.next() }
+        let .Some(value) = float_value(raw) else { fail .FloatParsingError }
+        return .Float { value, width: 32 }
+    }
+    let signed = true
+    let c = s.r.peek()
+    if c == 'u' || c == 'U' {
+        let _ = s.r.next()
+        signed = false
+    }
+    let w = s.r.peek()
+    if w == 'l' || w == 'L' { fail .NotSupported64BitLiteral }
+    if w == 's' || w == 'S' { fail .NotSupported16BitLiteral }
+    let from: u64 = if radix == 10 { 0 } else { 1 }
+    if from >= raw.len() { fail .IntegerOverflow }
+    let value: u64 = 0
+    for i in from..raw.len() {
+        let .Some(d) = hex_digit(raw[i].to_u32()) else { fail .IntegerOverflow }
+        if d >= radix || value > (std.u64.MAX - d) / radix { fail .IntegerOverflow }
+        value = value * radix + d
+    }
+    .Integer { value, signed, width: 32 }
+}
+
+priv fn float_value(raw: Vec<u8>) -> Option<f32> {
+    let text = text_of(raw)
+    try { .Some(std.num.parse_f32(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Takes three characters to choose, then only those of the token found. An unknown character
+/// keeps all three, as in pp-rs.
+priv fn scan_punct(mut s: Scanner) -> PpValue fails { PpError } {
+    let save = s.r.save()
+    let a = s.r.next()
+    let b = s.r.next()
+    let c = s.r.next()
+    let found: Option<(Punct, u32)> = if a == '<' {
+        if b == '<' && c == '=' { .Some((.LeftShiftAssign, 3)) }
+        else if b == '<' { .Some((.LeftShift, 2)) }
+        else if b == '=' { .Some((.LessEqual, 2)) }
+        else { .Some((.LeftAngle, 1)) }
+    } else if a == '>' {
+        if b == '>' && c == '=' { .Some((.RightShiftAssign, 3)) }
+        else if b == '>' { .Some((.RightShift, 2)) }
+        else if b == '=' { .Some((.GreaterEqual, 2)) }
+        else { .Some((.RightAngle, 1)) }
+    } else if a == '+' {
+        if b == '+' { .Some((.Increment, 2)) } else if b == '=' { .Some((.AddAssign, 2)) } else { .Some((.Plus, 1)) }
+    } else if a == '-' {
+        if b == '-' { .Some((.Decrement, 2)) } else if b == '=' { .Some((.SubAssign, 2)) } else { .Some((.Minus, 1)) }
+    } else if a == '&' {
+        if b == '&' { .Some((.LogicalAnd, 2)) } else if b == '=' { .Some((.AndAssign, 2)) } else { .Some((.Ampersand, 1)) }
+    } else if a == '|' {
+        if b == '|' { .Some((.LogicalOr, 2)) } else if b == '=' { .Some((.OrAssign, 2)) } else { .Some((.Pipe, 1)) }
+    } else if a == '^' {
+        if b == '^' { .Some((.LogicalXor, 2)) } else if b == '=' { .Some((.XorAssign, 2)) } else { .Some((.Caret, 1)) }
+    } else {
+        single_punct(a, b == '=')
+    }
+    if found is .Some((p, size)) {
+        s.r.restore(save)
+        for _ in 0..size { let _ = s.r.next() }
+        return .Punct(p)
+    }
+    if a == '#' {
+        s.r.restore(save)
+        let _ = s.r.next()
+        return .Hash
+    }
+    fail .UnexpectedCharacter
+}
+
+priv fn single_punct(a: u32, assigns: bool) -> Option<(Punct, u32)> {
+    if a == '=' { return .Some(if assigns { (.EqualEqual, 2) } else { (.Equal, 1) }) }
+    if a == '!' { return .Some(if assigns { (.NotEqual, 2) } else { (.Bang, 1) }) }
+    if a == '*' { return .Some(if assigns { (.MulAssign, 2) } else { (.Star, 1) }) }
+    if a == '/' { return .Some(if assigns { (.DivAssign, 2) } else { (.Slash, 1) }) }
+    if a == '%' { return .Some(if assigns { (.ModAssign, 2) } else { (.Percent, 1) }) }
+    if a == '(' { return .Some((.LeftParen, 1)) }
+    if a == ')' { return .Some((.RightParen, 1)) }
+    if a == '{' { return .Some((.LeftBrace, 1)) }
+    if a == '}' { return .Some((.RightBrace, 1)) }
+    if a == '[' { return .Some((.LeftBracket, 1)) }
+    if a == ']' { return .Some((.RightBracket, 1)) }
+    if a == ',' { return .Some((.Comma, 1)) }
+    if a == ';' { return .Some((.Semicolon, 1)) }
+    if a == ':' { return .Some((.Colon, 1)) }
+    if a == '~' { return .Some((.Tilde, 1)) }
+    if a == '?' { return .Some((.Question, 1)) }
+    .None
+}
+
+/// Where a [[Reader]] is.
+@derive(Copy)
+priv struct Mark { pos: u64, line: u32, peeked: Char, last: Char }
+
+priv fn Reader.save(r: Reader) -> Mark { Mark { pos: r.pos, line: r.line, peeked: r.peeked, last: r.last } }
+
+priv fn Reader.restore(mut r: Reader, m: Mark) {
+    r.pos = m.pos
+    r.line = m.line
+    r.peeked = m.peeked
+    r.last = m.last
+}

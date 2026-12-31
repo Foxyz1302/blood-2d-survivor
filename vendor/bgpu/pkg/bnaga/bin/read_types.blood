@@ -1,0 +1,339 @@
+/// Types and the declarations of a module, read back. Ids are taken as they come: [[bnaga.validate]] checks
+/// them. Spans are not in a `.bin`, so all are empty.
+namespace bnaga.bin
+
+fn Decoder.scalar(mut d: Decoder) -> bnaga.Scalar fails { Error } {
+    let kind = d.variant(SCALAR_KIND[0..SCALAR_KIND.len()])?
+    bnaga.Scalar { kind, width: d.byte()? }
+}
+
+fn Decoder.expr_id(mut d: Decoder) -> bnaga.ExprId fails { Error } { bnaga.ExprId { ix: d.handle()? } }
+
+fn Decoder.type_id(mut d: Decoder) -> bnaga.TypeId fails { Error } { bnaga.TypeId { ix: d.handle()? } }
+
+fn Decoder.optional_expr(mut d: Decoder) -> Option<bnaga.ExprId> fails { Error } {
+    if d.boolean()? { .Some(d.expr_id()?) } else { .None }
+}
+
+fn Decoder.optional_type(mut d: Decoder) -> Option<bnaga.TypeId> fails { Error } {
+    if d.boolean()? { .Some(d.type_id()?) } else { .None }
+}
+
+fn Decoder.optional_global(mut d: Decoder) -> Option<bnaga.GlobalId> fails { Error } {
+    if d.boolean()? { .Some(bnaga.GlobalId { ix: d.handle()? }) } else { .None }
+}
+
+fn Decoder.built_in(mut d: Decoder) -> bnaga.BuiltIn fails { Error } {
+    let b = d.variant(BUILT_IN[0..BUILT_IN.len()])?
+    match b {
+        .Position { .. } => .Position { invariant: d.boolean()? }
+        .Barycentric { .. } => .Barycentric { perspective: d.boolean()? }
+        _ => b
+    }
+}
+
+fn Decoder.binding(mut d: Decoder) -> Option<bnaga.Binding> fails { Error } {
+    if !d.boolean()? { return .None }
+    match d.number()? {
+        0 => .Some(.BuiltIn(d.built_in()?))
+        1 => {
+            let location = d.word()?
+            let interpolation: Option<bnaga.Interpolation> = if d.boolean()? { .Some(d.variant(INTERPOLATION[0..INTERPOLATION.len()])?) } else { .None }
+            let sampling: Option<bnaga.Sampling> = if d.boolean()? { .Some(d.variant(SAMPLING[0..SAMPLING.len()])?) } else { .None }
+            let blend_src = d.optional_number()?
+            .Some(.Location { location, interpolation, sampling, blend_src, per_primitive: d.boolean()? })
+        }
+        _ => fail d.wrong("a binding of no kind")
+    }
+}
+
+fn Decoder.space(mut d: Decoder) -> bnaga.AddressSpace fails { Error } {
+    match d.number()? {
+        0 => .Function
+        1 => .Private
+        2 => .WorkGroup
+        3 => .Uniform
+        4 => .Storage { access: d.word()? }
+        5 => .Handle
+        6 => .Immediate
+        7 => .TaskPayload
+        8 => .RayPayload
+        9 => .IncomingRayPayload
+        _ => fail d.wrong("an address space that there is not")
+    }
+}
+
+fn Decoder.array_size(mut d: Decoder) -> bnaga.ArraySize fails { Error } {
+    match d.number()? {
+        0 => {
+            let n = d.word()?
+            if n == 0 { fail d.wrong("an array of no elements") }
+            .Constant(n)
+        }
+        1 => .Pending(bnaga.OverrideId { ix: d.handle()? })
+        2 => .Dynamic
+        _ => fail d.wrong("an array size of no kind")
+    }
+}
+
+fn Decoder.image_class(mut d: Decoder) -> bnaga.ImageClass fails { Error } {
+    match d.number()? {
+        0 => {
+            let kind = d.variant(SCALAR_KIND[0..SCALAR_KIND.len()])?
+            .Sampled { kind, multi: d.boolean()? }
+        }
+        1 => .Depth { multi: d.boolean()? }
+        2 => .External
+        3 => {
+            let format = d.variant(STORAGE_FORMAT[0..STORAGE_FORMAT.len()])?
+            .Storage { format, access: d.word()? }
+        }
+        _ => fail d.wrong("an image of no class")
+    }
+}
+
+/// A struct's members are added to `t` as they are read.
+fn Decoder.inner(mut d: Decoder, mut t: bnaga.Types) -> bnaga.TypeInner fails { Error } {
+    match d.number()? {
+        0 => .Scalar(d.scalar()?)
+        1 => {
+            let size = d.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()])?
+            .Vector { size, scalar: d.scalar()? }
+        }
+        2 => {
+            let columns = d.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()])?
+            let rows = d.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()])?
+            .Matrix { columns, rows, scalar: d.scalar()? }
+        }
+        3 => {
+            let columns = d.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()])?
+            let rows = d.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()])?
+            let scalar = d.scalar()?
+            .CooperativeMatrix { columns, rows, scalar, role: d.variant(COOPERATIVE_ROLE[0..COOPERATIVE_ROLE.len()])? }
+        }
+        4 => .Atomic(d.scalar()?)
+        5 => {
+            let base = d.type_id()?
+            .Pointer { base, space: d.space()? }
+        }
+        6 => {
+            let size: Option<bnaga.VectorSize> = if d.boolean()? { .Some(d.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()])?) } else { .None }
+            let scalar = d.scalar()?
+            .ValuePointer { size, scalar, space: d.space()? }
+        }
+        7 => {
+            let base = d.type_id()?
+            let size = d.array_size()?
+            .Array { base, size, stride: d.word()? }
+        }
+        8 => {
+            let count = d.count()?
+            let start = t.members.len().to_u32()
+            for _ in 0..count {
+                let name = d.optional_text()?
+                let ty = d.type_id()?
+                let binding = d.binding()?
+                t.members.push(bnaga.StructMember { name, ty, binding, offset: d.word()? })
+            }
+            .Struct { members: bnaga.Run { start, len: count.to_u32() }, span: d.word()? }
+        }
+        9 => {
+            let dim = d.variant(IMAGE_DIMENSION[0..IMAGE_DIMENSION.len()])?
+            let arrayed = d.boolean()?
+            .Image { dim, arrayed, class: d.image_class()? }
+        }
+        10 => .Sampler { comparison: d.boolean()? }
+        11 => .AccelerationStructure { vertex_return: d.boolean()? }
+        12 => .RayQuery { vertex_return: d.boolean()? }
+        13 => .HitObject
+        14 => {
+            let base = d.type_id()?
+            .BindingArray { base, size: d.array_size()? }
+        }
+        _ => fail d.wrong("a type of no kind")
+    }
+}
+
+fn Decoder.types(mut d: Decoder, mut t: bnaga.Types) fails { Error } {
+    let count = d.count()?
+    for i in 0..count {
+        let name = d.optional_text()?
+        let inner = d.inner(mut t)?
+        // Everything that follows names types by their place, which a repeated one would not have.
+        if t.insert(move name, inner, bnaga.Span {}).ix.to_u64() != i { fail d.wrong("the same type twice") }
+    }
+}
+
+fn Decoder.special_types(mut d: Decoder) -> bnaga.SpecialTypes fails { Error } {
+    let s = bnaga.SpecialTypes {}
+    s.ray_desc = d.optional_type()?
+    s.ray_intersection = d.optional_type()?
+    s.ray_vertex_return = d.optional_type()?
+    s.external_texture_params = d.optional_type()?
+    s.external_texture_transfer_function = d.optional_type()?
+    for _ in 0..d.count()? {
+        let kind: bnaga.PredeclaredType = match d.number()? {
+            0 => .AtomicCompareExchangeWeakResult(d.scalar()?)
+            1 => {
+                let size = d.result_size()?
+                .ModfResult { size, scalar: d.scalar()? }
+            }
+            2 => {
+                let size = d.result_size()?
+                .FrexpResult { size, scalar: d.scalar()? }
+            }
+            _ => fail d.wrong("a predeclared type of no kind")
+        }
+        s.predeclared.push(bnaga.Predeclared { kind, ty: d.type_id()? })
+    }
+    s
+}
+
+fn Decoder.result_size(mut d: Decoder) -> Option<bnaga.VectorSize> fails { Error } {
+    if d.boolean()? { .Some(d.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()])?) } else { .None }
+}
+
+fn Decoder.lines(mut d: Decoder) -> Vec<str> fails { Error } {
+    let lines: Vec<str> = []
+    for _ in 0..d.count()? { lines.push(d.text()?) }
+    lines
+}
+
+fn Decoder.doc_comments(mut d: Decoder) -> bnaga.DocComments fails { Error } {
+    let out = bnaga.DocComments {}
+    for _ in 0..d.count()? {
+        let ty = d.type_id()?
+        out.types.push(bnaga.TypeDoc { ty, lines: d.lines()? })
+    }
+    for _ in 0..d.count()? {
+        let ty = d.type_id()?
+        let index = d.number()?
+        out.struct_members.push(bnaga.MemberDoc { ty, index, lines: d.lines()? })
+    }
+    for _ in 0..d.count()? {
+        let index = d.number()?
+        out.entry_points.push(bnaga.EntryPointDoc { index, lines: d.lines()? })
+    }
+    for _ in 0..d.count()? {
+        let function = bnaga.FnId { ix: d.handle()? }
+        out.functions.push(bnaga.FunctionDoc { function, lines: d.lines()? })
+    }
+    for _ in 0..d.count()? {
+        let constant = bnaga.ConstId { ix: d.handle()? }
+        out.constants.push(bnaga.ConstantDoc { constant, lines: d.lines()? })
+    }
+    for _ in 0..d.count()? {
+        let global = bnaga.GlobalId { ix: d.handle()? }
+        out.global_variables.push(bnaga.GlobalDoc { global, lines: d.lines()? })
+    }
+    out.module = d.lines()?
+    out
+}
+
+fn Decoder.declarations(mut d: Decoder, mut m: bnaga.Module) fails { Error } {
+    for _ in 0..d.count()? {
+        let name = d.optional_text()?
+        let ty = d.type_id()?
+        m.constants.push(bnaga.Constant { name, ty, init: d.expr_id()? })
+    }
+    for _ in 0..d.count()? {
+        let name = d.optional_text()?
+        let id: Option<u16> = if d.boolean()? { .Some(d.bounded(0xFFFF)?.to_u16()) } else { .None }
+        let ty = d.type_id()?
+        m.overrides.push(bnaga.Override { name, id, ty, init: d.optional_expr()? })
+    }
+    for _ in 0..d.count()? {
+        let name = d.optional_text()?
+        let space = d.space()?
+        let binding: Option<bnaga.ResourceBinding> = if d.boolean()? {
+            let group = d.word()?
+            .Some(bnaga.ResourceBinding { group, binding: d.word()? })
+        } else {
+            .None
+        }
+        let ty = d.type_id()?
+        let init = d.optional_expr()?
+        m.globals.push(bnaga.GlobalVariable { name, space, binding, ty, init, memory: d.byte()? })
+    }
+}
+
+fn Decoder.entry_point(mut d: Decoder) -> bnaga.EntryPoint fails { Error } {
+    let name = d.text()?
+    let stage = d.variant(SHADER_STAGE[0..SHADER_STAGE.len()])?
+    let early_depth_test: Option<bnaga.EarlyDepthTest> = if d.boolean()? {
+        match d.number()? {
+            0 => .Some(.Force)
+            1 => .Some(.Allow { conservative: d.variant(CONSERVATIVE_DEPTH[0..CONSERVATIVE_DEPTH.len()])? })
+            _ => fail d.wrong("an early depth test of no kind")
+        }
+    } else {
+        .None
+    }
+    let x = d.word()?
+    let y = d.word()?
+    let workgroup_size = bnaga.WorkgroupSize { x, y, z: d.word()? }
+    let workgroup_overrides: Option<bnaga.WorkgroupOverrides> = if d.boolean()? {
+        let a = d.optional_expr()?
+        let b = d.optional_expr()?
+        .Some(bnaga.WorkgroupOverrides { x: a, y: b, z: d.optional_expr()? })
+    } else {
+        .None
+    }
+    let function = d.function()?
+    let mesh_info: Option<bnaga.MeshStageInfo> = if d.boolean()? { .Some(d.mesh_info()?) } else { .None }
+    let task_payload = d.optional_global()?
+    bnaga.EntryPoint {
+        name, stage, early_depth_test, workgroup_size, workgroup_overrides, function, mesh_info, task_payload,
+        incoming_ray_payload: d.optional_global()?,
+    }
+}
+
+fn Decoder.mesh_info(mut d: Decoder) -> bnaga.MeshStageInfo fails { Error } {
+    let topology = d.variant(MESH_OUTPUT_TOPOLOGY[0..MESH_OUTPUT_TOPOLOGY.len()])?
+    let max_vertices = d.word()?
+    let max_vertices_override = d.optional_expr()?
+    let max_primitives = d.word()?
+    let max_primitives_override = d.optional_expr()?
+    let vertex_output_type = d.type_id()?
+    let primitive_output_type = d.type_id()?
+    bnaga.MeshStageInfo {
+        topology, max_vertices, max_vertices_override, max_primitives, max_primitives_override, vertex_output_type,
+        primitive_output_type, output_variable: bnaga.GlobalId { ix: d.handle()? },
+    }
+}
+
+fn Decoder.module(mut d: Decoder) -> bnaga.Module fails { Error } {
+    let m = bnaga.Module {}
+    d.types(mut m.types)?
+    m.special = d.special_types()?
+    d.declarations(mut m)?
+    m.global_exprs = d.expressions()?
+    for _ in 0..d.count()? { m.functions.push(d.function()?) }
+    for _ in 0..d.count()? { m.entry_points.push(d.entry_point()?) }
+    for _ in 0..d.count()? {
+        let severity = d.variant(SEVERITY[0..SEVERITY.len()])?
+        let rule: bnaga.FilterRule = match d.number()? {
+            0 => {
+                if d.number()? != 0 { fail d.wrong("a rule that there is not") }
+                .Standard(.DerivativeUniformity)
+            }
+            1 => .Unknown(d.text()?)
+            2 => {
+                let owner = d.text()?
+                .User { owner, rule: d.text()? }
+            }
+            _ => fail d.wrong("a rule of no kind")
+        }
+        m.filters.push(bnaga.DiagnosticFilter { severity, rule, parent: d.optional_handle()? })
+    }
+    m.filter = d.optional_handle()?
+    if d.boolean()? { m.doc_comments = .Some(d.doc_comments()?) }
+    m
+}
+
+/// The module in `bytes`, which naga's command line or [[write]] made. It is not validated, and as naga does,
+/// what may follow the module is left alone.
+pub fn read(bytes: [u8]) -> bnaga.Module fails { Error } {
+    let d = Decoder { data: [b for b in bytes] }
+    d.module()?
+}

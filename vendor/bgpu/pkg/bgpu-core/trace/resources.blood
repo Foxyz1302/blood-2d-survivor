@@ -1,0 +1,270 @@
+/// What traces say of resources: made, written, destroyed and gone. These, and those of the other files, are only called if
+/// there is a trace: whoever calls them looks.
+namespace bgpu_core
+
+@cold
+fn State.trace_buffer(mut s: State, i: u32, desc: bgpu_types.BufferDescriptor) needs { bgpu_hal.Gpu } {
+    // Whoever plays it does not map it, but writes to it.
+    let usage = desc.usage
+    if desc.mapped_at_creation && usage & bgpu_types.BufferUsages.MAP_WRITE == 0 { usage = usage | bgpu_types.BufferUsages.COPY_DST }
+    let r = Ron {}
+    r.open("CreateBuffer(${trace_id(s.buffers.ref_to(i, 0))}, (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("size: ${desc.size}")
+    r.line("usage: ${ron_buffer_usages(usage)}")
+    r.line("mapped_at_creation: false")
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_texture(mut s: State, i: u32, desc: bgpu_types.TextureDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateTexture(${trace_id(s.textures.ref_to(i, 0))}, (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.extent(desc.size)
+    r.line("mip_level_count: ${desc.mip_level_count}")
+    r.line("sample_count: ${desc.sample_count}")
+    r.line("dimension: ${ron_ident(dimension_name(desc.dimension))}")
+    r.line("format: ${ron_format(desc.format)}")
+    r.line("usage: ${ron_texture_usages(desc.usage)}")
+    if r.open_list("view_formats: ", desc.view_formats.len()) {
+        for f in desc.view_formats { r.line(ron_format(f)) }
+        r.close("]")
+    }
+    let seen = if desc.texture_binding_view_dimension is .Some(d) { "Some(${ron_view_dimension(d)})" } else { "None" }
+    r.line("texture_binding_view_dimension: $seen")
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_view(mut s: State, i: u32, texture: TextureId, desc: bgpu_types.TextureViewDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateTextureView(")
+    r.line("id: ${trace_id(s.views.ref_to(i, 0))}")
+    r.line("parent: ${trace_id(texture.at)}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("format: ${if desc.format is .Some(f) { "Some(${ron_format(f)})" } else { "None" }}")
+    r.line("dimension: ${if desc.dimension is .Some(d) { "Some(${ron_view_dimension(d)})" } else { "None" }}")
+    r.line("usage: ${if desc.usage is .Some(u) { "Some(${ron_texture_usages(u)})" } else { "None" }}")
+    r.range("range", bgpu_types.ImageSubresourceRange { aspect: desc.aspect, base_mip_level: desc.base_mip_level, mip_level_count: desc.mip_level_count, base_array_layer: desc.base_array_layer, array_layer_count: desc.array_layer_count })
+    r.open("swizzle: (")
+    r.line("r: ${bnaga.rust_debug("${desc.swizzle.r}")}")
+    r.line("g: ${bnaga.rust_debug("${desc.swizzle.g}")}")
+    r.line("b: ${bnaga.rust_debug("${desc.swizzle.b}")}")
+    r.line("a: ${bnaga.rust_debug("${desc.swizzle.a}")}")
+    r.close(")")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+priv fn Ron.transfer(mut r: Ron, name: str, f: bgpu_types.ExternalTextureTransferFunction) {
+    r.open("$name: (")
+    r.line("a: ${ron_f32(f.a)}")
+    r.line("b: ${ron_f32(f.b)}")
+    r.line("g: ${ron_f32(f.g)}")
+    r.line("k: ${ron_f32(f.k)}")
+    r.close(")")
+}
+
+@cold
+fn State.trace_external_texture(mut s: State, i: u32, desc: bgpu_types.ExternalTextureDescriptor, planes: [TextureViewId]) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateExternalTexture(")
+    r.line("id: ${trace_id(s.external_textures.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("width: ${desc.width}")
+    r.line("height: ${desc.height}")
+    r.line("format: ${bnaga.rust_debug("${desc.format}")}")
+    r.line("yuv_conversion_matrix: ${ron_floats(desc.yuv_conversion_matrix)}")
+    r.line("gamut_conversion_matrix: ${ron_floats(desc.gamut_conversion_matrix)}")
+    r.transfer("src_transfer_function", desc.src_transfer_function)
+    r.transfer("dst_transfer_function", desc.dst_transfer_function)
+    r.line("sample_transform: ${ron_floats(desc.sample_transform)}")
+    r.line("load_transform: ${ron_floats(desc.load_transform)}")
+    r.close(")")
+    if r.open_list("planes: ", planes.len()) {
+        for p in planes { r.line(trace_id(p.at)) }
+        r.close("]")
+    }
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_sampler(mut s: State, i: u32, desc: bgpu_types.SamplerDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateSampler(${trace_id(s.samplers.ref_to(i, 0))}, (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("address_modes: (${ron_kebab(desc.address_mode_u)}, ${ron_kebab(desc.address_mode_v)}, ${ron_kebab(desc.address_mode_w)})")
+    r.line("mag_filter: ${ron_kebab(desc.mag_filter)}")
+    r.line("min_filter: ${ron_kebab(desc.min_filter)}")
+    r.line("mipmap_filter: ${ron_kebab(desc.mipmap_filter)}")
+    r.line("lod_min_clamp: ${ron_f32(desc.lod_min_clamp)}")
+    r.line("lod_max_clamp: ${ron_f32(desc.lod_max_clamp)}")
+    r.line("compare: ${ron_option(desc.compare)}")
+    r.line("anisotropy_clamp: ${desc.anisotropy_clamp}")
+    r.line("border_color: ${if desc.border_color is .Some(c) { "Some(${bnaga.rust_debug("$c")})" } else { "None" }}")
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_query_set(mut s: State, i: u32, desc: bgpu_types.QuerySetDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateQuerySet(")
+    r.line("id: ${trace_id(s.query_sets.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    match desc.ty {
+        .Occlusion => r.line("ty: Occlusion"),
+        .Timestamp => r.line("ty: Timestamp"),
+        .PipelineStatistics(which) => r.line("ty: PipelineStatistics(\"${bgpu_types.PipelineStatisticsTypes.text(which)}\")"),
+    }
+    r.line("count: ${desc.count}")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_blas(mut s: State, i: u32, desc: bgpu_types.CreateBlasDescriptor, sizes: bgpu_types.BlasGeometrySizeDescriptors) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateBlas(")
+    r.line("id: ${trace_id(s.blases.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("flags: \"${bgpu_types.AccelerationStructureFlags.text(desc.flags)}\"")
+    r.line("update_mode: ${bnaga.rust_debug("${desc.update_mode}")}")
+    r.close(")")
+    match sizes {
+        .Triangles { descriptors } => {
+            r.open("sizes: Triangles(")
+            if r.open_list("descriptors: ", descriptors.len()) {
+                for d in descriptors {
+                    r.open("(")
+                    r.triangles_size(d)
+                    r.close(")")
+                }
+                r.close("]")
+            }
+        }
+        .AABBs { descriptors } => {
+            r.open("sizes: AABBs(")
+            if r.open_list("descriptors: ", descriptors.len()) {
+                for d in descriptors {
+                    r.open("(")
+                    r.boxes_size(d)
+                    r.close(")")
+                }
+                r.close("]")
+            }
+        }
+    }
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+fn Ron.triangles_size(mut r: Ron, d: bgpu_types.BlasTriangleGeometrySizeDescriptor) {
+    r.line("vertex_format: ${ron_kebab(d.vertex_format)}")
+    r.line("vertex_count: ${d.vertex_count}")
+    r.line("index_format: ${ron_option(d.index_format)}")
+    r.line("index_count: ${ron_some(d.index_count)}")
+    r.line("flags: \"${bgpu_types.AccelerationStructureGeometryFlags.text(d.flags)}\"")
+}
+
+fn Ron.boxes_size(mut r: Ron, d: bgpu_types.BlasAABBGeometrySizeDescriptor) {
+    r.line("primitive_count: ${d.primitive_count}")
+    r.line("flags: \"${bgpu_types.AccelerationStructureGeometryFlags.text(d.flags)}\"")
+}
+
+@cold
+fn State.trace_tlas(mut s: State, i: u32, desc: bgpu_types.CreateTlasDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateTlas(")
+    r.line("id: ${trace_id(s.tlases.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("max_instances: ${desc.max_instances}")
+    r.line("flags: \"${bgpu_types.AccelerationStructureFlags.text(desc.flags)}\"")
+    r.line("update_mode: ${bnaga.rust_debug("${desc.update_mode}")}")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+/// `queued` is for what goes with the next submission. The other writes are to a buffer that was mapped.
+@cold
+fn State.trace_write(mut s: State, buffer: Ref, offset: u64, data: [u8], size: u64, queued: bool) needs { bgpu_hal.Gpu } {
+    let file = s.trace.add_file("bin", data)
+    let r = Ron {}
+    r.open("WriteBuffer(")
+    r.line("id: ${trace_id(buffer)}")
+    r.line("data: $file")
+    r.line("offset: $offset")
+    r.line("size: $size")
+    r.line("queued: $queued")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_texture_write(mut s: State, to: bgpu_types.TexelCopyTextureInfo<TextureId>, data: [u8], layout: bgpu_types.TexelCopyBufferLayout, size: bgpu_types.Extent3d) needs { bgpu_hal.Gpu } {
+    let file = s.trace.add_file("bin", data)
+    let r = Ron {}
+    r.open("WriteTexture(")
+    r.texture_place("to", to.texture.at, to.mip_level, to.origin, to.aspect)
+    r.line("data: $file")
+    r.buffer_layout(layout)
+    r.extent(size)
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+fn Ron.texture_place(mut r: Ron, name: str, texture: Ref, mip: u32, origin: bgpu_types.Origin3d, aspect: bgpu_types.TextureAspect) {
+    r.open("$name: (")
+    r.line("texture: ${trace_id(texture)}")
+    r.line("mip_level: $mip")
+    r.open("origin: (")
+    r.line("x: ${origin.x}")
+    r.line("y: ${origin.y}")
+    r.line("z: ${origin.z}")
+    r.close(")")
+    r.line("aspect: ${ron_kebab(aspect)}")
+    r.close(")")
+}
+
+fn Ron.buffer_layout(mut r: Ron, l: bgpu_types.TexelCopyBufferLayout) {
+    r.open("layout: (")
+    r.line("offset: ${l.offset}")
+    r.line("bytes_per_row: ${ron_some(l.bytes_per_row)}")
+    r.line("rows_per_image: ${ron_some(l.rows_per_image)}")
+    r.close(")")
+}
+
+/// An action that is about one thing, such as `DestroyBuffer`.
+@cold
+fn State.trace_one(mut s: State, action: str, at: Ref) needs { bgpu_hal.Gpu } {
+    s.trace.write("$action(${trace_id(at)}),\n")
+}
+
+/// That a resource is gone: nothing needs it.
+@cold
+fn State.trace_gone(mut s: State, kind: ResourceKind, i: u32) needs { bgpu_hal.Gpu } {
+    if kind is .CommandBuffer { return }
+    let .Some(epoch) = s.slot(kind, i, |mut x: Slot| -> u64 { x.epoch.to_u64() }) else { return }
+    s.trace_one("Drop${kind.name()}", Ref { index: i, epoch: epoch.to_u32() })
+}
+
+/// What is in a buffer that was mapped to write, now that it is not any more.
+@cold
+fn State.trace_mapped(mut s: State, i: u32, m: bgpu_hal.BufferMapping, offset: u64, size: u64, queued: bool) needs { bgpu_hal.Gpu } {
+    let data = Vec.filled(size, 0u8)
+    m.read(0, mut data)
+    s.trace_write(s.buffers.ref_to(i, 0), offset, data, size, queued)
+}

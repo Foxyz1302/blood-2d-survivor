@@ -1,0 +1,82 @@
+/// Making pipelines, which are only a name. If calls are written down, so is all of their state.
+namespace bgpu_hal.noop
+
+fn Device.create_pipeline_cache(d: Device, desc: bgpu_hal.PipelineCacheDescriptor) -> bgpu_hal.PipelineCache {
+    let n = d.note_new("k", |mut _j: Journal| -> str { if desc.data is .Some(x) { "data=${x.len()}" } else { "data=-" } })
+    bgpu_hal.PipelineCache { raw: n.to_u64() }
+}
+
+fn Device.create_compute_pipeline(d: Device, desc: bgpu_hal.ComputePipelineDescriptor) -> bgpu_hal.ComputePipeline {
+    d.pass_gate()
+    let n = d.note_new("p", |mut j: Journal| -> str { "of ${j.live("y", desc.layout.entry)} ${j.stage(desc.stage)} cache=${j.cache(desc.cache)}" })
+    bgpu_hal.ComputePipeline { raw: n.to_u64() }
+}
+
+fn Device.create_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescriptor) -> bgpu_hal.RenderPipeline {
+    d.pass_gate()
+    let n = d.note_new("r", |mut j: Journal| -> str { j.render(desc) })
+    bgpu_hal.RenderPipeline { raw: n.to_u64() }
+}
+
+/// The variant, as Rust prints it.
+fn variant<T: std.Show>(x: T) -> str { bnaga.rust_debug(std.text.show(x)) }
+priv fn variant_or<T: std.Show + std.Copy>(x: Option<T>) -> str { if x is .Some(v) { variant(v) } else { "-" } }
+
+fn Journal.cache(j: Journal, c: Option<bgpu_hal.PipelineCache>) -> str { if c is .Some(k) { j.live("k", k.raw.to_u32()) } else { "-" } }
+
+/// module:entry point:whether memory is zeroed
+fn Journal.stage(j: Journal, s: bgpu_hal.ProgrammableStage) -> str {
+    "${j.live("m", s.module.entry)}:${s.entry_point}:${s.zero_initialize_workgroup_memory}"
+}
+fn Journal.stage_or(j: Journal, s: Option<bgpu_hal.ProgrammableStage>) -> str { if s is .Some(x) { j.stage(x) } else { "-" } }
+
+priv fn vertex_buffer_text(b: Option<bgpu_hal.VertexBufferLayout>) -> str {
+    let .Some(l) = b else { return "-" }
+    let out = "${l.array_stride}/${variant(l.step_mode)}"
+    for i in 0..l.attributes.len() { out.push("/${variant(l.attributes[i].format)}@${l.attributes[i].shader_location}+${l.attributes[i].offset}") }
+    out
+}
+
+priv fn blend_text(c: bgpu_types.BlendComponent) -> str { "${variant(c.src_factor)}-${variant(c.operation)}-${variant(c.dst_factor)}" }
+
+/// In capitals, so that `r8unorm` is not taken for the name of a pipeline.
+priv fn format_name(f: bgpu_types.TextureFormat) -> str {
+    let out = ""
+    let name = f.name()
+    for c in name.chars() { if c != '-' { std.text.push_char(mut out, if c >= 'a' && c <= 'z' { std.text.Char(c - 32) } else { c }) } }
+    out
+}
+
+priv fn target_text(target: Option<bgpu_types.ColorTargetState>) -> str {
+    let .Some(t) = target else { return "-" }
+    let blend = if t.blend is .Some(b) { "${blend_text(b.color)}/${blend_text(b.alpha)}" } else { "-" }
+    "${format_name(t.format)}/${t.write_mask}/$blend"
+}
+
+priv fn face_text(f: bgpu_types.StencilFaceState) -> str { "${variant(f.compare)}-${variant(f.fail_op)}-${variant(f.depth_fail_op)}-${variant(f.pass_op)}" }
+
+priv fn depth_text(depth: Option<bgpu_types.DepthStencilState>) -> str {
+    let .Some(d) = depth else { return "-" }
+    let writes = if d.depth_write_enabled is .Some(b) { "$b" } else { "-" }
+    let stencil = "${face_text(d.stencil.front)}/${face_text(d.stencil.back)}/${d.stencil.read_mask}/${d.stencil.write_mask}"
+    "${format_name(d.format)}/$writes/${variant_or(d.depth_compare)}/$stencil/${d.bias.constant}/${d.bias.slope_scale.to_bits()}/${d.bias.clamp.to_bits()}"
+}
+
+priv fn Journal.render(j: Journal, d: bgpu_hal.RenderPipelineDescriptor) -> str {
+    let vertex = match d.vertex_processor {
+        .Standard { vertex_buffers, vertex_stage } => {
+            let buffers: Vec<str> = []
+            for i in 0..vertex_buffers.len() { buffers.push(vertex_buffer_text(vertex_buffers[i])) }
+            "vertex=${j.stage(vertex_stage)} buffers=${std.text.join(buffers, ",")}"
+        }
+        .Mesh { task_stage, mesh_stage } => "task=${j.stage_or(task_stage)} mesh=${j.stage(mesh_stage)}",
+    }
+    let p = d.primitive
+    let primitive = "${variant(p.topology)}/${variant_or(p.strip_index_format)}/${variant(p.front_face)}/${variant_or(p.cull_mode)}/${p.unclipped_depth}/${variant(p.polygon_mode)}/${p.conservative}"
+    let targets: Vec<str> = []
+    for i in 0..d.color_targets.len() { targets.push(target_text(d.color_targets[i])) }
+    let samples = "${d.multisample.count}/${d.multisample.mask}/${d.multisample.alpha_to_coverage_enabled}"
+    let views = if d.multiview_mask is .Some(m) { "$m" } else { "-" }
+    let state = "primitive=$primitive depth=${depth_text(d.depth_stencil)} samples=$samples fragment=${j.stage_or(d.fragment_stage)}"
+    "of ${j.live("y", d.layout.entry)} $vertex $state targets=${std.text.join(targets, ",")} views=$views cache=${j.cache(d.cache)}"
+}

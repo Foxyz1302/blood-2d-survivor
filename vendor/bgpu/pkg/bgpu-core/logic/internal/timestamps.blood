@@ -1,0 +1,46 @@
+/// Timestamps in nanoseconds, whatever the GPU counts in.
+///
+/// Shaders may have neither 64-bit integers nor floats. The period of the GPU, a float, becomes a fraction whose
+/// denominator is a power of two, and the shader multiplies each timestamp by a `u32` and shifts the 96 bits right.
+namespace bgpu_core
+
+/// `BufferUses` bits of a buffer while its timestamps are normalized.
+pub const TIMESTAMP_NORMALIZATION_BUFFER_USES: u16 = bgpu_types.BufferUses.STORAGE_READ_WRITE
+pub const TIMESTAMP_NORMALIZATION_PASS_LABEL: str = "(wgpu internal) Timestamp normalization pass"
+
+pub fn timestamp_bind_group_label(buffer: Option<str>) -> str {
+    if buffer is .Some(label) { "Timestamp normalization bind group ($label)" } else { "Timestamp normalization bind group" }
+}
+
+/// The period is `multiplier / 2^shift`.
+@derive(Copy, Eq, Show) pub struct TimestampFraction { pub multiplier: u32, pub shift: u32 }
+
+/// `period` is in nanoseconds, and positive.
+pub fn TimestampFraction.new(period: f32) -> TimestampFraction {
+    let power = std.f64.log2(period.to_f64()).to_f32().to_f64().ceil()
+    let shift = 32 - std.num.min(power.abs(), 32.0).to_u32()
+    let scaled = period.to_f64() * (1u64 << shift).to_f64()
+    // Rounded to the nearest, and away from 0 if halfway.
+    let whole = scaled.floor()
+    if scaled - whole >= 0.5 { whole += 1.0 }
+    TimestampFraction { multiplier: if whole >= 4294967295.0 { 0xFFFF_FFFF } else { whole.to_u32() }, shift }
+}
+
+/// The group is the buffer with the timestamps. The immediates are the first of them and how many there are, and there
+/// are 64 in each workgroup. There is nothing to do if the period is 1, or without compute shaders.
+pub fn timestamp_normalization(period: f32) -> Option<InternalPipeline> {
+    if period == 1.0 { return .None }
+    let f = TimestampFraction.new(period)
+    .Some(InternalPipeline {
+        wgsl: NORMALIZE_TIMESTAMPS_WGSL,
+        constants: [
+            bnaga.PipelineConstant { key: "TIMESTAMP_PERIOD_MULTIPLY", value: f.multiplier.to_f64() },
+            bnaga.PipelineConstant { key: "TIMESTAMP_PERIOD_SHIFT", value: f.shift.to_f64() },
+        ],
+        module_label: "(wgpu internal) Timestamp normalizer shader module",
+        groups: [storage_group("(wgpu internal) Timestamp Normalization Bind Group Layout", false, false, 8)],
+        layout_label: "(wgpu internal) Timestamp normalizer pipeline layout",
+        immediate_size: 8,
+        pipeline_label: "(wgpu internal) Timestamp normalizer pipeline",
+    })
+}

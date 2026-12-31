@@ -1,0 +1,205 @@
+/// How Objective-C is called, who owns its objects, and what else the bindings need.
+///
+/// A message is a call of `objc_msgSend` through its address, so nothing here needs a Mac to be built. `Objc.load` finds
+/// that address, and the numbers the runtime knows messages and classes by, and every message takes what it gave.
+///
+/// Each class or protocol is a type of its own that holds an object's address and nothing else. It copies, and copying it
+/// does not retain the object. These are the rules, which are those of Objective-C:
+///
+/// - A message whose name begins with `new`, and `NSString.init_with_bytes_length_encoding`, give one reference. So do the
+///   functions `MTLCreateSystemDefaultDevice` and `MTLCopyAllDevices`. Whoever gets it calls `Objc.release` once.
+/// - What any other message gives belongs to the autorelease pool that is open, or to the object that was asked. It is good
+///   until that pool is closed or that object goes. `Objc.retain` it to keep it longer.
+/// - An object that is an argument is only lent: who is told retains it, or copies it, if it keeps it.
+/// - A message to a null object does nothing and gives zero, except for those that give a struct.
+///
+/// A thread that calls anything here needs a pool open, or what is autoreleased is never freed.
+namespace bgpu_metal
+
+/// All a program needs to call Metal. A root wires it with
+/// `provide { std.Unsafe } { provide { bgpu_metal.Driver } { .. } }`.
+pub bundle Driver = { Msg, Runtime }
+
+/// An address of anything (`void *`), or null.
+@derive(Copy, Eq) @repr(transparent) pub struct Ptr { pub addr: u64 = 0 }
+@inline pub fn Ptr.is_null(p: Ptr) -> bool { p.addr == 0 }
+
+/// The runtime's functions, and the C library's.
+pub shareable extern service Runtime {
+    @target(os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect priv fn look_up(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect priv fn call(fp: u64) -> u64
+    @indirect priv fn call_with(fp: u64, x: u64) -> u64
+    @indirect priv fn call_with_two(fp: u64, x: u64, y: u64) -> u64
+    @indirect priv fn drop_one(fp: u64, x: u64)
+    @indirect priv fn time_base(fp: u64, @ptr mut parts: [u32]) -> i32
+    @indirect priv fn make_data(fp: u64, @ptr bytes: [u8], n: u64, queue: u64, destructor: u64) -> u64
+    priv fn length_of(text: Ptr) -> u64 = "strlen"
+    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn put_u64(to: Ptr, @ptr xs: [u64], bytes: u64) -> Ptr = "memcpy"
+}
+
+/// Metal is not on this system: its framework, or a function of it, is not there.
+@derive(Copy, Eq) pub struct LoadError {}
+
+priv const RTLD_NOW: i32 = 2
+/// Looks in everything that is loaded.
+priv const RTLD_DEFAULT: i64 = -2
+priv const FRAMEWORKS: u64 = 5
+priv fn frameworks() -> [std.ffi.CStr; 5] {
+    [
+        c"/System/Library/Frameworks/Foundation.framework/Foundation", c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+        c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore", c"/System/Library/Frameworks/AppKit.framework/AppKit",
+        c"/System/Library/Frameworks/Metal.framework/Metal",
+    ]
+}
+
+priv fn open(name: std.ffi.CStr) -> u64 needs { Runtime } { if std.os.target() is std.os.Os.MacOs { Runtime.dlopen(name, RTLD_NOW) } else { 0 } }
+/// The address of a function or a constant of the frameworks, or zero.
+pub fn symbol(name: std.ffi.CStr) -> u64 needs { Runtime } { if std.os.target() is std.os.Os.MacOs { Runtime.dlsym(RTLD_DEFAULT, name) } else { 0 } }
+
+/// Loads the frameworks, which stay for as long as the program, and looks everything up.
+pub fn Objc.load() -> Objc needs { Runtime } fails { LoadError } {
+    let names = frameworks()
+    for i in 0..FRAMEWORKS { if open(names[i]) == 0 { fail LoadError {} } }
+    let register = symbol(c"sel_registerName")
+    let get_class = symbol(c"objc_getClass")
+    let c = Objc { send: symbol(c"objc_msgSend"), retain: symbol(c"objc_retain"), release: symbol(c"objc_release"), pool_push: symbol(c"objc_autoreleasePoolPush"), pool_pop: symbol(c"objc_autoreleasePoolPop") }
+    if register == 0 || get_class == 0 || c.send == 0 || c.retain == 0 || c.release == 0 || c.pool_push == 0 || c.pool_pop == 0 { fail LoadError {} }
+    let selectors = selector_names()
+    for i in 0..SELECTORS { c.selectors[i] = Runtime.look_up(register, selectors[i]) }
+    let classes = class_names()
+    // Zero for one that this version of the system does not have yet.
+    for i in 0..CLASSES { c.classes[i] = Runtime.look_up(get_class, classes[i]) }
+    c
+}
+
+/// Counts one more reference to an object, which may be null.
+@inline pub fn Objc.retain(c: Objc, object: u64) -> u64 needs { Runtime } { Runtime.call_with(c.retain, object) }
+/// Gives up one reference to an object, which may be null.
+@inline pub fn Objc.release(c: Objc, object: u64) needs { Runtime } { Runtime.drop_one(c.release, object) }
+
+/// An autorelease pool, open from `Objc.open_pool` to `Objc.close_pool` on one thread. Pools close in the opposite order.
+pub linear struct Pool { priv token: u64 }
+@inline pub fn Objc.open_pool(c: Objc) -> Pool needs { Runtime } { Pool { token: Runtime.call(c.pool_push) } }
+/// Releases all that was autoreleased since it was opened.
+@inline pub fn Objc.close_pool(c: Objc, move p: Pool) needs { Runtime } {
+    let Pool { token } = move p
+    Runtime.drop_one(c.pool_pop, token)
+}
+
+/// `NSUTF8StringEncoding`.
+priv const UTF8: u64 = 4
+
+/// A string of Foundation's with a copy of `s`, to be released. The pool that is open owns nothing of it.
+pub fn NSString.of(c: Objc, s: str) -> NSString needs { Driver } {
+    let empty = NSString { raw: Msg.send_to_u(c.send, NSString.class_(c), c.alloc_selector()) }
+    empty.init_with_bytes_length_encoding(c, std.bytes.of_str(s), s.len(), UTF8)
+}
+
+/// Copies the text. Null is empty.
+pub fn NSString.to_str(s: NSString, c: Objc) -> str needs { Driver } {
+    let p = s.utf8_string(c)
+    if p.is_null() { "" } else { p.read_text() }
+}
+
+/// The text at an address, which must end in a zero.
+priv fn Ptr.read_text(p: Ptr) -> str needs { Runtime } {
+    let bytes = Vec.filled(Runtime.length_of(p), 0u8)
+    let n = bytes.len()
+    if n != 0 { let _ = Runtime.get_u8(mut bytes, p, n) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// What went wrong, in the system's words.
+pub fn NSError.text(e: NSError, c: Objc) -> str needs { Driver } { if e.is_null() { "unknown error" } else { e.localized_description(c).to_str(c) } }
+
+/// Whether an object knows a message, which it may not in an older system.
+pub fn Objc.responds(c: Objc, object: u64, selector: std.ffi.CStr) -> bool needs { Driver } {
+    object != 0 && Msg.send_u_to_b(c.send, object, c.responds_selector(), Runtime.look_up(symbol(c"sel_registerName"), selector))
+}
+
+/// Whether an object is of a class, such as `CAMetalLayer.class_`, or of one below it.
+pub fn Objc.is_kind(c: Objc, object: u64, class_: u64) -> bool needs { Msg } { object != 0 && Msg.send_u_to_b(c.send, object, c.kind_selector(), class_) }
+
+/// Copies words from or to memory that holds as many.
+pub fn Ptr.read_words(p: Ptr, mut xs: [u64]) needs { Runtime } { let n = xs.len() * 8; let _ = Runtime.get_u64(mut xs, p, n) }
+pub fn Ptr.write_words(p: Ptr, xs: [u64]) needs { Runtime } { let _ = Runtime.put_u64(p, xs, xs.len() * 8) }
+
+/// The first GPU, with a reference, or null.
+pub fn MTLDevice.system_default() -> MTLDevice needs { Runtime } {
+    let f = symbol(c"MTLCreateSystemDefaultDevice")
+    if f == 0 { MTLDevice {} } else { MTLDevice { raw: Runtime.call(f) } }
+}
+
+/// All the GPUs, in an array with a reference, or null.
+pub fn MTLDevice.copy_all() -> NSArray needs { Runtime } {
+    let f = symbol(c"MTLCopyAllDevices")
+    if f == 0 { NSArray {} } else { NSArray { raw: Runtime.call(f) } }
+}
+
+/// A color space of CoreGraphics by the name of its constant, such as `kCGColorSpaceSRGB`, to be released with
+/// `Objc.release`. Null if this system does not have it.
+pub fn color_space(name: std.ffi.CStr) -> Ptr needs { Runtime } {
+    let constant = symbol(name)
+    let make = symbol(c"CGColorSpaceCreateWithName")
+    if constant == 0 || make == 0 { return Ptr {} }
+    let value: [u64; 1] = [0]
+    Ptr { addr: constant }.read_words(mut value)
+    if value[0] == 0 { Ptr {} } else { Ptr { addr: Runtime.call_with(make, value[0]) } }
+}
+
+/// A clock that goes on by itself: its address, and what its ticks are times and over, in nanoseconds.
+@derive(Copy) pub struct Clock { priv now: u64 = 0, priv numerator: u32 = 1, priv denominator: u32 = 1 }
+pub fn Clock.new() -> Clock needs { Runtime } {
+    let base = symbol(c"mach_timebase_info")
+    let parts: [u32; 2] = [1, 1]
+    if base != 0 { let _ = Runtime.time_base(base, mut parts) }
+    Clock { now: symbol(c"mach_absolute_time"), numerator: parts[0], denominator: if parts[1] == 0 { 1 } else { parts[1] } }
+}
+/// In nanoseconds.
+pub fn Clock.read(k: Clock) -> u64 needs { Runtime } {
+    if k.now == 0 { return 0 }
+    let ticks = Runtime.call(k.now)
+    let (n, d) = (k.numerator.to_u64(), k.denominator.to_u64())
+    // In two parts, so that the product fits.
+    ticks / d * n + ticks % d * n / d
+}
+
+/// A library from the bytes of a `.metallib`, to be released. Null if Metal refuses them, and `error` says why.
+pub fn MTLDevice.new_library_with_data(d: MTLDevice, c: Objc, file: [u8], mut error_: NSError) -> MTLLibrary needs { Driver } {
+    let create = symbol(c"dispatch_data_create")
+    if create == 0 { return MTLLibrary {} }
+    // No destructor: it copies.
+    let data = Runtime.make_data(create, file, file.len(), 0, 0)
+    let library = MTLLibrary { raw: Msg.send_u_mNSError_to_u(c.send, d.raw, c.data_selector(), data, mut error_) }
+    c.release(data)
+    library
+}
+
+/// Waits until an event reaches `value`, for `milliseconds` at most. Before macOS 12 there is no way to, and it only sleeps
+/// for a moment.
+pub fn MTLSharedEvent.wait_slice(e: MTLSharedEvent, c: Objc, value: u64, milliseconds: u64) needs { Driver } {
+    if c.responds(e.raw, c"waitUntilSignaledValue:timeoutMS:") {
+        let _ = e.wait_until_signaled_value_timeout_ms(c, value, milliseconds)
+    } else {
+        Runtime.drop_one(symbol(c"usleep"), 200)
+    }
+}
+
+/// Whether this is the thread that windows belong to.
+pub fn is_main_thread() -> bool needs { Runtime } {
+    let f = symbol(c"pthread_main_np")
+    f != 0 && Runtime.call(f) & 0xFFFF_FFFF != 0
+}
+
+/// Lets a program call Metal's log handler with a block that captured nothing: what `text_with` needs, `objc_msgSend` and the
+/// number of `UTF8String`.
+pub fn Objc.text_call(c: Objc) -> (u64, u64) { (c.send, c.text_selector()) }
+/// The text of a string, for callbacks, which have no `Objc`.
+pub fn text_with(send: u64, selector: u64, s: u64) -> str needs { Driver } {
+    let p = Ptr { addr: Msg.send_to_u(send, s, selector) }
+    if p.is_null() { "" } else { p.read_text() }
+}

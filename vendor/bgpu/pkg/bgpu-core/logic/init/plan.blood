@@ -1,0 +1,115 @@
+/// What to clear before a command buffer runs, and within it.
+namespace bgpu_core
+
+/// Bytes of a buffer to fill with zeros.
+@derive(Copy, Eq, Show) pub struct BufferClear { pub index: u32, pub start: u64, pub end: u64 }
+
+/// Takes note of what `action` does to a buffer. What has to be cleared before goes to `clears`, whole words of it.
+pub fn plan_buffer_init(mut clears: Vec<BufferClear>, mut status: BufferInitTracker, action: BufferInitAction) {
+    let align = bgpu_types.COPY_BUFFER_ALIGNMENT
+    let ranges: Vec<bgpu_hal.MemoryRange> = []
+    status.drain(mut ranges, bgpu_hal.MemoryRange { start: action.range.start, end: (action.range.end + align - 1) / align * align })
+    if action.kind is .ImplicitlyInitialized { return }
+    for r in ranges { clears.push(BufferClear { index: action.index, start: r.start, end: r.end }) }
+}
+
+/// Sorts the clears of a command buffer by buffer and offset, and joins those that touch.
+pub fn join_buffer_clears(mut clears: Vec<BufferClear>) {
+    if clears.is_empty() { return }
+    clears.sort_by { (a: BufferClear, b: BufferClear) -> Ordering => if a.index != b.index { a.index.cmp(b.index) } else { a.start.cmp(b.start) } }
+    let last: u64 = 0
+    for i in 1..clears.len() {
+        let c = clears[i]
+        if c.index == clears[last].index && c.start == clears[last].end {
+            clears[last].end = c.end
+        } else {
+            last += 1
+            clears[last] = c
+        }
+    }
+    clears.truncate(last + 1)
+    for c in clears { assert c.start % bgpu_types.COPY_BUFFER_ALIGNMENT == 0 && c.end % bgpu_types.COPY_BUFFER_ALIGNMENT == 0 }
+}
+
+/// Takes note of what `action` does to a texture. What has to be cleared before goes to `clears`.
+pub fn plan_texture_init(mut clears: Vec<TextureInitRange>, mut status: TextureInitTracker, action: TextureInitAction) {
+    let layers: Vec<bgpu_hal.IndexRange> = []
+    for mip in action.range.mips.start..std.num.max(std.num.min(action.range.mips.end, status.mips), action.range.mips.start) {
+        layers.clear()
+        status.drain(mut layers, mip, action.range.layers)
+        if action.kind is .ImplicitlyInitialized { continue }
+        for l in layers { clears.push(TextureInitRange { mips: bgpu_hal.IndexRange { start: mip, end: mip + 1 }, layers: l }) }
+    }
+}
+
+/// A surface whose contents a render pass threw away.
+@derive(Copy, Eq, Show) pub struct SurfaceDiscard {
+    pub index: u32
+    pub mip: u32
+    /// Of a 3D texture, a depth slice. The trackers of what is written do not tell those apart, but this does.
+    pub layer_or_depth_slice: u32
+}
+
+/// What a command buffer does to the contents of textures.
+///
+/// When it is submitted, `actions` go to [[plan_texture_init]]. Then each of `discards` goes to
+/// [[TextureInitTracker.discard]], except those of 3D textures, which have to be cleared at the end of the commands.
+pub struct TextureMemoryActions {
+    pub actions: Vec<TextureInitAction> = []
+    /// Surfaces thrown away and not used since. There are few at any time.
+    pub discards: Vec<SurfaceDiscard> = []
+}
+
+/// Adds an action on a texture whose contents were `status` when it was last submitted.
+///
+/// The surfaces thrown away earlier in this command buffer that it needs go to `clears`: they must be cleared right
+/// now. `depth_slices` are those of a 3D texture that it uses, or `None` for all.
+pub fn TextureMemoryActions.register(mut m: TextureMemoryActions, mut clears: Vec<SurfaceDiscard>, status: TextureInitTracker, action: TextureInitAction, is_3d: bool, depth_slices: Option<bgpu_hal.IndexRange>) {
+    if status.check_action(action) is .Some(a) { m.actions.push(a) }
+    if m.discards.is_empty() { return }
+    let slices = if is_3d { depth_slices ?? bgpu_hal.IndexRange { start: 0, end: 0xFFFF_FFFF } } else { action.range.layers }
+    let kept: u64 = 0
+    for i in 0..m.discards.len() {
+        let d = m.discards[i]
+        let used = d.index == action.index && d.mip >= action.range.mips.start && d.mip < action.range.mips.end && d.layer_or_depth_slice >= slices.start && d.layer_or_depth_slice < slices.end
+        if !used {
+            m.discards[kept] = d
+            kept += 1
+            continue
+        }
+        if action.kind is .ImplicitlyInitialized { continue }
+        clears.push(d)
+        // The layer may have been unwritten before, and `action` may not cover it all.
+        if !is_3d {
+            let range = TextureInitRange {
+                mips: bgpu_hal.IndexRange { start: d.mip, end: d.mip + 1 },
+                layers: bgpu_hal.IndexRange { start: d.layer_or_depth_slice, end: d.layer_or_depth_slice + 1 },
+            }
+            m.actions.push(TextureInitAction { index: d.index, range, kind: .ImplicitlyInitialized })
+        }
+    }
+    m.discards.truncate(kept)
+}
+
+/// Queries that are all written or all not, to copy or to fill with zeros.
+@derive(Copy, Eq, Show) pub struct QueryRun { pub start: u32, pub end: u32, pub written: bool }
+
+/// Splits the queries from `start` up to `end` of a set of which `written` have a result.
+pub fn query_runs(written: IndexSet, start: u32, end: u32) -> Vec<QueryRun> {
+    let out: Vec<QueryRun> = []
+    let at = start
+    while at < end {
+        let on = written.contains(at)
+        let stop = at + 1
+        while stop < end && written.contains(stop) == on { stop += 1 }
+        out.push(QueryRun { start: at, end: stop, written: on })
+        at = stop
+    }
+    out
+}
+
+/// Adds the indices of `other`.
+pub fn IndexSet.union(mut s: IndexSet, other: IndexSet) {
+    grow(mut s.words, other.words.len(), 0)
+    for i in 0..other.words.len() { s.words[i] |= other.words[i] }
+}

@@ -1,0 +1,225 @@
+/// Recording a ray tracing pass into the hal.
+namespace bgpu_core
+
+/// The same as [[PassFailure]].
+struct RayFailure { error: RayTracingPassError, is_first: bool = false }
+
+/// A pass on its way into the hal.
+struct RayProgress {
+    state: PassState
+    pipeline: Option<u32> = .None
+    debug_depth: u32 = 0
+    /// How much of these lists of the tape has gone by.
+    offsets: u64 = 0
+    words: u64 = 0
+    text: u64 = 0
+}
+
+priv fn ray_fault(move inner: RayTracingPassErrorInner, scope: PassErrorScope) -> RayFailure { RayFailure { error: RayTracingPassError { scope, inner: move inner } } }
+
+/// Fails if the pass cannot begin, if something that it names from the command `from_` on is not valid, or with the error it
+/// was ended with.
+fn check_ray_names(s: State, g: Gear, run: RayRun, from_: u64, clock: u64) fails { RayTracingPassError } {
+    if from_ == 0 { check_ray_feature(s)? }
+    let now = clock
+    for k in from_..run.tape.commands.len() {
+        let c = run.tape.commands[k]
+        if c is .Clock(n) { now = n } else { check_ray_command(s, g, run.tape.more, c, now)? }
+    }
+    if run.error is .Some(e) { fail e.clone() }
+}
+
+/// wgpu asks for it when the pass begins, and takes no commands without it.
+priv fn check_ray_feature(s: State) fails { RayTracingPassError } {
+    if s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) is .Some(x) { fail RayTracingPassError { scope: .Pass, inner: .MissingFeatures(x) } }
+}
+
+@cold
+priv fn check_ray_command(s: State, g: Gear, m: Tape, c: RayCommand, clock: u64) fails { RayTracingPassError } {
+    let (kind, name, scope) = match c {
+        .SetPipeline(n) => (ResourceKind.RayTracingPipeline, n, PassErrorScope.SetPipelineRayTracing),
+        .SetGroup { group, .. } => (ResourceKind.BindGroup, group, PassErrorScope.SetBindGroup),
+        .TraceIndirect { buffer, .. } => (ResourceKind.Buffer, buffer, PassErrorScope.TraceRays { indirect: true }),
+        _ => return,
+    }
+    try { s.check_name(g, m, kind, name, clock)? } catch { e => fail RayTracingPassError { scope, inner: .InvalidResource(move e) } }
+}
+
+fn encode_ray_pass(mut s: State, mut g: Gear, mut w: Work, run: RayRun) needs { bgpu_hal.Gpu, std.Log } fails { RayFailure } {
+    try { check_ray_feature(s)? } catch { e => fail RayFailure { error: move e, is_first: true } }
+    let t = run.tape
+    let p = RayProgress { state: s.new_pass() }
+    let clock = run.clock
+    let next: u64 = 0
+    let failed: Option<RayFailure> = .None
+    try {
+        try {
+            w.close(mut s, mut g)?
+            w.open_new(mut s, mut g, run.label)?
+        } catch { e => fail ray_fault(.Device(move e), .Pass) }
+        let e = w.encoder.to_u64()
+        // The label goes around the pass of the hal, which can be ended and begun again.
+        let label = s.label(run.label)
+        if label is .Some(l) { g.encoders[e].begin_debug_marker(l.to_owned()) }
+        g.encoders[e].begin_ray_tracing_pass(bgpu_hal.RayTracingPassDescriptor {})
+        while next < t.commands.len() {
+            let c = t.commands[next]
+            next += 1
+            if c is .Clock(now) {
+                clock = now
+                continue
+            }
+            try { check_ray_command(s, g, t.more, c, clock)? } catch { x => fail RayFailure { error: move x, is_first: true } }
+            encode_ray_command(mut s, mut g, mut w, mut p, t, c)?
+        }
+        // What was wrong when it was recorded comes before what only is when the pass is over.
+        if run.error is .Some(x) { fail RayFailure { error: x.clone(), is_first: true } }
+        if p.debug_depth > 0 { fail ray_fault(.DebugGroupError(.MissingPop), .Pass) }
+        g.encoders[e].end_ray_tracing_pass()
+        if s.label(run.label) is .Some(_) { g.encoders[e].end_debug_marker() }
+        try { record_before_pass(mut s, mut g, mut w, p.state)? } catch { x => fail ray_fault(.Device(move x), .Pass) }
+    } catch { f => failed = .Some(move f) }
+    let RayProgress { state, .. } = move p
+    s.recycle_pass(move state)
+    if move failed is .Some(f) {
+        if !f.is_first { try { check_ray_names(s, g, run, next, clock)? } catch { e => fail RayFailure { error: move e, is_first: true } } }
+        fail f
+    }
+}
+
+priv fn encode_ray_command(mut s: State, mut g: Gear, mut w: Work, mut p: RayProgress, t: RayTape, c: RayCommand) needs { bgpu_hal.Gpu } fails { RayFailure } {
+    let e = w.encoder.to_u64()
+    let has_labels = s.facts.flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS == 0
+    match c {
+        .Clock(_) => (),
+        .SetPipeline(name) => {
+            let i = try { s.here(g, t.more, .RayTracingPipeline, name)? } catch { x => fail ray_fault(.Device(move x), .SetPipelineRayTracing) }
+            p.pipeline = .Some(i)
+            if s.ray_pipelines.mark(i, s.mark) { w.held[0].ray_pipelines.push(i) }
+            g.encoders[e].set_ray_tracing_pipeline(s.ray_pipelines.items[i.to_u64()].raw)
+            p.state.change_layout(s, s.ray_pipelines.items[i.to_u64()].layout)
+        }
+        .SetGroup { index, offsets, group } => {
+            try { s.check_group_index(index)? } catch { x => fail ray_fault(.BindGroupIndexOutOfRange(x), .SetBindGroup) }
+            let i = try { s.here(g, t.more, .BindGroup, group)? } catch { x => fail ray_fault(.Device(move x), .SetBindGroup) }
+            let from_ = p.offsets
+            p.offsets += offsets.to_u64()
+            try { p.state.set_group(mut s, mut w, index, i, t.offsets.view_of()[from_..p.offsets])? } catch { x => fail ray_fault(.Bind(move x), .SetBindGroup) }
+        }
+        .ClearGroup { index, offsets } => {
+            try { s.check_group_index(index)? } catch { x => fail ray_fault(.BindGroupIndexOutOfRange(x), .SetBindGroup) }
+            p.offsets += offsets.to_u64()
+            try { p.state.clear_group(index, offsets)? } catch { x => fail ray_fault(.Bind(move x), .SetBindGroup) }
+        }
+        .SetImmediates { offset, words } => {
+            let from_ = p.words
+            p.words += words.to_u64()
+            try { p.state.set_immediates(s.facts.limits.max_immediate_size, offset, t.words.view_of()[from_..p.words])? } catch { x => fail ray_fault(.ImmediateData(x), .SetImmediate) }
+        }
+        .Trace { x, y, z } => try { trace(s, mut g, mut w, mut p, [x, y, z])? } catch { inner => fail ray_fault(move inner, .TraceRays { indirect: false }) },
+        .TraceIndirect { buffer, offset } => {
+            let i = try { s.here(g, t.more, .Buffer, buffer)? } catch { x => fail ray_fault(.Device(move x), .TraceRays { indirect: true }) }
+            try { trace_indirect(s, mut g, mut w, mut p, i, offset)? } catch { inner => fail ray_fault(move inner, .TraceRays { indirect: true }) }
+        }
+        .PushGroup(n) => {
+            p.debug_depth += 1
+            if has_labels { g.encoders[e].begin_debug_marker(t.more.label(p.text, n)) }
+            p.text += n.to_u64()
+        }
+        .PopGroup => {
+            if p.debug_depth == 0 { fail ray_fault(.DebugGroupError(.InvalidPop), .PopDebugGroup) }
+            p.debug_depth -= 1
+            if has_labels { g.encoders[e].end_debug_marker() }
+        }
+        .Marker(n) => {
+            if has_labels { g.encoders[e].insert_debug_marker(t.more.label(p.text, n)) }
+            p.text += n.to_u64()
+        }
+    }
+}
+
+/// The pipeline, if all it needs is set.
+priv fn check_traceable(s: State, p: RayProgress) -> u32 fails { RayTracingPassErrorInner } {
+    let .Some(i) = p.pipeline else { fail RayTracingPassErrorInner.TraceRay(.MissingPipeline) }
+    let pipeline = s.ray_pipelines.items[i.to_u64()]
+    try { p.state.binder.check_compatibility(pipeline.late_sizes)? } catch { e => fail RayTracingPassErrorInner.TraceRay(.IncompatibleBindGroup(s.binder_error(p.state, e, s.ray_pipeline_ident(i)))) }
+    if !p.state.immediates_set.contains(pipeline.immediates) { fail RayTracingPassErrorInner.TraceRay(.MissingImmediateData { missing: pipeline.immediates.difference(p.state.immediates_set) }) }
+    i
+}
+
+/// Brings everything into its state, and notes in which structures the rays are traced.
+priv fn flush_trace(s: State, mut g: Gear, mut w: Work, mut p: RayProgress, pipeline: u32, indirect: Option<u32>, is_read: bool) needs { bgpu_hal.Gpu } fails { RayTracingPassErrorInner } {
+    let layout = s.ray_pipelines.items[pipeline.to_u64()].layout
+    for k in 0..s.pipeline_layouts.items[layout.to_u64()].group_count {
+        let .Some(group) = p.state.binder.active_group(k) else { continue }
+        for tlas in s.groups.items[group.to_u64()].tlases { w.rays.push(.Trace { tlas, pipeline }) }
+    }
+    try { flush_uses(s, mut g, mut w, mut p.state, layout, indirect, is_read)? } catch { e => match move e {
+        .Usage(x) => fail RayTracingPassErrorInner.ResourceUsageCompatibility(move x),
+        .Destroyed(x) => fail RayTracingPassErrorInner.DestroyedResource(move x),
+    } }
+}
+
+/// Where the shaders of a pipeline are: those of ray generation, of misses and of hits.
+priv fn State.shader_tables(s: State, pipeline: u32) -> (bgpu_hal.PipelineGroupData, bgpu_hal.PipelineGroupData, bgpu_hal.PipelineGroupData) {
+    let p = s.ray_pipelines.items[pipeline.to_u64()]
+    let first = bgpu_hal.PipelineGroupData { buffer: p.table.buffer, stride: s.facts.alignments.ray_tracing_pipeline_group_data_size.to_u64(), count: 1 }
+    (first, bgpu_hal.PipelineGroupData { offset: p.table.miss, ..first }, bgpu_hal.PipelineGroupData { offset: p.table.intersections, count: p.hits.len(), ..first })
+}
+
+priv fn trace(s: State, mut g: Gear, mut w: Work, mut p: RayProgress, size: [u32; 3]) needs { bgpu_hal.Gpu } fails { RayTracingPassErrorInner } {
+    let i = check_traceable(s, p)?
+    flush_trace(s, mut g, mut w, mut p, i, .None, false)?
+    p.state.flush_immediates(s, mut g, w, s.ray_pipelines.items[i.to_u64()].layout)
+    let limit = max_trace_rays_dimensions(s.facts.limits)
+    if size[0] > limit[0] || size[1] > limit[1] || size[2] > limit[2] { fail RayTracingPassErrorInner.TraceRay(.InvalidDimensionSize { current: size, limit }) }
+    let most = s.facts.limits.max_ray_dispatch_count
+    // It is too much as soon as two of the numbers are, even if the last one is 0.
+    let plane = size[0].to_u64() * size[1].to_u64()
+    let total = if plane > u32.MAX.to_u64() { u64.MAX } else { plane * size[2].to_u64() }
+    if total > most.to_u64() { fail RayTracingPassErrorInner.TraceRay(.TooManyTotal { current: std.num.min(total, u32.MAX.to_u64()).to_u32(), limit: most }) }
+    let (ray_generation, miss, hits) = s.shader_tables(i)
+    g.encoders[w.encoder.to_u64()].trace_rays(size, ray_generation, miss, hits)
+}
+
+priv const TRACE_ARGS_SIZE: u64 = 12
+
+priv fn trace_indirect(s: State, mut g: Gear, mut w: Work, mut p: RayProgress, b: u32, offset: u64) needs { bgpu_hal.Gpu } fails { RayTracingPassErrorInner } {
+    if s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT) is .Some(x) { fail RayTracingPassErrorInner.MissingFeatures(x) }
+    let i = check_traceable(s, p)?
+    if s.lacks_downlevel(bgpu_types.DownlevelFlags.INDIRECT_EXECUTION) is .Some(m) { fail RayTracingPassErrorInner.MissingDownlevelFlags(m) }
+    try { s.check_buffer_usage(b, bgpu_types.BufferUsages.INDIRECT)? } catch { e => fail RayTracingPassErrorInner.MissingBufferUsage(move e) }
+    if offset % 4 != 0 { fail RayTracingPassErrorInner.UnalignedIndirectBufferOffset(offset) }
+    let buffer_size = s.buffers.items[b.to_u64()].size
+    let end_offset = offset.saturating_add(TRACE_ARGS_SIZE)
+    if end_offset > buffer_size { fail RayTracingPassErrorInner.IndirectBufferOverrun { offset, end_offset, buffer_size } }
+    if s.buffers.is_destroyed(b) { fail RayTracingPassErrorInner.DestroyedResource(DestroyedResource { res: s.buffer_ident(b) }) }
+    w.note_init(s, b, offset, end_offset, .NeedsInitializedMemory)
+    let e = w.encoder.to_u64()
+    let layout = s.ray_pipelines.items[i.to_u64()].layout
+    let (ray_generation, miss, hits) = s.shader_tables(i)
+    if s.internals.indirect is .Some(v) && v.trace_rays is .Some(check) && s.buffers.items[b.to_u64()].validation is .Some(groups) {
+        // The check is a dispatch, which takes a compute pass.
+        g.encoders[e].end_ray_tracing_pass()
+        g.encoders[e].begin_compute_pass(bgpu_hal.ComputePassDescriptor {})
+        record_dispatch_check(s, mut g, w, mut p.state, check, groups, b, offset)
+        g.encoders[e].transition_buffers([barrier_of(check.buffer, bgpu_types.BufferUses.STORAGE_READ_WRITE, bgpu_types.BufferUses.INDIRECT)])
+        g.encoders[e].end_compute_pass()
+        // The pass goes on as it was.
+        g.encoders[e].begin_ray_tracing_pass(bgpu_hal.RayTracingPassDescriptor {})
+        g.encoders[e].set_ray_tracing_pipeline(s.ray_pipelines.items[i.to_u64()].raw)
+        for k in 0..bgpu_hal.MAX_BIND_GROUPS.to_u32() {
+            let .Some(group) = p.state.binder.valid_group(k) else { continue }
+            try { s.check_group_whole(group)? } catch { x => fail RayTracingPassErrorInner.DestroyedResource(move x) }
+            g.encoders[e].set_bind_group(s.pipeline_layouts.items[layout.to_u64()].raw, k, s.groups.items[group.to_u64()].raw, p.state.binder.dynamic_offsets(k))
+        }
+        p.state.immediates_dirty = true
+        flush_trace(s, mut g, mut w, mut p, i, .Some(b), false)?
+        p.state.flush_immediates(s, mut g, w, layout)
+        g.encoders[e].trace_rays_indirect(check.buffer, 0, ray_generation, miss, hits)
+        return
+    }
+    flush_trace(s, mut g, mut w, mut p, i, .Some(b), true)?
+    p.state.flush_immediates(s, mut g, w, layout)
+    g.encoders[e].trace_rays_indirect(s.buffers.items[b.to_u64()].raw, offset, ray_generation, miss, hits)
+}

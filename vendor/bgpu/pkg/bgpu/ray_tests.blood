@@ -1,0 +1,144 @@
+/// Tests of acceleration structures and ray tracing on the back end that does nothing.
+namespace bgpu
+
+priv fn open_with_rays(more: bgpu_types.Features = bgpu_types.Features {}) -> (Instance, Device) needs { Gpu, std.Log } fails { Error } {
+    let limits = bgpu_types.Limits.defaults().using_minimum_supported_acceleration_structure_values().using_minimum_supported_ray_tracing_pipeline_values()
+    limits.max_binding_array_elements_per_shader_stage = 3
+    limits.max_binding_array_acceleration_structure_elements_per_shader_stage = 2
+    let pipelines = bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES.union(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT)
+    let features = bgpu_types.Features.EXPERIMENTAL_RAY_QUERY.union(pipelines).union(more)
+    open_noop(features, limits)?
+}
+
+priv const TRIANGLE: bgpu_types.BlasTriangleGeometrySizeDescriptor = bgpu_types.BlasTriangleGeometrySizeDescriptor { vertex_format: .Float32x3, vertex_count: 3, index_format: .None, index_count: .None, flags: 0 }
+priv const BOX: bgpu_types.BlasAABBGeometrySizeDescriptor = bgpu_types.BlasAABBGeometrySizeDescriptor { primitive_count: 1, flags: 0 }
+
+/// Builds a structure of triangles, one of boxes, and one with an instance of each.
+priv fn build_both(d: Device, flags: u8) -> (Blas, Tlas) needs { Gpu, std.Log } {
+    let data = d.create_buffer(size: 64, usage: bgpu_types.BufferUsages.BLAS_INPUT)
+    let triangles = d.create_blas(sizes: .Triangles { descriptors: [TRIANGLE] }, flags: flags)
+    let boxes = d.create_blas(sizes: .AABBs { descriptors: [BOX] })
+    let tlas = d.create_tlas(max_instances: 3)
+    let e = d.create_command_encoder()
+    e.build_acceleration_structures(
+        [
+            .{ blas: triangles, geometry: .Triangles([.{ size: TRIANGLE, vertex_buffer: data, vertex_stride: 12 }]) },
+            .{ blas: boxes, geometry: .Aabbs([.{ size: BOX, aabb_buffer: data }]) },
+        ],
+        [.{ tlas: tlas, instances: [Option.Some(.{ blas: triangles }), .None, Option.Some(.{ blas: boxes, custom_data: 7 })] }],
+    )
+    let _ = d.submit([e.finish()])
+    (triangles, tlas)
+}
+
+test "a pass can query what was built, and not what was not" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_with_rays()?
+        defer i.close()
+        defer d.close()
+        d.keep_errors()
+        let (blas, tlas) = build_both(d, 0)
+        assert blas.handle() is .Some && tlas.max_instances() == 3
+        assert (d.take_errors()).is_empty()
+        let module = d.create_shader_module(source: .Wgsl("
+enable wgpu_ray_query;
+@group(0) @binding(0) var s: acceleration_structure;
+@compute @workgroup_size(1) fn main() {
+    var r: ray_query;
+    rayQueryInitialize(&r, s, RayDesc(0u, 0xFFu, 0.1, 100.0, vec3f(0.0), vec3f(0.0, 0.0, 1.0)));
+    rayQueryProceed(&r);
+}"))
+        let pipeline = d.create_compute_pipeline(module: module)
+        for (t, errors) in [(tlas, 0u64), (d.create_tlas(max_instances: 1), 1)] {
+            let group = d.create_bind_group(layout: d.get_bind_group_layout(pipeline, 0), entries: [.{ binding: 0, resource: t.as_binding() }])
+            let e = d.create_command_encoder()
+            let p = e.begin_compute_pass()
+            p.set_pipeline(pipeline)
+            p.set_bind_group(0, group)
+            p.dispatch_workgroups(1)
+            p.end(mut e)
+            let _ = d.submit([e.finish()])
+            assert (d.take_errors()).len() == errors
+        }
+        d.drop(blas)
+        d.drop(tlas)
+        assert (d.take_errors()).is_empty()
+    } }
+}
+
+test "a structure is compacted once its size is known" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_with_rays()?
+        defer i.close()
+        defer d.close()
+        d.keep_errors()
+        let (blas, _) = build_both(d, bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION)
+        assert d.compaction_status(blas) == .Idle
+        let _ = d.compact_blas(blas)
+        assert (d.take_errors()).len() == 1
+        assert d.prepare_compaction_async(blas) is .Some
+        assert !d.ready_for_compaction(blas)
+        let _ = d.poll()?
+        assert d.ready_for_compaction(blas)
+        let small = d.compact_blas(blas)
+        assert (d.take_errors()).is_empty()
+        assert small != blas && small.handle() is .Some && d.compaction_status(small) == .Compacted
+    } }
+}
+
+test "rays are traced with the layout that the shaders need" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_with_rays()?
+        defer i.close()
+        defer d.close()
+        d.keep_errors()
+        let (blas, _) = build_both(d, 0)
+        let tlas = d.create_tlas(max_instances: 1)
+        let builder = d.create_command_encoder()
+        builder.build_acceleration_structures([], [.{ tlas: tlas, instances: [Option.Some(.{ blas: blas })] }])
+        let _ = d.submit([builder.finish()])
+        let module = d.create_shader_module(source: .Wgsl("
+enable wgpu_ray_tracing_pipeline;
+struct Payload { hit: u32 }
+@group(0) @binding(0) var s: acceleration_structure;
+var<ray_payload> sent: Payload;
+var<incoming_ray_payload> got: Payload;
+@ray_generation fn start() { traceRay(s, RayDesc(0u, 0xFFu, 0.1, 100.0, vec3f(0.0), vec3f(0.0, 0.0, 1.0)), &sent); }
+@miss @incoming_payload(got) fn nothing() { got.hit = 0u; }
+@closest_hit @incoming_payload(got) fn something() { got.hit = 1u; }"))
+        let stage_ = RayTracingStage { module }
+        let pipeline = d.create_ray_tracing_pipeline(ray_generation: stage_.clone(), miss: stage_.clone(), intersections: [.Triangle { closest_hit: stage_.clone(), any_hit: .None }])
+        for e in d.take_errors() { assert e.text() == "" }
+        let group = d.create_bind_group(layout: d.get_bind_group_layout(pipeline, 0), entries: [.{ binding: 0, resource: .AccelerationStructure(tlas) }])
+        let sizes = d.create_buffer(size: 12, usage: bgpu_types.BufferUsages.INDIRECT)
+        let e = d.create_command_encoder()
+        let p = e.begin_ray_tracing_pass("rays")
+        p.push_debug_group("all")
+        p.set_pipeline(pipeline)
+        p.set_bind_group(0, group)
+        p.trace_rays(4, 4)
+        p.trace_rays_indirect(sizes)
+        p.pop_debug_group()
+        p.end(mut e)
+        let index = d.submit([e.finish()])
+        for e in d.take_errors() { assert e.text() == "" }
+        assert index is .Some
+        d.drop(pipeline)
+    } }
+}
+
+test "a binding array takes several structures" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_with_rays(bgpu_types.Features.ACCELERATION_STRUCTURE_BINDING_ARRAY)?
+        defer i.close()
+        defer d.close()
+        d.keep_errors()
+        let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.COMPUTE, ty: .AccelerationStructure { vertex_return: false }, count: .Some(2) }
+        let layout = d.create_bind_group_layout(entries: [entry])
+        let (a, b) = (d.create_tlas(max_instances: 1), d.create_tlas(max_instances: 1))
+        let _ = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .AccelerationStructureArray([a, b]) }])
+        for e in d.take_errors() { assert e.text() == "" }
+        let _ = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .AccelerationStructureArray([a, b, a]) }])
+        assert (d.take_errors()).len() == 1
+    } }
+}

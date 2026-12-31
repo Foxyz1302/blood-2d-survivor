@@ -1,0 +1,272 @@
+/// `bgpu_window`: a window to draw in. It opens, says its size, tells of keys and the mouse, and closes.
+///
+/// ```blood
+/// let window = bgpu_window.Window.open(title: "Triangle", width: 800, height: 600)?
+/// defer window.close()
+/// while window.is_open() {
+///     while window.next_event() is .Some(e) { if e is .Key { key, pressed } && key is .Escape && pressed { return } }
+///     // Draw.
+/// }
+/// ```
+///
+/// It is used from the thread that opened it, which on macOS has to be the main one: [[Window.open]] fails on any other. For
+/// more than this, any window library will do: `bgpu` only takes handles.
+namespace bgpu_window
+
+/// What windows need of the system.
+pub bundle System = { User32, Unix, Memory, Dispatcher, AppKit, Page }
+
+/// What [[Window.open]] takes.
+pub struct WindowOptions {
+    pub title: str
+    /// Of the part to draw in, in pixels. The system may give less if the screen is smaller: [[Window.size]] tells.
+    pub width: u32 = 800
+    pub height: u32 = 600
+    /// Whether the keyboard goes to it from the start.
+    pub takes_focus: bool = true
+    /// Which of the two that Linux has.
+    pub display: LinuxDisplay = .Any
+}
+
+/// The two systems of windows that Linux has.
+@derive(Copy, Eq, Show) pub enum LinuxDisplay {
+    /// Wayland if the compositor draws the frame of the window, with its title and buttons. If not X11, which most Wayland
+    /// systems have too, and as a last resort Wayland without a frame.
+    Any,
+    X11,
+    Wayland,
+}
+
+/// There is no window, because the system is not known or refused.
+@derive(Eq) pub struct Error { pub message: str }
+pub fn Error.text(e: Error) -> str { e.message.clone() }
+
+/// Something that happened to a window.
+@derive(Copy, Eq) pub enum Event {
+    /// The person asked to close it. The window stays until [[Window.close]].
+    CloseRequested,
+    Resized { width: u32, height: u32 },
+    Key { key: Key, pressed: bool },
+    MouseMoved { x: f32, y: f32 },
+    /// How far the mouse went, to the right and down, while [[Window.hold_mouse]] holds it. On Windows, in the units of the
+    /// mouse itself, without the acceleration of the pointer; elsewhere, in pixels.
+    MouseMotion { dx: f32, dy: f32 },
+    MouseButton { button: MouseButton, pressed: bool },
+    /// Lines, up or away from the person if positive.
+    Scrolled(f32),
+}
+
+/// A key, by what it means in the layout of the person, without Shift.
+@derive(Copy, Eq) pub enum Key {
+    Escape, Enter, Space, Tab, Backspace, Left, Right, Up, Down, Shift, Control, Alt,
+    /// A digit, or a letter in capitals.
+    Char(u8),
+    /// Any other, by the number the system gives it.
+    Other(u32),
+}
+/// A button of the mouse.
+@derive(Copy, Eq, Show) pub enum MouseButton { Left, Right, Middle }
+
+/// An open window.
+pub linear struct Window {
+    priv kind: Kind
+    priv id: u64
+    /// Of the program on Windows, and on macOS the library that messages are sent with.
+    priv instance: u64 = 0
+    priv display: u64 = 0
+    priv x11: X11 = X11 {}
+    priv wayland: Wayland = Wayland {}
+    priv width: u32
+    priv height: u32
+    priv asked_to_close: bool = false
+    priv mouse: Mouse = Mouse {}
+    priv own: Own = Own {}
+}
+@derive(Copy) priv enum Kind { Win32, X11, Wayland, AppKit, Web }
+/// The connection that goes with a window, if it has one of its own.
+@derive(Copy) priv struct Own { is_there: bool = false, library: u64 = 0, shell: u64 = 0 }
+
+/// A connection to the system of windows. [[Window.open]] makes one of its own for each window, which is enough for most.
+///
+/// One that is opened first can have several windows, and an instance can be made before there is any. With OpenGL on Linux the
+/// instance has to know the connection, and then takes no window of another: `bgpu.Instance.from_env(.Some(display.handle()))`.
+/// It is used from the thread that opened it, which on macOS has to be the main one.
+pub linear struct Display {
+    priv kind: Kind
+    priv library: u64 = 0
+    priv id: u64 = 0
+    /// The descriptions of what `xdg-shell` adds to Wayland.
+    priv shell: u64 = 0
+    priv grab: u64 = 0
+    /// Whether windows get a frame, with their title and buttons.
+    priv has_frames: bool = true
+}
+
+pub fn Display.open(which: LinuxDisplay = .Any) -> Display needs { System } fails { Error } {
+    if std.os.target() is .Wasm { return Display { kind: .Web } }
+    if std.os.target() is std.os.Os.Windows { return Display { kind: .Win32 } }
+    if std.os.target() is std.os.Os.Linux { return connect_linux(which)? }
+    if std.os.target() is std.os.Os.MacOs { return connect_appkit()? }
+    fail Error { message: "bgpu_window knows no windows on this system" }
+}
+
+priv fn connect_linux(which: LinuxDisplay) -> Display needs { System } fails { Error } {
+    if which is .X11 { return connect_x11()? }
+    match try { connect_wayland()? } {
+        .Ok(d) => {
+            if which is .Wayland || d.has_frames { return move d }
+            // One with a frame is better, if there can be.
+            match try { connect_x11()? } {
+                .Ok(framed) => {
+                    d.close()
+                    move framed
+                }
+                .Err(_) => move d
+            }
+        }
+        .Err(e) => {
+            if which is .Wayland { fail e }
+            connect_x11()?
+        }
+    }
+}
+
+/// Close its windows first, and the instance that has its handle.
+pub fn Display.close(move d: Display) needs { System } {
+    let Display { kind, library, id, shell, grab, .. } = move d
+    if std.os.target() is .Wasm { return }
+    match kind {
+        .Win32 | .AppKit | .Web => (),
+        .X11 => {
+            if std.os.target() is .Linux { Memory.free(grab) }
+            let _ = Unix.call(symbol(library, c"XCloseDisplay"), id)
+        }
+        .Wayland => disconnect_wayland(library, id, shell),
+    }
+}
+
+/// What an instance takes: see `bgpu_types.InstanceDescriptor.display`.
+pub fn Display.handle(d: Display) -> bgpu_types.RawDisplayHandle { handle_of(d.kind, d.id) }
+
+priv fn handle_of(kind: Kind, id: u64) -> bgpu_types.RawDisplayHandle {
+    match kind {
+        .Win32 => .Windows,
+        .X11 => .Xlib { display: id, screen: 0 },
+        .Wayland => .Wayland { display: id },
+        .AppKit => .AppKit,
+        .Web => .Web,
+    }
+}
+
+/// Opens a window on it and shows it. `options.display` does not count.
+pub fn Display.open_window(d: Display, options: WindowOptions) -> Window needs { System } fails { Error } {
+    if std.os.target() is .Wasm { return open_canvas(options)? }
+    match d.kind {
+        .Web => open_canvas(options)?,
+        .Win32 => open_win32(options)?,
+        .X11 => open_x11(d.library, d.id, d.grab, options)?,
+        .Wayland => open_wayland(d, options),
+        .AppKit => open_appkit(d.library, options)?,
+    }
+}
+
+/// Opens a window and shows it.
+pub fn Window.open(options: WindowOptions) -> Window needs { System } fails { Error } {
+    let d = Display.open(options.display)?
+    match try { d.open_window(options)? } {
+        .Ok(w) => {
+            let Display { library, shell, .. } = move d
+            w.own = Own { is_there: true, library, shell }
+            move w
+        }
+        .Err(e) => {
+            d.close()
+            fail e
+        }
+    }
+}
+
+/// Close the surface that is on it first.
+pub fn Window.close(move w: Window) needs { System } {
+    let _ = w.hold_mouse(false)
+    let Window { kind, id, instance, display, x11, wayland, own, .. } = move w
+    if std.os.target() is .Wasm {
+        close_canvas(id)
+        return
+    }
+    match kind {
+        .Web => close_canvas(id),
+        .Win32 => close_win32(id),
+        .X11 => x11.close(display, id),
+        .Wayland => wayland.close(),
+        .AppKit => close_appkit(instance, id),
+    }
+    if own.is_there { Display { kind, library: own.library, id: display, shell: own.shell, grab: x11.grab }.close() }
+}
+
+/// Whether nobody asked to close it.
+pub fn Window.is_open(w: Window) -> bool { !w.asked_to_close }
+
+/// The size of the part to draw in, which is zero while it is minimized.
+pub fn Window.size(w: Window) -> (u32, u32) { (w.width, w.height) }
+
+/// What happened, one thing at a time, or `.None` if nothing else did. It does not wait.
+pub fn Window.next_event(mut w: Window) -> Option<Event> needs { System } {
+    let e = if std.os.target() is .Wasm { next_canvas_event(w.id) } else { w.next_native_event() }
+    match e {
+        .Some(.CloseRequested) => w.asked_to_close = true,
+        .Some(.Resized { width, height }) => {
+            w.width = width
+            w.height = height
+        }
+        _ => (),
+    }
+    e
+}
+
+priv fn Window.next_native_event(mut w: Window) -> Option<Event> needs { System } {
+    if w.kind is .Win32 { let _ = w.settle_mouse() }
+    match w.kind {
+        .Web => .None,
+        .Win32 => next_win32_event(w.id, w.mouse.is_held),
+        .X11 => w.x11.next_event(w.display, w.id, w.width, w.height, mut w.mouse),
+        .Wayland => w.wayland.next_event(w.width, w.height),
+        .AppKit => next_appkit_event(w.instance, w.id, w.width, w.height, mut w.mouse),
+    }
+}
+
+/// Changes the title of the window.
+pub fn Window.set_title(w: Window, title: str) needs { System } {
+    if std.os.target() is .Wasm { return }
+    match w.kind {
+        .Win32 => set_win32_title(w.id, title),
+        .X11 => w.x11.set_title(w.display, w.id, title),
+        .Wayland => w.wayland.set_title(title),
+        .AppKit => set_appkit_title(w.instance, w.id, title),
+        .Web => (),
+    }
+}
+
+/// Changes the size of the part to draw in.
+pub fn Window.resize(mut w: Window, width: u32, height: u32) needs { System } {
+    if std.os.target() is .Wasm { return resize_canvas(w.id, width, height) }
+    match w.kind {
+        .Web => resize_canvas(w.id, width, height),
+        .Win32 => resize_win32(w.id, width, height),
+        .X11 => w.x11.resize(w.display, w.id, width, height),
+        .Wayland => w.wayland.resize(width, height),
+        .AppKit => resize_appkit(w.instance, w.id, width, height),
+    }
+}
+
+/// What `bgpu.Instance.create_surface` takes. Its `display` is what `bgpu.Instance.from_env` does.
+pub fn Window.handle(w: Window) -> bgpu_core.WindowHandle {
+    let window: bgpu_types.RawWindowHandle = match w.kind {
+        .Win32 => .Win32 { hwnd: w.id, hinstance: w.instance },
+        .X11 => .Xlib { window: w.id },
+        .Wayland => .Wayland { surface: w.id },
+        .AppKit => .AppKit { ns_view: w.id },
+        .Web => .Web { id: w.id.to_u32() },
+    }
+    bgpu_core.WindowHandle { display: .Some(handle_of(w.kind, w.display)), window }
+}

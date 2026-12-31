@@ -1,0 +1,271 @@
+/// What the interface's words are in Direct3D: states, pipelines and samplers.
+namespace bgpu_hal.dx12
+
+fn buffer_usage_needs_uav(usage: u16) -> bool {
+    usage & (bgpu_types.BufferUses.STORAGE_READ_WRITE | bgpu_types.BufferUses.ACCELERATION_STRUCTURE_QUERY | bgpu_types.BufferUses.ACCELERATION_STRUCTURE_SCRATCH) != 0
+}
+
+fn map_buffer_usage_to_resource_flags(usage: u16) -> bgpu_d3d12.D3D12_RESOURCE_FLAGS {
+    if buffer_usage_needs_uav(usage) { bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { bgpu_d3d12.D3D12_RESOURCE_FLAG_NONE }
+}
+
+fn map_texture_dimension(d: bgpu_types.TextureDimension) -> bgpu_d3d12.D3D12_RESOURCE_DIMENSION {
+    match d {
+        .D1 => bgpu_d3d12.D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        .D2 => bgpu_d3d12.D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .D3 => bgpu_d3d12.D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    }
+}
+
+const DEPTH_STENCIL_USES: u32 = bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_READ | bgpu_types.TextureUses.STENCIL_WRITE
+const STORAGE_USES: u32 = bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE
+
+fn map_texture_usage_to_resource_flags(usage: u32) -> bgpu_d3d12.D3D12_RESOURCE_FLAGS {
+    let flags = bgpu_d3d12.D3D12_RESOURCE_FLAG_NONE
+    if usage & bgpu_types.TextureUses.COLOR_TARGET != 0 { flags = flags.or(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) }
+    if usage & DEPTH_STENCIL_USES != 0 {
+        flags = flags.or(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        if usage & bgpu_types.TextureUses.RESOURCE == 0 { flags = flags.or(bgpu_d3d12.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) }
+    }
+    if usage & STORAGE_USES != 0 { flags = flags.or(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) }
+    flags
+}
+
+fn map_address_mode(m: bgpu_types.AddressMode) -> bgpu_d3d12.D3D12_TEXTURE_ADDRESS_MODE {
+    match m {
+        .Repeat => bgpu_d3d12.D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        .MirrorRepeat => bgpu_d3d12.D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        .ClampToEdge => bgpu_d3d12.D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .ClampToBorder => bgpu_d3d12.D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+    }
+}
+
+fn map_filter_mode(m: bgpu_types.FilterMode) -> u32 {
+    match m {
+        .Nearest => bgpu_d3d12.D3D12_FILTER_TYPE_POINT.raw.to_u32(),
+        .Linear => bgpu_d3d12.D3D12_FILTER_TYPE_LINEAR.raw.to_u32(),
+    }
+}
+
+fn map_mipmap_filter_mode(m: bgpu_types.MipmapFilterMode) -> u32 {
+    match m {
+        .Nearest => bgpu_d3d12.D3D12_FILTER_TYPE_POINT.raw.to_u32(),
+        .Linear => bgpu_d3d12.D3D12_FILTER_TYPE_LINEAR.raw.to_u32(),
+    }
+}
+
+fn map_comparison(f: bgpu_types.CompareFunction) -> bgpu_d3d12.D3D12_COMPARISON_FUNC {
+    match f {
+        .Never => bgpu_d3d12.D3D12_COMPARISON_FUNC_NEVER,
+        .Less => bgpu_d3d12.D3D12_COMPARISON_FUNC_LESS,
+        .LessEqual => bgpu_d3d12.D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        .Equal => bgpu_d3d12.D3D12_COMPARISON_FUNC_EQUAL,
+        .GreaterEqual => bgpu_d3d12.D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        .Greater => bgpu_d3d12.D3D12_COMPARISON_FUNC_GREATER,
+        .NotEqual => bgpu_d3d12.D3D12_COMPARISON_FUNC_NOT_EQUAL,
+        .Always => bgpu_d3d12.D3D12_COMPARISON_FUNC_ALWAYS,
+    }
+}
+
+fn map_border_color(c: Option<bgpu_types.SamplerBorderColor>) -> [f32; 4] {
+    match c {
+        .Some(.OpaqueBlack) => [0.0, 0.0, 0.0, 1.0],
+        .Some(.OpaqueWhite) => [1.0, 1.0, 1.0, 1.0],
+        .Some(.TransparentBlack) | .Some(.Zero) | .None => [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// `stages` is `ShaderStages` bits.
+fn map_visibility(stages: u64) -> bgpu_d3d12.D3D12_SHADER_VISIBILITY {
+    if stages == bgpu_types.ShaderStages.VERTEX { return bgpu_d3d12.D3D12_SHADER_VISIBILITY_VERTEX }
+    if stages == bgpu_types.ShaderStages.FRAGMENT { return bgpu_d3d12.D3D12_SHADER_VISIBILITY_PIXEL }
+    bgpu_d3d12.D3D12_SHADER_VISIBILITY_ALL
+}
+
+fn map_buffer_usage_to_state(usage: u16) -> bgpu_d3d12.D3D12_RESOURCE_STATES {
+    let s = bgpu_d3d12.D3D12_RESOURCE_STATE_COMMON
+    if usage & bgpu_types.BufferUses.COPY_SRC != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE) }
+    // Queries are written to a buffer as copies are.
+    if usage & (bgpu_types.BufferUses.COPY_DST | bgpu_types.BufferUses.QUERY_RESOLVE) != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_COPY_DEST) }
+    if usage & bgpu_types.BufferUses.INDEX != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_INDEX_BUFFER) }
+    if usage & (bgpu_types.BufferUses.VERTEX | bgpu_types.BufferUses.UNIFORM) != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) }
+    if buffer_usage_needs_uav(usage) {
+        s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    } else if usage & bgpu_types.BufferUses.STORAGE_READ_ONLY != 0 {
+        s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE).or(bgpu_d3d12.D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+    }
+    if usage & bgpu_types.BufferUses.INDIRECT != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) }
+    s
+}
+
+fn map_texture_usage_to_state(usage: u32) -> bgpu_d3d12.D3D12_RESOURCE_STATES {
+    let s = bgpu_d3d12.D3D12_RESOURCE_STATE_COMMON
+    if usage == bgpu_types.TextureUses.UNINITIALIZED { return s }
+    if usage & bgpu_types.TextureUses.COPY_SRC != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE) }
+    if usage & bgpu_types.TextureUses.COPY_DST != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_COPY_DEST) }
+    if usage & bgpu_types.TextureUses.RESOURCE != 0 {
+        s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE).or(bgpu_d3d12.D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+    }
+    if usage & bgpu_types.TextureUses.COLOR_TARGET != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET) }
+    if usage & (bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.STENCIL_READ) != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_DEPTH_READ) }
+    if usage & (bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE) != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_DEPTH_WRITE) }
+    if usage & STORAGE_USES != 0 { s = s.or(bgpu_d3d12.D3D12_RESOURCE_STATE_UNORDERED_ACCESS) }
+    s
+}
+
+fn map_topology(t: bgpu_types.PrimitiveTopology) -> (bgpu_d3d12.D3D12_PRIMITIVE_TOPOLOGY_TYPE, bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY) {
+    match t {
+        .PointList => (bgpu_d3d12.D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY_POINTLIST),
+        .LineList => (bgpu_d3d12.D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY_LINELIST),
+        .LineStrip => (bgpu_d3d12.D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY_LINESTRIP),
+        .TriangleList => (bgpu_d3d12.D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST),
+        .TriangleStrip => (bgpu_d3d12.D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, bgpu_d3d12.D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP),
+    }
+}
+
+fn map_polygon_mode(m: bgpu_types.PolygonMode) -> bgpu_d3d12.D3D12_FILL_MODE {
+    match m {
+        .Fill => bgpu_d3d12.D3D12_FILL_MODE_SOLID,
+        .Line => bgpu_d3d12.D3D12_FILL_MODE_WIREFRAME,
+        .Point => {
+            // `POLYGON_MODE_POINT` is never on.
+            assert false
+            bgpu_d3d12.D3D12_FILL_MODE_SOLID
+        }
+    }
+}
+
+/// Direct3D wants the alpha factors where only alpha is blended.
+priv fn map_blend_factor(f: bgpu_types.BlendFactor, is_alpha: bool) -> bgpu_d3d12.D3D12_BLEND {
+    match f {
+        .Zero => bgpu_d3d12.D3D12_BLEND_ZERO,
+        .One => bgpu_d3d12.D3D12_BLEND_ONE,
+        .Src => if is_alpha { bgpu_d3d12.D3D12_BLEND_SRC_ALPHA } else { bgpu_d3d12.D3D12_BLEND_SRC_COLOR },
+        .OneMinusSrc => if is_alpha { bgpu_d3d12.D3D12_BLEND_INV_SRC_ALPHA } else { bgpu_d3d12.D3D12_BLEND_INV_SRC_COLOR },
+        .Dst => if is_alpha { bgpu_d3d12.D3D12_BLEND_DEST_ALPHA } else { bgpu_d3d12.D3D12_BLEND_DEST_COLOR },
+        .OneMinusDst => if is_alpha { bgpu_d3d12.D3D12_BLEND_INV_DEST_ALPHA } else { bgpu_d3d12.D3D12_BLEND_INV_DEST_COLOR },
+        .SrcAlpha => bgpu_d3d12.D3D12_BLEND_SRC_ALPHA,
+        .OneMinusSrcAlpha => bgpu_d3d12.D3D12_BLEND_INV_SRC_ALPHA,
+        .DstAlpha => bgpu_d3d12.D3D12_BLEND_DEST_ALPHA,
+        .OneMinusDstAlpha => bgpu_d3d12.D3D12_BLEND_INV_DEST_ALPHA,
+        .Constant => bgpu_d3d12.D3D12_BLEND_BLEND_FACTOR,
+        .OneMinusConstant => bgpu_d3d12.D3D12_BLEND_INV_BLEND_FACTOR,
+        .SrcAlphaSaturated => bgpu_d3d12.D3D12_BLEND_SRC_ALPHA_SAT,
+        .Src1 => if is_alpha { bgpu_d3d12.D3D12_BLEND_SRC1_ALPHA } else { bgpu_d3d12.D3D12_BLEND_SRC1_COLOR },
+        .OneMinusSrc1 => if is_alpha { bgpu_d3d12.D3D12_BLEND_INV_SRC1_ALPHA } else { bgpu_d3d12.D3D12_BLEND_INV_SRC1_COLOR },
+        .Src1Alpha => bgpu_d3d12.D3D12_BLEND_SRC1_ALPHA,
+        .OneMinusSrc1Alpha => bgpu_d3d12.D3D12_BLEND_INV_SRC1_ALPHA,
+    }
+}
+
+priv fn map_blend_op(o: bgpu_types.BlendOperation) -> bgpu_d3d12.D3D12_BLEND_OP {
+    match o {
+        .Add => bgpu_d3d12.D3D12_BLEND_OP_ADD,
+        .Subtract => bgpu_d3d12.D3D12_BLEND_OP_SUBTRACT,
+        .ReverseSubtract => bgpu_d3d12.D3D12_BLEND_OP_REV_SUBTRACT,
+        .Min => bgpu_d3d12.D3D12_BLEND_OP_MIN,
+        .Max => bgpu_d3d12.D3D12_BLEND_OP_MAX,
+    }
+}
+
+fn map_render_targets(targets: [Option<bgpu_types.ColorTargetState>]) -> [bgpu_d3d12.D3D12_RENDER_TARGET_BLEND_DESC; 8] {
+    let zero = bgpu_d3d12.D3D12_BLEND_ZERO
+    let add = bgpu_d3d12.D3D12_BLEND_OP_ADD
+    let nothing = bgpu_d3d12.D3D12_RENDER_TARGET_BLEND_DESC {
+        src_blend: zero, dest_blend: zero, blend_op: add, src_blend_alpha: zero, dest_blend_alpha: zero, blend_op_alpha: add,
+        logic_op: bgpu_d3d12.D3D12_LOGIC_OP_CLEAR,
+    }
+    let out: [bgpu_d3d12.D3D12_RENDER_TARGET_BLEND_DESC; 8] = [nothing; 8]
+    for i in 0..std.num.min(targets.len(), 8) {
+        let .Some(t) = targets[i] else { continue }
+        out[i].render_target_write_mask = t.write_mask.to_u8()
+        let .Some(b) = t.blend else { continue }
+        out[i].blend_enable = 1
+        out[i].blend_op = map_blend_op(b.color.operation)
+        out[i].src_blend = map_blend_factor(b.color.src_factor, false)
+        out[i].dest_blend = map_blend_factor(b.color.dst_factor, false)
+        out[i].blend_op_alpha = map_blend_op(b.alpha.operation)
+        out[i].src_blend_alpha = map_blend_factor(b.alpha.src_factor, true)
+        out[i].dest_blend_alpha = map_blend_factor(b.alpha.dst_factor, true)
+    }
+    out
+}
+
+priv fn map_stencil_op(o: bgpu_types.StencilOperation) -> bgpu_d3d12.D3D12_STENCIL_OP {
+    match o {
+        .Keep => bgpu_d3d12.D3D12_STENCIL_OP_KEEP,
+        .Zero => bgpu_d3d12.D3D12_STENCIL_OP_ZERO,
+        .Replace => bgpu_d3d12.D3D12_STENCIL_OP_REPLACE,
+        .IncrementClamp => bgpu_d3d12.D3D12_STENCIL_OP_INCR_SAT,
+        .IncrementWrap => bgpu_d3d12.D3D12_STENCIL_OP_INCR,
+        .DecrementClamp => bgpu_d3d12.D3D12_STENCIL_OP_DECR_SAT,
+        .DecrementWrap => bgpu_d3d12.D3D12_STENCIL_OP_DECR,
+        .Invert => bgpu_d3d12.D3D12_STENCIL_OP_INVERT,
+    }
+}
+
+priv fn map_stencil_face(f: bgpu_types.StencilFaceState) -> bgpu_d3d12.D3D12_DEPTH_STENCILOP_DESC {
+    bgpu_d3d12.D3D12_DEPTH_STENCILOP_DESC {
+        stencil_fail_op: map_stencil_op(f.fail_op), stencil_depth_fail_op: map_stencil_op(f.depth_fail_op),
+        stencil_pass_op: map_stencil_op(f.pass_op), stencil_func: map_comparison(f.compare),
+    }
+}
+
+fn map_depth_stencil(s: bgpu_types.DepthStencilState) -> bgpu_d3d12.D3D12_DEPTH_STENCIL_DESC {
+    bgpu_d3d12.D3D12_DEPTH_STENCIL_DESC {
+        depth_enable: bool32(s.is_depth_enabled()),
+        depth_write_mask: if s.depth_write_enabled ?? false { bgpu_d3d12.D3D12_DEPTH_WRITE_MASK_ALL } else { bgpu_d3d12.D3D12_DEPTH_WRITE_MASK_ZERO },
+        depth_func: map_comparison(s.depth_compare ?? bgpu_types.CompareFunction.Always),
+        stencil_enable: bool32(s.stencil.is_enabled()),
+        stencil_read_mask: s.stencil.read_mask.to_u8(),
+        stencil_write_mask: s.stencil.write_mask.to_u8(),
+        front_face: map_stencil_face(s.stencil.front),
+        back_face: map_stencil_face(s.stencil.back),
+    }
+}
+
+/// `flags` is `AccelerationStructureFlags` bits.
+fn map_acceleration_structure_build_flags(flags: u8, updates: bool) -> bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    let out = bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {}
+    if flags & bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION) }
+    if flags & bgpu_types.AccelerationStructureFlags.ALLOW_UPDATE != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) }
+    if flags & bgpu_types.AccelerationStructureFlags.LOW_MEMORY != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY) }
+    if flags & bgpu_types.AccelerationStructureFlags.PREFER_FAST_BUILD != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD) }
+    if flags & bgpu_types.AccelerationStructureFlags.PREFER_FAST_TRACE != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE) }
+    if updates { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) }
+    out
+}
+
+fn map_acceleration_structure_geometry_flags(flags: u8) -> bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_FLAGS {
+    let out = bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_FLAGS {}
+    if flags & bgpu_types.AccelerationStructureGeometryFlags.OPAQUE != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE) }
+    if flags & bgpu_types.AccelerationStructureGeometryFlags.NO_DUPLICATE_ANY_HIT_INVOCATION != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION) }
+    out
+}
+
+fn map_acceleration_structure_instance_flags(flags: u8) -> bgpu_d3d12.D3D12_RAYTRACING_INSTANCE_FLAGS {
+    let out = bgpu_d3d12.D3D12_RAYTRACING_INSTANCE_FLAGS {}
+    if flags & bgpu_types.AccelerationStructureInstanceFlags.FRONT_FACE_CCW != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE) }
+    if flags & bgpu_types.AccelerationStructureInstanceFlags.FORCE_OPAQUE != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE) }
+    if flags & bgpu_types.AccelerationStructureInstanceFlags.FORCE_NO_OPAQUE != 0 { out = out.or(bgpu_d3d12.D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE) }
+    out
+}
+
+priv fn map_component_swizzle(s: bgpu_types.ComponentSwizzle) -> u32 {
+    let m = match s {
+        .Zero => bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+        .One => bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+        .R => bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+        .G => bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+        .B => bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2,
+        .A => bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3,
+    }
+    m.raw.to_u32() & bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_MASK
+}
+
+/// Three bits for each component, and one that keeps the whole from being zero.
+fn map_texture_component_swizzle(s: bgpu_types.TextureComponentSwizzle) -> u32 {
+    let shift = bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_SHIFT
+    map_component_swizzle(s.r) | (map_component_swizzle(s.g) << shift) | (map_component_swizzle(s.b) << (shift * 2)) | (map_component_swizzle(s.a) << (shift * 3))
+        | bgpu_d3d12.D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES
+}

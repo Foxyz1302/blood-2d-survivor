@@ -1,0 +1,140 @@
+/// Pipelines. Each is a block of words, which recording turns into commands: first those of its program, and then these.
+namespace bgpu_hal.gles
+
+/// The place of the program in the cache.
+const PIPELINE_PROGRAM: u64 = PROGRAM_WORDS
+const PIPELINE_TOPOLOGY: u64 = PROGRAM_WORDS + 1
+/// The words of `PrimitiveState`.
+const PIPELINE_PRIMITIVE: u64 = PROGRAM_WORDS + 2
+/// Whether it tests depth, and then the comparison and whether it writes.
+const PIPELINE_DEPTH: u64 = PROGRAM_WORDS + 6
+/// The constant and the slope of `DepthBiasState`.
+const PIPELINE_DEPTH_BIAS: u64 = PROGRAM_WORDS + 9
+/// Whether it tests the stencil, and then the front and the back `StencilSide`.
+const PIPELINE_STENCIL: u64 = PROGRAM_WORDS + 11
+const PIPELINE_ALPHA_TO_COVERAGE: u64 = PROGRAM_WORDS + 26
+/// How many color targets, vertex buffers and vertex attributes there are, whose words follow those of the immediates.
+const PIPELINE_COUNTS: u64 = PROGRAM_WORDS + 27
+const PIPELINE_WORDS: u64 = PROGRAM_WORDS + 30
+
+/// The fields of `ColorTarget`. With its mask, from bit 8, is its number.
+const TARGET_WORDS: u64 = 8
+/// Whether it is there, whether it goes on by instances, and its stride.
+const VERTEX_BUFFER_WORDS: u64 = 3
+/// Location, offset, buffer, and the fields of `VertexFormatDesc`.
+const ATTRIBUTE_WORDS: u64 = 6
+
+@inline fn word_of(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+priv fn push_side(mut w: Vec<u32>, s: StencilSide) { w.append_copy([s.function, s.mask_read, s.mask_write, s.reference, s.pass, s.fail_op, s.depth_fail]) }
+/// A side from its words.
+@inline fn side_at(w: Vec<u32>, at: u64) -> StencilSide {
+    StencilSide { function: w[at], mask_read: w[at + 1], mask_write: w[at + 2], reference: w[at + 3], pass: w[at + 4], fail_op: w[at + 5], depth_fail: w[at + 6] }
+}
+
+@inline fn target_at(w: Vec<u32>, at: u64) -> ColorTarget {
+    ColorTarget {
+        mask: w[at], blends: w[at + 1] != 0, color_equation: w[at + 2], alpha_equation: w[at + 3], color_src: w[at + 4], color_dst: w[at + 5], alpha_src: w[at + 6],
+        alpha_dst: w[at + 7],
+    }
+}
+
+fn Device.create_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescriptor) -> bgpu_hal.RenderPipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let .Standard { vertex_buffers, vertex_stage } = desc.vertex_processor else {
+        bgpu_hal.vulkan.usage_error("OpenGL has no mesh shaders")
+        fail bgpu_hal.PipelineError.Device(.Unexpected)
+    }
+    let stages: Vec<Stage> = [Stage { kind: .Vertex, stage: vertex_stage }]
+    if desc.fragment_stage is .Some(stage) { stages.push(Stage { kind: .Fragment, stage }) }
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    let (place, program) = d.program(stages, desc.layout, desc.label, desc.multiview_mask)?
+
+    let w: Vec<u32> = []
+    for i in 0..PROGRAM_WORDS { w.push(program[i]) }
+    w.push(place)
+    w.push(map_primitive_topology(desc.primitive.topology))
+    let p = map_primitive_state(desc.primitive)
+    w.append_copy([p.front_face, p.cull_face, word_of(p.unclipped_depth), p.polygon_mode])
+    let bias = bgpu_types.DepthBiasState {}
+    let stencil = bgpu_types.StencilState {}
+    if desc.depth_stencil is .Some(ds) {
+        w.append_copy([1, map_compare_func(ds.depth_compare ?? bgpu_types.CompareFunction.Always), word_of(ds.depth_write_enabled ?? false)])
+        bias = ds.bias
+        stencil = ds.stencil
+    } else {
+        w.append_copy([0, 0, 0])
+    }
+    w.push(bias.constant.to_u32())
+    w.push(bias.slope_scale.to_bits())
+    w.push(word_of(desc.depth_stencil is .Some))
+    push_side(mut w, map_stencil_side(stencil, stencil.front))
+    push_side(mut w, map_stencil_side(stencil, stencil.back))
+    w.push(word_of(desc.multisample.alpha_to_coverage_enabled))
+    w.append_copy([0, 0, 0])
+    assert w.len() == PIPELINE_WORDS
+    for i in PROGRAM_WORDS..program.len() { w.push(program[i]) }
+
+    for i in 0..desc.color_targets.len() {
+        let .Some(target) = desc.color_targets[i] else { continue }
+        let t = map_color_target(target)
+        w.append_copy([t.mask | (i.to_u32() << 8), word_of(t.blends), t.color_equation, t.alpha_equation, t.color_src, t.color_dst, t.alpha_src, t.alpha_dst])
+        w[PIPELINE_COUNTS] += 1
+    }
+    w[PIPELINE_COUNTS + 1] = vertex_buffers.len().to_u32()
+    let attributes: Vec<u32> = []
+    for i in 0..vertex_buffers.len() {
+        let .Some(b) = vertex_buffers[i] else {
+            w.append_copy([0, 0, 0])
+            continue
+        }
+        w.append_copy([1, word_of(b.step_mode is .Instance), b.array_stride.to_u32()])
+        for k in 0..b.attributes.len() {
+            let a = b.attributes[k]
+            let f = describe_vertex_format(a.format)
+            attributes.append_copy([a.shader_location, a.offset.to_u32(), i.to_u32(), f.element_count, f.element_format, word_of(f.is_integer)])
+        }
+    }
+    w[PIPELINE_COUNTS + 2] = (attributes.len() / ATTRIBUTE_WORDS).to_u32()
+    w.append_copy(attributes)
+    bgpu_hal.RenderPipeline { raw: d.keep_pipeline(w, place)?, is_multiview: desc.multiview_mask is .Some }
+}
+
+/// Puts the pipeline's words where recording reads them, or gives up its program.
+priv fn Device.keep_pipeline(d: Device, w: Vec<u32>, place: u32) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.PipelineError } {
+    try { keep_words(w)? } catch {
+        why => {
+            d.give_up_program(place)
+            fail bgpu_hal.PipelineError.Device(why)
+        }
+    }
+}
+
+/// Deletes the program if no other pipeline has it. The context is current.
+priv fn Device.give_up_program(d: Device, place: u32) needs { bgpu_hal.Gpu } {
+    if std.sync.Shared.with_mutex(d.programs, |mut p: ProgramCache| -> Option<u32> { p.give_up(place) }) is .Some(program) { d.common.gl.delete_program(program) }
+}
+
+fn Device.create_compute_pipeline(d: Device, desc: bgpu_hal.ComputePipelineDescriptor) -> bgpu_hal.ComputePipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stages: [Stage; 1] = [Stage { kind: .Compute, stage: desc.stage }]
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    let (place, program) = d.program(stages, desc.layout, desc.label, .None)?
+    let w: Vec<u32> = []
+    for i in 0..PROGRAM_WORDS { w.push(program[i]) }
+    w.push(place)
+    w.append_copy(Vec.filled(PIPELINE_WORDS - w.len(), 0u32))
+    for i in PROGRAM_WORDS..program.len() { w.push(program[i]) }
+    bgpu_hal.ComputePipeline { raw: d.keep_pipeline(w, place)? }
+}
+
+fn Device.destroy_pipeline(d: Device, raw: u64) needs { bgpu_hal.Gpu } {
+    if raw == 0 { return }
+    let place = word_at(raw, PIPELINE_PROGRAM)
+    free_words(raw)
+    d.common.context.lock()
+    defer d.common.context.unlock()
+    d.give_up_program(place)
+}

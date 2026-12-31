@@ -1,0 +1,227 @@
+/// Errors of acceleration structures.
+namespace bgpu_core
+
+/// A resource as Rust's `{:?}` shows it. wgpu does that in most of these messages.
+priv fn debug_ident(i: ResourceIdent) -> str { "ResourceErrorIdent { type: \"${i.kind.name()}\", label: ${rust_str(i.label)} }" }
+
+priv fn geometry_flags(v: u8) -> str { rust_flags("AccelerationStructureGeometryFlags", bgpu_types.AccelerationStructureGeometryFlags.text(v)) }
+priv fn vertex_format(f: bgpu_types.VertexFormat) -> str { bnaga.rust_debug("$f") }
+
+pub enum CreateBlasError {
+    Device(DeviceError),
+    MissingFeatures(MissingFeatures),
+    MissingIndexData,
+    InvalidVertexFormat { given: bgpu_types.VertexFormat, allowed: Vec<bgpu_types.VertexFormat> },
+    TooManyGeometries { limit: u32, given: u32 },
+    TooManyPrimitives { limit: u32, given: u32 },
+}
+
+pub fn CreateBlasError.text(e: CreateBlasError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreateBlasError.report(e: CreateBlasError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .MissingFeatures(x) => x.report(mut r),
+        .MissingIndexData => r.line("Only one of 'index_count' and 'index_format' was provided (either provide both or none)"),
+        .InvalidVertexFormat { given, allowed } => {
+            let names: Vec<str> = []
+            for f in allowed { names.push(vertex_format(f)) }
+            r.line("Provided format was not within allowed formats. Provided format: ${vertex_format(given)}. Allowed formats: [${std.text.join(names, ", ")}]")
+        }
+        .TooManyGeometries { limit, given } => r.line("Limit `max_blas_geometry_count` is $limit, but the BLAS had $given geometries"),
+        .TooManyPrimitives { limit, given } => r.line("Limit `max_blas_primitive_count` is $limit, but the BLAS had a maximum of $given primitives"),
+    }
+}
+
+pub fn CreateBlasError.error_type(e: CreateBlasError) -> bgpu_types.ErrorType { if e is .Device(x) { x.error_type() } else { .Validation } }
+
+pub enum CreateTlasError {
+    Device(DeviceError),
+    MissingFeatures(MissingFeatures),
+    /// `AccelerationStructureFlags` bits.
+    DisallowedFlag(u8),
+    TooManyInstances { limit: u32, given: u32 },
+}
+
+pub fn CreateTlasError.text(e: CreateTlasError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreateTlasError.report(e: CreateTlasError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .MissingFeatures(x) => x.report(mut r),
+        .DisallowedFlag(x) => r.line("Flag ${rust_flags("AccelerationStructureFlags", bgpu_types.AccelerationStructureFlags.text(x))} is not allowed on a TLAS"),
+        .TooManyInstances { limit, given } => r.line("Limit `max_tlas_instance_count` is $limit, but the TLAS had a maximum of $given instances"),
+    }
+}
+
+pub fn CreateTlasError.error_type(e: CreateTlasError) -> bgpu_types.ErrorType { if e is .Device(x) { x.error_type() } else { .Validation } }
+
+/// A build that cannot be done.
+pub enum BuildAccelerationStructureError {
+    Device(DeviceError),
+    InvalidResource(InvalidResource),
+    DestroyedResource(DestroyedResource),
+    MissingBufferUsage(MissingBufferUsage),
+    MissingFeatures(MissingFeatures),
+    InsufficientBufferSize { buffer: ResourceIdent, offset: u64, region_size: u64, buffer_size: u64 },
+    OffsetLimitedTo4GB { buffer: ResourceIdent, offset: u64, count: u64, stride: u64 },
+    UnalignedTransformBufferOffset(ResourceIdent),
+    InvalidIndexCount { buffer: ResourceIdent, count: u32 },
+    MissingAssociatedData(ResourceIdent),
+    IncompatibleBlasBuildSizes(ResourceIdent),
+    /// `AccelerationStructureGeometryFlags` bits.
+    IncompatibleBlasFlags { blas: ResourceIdent, creation: u8, build: u8 },
+    IncompatibleBlasVertexCount { blas: ResourceIdent, creation: u32, build: u32 },
+    DifferentBlasVertexFormats { blas: ResourceIdent, creation: bgpu_types.VertexFormat, build: bgpu_types.VertexFormat },
+    VertexStrideTooSmall { blas: ResourceIdent, least: u64, given: u64 },
+    VertexStrideUnaligned { blas: ResourceIdent, alignment: u64, given: u64 },
+    BlasIndexCountProvidedMismatch(ResourceIdent),
+    IncompatibleBlasIndexCount { blas: ResourceIdent, creation: u32, build: u32 },
+    DifferentBlasIndexFormats { blas: ResourceIdent, creation: Option<bgpu_types.IndexFormat>, build: Option<bgpu_types.IndexFormat> },
+    CompactedBlas(ResourceIdent),
+    MissingIndexBuffer(ResourceIdent),
+    TlasInvalidCustomData { tlas: ResourceIdent, instance: u64 },
+    TlasInstanceCountExceeded { tlas: ResourceIdent, given: u32, limit: u32 },
+    TransformMissing(ResourceIdent),
+    UseTransformMissing(ResourceIdent),
+    TlasDependentMissingVertexReturn { tlas: ResourceIdent, blas: ResourceIdent },
+    BlasGeometryKindMismatch(ResourceIdent),
+    IncompatibleBlasAabbPrimitiveCount { blas: ResourceIdent, creation: u32, build: u32 },
+    UnalignedAabbPrimitiveOffset(ResourceIdent),
+    InvalidAabbStride { blas: ResourceIdent, stride: u64 },
+    TlasInvalidIntersectionIndex { tlas: ResourceIdent, instance: u64, index: u32 },
+    /// `AccelerationStructureInstanceFlags` bits.
+    TlasInstanceFlagsInvalid(u8),
+}
+
+pub fn BuildAccelerationStructureError.text(e: BuildAccelerationStructureError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn BuildAccelerationStructureError.report(e: BuildAccelerationStructureError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .InvalidResource(x) => x.report(mut r),
+        .DestroyedResource(x) => x.report(mut r),
+        .MissingBufferUsage(x) => x.report(mut r),
+        .MissingFeatures(x) => x.report(mut r),
+        .InsufficientBufferSize { buffer, offset, region_size, buffer_size } => r.line("Data range of $region_size B starting at offset $offset would overrun the size $buffer_size of buffer ${debug_ident(buffer)}"),
+        .OffsetLimitedTo4GB { buffer, offset, count, stride } => r.line("Offset $offset, computed as $count times $stride B, exceeds the maximum addressable offset 2^32 - 1 within buffer ${debug_ident(buffer)}"),
+        .UnalignedTransformBufferOffset(x) => r.line("Buffer ${debug_ident(x)} associated offset is unaligned"),
+        .InvalidIndexCount { buffer, count } => r.line("Buffer ${debug_ident(buffer)} associated index count not divisible by 3 (count: $count"),
+        .MissingAssociatedData(x) => r.line("Buffer ${debug_ident(x)} associated data contains None"),
+        .IncompatibleBlasBuildSizes(x) => r.line("Blas ${debug_ident(x)} build sizes to may be greater than the descriptor at build time specified"),
+        .IncompatibleBlasFlags { blas, creation, build } => r.line("Blas ${debug_ident(blas)} flags are different, creation flags: ${geometry_flags(creation)}, provided: ${geometry_flags(build)}"),
+        .IncompatibleBlasVertexCount { blas, creation, build } => r.line("Blas ${debug_ident(blas)} build vertex count is greater than creation count (needs to be less than or equal to), creation: $creation, build: $build"),
+        .DifferentBlasVertexFormats { blas, creation, build } => r.line("Blas ${debug_ident(blas)} vertex formats are different, creation format: ${vertex_format(creation)}, provided: ${vertex_format(build)}"),
+        .VertexStrideTooSmall { blas, least, given } => r.line("Blas ${debug_ident(blas)} stride was required to be at least $least but stride given was $given"),
+        .VertexStrideUnaligned { blas, alignment, given } => r.line("Blas ${debug_ident(blas)} stride was required to be a multiple of $alignment but stride given was $given"),
+        .BlasIndexCountProvidedMismatch(x) => r.line("Blas ${debug_ident(x)} index count was provided at creation or building, but not the other"),
+        .IncompatibleBlasIndexCount { blas, creation, build } => r.line("Blas ${debug_ident(blas)} build index count is greater than creation count (needs to be less than or equal to), creation: $creation, build: $build"),
+        .DifferentBlasIndexFormats { blas, creation, build } => r.line("Blas ${debug_ident(blas)} index formats are different, creation format: ${rust_option_index_format(creation)}, provided: ${rust_option_index_format(build)}"),
+        .CompactedBlas(x) => r.line("Blas ${debug_ident(x)} is compacted and so cannot be built"),
+        .MissingIndexBuffer(x) => r.line("Blas ${debug_ident(x)} build sizes require index buffer but none was provided"),
+        .TlasInvalidCustomData { tlas, instance } => r.line("Tlas ${debug_ident(tlas)} instance $instance contains an invalid custom data (more than 24bits)"),
+        .TlasInstanceCountExceeded { tlas, given, limit } => r.line("Tlas ${debug_ident(tlas)} has $given active instances but only $limit are allowed as specified by the descriptor at creation"),
+        .TransformMissing(x) => r.line("Blas ${debug_ident(x)} has flag USE_TRANSFORM but the transform buffer is missing"),
+        .UseTransformMissing(x) => r.line("Blas ${debug_ident(x)} is missing the flag USE_TRANSFORM but the transform buffer is set"),
+        .TlasDependentMissingVertexReturn { tlas, blas } => r.line("Tlas ${debug_ident(tlas)} dependent ${debug_ident(blas)} is missing AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN"),
+        .BlasGeometryKindMismatch(x) => r.line("Blas ${debug_ident(x)} geometry kind at creation does not match build (triangles vs AABBs)"),
+        .IncompatibleBlasAabbPrimitiveCount { blas, creation, build } => r.line("Blas ${debug_ident(blas)} build AABB primitive count is greater than creation count (creation: $creation, build: $build)"),
+        .UnalignedAabbPrimitiveOffset(x) => r.line("Blas ${debug_ident(x)} AABB primitive offset must be a multiple of 8"),
+        .InvalidAabbStride { blas, stride } => r.line("Blas ${debug_ident(blas)} AABB stride is invalid (must be >= $stride and a multiple of 8)"),
+        .TlasInvalidIntersectionIndex { tlas, instance, index } => r.line("Tlas ${debug_ident(tlas)} instance $instance contains an intersection index $index which is greater than 2^24 - 1"),
+        .TlasInstanceFlagsInvalid(x) => r.line("Tlas instance has invalid flags ${rust_flags("AccelerationStructureInstanceFlags", bgpu_types.AccelerationStructureInstanceFlags.text(x))}"),
+    }
+}
+
+pub fn BuildAccelerationStructureError.error_type(e: BuildAccelerationStructureError) -> bgpu_types.ErrorType { if e is .Device(x) { x.error_type() } else { .Validation } }
+
+/// The kind of geometry that a group of hit shaders is for, or that a structure has.
+@derive(Copy, Eq, Show) pub enum RayTracingIntersectionType { Triangle, AABB }
+
+/// What keeps structures from being used as they were when a command buffer is submitted.
+pub enum ValidateAsActionsError {
+    UsedUnbuiltTlas(ResourceIdent),
+    UsedUnbuiltBlas { blas: ResourceIdent, tlas: ResourceIdent },
+    BlasNewerThenTlas { blas: ResourceIdent, tlas: ResourceIdent },
+    TlasIntersectionInvalid { tlas: ResourceIdent, index: u32, count: u32 },
+    TlasInstancesIntersectionIndicesDiffer { tlas: ResourceIdent, needed: RayTracingIntersectionType, index: u32, given: Option<RayTracingIntersectionType> },
+}
+
+pub fn ValidateAsActionsError.text(e: ValidateAsActionsError) -> str {
+    match e {
+        .UsedUnbuiltTlas(x) => "Tlas ${debug_ident(x)} is used before it is built",
+        .UsedUnbuiltBlas { blas, tlas } => "Blas ${debug_ident(blas)} is used before it is built (in Tlas ${debug_ident(tlas)})",
+        .BlasNewerThenTlas { blas, tlas } => "Blas ${debug_ident(blas)} is newer than the containing Tlas ${debug_ident(tlas)}",
+        .TlasIntersectionInvalid { tlas, index, count } => "Tlas ${debug_ident(tlas)} has an intersection index $index out of bounds of the length of the intersection array $count",
+        .TlasInstancesIntersectionIndicesDiffer { tlas, needed, index, given } => {
+            let has = if given is .Some(x) { "Some(${bnaga.rust_debug("$x")})" } else { "None" }
+            "An instance of Tlas ${debug_ident(tlas)} requires an intersection type of ${bnaga.rust_debug("$needed")} for index $index, but got $has"
+        }
+    }
+}
+fn ValidateAsActionsError.report(e: ValidateAsActionsError, mut r: Report) { r.line(e.text()) }
+
+pub enum BlasPrepareCompactError {
+    Device(DeviceError),
+    InvalidResource(InvalidResource),
+    CompactionPreparingAlready,
+    DoubleCompaction,
+    NotBuilt,
+    CompactionUnsupported,
+}
+
+pub fn BlasPrepareCompactError.text(e: BlasPrepareCompactError) -> str {
+    match e {
+        .Device(x) => x.text(),
+        .InvalidResource(x) => x.text(),
+        .CompactionPreparingAlready => "Compaction is already being prepared",
+        .DoubleCompaction => "Cannot compact an already compacted BLAS",
+        .NotBuilt => "BLAS is not yet built",
+        .CompactionUnsupported => "BLAS does not support compaction (is AccelerationStructureFlags::ALLOW_COMPACTION missing?)",
+    }
+}
+fn BlasPrepareCompactError.report(e: BlasPrepareCompactError, mut r: Report) { r.line(e.text()) }
+pub fn BlasPrepareCompactError.error_type(e: BlasPrepareCompactError) -> bgpu_types.ErrorType { if e is .Device(x) { x.error_type() } else { .Validation } }
+
+pub enum CompactBlasError {
+    Device(DeviceError),
+    InvalidResource(InvalidResource),
+    MissingFeatures(MissingFeatures),
+    BlasNotReady,
+}
+
+pub fn CompactBlasError.text(e: CompactBlasError) -> str {
+    match e {
+        .Device(x) => x.text(),
+        .InvalidResource(x) => x.text(),
+        .MissingFeatures(x) => x.text(),
+        .BlasNotReady => "BLAS was not prepared for compaction",
+    }
+}
+fn CompactBlasError.report(e: CompactBlasError, mut r: Report) { r.line(e.text()) }
+pub fn CompactBlasError.error_type(e: CompactBlasError) -> bgpu_types.ErrorType { if e is .Device(x) { x.error_type() } else { .Validation } }
+
+/// What only a ray tracing pipeline can have wrong.
+@derive(Copy) pub enum RayTracingPipelineError {
+    TooManyIntersectionGroups(u64),
+    TooHighRayRecursionDepth { given: u32, limit: u32 },
+}
+
+pub fn RayTracingPipelineError.text(e: RayTracingPipelineError) -> str {
+    match e {
+        .TooManyIntersectionGroups(x) => "The number of intersection shaders $x is greater than 2^24",
+        .TooHighRayRecursionDepth { given, limit } => "The ray recursion depth $given is greater than the limit Limits::max_ray_recursion_depth $limit",
+    }
+}

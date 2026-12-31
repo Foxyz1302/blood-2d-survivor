@@ -1,0 +1,386 @@
+/// Module-scope declarations and functions.
+namespace bnaga
+
+priv fn lower_decl(mut l: Lower, d: bnaga.wgsl.Decl) fails { bnaga.wgsl.Error } {
+    l.b.mode = .Global
+    match d.kind {
+        .Fn(i) => {
+            lower_function(mut l, i.to_u64(), d.span)?
+            if d.docs.len > 0 {
+                let lines = doc_lines(l, d.docs)
+                let docs = take_docs(mut l.b.m)
+                if l.a.functions[i.to_u64()].entry.is_some() {
+                    docs.entry_points.push(EntryPointDoc { index: l.b.m.entry_points.len() - 1, lines })
+                } else {
+                    docs.functions.push(FunctionDoc { function: FnId { ix: (l.b.m.functions.len() - 1).to_u32() }, lines })
+                }
+                l.b.m.doc_comments = .Some(docs)
+            }
+        }
+        .Var(i) => {
+            let v = l.a.globals[i.to_u64()]
+            let explicit: Option<TypeId> = if v.ty is .Some(t) { .Some(lower_type(mut l, t, .None)?) } else { .None }
+            l.b.mode = .Override
+            let (ty, init) = type_and_init(mut l, v.name, v.init, explicit, false)?
+            l.b.mode = .Global
+            let binding: Option<ResourceBinding> = .None
+            if v.group is .Some(g) && v.binding is .Some(b) {
+                let group = const_u32(mut l, g)?
+                binding = .Some(ResourceBinding { group, binding: const_u32(mut l, b)? })
+            }
+            let space = var_space(l, v.space)?
+            let memory: u8 = (if v.coherent { MEMORY_COHERENT } else { 0 }) | (if v.volatile { MEMORY_VOLATILE } else { 0 })
+            l.b.m.globals.push(GlobalVariable { name: .Some(word_text(l, v.name)), space, binding, ty, init, memory, span: d.span })
+            let id = GlobalId { ix: (l.b.m.globals.len() - 1).to_u32() }
+            l.decls[v.name.sym.to_u64()] = .Var(id)
+            if d.docs.len > 0 {
+                let lines = doc_lines(l, d.docs)
+                let docs = take_docs(mut l.b.m)
+                docs.global_variables.push(GlobalDoc { global: id, lines })
+                l.b.m.doc_comments = .Some(docs)
+            }
+        }
+        .Const(i) => {
+            let c = l.a.consts[i.to_u64()]
+            let explicit: Option<TypeId> = if c.ty is .Some(t) { .Some(lower_type(mut l, t, .None)?) } else { .None }
+            let (ty, value) = type_and_init(mut l, c.name, .Some(c.init), explicit, true)?
+            let .Some(init) = value else { return }
+            l.b.m.constants.push(Constant { name: .Some(word_text(l, c.name)), ty, init, span: d.span })
+            let id = ConstId { ix: (l.b.m.constants.len() - 1).to_u32() }
+            l.decls[c.name.sym.to_u64()] = .Const(id)
+            if d.docs.len > 0 {
+                let lines = doc_lines(l, d.docs)
+                let docs = take_docs(mut l.b.m)
+                docs.constants.push(ConstantDoc { constant: id, lines })
+                l.b.m.doc_comments = .Some(docs)
+            }
+        }
+        .Override(i) => {
+            let o = l.a.overrides[i.to_u64()]
+            let explicit: Option<TypeId> = if o.ty is .Some(t) { .Some(lower_type(mut l, t, .None)?) } else { .None }
+            l.b.mode = .Override
+            let (ty, init) = type_and_init(mut l, o.name, o.init, explicit, false)?
+            l.b.mode = .Global
+            let id: Option<u16> = .None
+            if o.id is .Some(e) {
+                let n = const_u32(mut l, e)?
+                if n > 0xFFFF {
+                    fail refusal(ast_span(l, e), "pipeline constant ID must be between 0 and 65535 inclusive", "must be between 0 and 65535 inclusive")
+                }
+                id = .Some(n.to_u16())
+            }
+            l.b.m.overrides.push(Override { name: .Some(word_text(l, o.name)), id, ty, init, span: d.span })
+            l.decls[o.name.sym.to_u64()] = .Override(OverrideId { ix: (l.b.m.overrides.len() - 1).to_u32() })
+        }
+        .Struct(i) => {
+            let s = l.a.structs[i.to_u64()]
+            let ty = lower_struct(mut l, s, d.span)?
+            l.decls[s.name.sym.to_u64()] = .Type(ty)
+            if d.docs.len > 0 {
+                let lines = doc_lines(l, d.docs)
+                let docs = take_docs(mut l.b.m)
+                docs.types.push(TypeDoc { ty, lines })
+                l.b.m.doc_comments = .Some(docs)
+            }
+        }
+        .Alias(i) => {
+            let t = l.a.aliases[i.to_u64()]
+            let name = word_text(l, t.name)
+            let ty = lower_type(mut l, t.ty, .Some(name))?
+            l.decls[t.name.sym.to_u64()] = .Type(ty)
+        }
+        .ConstAssert(e) => {
+            let id = expression(mut l, e)?
+            check_assertion(l, id)?
+        }
+    }
+}
+
+/// Fails unless `id` is `true`.
+priv fn check_assertion(l: Lower, id: ExprId) fails { bnaga.wgsl.Error } {
+    let span = expr_span(l.b, id)
+    let .Some(.Bool(ok)) = scalar_value(l.b, id) else {
+        fail refusal(span, "must be a const-expression that resolves to a `bool`", "must resolve to `bool`")
+    }
+    if !ok { fail refusal(span, "`const_assert` failure", "evaluates to `false`") }
+}
+
+/// The type of a declaration, and its initial value converted to it. An abstract type stays so only
+/// if `allow_abstract` says it may.
+priv fn type_and_init(mut l: Lower, name: bnaga.wgsl.Word, init: Option<bnaga.wgsl.ExprId>, explicit: Option<TypeId>, allow_abstract: bool) -> (TypeId, Option<ExprId>) fails { bnaga.wgsl.Error } {
+    let .Some(e) = init else {
+        let .Some(ty) = explicit else {
+            fail quoting(l, name.span, "declaration of ", " needs a type specifier or initializer", "needs a type specifier or initializer")
+        }
+        return (ty, .None)
+    }
+    let id = abstract_expression(mut l, e)?
+    let .Some(ty) = explicit else {
+        if !allow_abstract { id = concretize(mut l, id)? }
+        let ty = register_type(mut l, id)?
+        return (ty, .Some(id))
+    }
+    let r = resolution(mut l, id)?
+    let same = same_type(l.b.m.types, r, .Stored(ty))
+    if !same && automatic_goal(l.b.m.types, l.b.m.types.resolve(r), l.b.m.types.inner(ty)).is_none() {
+        let what = word_text(l, name)
+        let expected = type_name_of(l.b.m, ty)
+        fail refusal(name.span, "the type of `$what` is expected to be `$expected`, but got `${resolution_name(l.b.m, r)}`", "definition of `$what`")
+    }
+    (ty, .Some(convert_to(mut l, id, .Stored(ty), name.span)?))
+}
+
+/// The value of a constant `u32` expression at module scope.
+priv fn const_u32(mut l: Lower, e: bnaga.wgsl.ExprId) -> u32 fails { bnaga.wgsl.Error } {
+    let id = expression(mut l, e)?
+    let span = ast_span(l, e)
+    match const_value(l, id) {
+        .Ok(n) => n
+        .Err(.Negative) => fail refusal(span, "must be non-negative (>= 0)", "must be non-negative")
+        .Err(_) => fail not_a_const_integer(span)
+    }
+}
+
+/// A shader input or output. Fragment inputs of floats are interpolated unless told otherwise.
+priv fn lower_binding(mut l: Lower, b: Option<bnaga.wgsl.Binding>, ty: TypeId) -> Option<Binding> fails { bnaga.wgsl.Error } {
+    let .Some(binding) = b else { return .None }
+    match binding {
+        .BuiltIn(v) => .Some(.BuiltIn(v))
+        .Location { location, interpolation, sampling, blend_src, per_primitive } => {
+            let blend: Option<u32> = if blend_src is .Some(e) { .Some(const_u32(mut l, e)?) } else { .None }
+            let at = const_u32(mut l, location)?
+            let how = interpolation
+            let where_ = sampling
+            if how.is_none() && l.b.m.types.inner(ty).scalar() is .Some(s) && s.kind is .Float {
+                how = .Some(.Perspective)
+                if where_.is_none() { where_ = .Some(.Center) }
+            }
+            .Some(.Location { location: at, interpolation: how, sampling: where_, blend_src: blend, per_primitive })
+        }
+    }
+}
+
+priv fn lower_struct(mut l: Lower, s: bnaga.wgsl.Struct, span: Span) -> TypeId fails { bnaga.wgsl.Error } {
+    let offset: u32 = 0
+    let struct_align: u32 = 1
+    // Types used by members may add members of their own, so these wait until all are known.
+    let members: Vec<StructMember> = []
+    for k in s.members.start..s.members.start + s.members.len {
+        let m = l.a.members[k.to_u64()].clone()
+        let ty = lower_type(mut l, m.ty, .None)?
+        try { update_layouts(mut l.b.layouts, l.b.m)? } catch {
+            TooLarge { ty: big } => {
+                if big != ty { fail type_too_large(l.b.m.types.spans[big.ix.to_u64()]) }
+                fail noted(m.name.span, "struct member is too large", "this member exceeds the maximum size", "the maximum size is $MAX_TYPE_SIZE bytes")
+            }
+        }
+        let layout = l.b.layouts[ty.ix.to_u64()]
+        let size = layout.size
+        if m.size is .Some(e) {
+            size = const_u32(mut l, e)?
+            let at = ast_span(l, e)
+            if l.b.m.types.inner(ty) is .Array { size: length, .. } && !(length is .Constant(_)) {
+                fail refusal(at, "@size attribute requires a type with creation-fixed footprint", "type does not have creation-fixed footprint")
+            }
+            if size < layout.size { fail refusal(at, "struct member size must be at least ${layout.size}", "must be at least ${layout.size}") }
+        }
+        let align = layout.align
+        if m.align is .Some(e) {
+            align = const_u32(mut l, e)?
+            let at = ast_span(l, e)
+            if align == 0 || align & (align - 1) != 0 { fail refusal(at, "struct member alignment must be a power of 2", "must be a power of 2") }
+            if align < layout.align { fail refusal(at, "struct member alignment must be at least ${layout.align}", "must be at least ${layout.align}") }
+        }
+        let binding = lower_binding(mut l, m.binding, ty)?
+        offset = round_up(align, offset)
+        struct_align = std.num.max(struct_align, align)
+        members.push(StructMember { name: .Some(word_text(l, m.name)), ty, binding, offset })
+        let end = offset.to_u64() + size.to_u64()
+        if end > MAX_TYPE_SIZE { fail type_too_large(span) }
+        offset = end.to_u32()
+    }
+    let start = l.b.m.types.members.len().to_u32()
+    let len = members.len().to_u32()
+    for m in move members { l.b.m.types.members.push(m) }
+    let name = word_text(l, s.name)
+    let ty = l.b.m.types.insert(.Some(name), .Struct { members: Run { start, len }, span: round_up(struct_align, offset) }, span)
+    for i in 0..s.members.len {
+        let written = l.a.members[(s.members.start + i).to_u64()].docs
+        if written.len == 0 { continue }
+        let lines = doc_lines(l, written)
+        let docs = take_docs(mut l.b.m)
+        docs.struct_members.push(MemberDoc { ty, index: i.to_u64(), lines })
+        l.b.m.doc_comments = .Some(docs)
+    }
+    ty
+}
+
+/// The doc comments in `run` of [[bnaga.wgsl.Ast]]`.docs`.
+priv fn doc_lines(l: Lower, run: Run) -> Vec<str> {
+    [l.a.text(l.a.docs[k.to_u64()]).to_owned() for k in run.start..run.start + run.len]
+}
+
+/// The module's doc comments, to add to and put back.
+priv fn take_docs(mut m: Module) -> DocComments { std.mem.replace(mut m.doc_comments, .None) ?? DocComments {} }
+
+// ---------------------------------------------------------------- functions
+
+priv fn lower_function(mut l: Lower, index: u64, span: Span) fails { bnaga.wgsl.Error } {
+    let f = l.a.functions[index].clone()
+    // A guess at how many expressions it has: as many as the others.
+    let room = l.a.exprs.len() / l.a.functions.len() + 16
+    let exprs = Exprs { items: Vec.with_capacity(room), spans: Vec.with_capacity(room) }
+    l.b.f = Function { name: .Some(word_text(l, f.name)), exprs, filter: f.filter, span }
+    l.b.local.known.clear()
+    l.b.local.types.clear()
+    l.b.local.known.reserve(room)
+    l.b.local.types.reserve(room)
+    let statements = l.a.stmts.len() / l.a.functions.len() + 4
+    l.b.f.body.stmts.reserve(statements)
+    l.b.f.body.spans.reserve(statements)
+    l.b.f.body.lists.reserve(statements)
+    l.b.scratch.clear()
+    l.named_at.clear()
+    l.named_ix.clear()
+    for i in 0..f.params.len {
+        let p = l.a.params[(f.params.start + i).to_u64()]
+        let local = l.a.locals[p.local.ix.to_u64()]
+        let .Some(written) = local.ty else { continue }
+        let ty = lower_type(mut l, written, .None)?
+        l.b.local.known.push(.Runtime)
+        let id = l.b.f.exprs.push(.FunctionArgument(i), local.name.span)
+        l.locals[p.local.ix.to_u64()] = .Some(LocalValue { place: Place { expr: id } })
+        let name = word_text(l, local.name)
+        name_expr(mut l, id, name.clone(), local.name.span)
+        let binding = lower_binding(mut l, p.binding, ty)?
+        l.b.f.arguments.push(FunctionArgument { name: .Some(name), ty, binding })
+    }
+    if f.result is .Some(r) {
+        let ty = lower_type(mut l, r.ty, .None)?
+        l.b.f.result = .Some(FunctionResult { ty, binding: lower_binding(mut l, r.binding, ty)? })
+    }
+    l.b.mode = .Runtime
+    let root = lower_block(mut l, f.body, false)?
+    l.b.f.body.root = ensure_returns(mut l.b.f.body, root)
+    l.b.mode = .Global
+    let sym = f.name.sym.to_u64()
+    if f.entry is .Some(e) {
+        lower_entry(mut l, e, word_text(l, f.name))?
+        l.decls[sym] = .EntryPoint
+    } else {
+        l.b.m.functions.push(std.mem.replace(mut l.b.f, Function {}))
+        let must_use = if f.result is .Some(r) { r.must_use } else { false }
+        l.decls[sym] = .Function { id: FnId { ix: (l.b.m.functions.len() - 1).to_u32() }, must_use }
+    }
+}
+
+/// Records what the source calls `id`'s value.
+priv fn name_expr(mut l: Lower, id: ExprId, move name: str, span: Span) {
+    if l.named_ix.lookup(id.ix) is .Some(i) {
+        l.b.f.named[i.to_u64()].name = name
+        l.named_at[i.to_u64()] = span
+        return
+    }
+    let _ = l.named_ix.insert(id.ix, l.b.f.named.len().to_u32())
+    l.b.f.named.push(NamedExpr { expr: id, name })
+    l.named_at.push(span)
+}
+
+/// Makes `block` end in a jump on every path, by adding `return` where one could run off the end.
+priv fn ensure_returns(mut b: Body, block: Run) -> Run {
+    if block.len > 0 {
+        let last = b.lists[(block.start + block.len - 1).to_u64()].to_u64()
+        match b.stmts[last] {
+            .Block(inner) => {
+                let done = ensure_returns(mut b, inner)
+                b.stmts[last] = .Block(done)
+                return block
+            }
+            .If { condition, accept, reject } => {
+                let a = ensure_returns(mut b, accept)
+                let r = ensure_returns(mut b, reject)
+                b.stmts[last] = .If { condition, accept: a, reject: r }
+                return block
+            }
+            .Switch { cases, .. } => {
+                for i in cases.start..cases.start + cases.len {
+                    let c = b.cases[i.to_u64()]
+                    if !c.fall_through {
+                        let done = ensure_returns(mut b, c.body)
+                        b.cases[i.to_u64()].body = done
+                    }
+                }
+                return block
+            }
+            .Break | .Continue | .Return { .. } | .Kill => return block
+            _ => {}
+        }
+    }
+    // Lists are packed end to end, so a longer one has to move.
+    let start = b.lists.len()
+    for i in block.start..block.start + block.len { b.lists.push(b.lists[i.to_u64()]) }
+    b.stmts.push(.Return(.None))
+    b.spans.push(Span {})
+    b.lists.push((b.stmts.len() - 1).to_u32())
+    Run { start: start.to_u32(), len: block.len + 1 }
+}
+
+priv fn lower_entry(mut l: Lower, e: bnaga.wgsl.EntryPoint, move name: str) fails { bnaga.wgsl.Error } {
+    // The function is finished; what follows are module-scope expressions.
+    let function = std.mem.replace(mut l.b.f, Function {})
+    let size = WorkgroupSize {}
+    let overrides: Option<WorkgroupOverrides> = .None
+    if e.workgroup_size is .Some(w) {
+        let sizes: [u32; 3] = [1, 1, 1]
+        let late: [Option<ExprId>; 3] = [.None, .None, .None]
+        let given: [Option<bnaga.wgsl.ExprId>; 3] = [.Some(w.x), w.y, w.z]
+        for i in 0..3u64 {
+            let .Some(x) = given[i] else { continue }
+            l.fault = .Other
+            let n: Option<u32> = try { .Some(const_u32(mut l, x)?) } catch {
+                err => {
+                    if !(l.fault is .Override) { fail err }
+                    .None
+                }
+            }
+            if n is .Some(k) {
+                sizes[i] = k
+                continue
+            }
+            l.b.mode = .Override
+            let id = expression(mut l, x)?
+            let kind = inner(mut l, id)?.scalar()
+            if !(kind is .Some(s) && s.kind is .Sint | .Uint) { fail not_a_const_integer(ast_span(l, x)) }
+            l.b.mode = .Global
+            late[i] = .Some(id)
+        }
+        size = WorkgroupSize { x: sizes[0], y: sizes[1], z: sizes[2] }
+        if late[0].is_some() || late[1].is_some() || late[2].is_some() {
+            overrides = .Some(WorkgroupOverrides { x: late[0], y: late[1], z: late[2] })
+        }
+    }
+    let mesh_info: Option<MeshStageInfo> = if e.mesh_output is .Some(w) { .Some(mesh_stage(mut l.b.m, global_named(l, w)?)) } else { .None }
+    let task_payload: Option<GlobalId> = if e.task_payload is .Some(w) { .Some(global_named(l, w)?) } else { .None }
+    let incoming: Option<GlobalId> = if e.incoming_payload is .Some(w) { .Some(global_named(l, w)?) } else { .None }
+    l.b.m.entry_points.push(EntryPoint {
+        name, stage: e.stage, early_depth_test: e.early_depth_test, workgroup_size: size, workgroup_overrides: overrides,
+        function, mesh_info, task_payload, incoming_ray_payload: incoming,
+    })
+}
+
+priv fn global_named(l: Lower, w: bnaga.wgsl.Word) -> GlobalId fails { bnaga.wgsl.Error } {
+    match l.decls[w.sym.to_u64()] {
+        .Var(g) => g
+        .Nothing => fail unknown_name(l, w.span, word_text(l, w))
+        _ => fail refusal(w.span, "expected global variable", "variable used here")
+    }
+}
+
+/// What a mesh shader's output variable says about the meshes it makes.
+priv fn mesh_stage(mut m: Module, g: GlobalId) -> MeshStageInfo {
+    let info = mesh_stage_info(m, g)
+    let late = mesh_overrides(m, g)
+    if late[0] is .Some(o) { info.max_vertices_override = .Some(m.global_exprs.push(.Override(o), Span {})) }
+    if late[1] is .Some(o) { info.max_primitives_override = .Some(m.global_exprs.push(.Override(o), Span {})) }
+    info
+}

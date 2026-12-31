@@ -1,0 +1,141 @@
+/// Surfaces on Linux without a window system: a plane of the display, through the Direct Rendering Manager.
+namespace bgpu_hal.vulkan
+
+@cold priv fn refused(why: str) -> bgpu_hal.InstanceError { bgpu_hal.InstanceError { message: why.clone() } }
+
+/// Has the kernel fill in `words`, the struct that request `number` is about. Says whether it did.
+priv fn drm_request(fd: i32, number: u64, mut words: [u32]) -> bool needs { System } {
+    if !(std.os.target() is std.os.Os.Linux) { return false }
+    // `_IOWR('d', number, words)`.
+    let request = (3u64 << 30) | (words.len() * 4 << 16) | (0x64u64 << 8) | number
+    System.ioctl(fd, request, mut words) == 0
+}
+
+/// `DRM_IOCTL_MODE_GETRESOURCES` and those for one thing each.
+const GET_RESOURCES: u64 = 0xA0
+const GET_CRTC: u64 = 0xA1
+const GET_ENCODER: u64 = 0xA6
+const GET_CONNECTOR: u64 = 0xA7
+const GET_PLANE: u64 = 0xB6
+
+/// The bytes of the kernel's `drm_mode_modeinfo`.
+const MODE_SIZE: u64 = 68
+
+/// The ids of the connectors. The kernel says how many there are, and then writes them.
+priv fn drm_connectors(fd: i32) -> Option<Vec<u32>> needs { bgpu_hal.Gpu } {
+    let count: [u32; 16] = [0; 16]
+    if !drm_request(fd, GET_RESOURCES, mut count) { return .None }
+    let room = bgpu_vk.Ptr.alloc_zeroed(count[10].to_u64() * 4)
+    if room.is_null() { return .None }
+    defer room.free_heap()
+    let found: [u32; 16] = [0; 16]
+    found[4] = (room.addr & 0xFFFF_FFFF).to_u32()
+    found[5] = (room.addr >> 32).to_u32()
+    found[10] = count[10]
+    if !drm_request(fd, GET_RESOURCES, mut found) { return .None }
+    let ids: Vec<u32> = Vec.filled(std.num.min(found[10], count[10]).to_u64(), 0)
+    room.download_u32(mut ids)
+    .Some(ids)
+}
+
+/// Whether something is connected to `connector`, and gets its picture from `crtc`.
+priv fn drm_shows(fd: i32, connector: u32, crtc: u32) -> bool needs { bgpu_hal.Gpu } {
+    // Room for one mode, as asking with none makes the kernel look for displays, which takes long.
+    let mode = bgpu_vk.Ptr.alloc_zeroed(MODE_SIZE)
+    if mode.is_null() { return false }
+    defer mode.free_heap()
+    let c: [u32; 20] = [0; 20]
+    c[2] = (mode.addr & 0xFFFF_FFFF).to_u32()
+    c[3] = (mode.addr >> 32).to_u32()
+    c[8] = 1
+    c[12] = connector
+    if !drm_request(fd, GET_CONNECTOR, mut c) { return false }
+    let is_connected = c[15] == 1
+    if !is_connected || c[11] == 0 { return false }
+    let encoder: [u32; 5] = [c[11], 0, 0, 0, 0]
+    drm_request(fd, GET_ENCODER, mut encoder) && encoder[2] == crtc
+}
+
+/// A surface on a plane that is showing something. The display and its mode are the ones it has now.
+fn Instance.create_surface_from_drm_plane(i: Instance, fd: i32, plane: u32) -> bgpu_vk.SurfaceKHR needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    if plane == 0 { fail refused("Invalid drm plane") }
+    let p: [u32; 8] = [0; 8]
+    p[0] = plane
+    if !drm_request(fd, GET_PLANE, mut p) { fail refused("drm plane not found") }
+    let crtc = p[1]
+    if crtc == 0 { fail refused("No CRTC for drm plane") }
+    let c: [u32; 26] = [0; 26]
+    c[3] = crtc
+    if !drm_request(fd, GET_CRTC, mut c) { fail refused("drm CRTC not found") }
+    if c[8] == 0 { fail refused("No mode for drm CRTC") }
+    let connectors = drm_connectors(fd) ?? fail refused("No drm resource handles found")
+    for connector in connectors {
+        if !drm_shows(fd, connector, crtc) { continue }
+        // The mode starts at word 9: its clock in kHz, and then pairs of 16 bits.
+        let width = c[10] & 0xFFFF
+        let height = c[12] >> 16
+        let across = c[11] >> 16
+        let down = c[14] & 0xFFFF
+        let millihertz = std.f64.round(c[9].to_f64() * 1000.0 / (across.to_f64() * down.to_f64()) * 1000.0)
+        return i.create_surface_from_drm(fd, plane, connector, width, height, millihertz.to_u32())?
+    }
+    fail refused("Failed to derive drm connector and mode for plane")
+}
+
+/// The numbers the system knows an open device by.
+priv fn device_numbers(fd: i32) -> Option<(u32, u32)> needs { System } {
+    if !(std.os.target() is std.os.Os.Linux) { return .None }
+    // `struct statx`, the same on every processor.
+    let info: [u32; 64] = [0; 64]
+    if System.statx(fd, c"", 0x1000, 0x7FF, mut info) != 0 { return .None }
+    .Some((info[32], info[33]))
+}
+
+/// The adapter of a device file.
+priv fn Instance.physical_device_of(i: Instance, major: u32, minor: u32) -> Option<bgpu_vk.PhysicalDevice> needs { bgpu_hal.Gpu, std.Log } {
+    let .Some(properties2) = i.shared.properties2 else { return .None }
+    let all = try { i.shared.raw.enumerate_physical_devices()? } catch {
+        e => {
+            let name = e.result.name()
+            std.Log.error("enumerate_adapters: $name")
+            return .None
+        }
+    }
+    let found: Option<bgpu_vk.PhysicalDevice> = .None
+    for physical in all {
+        let drm = bgpu_vk.PhysicalDeviceDrmPropertiesEXT {}
+        let p = bgpu_vk.PhysicalDeviceProperties2 { p_next: bgpu_vk.At.physical_device_drm_properties_ext(mut drm) }
+        properties2.get_physical_device_properties2(physical, mut p)
+        // One without such a file has zeros, as has a file that is no device. wgpu-hal takes those for equal.
+        let is_primary = drm.has_primary != 0 && drm.primary_major == major.to_i64() && drm.primary_minor == minor.to_i64()
+        let is_render = drm.has_render != 0 && drm.render_major == major.to_i64() && drm.render_minor == minor.to_i64()
+        if is_primary || is_render { found = .Some(physical) }
+    }
+    found
+}
+
+/// A surface on `plane` of the display at `connector`, in a mode that Vulkan also has. `refresh_rate` is in millihertz.
+fn Instance.create_surface_from_drm(i: Instance, fd: i32, plane: u32, connector: u32, width: u32, height: u32, refresh_rate: u32) -> bgpu_vk.SurfaceKHR needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    i.require(bgpu_vk.EXT_ACQUIRE_DRM_DISPLAY_NAME)?
+    let (major, minor) = device_numbers(fd) ?? fail refused("Unable to fstat drm device")
+    let physical = i.physical_device_of(major, minor) ?? fail refused("Failed to find suitable drm device")
+    let acquire = bgpu_vk.ExtAcquireDrmDisplayInstance.load_partial(i.shared.raw)
+    let displays = bgpu_vk.KhrDisplayInstance.load_partial(i.shared.raw)
+    let display = try { acquire.get_drm_display(physical, fd, connector)? } catch { e => fail surface_failed("Failed to get drm display: vkGetDrmDisplayEXT", e) }
+    try { acquire.acquire_drm_display(physical, fd, display)? } catch { e => fail surface_failed("Failed to acquire drm display: vkAcquireDrmDisplayEXT", e) }
+    let modes = try { displays.get_display_mode_properties(physical, display)? } catch { e => fail surface_failed("Failed to get display modes: vkGetDisplayModePropertiesKHR", e) }
+    let mode: Option<bgpu_vk.DisplayModePropertiesKHR> = .None
+    for k in 0..modes.len() {
+        let p = modes[k].parameters
+        if p.refresh_rate == refresh_rate && p.visible_region.width == width && p.visible_region.height == height { mode = .Some(modes[k]) }
+    }
+    let chosen = mode ?? fail refused("Failed to find suitable display mode")
+    let info = bgpu_vk.DisplaySurfaceCreateInfoKHR {
+        display_mode: chosen.display_mode,
+        plane_index: plane,
+        transform: bgpu_vk.SurfaceTransformFlagsKHR.IDENTITY,
+        alpha_mode: bgpu_vk.DisplayPlaneAlphaFlagsKHR.OPAQUE,
+        image_extent: chosen.parameters.visible_region,
+    }
+    try { displays.create_display_plane_surface(info)? } catch { e => fail surface_failed("Failed to create DRM surface: vkCreateDisplayPlaneSurfaceKHR", e) }
+}

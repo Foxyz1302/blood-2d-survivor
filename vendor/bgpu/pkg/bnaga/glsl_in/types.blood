@@ -1,0 +1,250 @@
+/// Type specifiers, structs and their layout: naga's `parser/types.rs`, `offset.rs` and the
+/// struct lists of `parser/declarations.rs`.
+namespace bnaga.glsl_in
+
+/// Array sizes past this make sizes that do not fit the IR's 32 bits.
+priv const MAX_SPAN: u64 = 0x7FFF_FFFF
+
+priv fn align_up(n: u64, align: u64) -> u64 { (n + align - 1) / align * align }
+
+/// The member list of a struct type.
+priv fn members_of(p: Front, run: bnaga.Run) -> Vec<bnaga.StructMember> {
+    let out: Vec<bnaga.StructMember> = []
+    for i in 0..run.len {
+        let m = p.s.b.m.types.member(run, i)
+        out.push(bnaga.StructMember { name: m.name.clone(), ty: m.ty, binding: m.binding, offset: m.offset })
+    }
+    out
+}
+
+priv fn insert_struct(mut p: Front, move name: Option<str>, move members: Vec<bnaga.StructMember>, span: u32,
+    meta: bnaga.Span) -> bnaga.TypeId {
+    let start = p.s.b.m.types.members.len().to_u32()
+    let len = members.len().to_u32()
+    for i in 0..members.len() {
+        let m = members[i]
+        p.s.b.m.types.members.push(bnaga.StructMember { name: m.name.clone(), ty: m.ty, binding: m.binding, offset: m.offset })
+    }
+    insert_type(mut p, name, .Struct { members: bnaga.Run { start, len }, span }, meta)
+}
+
+priv fn layout_of_type(mut p: Front, ty: bnaga.TypeId, meta: bnaga.Span) -> (u32, u32) fails { Error } {
+    try { p.s.layout(ty)? } catch { e => fail semantic_str("Type is too large", meta) }
+}
+
+/// An array of `size` elements of `ty`, with the stride naga's `Layouter` gives.
+priv fn array_of(mut p: Front, ty: bnaga.TypeId, size: bnaga.ArraySize, meta: bnaga.Span) -> bnaga.TypeId fails { Error } {
+    let (align, bytes) = layout_of_type(mut p, ty, meta)?
+    let stride = align_up(bytes.to_u64(), std.num.max(align, 1).to_u64())
+    let count: u64 = if size is .Constant(n) { n.to_u64() } else { 1 }
+    if stride > MAX_SPAN || stride * count > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+    insert_type(mut p, .None, .Array { base: ty, size, stride: stride.to_u32() }, meta)
+}
+
+/// Reads any `[n]`s, growing `span` and wrapping `ty` in an array for each.
+priv fn parse_array_specifier(mut p: Front, mut span: bnaga.Span, mut ty: bnaga.TypeId) fails { Error } {
+    let count = 0u32
+    loop {
+        if bump_if(mut p, .LeftBracket).is_none() { return }
+        count += 1
+        if count > 64 { fail internal("Too many array dimensions", span) }
+        let size: bnaga.ArraySize = .Dynamic
+        if bump_if(mut p, .RightBracket) is .Some(t) {
+            span = subsume(span, t.meta)
+        } else {
+            let (value, constant_span) = parse_uint_constant(mut p)?
+            if value == 0 { fail semantic_str("Array size must be greater than zero", constant_span) }
+            let end = expect(mut p, .RightBracket)?
+            span = subsume(span, end.meta)
+            size = .Constant(value)
+        }
+        ty = array_of(mut p, ty, size, span)?
+    }
+}
+
+/// A type and where it is written, or no type for `void`.
+priv fn parse_type_specifier(mut p: Front) -> (Option<bnaga.TypeId>, bnaga.Span) fails { Error } {
+    let token = bump(mut p)?
+    let handle: bnaga.TypeId = match token.value {
+        .Void => return (.None, token.meta)
+        .TypeName(i) => insert_type(mut p, .None, p.type_names[i.to_u64()], token.meta)
+        .Struct => parse_struct(mut p, token.meta)?
+        .Identifier(id) => {
+            let name = name_of(p, id)
+            let .Some(ty) = p.lookup_type.lookup(name) else { fail unknown_type(name, token.meta) }
+            ty
+        }
+        _ => {
+            let wanted: [Expected; 3] = [.Token(.Void), .Token(.Struct), .TypeName]
+            fail mismatch(p, token, wanted)
+        }
+    }
+    let span = token.meta
+    parse_array_specifier(mut p, mut span, mut handle)?
+    (.Some(handle), span)
+}
+
+priv fn parse_struct(mut p: Front, start: bnaga.Span) -> bnaga.TypeId fails { Error } {
+    enter_level(mut p)?
+    let meta = start
+    let (name_id, _) = expect_ident(mut p)?
+    let name = name_of(p, name_id)
+    let _ = expect(mut p, .LeftBrace)?
+    let (members, span) = parse_struct_members(mut p, .Std140)?
+    let end = expect(mut p, .RightBrace)?
+    meta = subsume(meta, end.meta)
+    let ty = insert_struct(mut p, .Some(name.clone()), move members, span, meta)
+    let _ = p.lookup_type.insert(name, ty)
+    leave_level(mut p)
+    ty
+}
+
+priv fn parse_type_non_void(mut p: Front) -> (bnaga.TypeId, bnaga.Span) fails { Error } {
+    let (ty, meta) = parse_type_specifier(mut p)?
+    let .Some(ty) = ty else { fail semantic_str("Type can't be void", meta) }
+    (ty, meta)
+}
+
+priv fn peek_type_name(mut p: Front) -> bool {
+    let .Some(t) = peek(mut p) else { return false }
+    match t.value {
+        .TypeName(_) | .Void | .Struct => true
+        .Identifier(id) => p.lookup_type.lookup(name_of(p, id)).is_some()
+        _ => false
+    }
+}
+
+priv fn parse_uint_constant(mut p: Front) -> (u32, bnaga.Span) fails { Error } {
+    let (expr, meta) = parse_constant_expression(mut p)?
+    match p.s.const_u32(expr, true) {
+        .Ok(v) => (v, meta)
+        .Err(.Negative) => fail semantic_str("int constant overflows", meta)
+        .Err(_) => fail semantic_str("Expected a uint constant", meta)
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+@derive(Copy)
+priv struct Placed {
+    ty: bnaga.TypeId
+    align: u64
+    span: u64
+}
+
+priv fn offset_error(mut p: Front, kind: ErrorKind, move message: str, meta: bnaga.Span) {
+    push_error(mut p, error_of(kind, message, meta))
+}
+
+/// The type as laid out by `layout`, with its alignment and size. naga's `calculate_offset`.
+priv fn calculate_offset(mut p: Front, ty: bnaga.TypeId, meta: bnaga.Span, layout: StructLayout) -> Placed fails { Error } {
+    // naga lays a type out again wherever it is used, which is exponential in how deep structs nest. The
+    // answer never changes, so it is kept, unless there were errors to report again.
+    let key = ty.ix.to_u64() * 2 + (if layout is .Std430 { 1 } else { 0 })
+    if p.placed.lookup(key) is .Some(found) { return found }
+    let errors = p.errors.len()
+    enter_level(mut p)?
+    let placed = place(mut p, ty, meta, layout)?
+    leave_level(mut p)
+    if placed.span > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+    if p.errors.len() == errors { let _ = p.placed.insert(key, placed) }
+    placed
+}
+
+priv fn place(mut p: Front, ty: bnaga.TypeId, meta: bnaga.Span, layout: StructLayout) -> Placed fails { Error } {
+    match type_inner(p, ty) {
+        .Scalar(s) => Placed { ty, align: s.width.to_u64(), span: s.width.to_u64() }
+        .Vector { size, scalar } => {
+            let width = scalar.width.to_u64()
+            let align = (if size is .Bi { 2u64 } else { 4 }) * width
+            Placed { ty, align, span: size.count().to_u64() * width }
+        }
+        .Array { base, size, .. } => place_array(mut p, ty, base, size, meta, layout)?
+        .Matrix { columns, rows, scalar } => {
+            let align = (if rows is .Bi { 2u64 } else { 4 }) * scalar.width.to_u64()
+            if !(layout is .Std430) { align = std.num.max(align, 16) }
+            if layout is .Std140 {
+                if scalar == bnaga.F16 {
+                    offset_error(mut p, .UnsupportedF16MatrixInStd140,
+                        "unsupported matrix of the form f16matCxR (in this case f16mat${columns.count()}x${rows.count()}) in std140 block layout. See https://github.com/gfx-rs/wgpu/issues/4375",
+                        meta)
+                }
+                if rows is .Bi {
+                    offset_error(mut p, .UnsupportedMatrixWithTwoRowsInStd140,
+                        "unsupported matrix of the form matCx2 (in this case mat${columns.count()}x2) in std140 block layout. See https://github.com/gfx-rs/wgpu/issues/4375",
+                        meta)
+                }
+            }
+            Placed { ty, align, span: align * columns.count().to_u64() }
+        }
+        .Struct { members: run, .. } => place_struct(mut p, ty, run, meta, layout)?
+        _ => {
+            push_error(mut p, semantic_str("Invalid struct member type", meta))
+            Placed { ty, align: 1, span: 0 }
+        }
+    }
+}
+
+priv fn place_array(mut p: Front, ty: bnaga.TypeId, base: bnaga.TypeId, size: bnaga.ArraySize, meta: bnaga.Span,
+    layout: StructLayout) -> Placed fails { Error } {
+    let info = calculate_offset(mut p, base, meta, layout)?
+    let name = p.s.b.m.types.items[ty.ix.to_u64()].name.clone()
+    let align = if layout is .Std430 { info.align } else { std.num.max(info.align, 16) }
+    let stride = align_up(info.span, std.num.max(align, 1))
+    let count: u64 = if size is .Constant(n) { n.to_u64() } else { 1 }
+    if stride > MAX_SPAN || count * stride > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+    let at = p.s.b.m.types.spans[ty.ix.to_u64()]
+    let new_ty = insert_type(mut p, name, .Array { base: info.ty, size, stride: stride.to_u32() }, at)
+    Placed { ty: new_ty, align, span: count * stride }
+}
+
+priv fn place_struct(mut p: Front, ty: bnaga.TypeId, run: bnaga.Run, meta: bnaga.Span, layout: StructLayout)
+    -> Placed fails { Error } {
+    let span = 0u64
+    let align = 1u64
+    let members = members_of(p, run)
+    let name = p.s.b.m.types.items[ty.ix.to_u64()].name.clone()
+    for i in 0..members.len() {
+        let info = calculate_offset(mut p, members[i].ty, meta, layout)?
+        span = align_up(span, info.align)
+        align = std.num.max(info.align, align)
+        members[i].ty = info.ty
+        if span > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+        members[i].offset = span.to_u32()
+        span += info.span
+        if span > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+    }
+    span = align_up(span, align)
+    let at = p.s.b.m.types.spans[ty.ix.to_u64()]
+    let new_ty = insert_struct(mut p, name, move members, span.to_u32(), at)
+    Placed { ty: new_ty, align, span }
+}
+
+/// The members of a struct or block and its size.
+priv fn parse_struct_members(mut p: Front, layout: StructLayout) -> (Vec<bnaga.StructMember>, u32) fails { Error } {
+    let members: Vec<bnaga.StructMember> = []
+    let span = 0u64
+    let align = 1u64
+    loop {
+        let (base_ty, meta) = parse_type_non_void(mut p)?
+        loop {
+            let (name, name_meta) = expect_ident(mut p)?
+            let ty = base_ty
+            parse_array_specifier(mut p, mut meta, mut ty)?
+            meta = subsume(meta, name_meta)
+            let info = calculate_offset(mut p, ty, meta, layout)?
+            span = align_up(span, info.align)
+            align = std.num.max(info.align, align)
+            if span > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+            members.push(bnaga.StructMember { name: .Some(name_of(p, name)), ty: info.ty, binding: .None, offset: span.to_u32() })
+            span += info.span
+            if span > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+            if members.len() > 10000 { fail internal("Too many members", meta) }
+            if bump_if(mut p, .Comma).is_none() { break }
+        }
+        let _ = expect(mut p, .Semicolon)?
+        if expect_peek(mut p)?.value is .RightBrace { break }
+    }
+    span = align_up(span, align)
+    (members, span.to_u32())
+}

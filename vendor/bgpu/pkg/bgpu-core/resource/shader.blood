@@ -1,0 +1,247 @@
+/// Shader modules.
+namespace bgpu_core
+
+/// Where a shader comes from.
+pub enum ShaderSource {
+    Wgsl(str),
+    /// The text of one stage, which the options tell.
+    Glsl(str, bnaga.glsl_in.Options),
+    /// Words, and how to read them.
+    SpirV([u32], bnaga.spv_in.Options),
+    Naga(bnaga.Module),
+}
+
+@derive(Copy) pub struct ShaderModuleDescriptor {
+    pub label: view str = ""
+    pub runtime_checks: bgpu_types.ShaderRuntimeChecks = bgpu_types.ShaderRuntimeChecks {}
+    /// The extensions of WGSL that need no `enable`.
+    pub enabled: bnaga.wgsl.Extensions = bnaga.wgsl.Extensions {}
+}
+
+struct ShaderModule {
+    label: str = ""
+    code: ShaderCode = .None
+    info: bgpu_types.CompilationInfo = bgpu_types.CompilationInfo {}
+}
+
+enum ShaderCode {
+    None,
+    /// What was read is in [[Gear.shaders]]. It only goes to the hal with a pipeline, made for its entry point.
+    Naga { checks: bgpu_types.ShaderRuntimeChecks },
+    Passthrough { raw: bgpu_hal.ShaderModule, entry_points: Vec<str> },
+}
+
+fn State.shader_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .ShaderModule, label: s.shaders.items[i.to_u64()].label.clone() } }
+
+/// What reading a shader needs of a device.
+priv struct ShaderRules {
+    valid: bool
+    capabilities: u64
+    max_bind_groups: u32
+    keeps_source: bool
+    matrices: Vec<bnaga.CooperativeConfiguration>
+}
+
+priv fn State.shader_rules(s: State) -> ShaderRules {
+    ShaderRules {
+        valid: s.valid,
+        capabilities: shader_capabilities(s.facts.features, s.facts.downlevel),
+        max_bind_groups: s.facts.limits.max_bind_groups,
+        keeps_source: s.facts.flags & bgpu_types.InstanceFlags.DEBUG != 0,
+        matrices: [bnaga.CooperativeConfiguration { m: p.m_size, n: p.n_size, k: p.k_size, ab_scalar: matrix_scalar(p.ab_type), c_scalar: matrix_scalar(p.cr_type) } for p in s.facts.matrices],
+    }
+}
+
+priv fn matrix_scalar(t: bgpu_types.CooperativeScalarType) -> bnaga.Scalar {
+    match t { .F32 => bnaga.F32, .F16 => bnaga.Scalar { kind: .Float, width: 2 }, .I32 => bnaga.Scalar { kind: .Sint, width: 4 }, .U32 => bnaga.Scalar { kind: .Uint, width: 4 } }
+}
+
+/// Reads and validates a shader. If that fails, [[Device.compilation_info]] says why.
+pub fn Device.create_shader_module(d: Device, desc: ShaderModuleDescriptor, move source: ShaderSource) -> ShaderModuleId needs { bgpu_hal.Gpu } {
+    let is_traced = false
+    let rules = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> ShaderRules {
+        is_traced = l.state[0].trace.is_on
+        l.state[0].shader_rules()
+    })
+    // It can take long, so others can use the device meanwhile.
+    let traced: Option<TracedCode> = if is_traced { .Some(TracedCode.of(source)) } else { .None }
+    let info = bgpu_types.CompilationInfo {}
+    let made = move try { read_shader(rules, desc, move source, mut info)? }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> ShaderModuleId {
+        let file = if traced is .Some(code) && l.state[0].trace.is_on { l.state[0].trace.add_file(code.kind, code.data) } else { "" }
+        let i = add_shader(mut l.state[0], mut l.gear[0], desc, move made, move info)
+        if !file.is_empty() { l.state[0].trace_shader(i, desc, file) }
+        ShaderModuleId { at: l.state[0].shaders.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_shader(mut s: State, mut g: Gear, desc: ShaderModuleDescriptor, move made: Result<bgpu_hal.NagaShader, CreateShaderModuleError>, move info: bgpu_types.CompilationInfo) -> u32 {
+    match move made {
+        .Ok(shader) => {
+            let i = s.shaders.insert(ShaderModule { label: desc.label.to_owned(), code: .Naga { checks: desc.runtime_checks } }, true)
+            g.keep_shader(i, std.sync.Shared.new(move shader))
+            i
+        }
+        .Err(e) => {
+            s.handle_error(ErrorSource.CreateShaderModule(move e), desc.label, "Device::create_shader_module")
+            s.shaders.insert(ShaderModule { label: desc.label.to_owned(), info: move info }, false)
+        }
+    }
+}
+
+/// `info` learns what is wrong.
+priv fn read_shader(rules: ShaderRules, desc: ShaderModuleDescriptor, move source: ShaderSource, mut info: bgpu_types.CompilationInfo) -> bgpu_hal.NagaShader fails { CreateShaderModuleError } {
+    if !rules.valid { fail CreateShaderModuleError.Device(.Lost) }
+    let label = desc.label
+    let text = ""
+    let module = match move source {
+        .Wgsl(code) => {
+            text = move code
+            try { bnaga.lower(bnaga.wgsl.parse(text, bnaga.wgsl.Options { capabilities: rules.capabilities, enabled: desc.enabled })?)? } catch { e => {
+                info.messages.push(error_message("\nShader '$label' parsing ${e.emit_to_string(text)}", of_bnaga(e.location(text))))
+                fail CreateShaderModuleError.Parsing { label: label.to_owned() }
+            } }
+        }
+        .Glsl(code, options) => {
+            text = move code
+            try { bnaga.glsl_in.parse(text, options)? } catch { e => {
+                for x in e.errors { info.messages.push(error_message(x.message, of_bnaga(x.location(text)))) }
+                fail CreateShaderModuleError.ParsingGlsl { label: label.to_owned() }
+            } }
+        }
+        .SpirV(words, options) => try { bnaga.spv_in.parse(words, options)? } catch { e => {
+            info.messages.push(error_message("\nShader '$label' parsing ${e.emit_to_string("")}", .None))
+            fail CreateShaderModuleError.ParsingSpirV { label: label.to_owned() }
+        } },
+        .Naga(m) => move m,
+    }
+    for v in module.globals {
+        if v.binding is .Some(bind) && bind.group >= rules.max_bind_groups {
+            let e = CreateShaderModuleError.InvalidGroupIndex { bind, group: bind.group, limit: rules.max_bind_groups }
+            info.messages.push(error_message(e.text(), .None))
+            fail e
+        }
+    }
+    let facts = try { bnaga.validate(module, bnaga.ValidationOptions { capabilities: rules.capabilities, cooperative_matrices: .Some(rules.matrices.clone()) })? } catch { e => {
+        info.messages.push(error_message("\nShader validation ${e.emit_to_string_with_path(text, label)}", of_bnaga(e.location(text))))
+        fail CreateShaderModuleError.Validation { label: label.to_owned() }
+    } }
+    let debug_source: Option<bgpu_hal.DebugSource> = .None
+    if rules.keeps_source && !text.is_empty() {
+        debug_source = .Some(bgpu_hal.DebugSource { file_name: if label.is_empty() { "shader" } else { label.to_owned() }, source_code: move text })
+    }
+    bgpu_hal.NagaShader { module: move module, info: move facts, debug_source: move debug_source }
+}
+
+priv fn error_message(message: str, location: Option<bgpu_types.SourceLocation>) -> bgpu_types.CompilationMessage {
+    bgpu_types.CompilationMessage { message: message.clone(), message_type: .Error, location }
+}
+
+priv fn of_bnaga(at: Option<bnaga.SourceLocation>) -> Option<bgpu_types.SourceLocation> {
+    let .Some(l) = at else { return .None }
+    .Some(bgpu_types.SourceLocation { line_number: l.line_number, line_position: l.line_position, offset: l.offset, length: l.length })
+}
+
+/// Takes a shader that is already in the form the driver wants, which nobody checks: whoever gives it answers for it.
+pub fn Device.create_shader_module_passthrough(d: Device, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough) -> ShaderModuleId needs { bgpu_hal.Gpu, std.Log, std.Unsafe } {
+    let flags: u32 = 0
+    let checked = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Result<(), CreateShaderModuleError> {
+        flags = l.state[0].facts.flags
+        try l.state[0].check_passthrough(desc)
+    })
+    // The driver may compile it, so others can use the device meanwhile.
+    let made: Result<bgpu_hal.ShaderModule, CreateShaderModuleError> = try {
+        (move checked)?
+        let compiled = d.unlocked(|hal: bgpu_hal.Device| -> Result<bgpu_hal.ShaderModule, CreateShaderModuleError> { try d.make_passthrough(hal, flags, desc) })
+        (move compiled)?
+    }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> ShaderModuleId {
+        let i = l.state[0].add_passthrough(desc, move made)
+        if l.state[0].trace.is_on { l.state[0].trace_passthrough(i, desc) }
+        ShaderModuleId { at: l.state[0].shaders.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn State.add_passthrough(mut s: State, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough, move made: Result<bgpu_hal.ShaderModule, CreateShaderModuleError>) -> u32 {
+    match move made {
+        .Ok(raw) => s.shaders.insert(ShaderModule { label: desc.label.clone(), code: .Passthrough { raw, entry_points: [e.name.clone() for e in desc.entry_points] } }, true),
+        .Err(e) => {
+            let info = bgpu_types.CompilationInfo {}
+            if !(e is .Device(_) | .Generation) { info.messages.push(error_message(e.text(), .None)) }
+            s.handle_error(ErrorSource.CreateShaderModule(move e), desc.label, "Device::create_shader_module_passthrough")
+            s.shaders.insert(ShaderModule { label: desc.label.clone(), info: move info }, false)
+        }
+    }
+}
+
+priv fn workgroups_of(e: bgpu_types.PassthroughShaderEntryPoint) -> bgpu_hal.NumWorkgroups from { e } {
+    let (x, y, z) = e.workgroup_size
+    bgpu_hal.NumWorkgroups { entry_point: e.name, size: [x, y, z] }
+}
+
+priv fn State.check_passthrough(s: State, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough) fails { CreateShaderModuleError } {
+    if !s.valid { fail CreateShaderModuleError.Device(.Lost) }
+    if s.lacks(bgpu_types.Features.PASSTHROUGH_SHADERS) is .Some(m) { fail CreateShaderModuleError.MissingFeatures(m) }
+    if (desc.dxil.is_some() || desc.glsl.is_some()) && desc.entry_points.len() != 1 { fail CreateShaderModuleError.IncorrectPassthroughEntryPointCount }
+}
+
+priv fn Device.make_passthrough(d: Device, hal: bgpu_hal.Device, flags: u32, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { CreateShaderModuleError } {
+    let sizes: Vec<bgpu_hal.NumWorkgroups> = []
+    for i in 0..desc.entry_points.len() { sizes.push(workgroups_of(desc.entry_points[i])) }
+    let hal_desc = bgpu_hal.ShaderModuleDescriptor { label: hal_label(flags, desc.label), runtime_checks: bgpu_types.ShaderRuntimeChecks.unchecked() }
+    let backend = hal.backend()
+    try {
+        if backend is .Vulkan && desc.spirv is .Some(words) { return hal.create_shader_module(hal_desc, .SpirV(words))? }
+        if backend is .Dx12 && desc.dxil is .Some(bytes) { return hal.create_shader_module(hal_desc, .Dxil(bytes))? }
+        if backend is .Dx12 && desc.hlsl is .Some(text) { return hal.create_shader_module(hal_desc, .Hlsl(text))? }
+        if backend is .Metal && desc.metallib is .Some(bytes) { return hal.create_shader_module(hal_desc, .MetalLib { file: bytes, num_workgroups: sizes })? }
+        if backend is .Metal && desc.msl is .Some(text) { return hal.create_shader_module(hal_desc, .Msl { shader: text, num_workgroups: sizes })? }
+        if backend is .Gles && desc.glsl is .Some(text) { return hal.create_shader_module(hal_desc, .Glsl(text))? }
+    } catch { e => match e {
+        .Device(x) => fail CreateShaderModuleError.Device(d.hal_failed(x)),
+        .Compilation(why) => {
+            std.Log.error("Shader error: $why")
+            fail CreateShaderModuleError.Generation
+        }
+    } }
+    fail CreateShaderModuleError.NotCompiledForBackend
+}
+
+/// What the compiler had to say about a shader.
+pub fn Device.compilation_info(d: Device, id: ShaderModuleId) -> bgpu_types.CompilationInfo {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_types.CompilationInfo {
+        let .Some(i) = l.state[0].shader_at(id) else { return bgpu_types.CompilationInfo {} }
+        l.state[0].shaders.items[i.to_u64()].info.clone()
+    })
+}
+
+/// Another handle to what naga read of the shader module at `i`.
+fn Gear.shader(g: Gear, i: u32) -> Option<std.sync.Shared<bgpu_hal.NagaShader>> {
+    if g.shaders[i.to_u64()] is .Some(x) { return .Some(x.share()) }
+    .None
+}
+
+priv fn Gear.keep_shader(mut g: Gear, i: u32, move shader: std.sync.Shared<bgpu_hal.NagaShader>) {
+    while g.shaders.len_linear() <= i.to_u64() { g.shaders.push_linear(.None) }
+    release_shader(std.mem.replace(mut g.shaders[i.to_u64()], .Some(move shader)))
+}
+
+fn release_shader(move x: Option<std.sync.Shared<bgpu_hal.NagaShader>>) {
+    match move x {
+        .Some(shared) => std.sync.Shared.release(move shared),
+        .None => (),
+    }
+}
+
+fn State.shader_at(s: State, id: ShaderModuleId) -> Option<u32> { s.shaders.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_shader_module(d: Device, id: ShaderModuleId) needs { bgpu_hal.Gpu } { d.drop_resource(.ShaderModule, id.at) }
+
+fn free_shader(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let m = s.shaders.remove(i, ShaderModule {})
+    match m.code {
+        .None => (),
+        .Naga { .. } => release_shader(std.mem.replace(mut g.shaders[i.to_u64()], .None)),
+        .Passthrough { raw, .. } => g.hal.destroy_shader_module(raw),
+    }
+}

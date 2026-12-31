@@ -1,0 +1,56 @@
+/// Tests of the Metal back end that need no naga: `tools/parity.sh` compares the text of whole shaders.
+namespace bnaga.msl
+
+priv fn written(src: str, o: Options, p: PipelineOptions) -> Output fails { Error } {
+    let m = try { bnaga.lower(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)? } catch { e => fail .Unreachable(e.message) }
+    let info = try { bnaga.validate(m, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })? } catch { e => fail .Unreachable(std.text.join(e.chain, ": ")) }
+    write(m, info, o, p)?
+}
+
+priv fn error_of(src: str, o: Options, p: PipelineOptions) -> str { try { written(src, o, p)?.text.clone() } catch { e => e.text() } }
+
+test "a kernel in Metal's language" {
+    let src = "@group(0) @binding(0) var<storage, read_write> v: array<u32>;\n@compute @workgroup_size(2) fn main(@builtin(local_invocation_index) i: u32) { v[i] = v[i] / 3u; }"
+    let o = Options { fake_missing_bindings: false }
+    let r = EntryPointResources { sizes_buffer: .Some(7) }
+    r.resources.push(BoundResource { binding: bnaga.ResourceBinding { group: 0, binding: 0 }, target: BindTarget { buffer: .Some(4), mutable: true } })
+    let _ = o.per_entry_point.insert("main", r)
+    let made = written(src, o, PipelineOptions {})?
+    assert made.info.entry_point_names[0] == Result<str, EntryPointError>.Ok("main_")
+    let start = "// language: metal1.0\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\nstruct _mslBufferSizes {\n    uint size0;\n};\n\ntypedef uint type_1[1];\n"
+    let helper = "uint naga_div(uint lhs, uint rhs) {\n    return lhs / metal::select(rhs, 1u, rhs == 0u);\n}\n\n\n"
+    let head = "struct main_Input {\n};\nkernel void main_(\n  uint i [[thread_index_in_threadgroup]]\n, device type_1& v [[buffer(4)]]\n, constant _mslBufferSizes& _buffer_sizes [[buffer(7)]]\n) {\n"
+    let body = "    uint _e5 = v[i];\n    v[i] = naga_div(_e5, 3u);\n    return;\n}\n"
+    assert made.text == "$start$helper$head$body"
+}
+
+test "an entry point without a slot is left out" {
+    let src = "@group(0) @binding(3) var<uniform> v: u32;\n@fragment fn a() -> @location(0) u32 { return v; }\n@fragment fn b() {}"
+    let made = written(src, Options { fake_missing_bindings: false }, PipelineOptions {})?
+    assert made.info.entry_point_names.len() == 2
+    assert made.info.entry_point_names[1] == Result<str, EntryPointError>.Ok("b")
+    let .Err(why) = made.info.entry_point_names[0] else { assert false; return }
+    assert why.text() == "mapping of ResourceBinding { group: 0, binding: 3 } is missing"
+}
+
+test "what a version of Metal does not have" {
+    let src = "@vertex fn main(@builtin(instance_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i)); }"
+    assert error_of(src, Options {}, PipelineOptions {}) == "attribute 'instance_id' is not supported for target MSL version"
+    let other = PipelineOptions { entry_point: .Some(EntryPointKey { stage: .Compute, name: "main" }) }
+    let o = Options { lang_version: Version { major: 3, minor: 0 } }
+    assert error_of(src, o, other) == "entry point with stage Compute and name 'main' not found"
+    assert !Version { major: 2, minor: 4 }.before(2, 4)
+    assert Version { major: 2, minor: 4 }.before(3, 0)
+}
+
+priv fn one_of_many(count: str, array: bnaga.back.BoundsCheck) -> str fails { Error } {
+    let src = "enable wgpu_binding_array;\nstruct One { x: u32 }\n@group(0) @binding(0) var<storage> all: binding_array<One$count>;\n@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) { out[id.x] = all[id.y].x; }"
+    let o = Options { lang_version: Version { major: 3, minor: 0 }, bounds_checks: bnaga.back.BoundsChecks { buffer: .Restrict, binding_array: array } }
+    written(src, o, PipelineOptions {})?.text
+}
+
+test "which buffer of an array it is goes unchecked only if arrays are trusted and nothing tells how many there are" {
+    assert one_of_many("", .Unchecked)?.contains("all[id.y].inner->x")
+    assert one_of_many(", 4", .Unchecked)?.contains("all[metal::min(unsigned(id.y), 3u)].inner->x")
+    assert try { one_of_many("", .Restrict)? } is .Err(_)
+}

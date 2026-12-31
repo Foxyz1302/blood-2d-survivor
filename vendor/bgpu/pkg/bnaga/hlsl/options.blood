@@ -1,0 +1,187 @@
+/// What the HLSL back end can be asked for.
+namespace bnaga.hlsl
+
+@derive(Copy, Eq, Ord, Show)
+pub enum ShaderModel { V5_0, V5_1, V6_0, V6_1, V6_2, V6_3, V6_4, V6_5, V6_6, V6_7, V6_8, V6_9 }
+
+/// The version as it ends the profiles compilers take, such as `ps_6_0`.
+pub fn ShaderModel.text(s: ShaderModel) -> str {
+    match s {
+        .V5_0 => "5_0"
+        .V5_1 => "5_1"
+        .V6_0 => "6_0"
+        .V6_1 => "6_1"
+        .V6_2 => "6_2"
+        .V6_3 => "6_3"
+        .V6_4 => "6_4"
+        .V6_5 => "6_5"
+        .V6_6 => "6_6"
+        .V6_7 => "6_7"
+        .V6_8 => "6_8"
+        .V6_9 => "6_9"
+    }
+}
+
+/// What a profile for the stage starts with.
+pub fn stage_profile(s: bnaga.ShaderStage) -> str {
+    match s {
+        .Vertex => "vs"
+        .Fragment => "ps"
+        .Compute => "cs"
+        .Task => "as"
+        .Mesh => "ms"
+        .RayGeneration | .AnyHit | .ClosestHit | .Miss => "lib"
+    }
+}
+
+/// Where a resource lives.
+@derive(Copy, Eq, Show)
+pub struct BindTarget {
+    pub space: u8 = 0
+    /// For a sampler, its place in the group's buffer of indices into the sampler heap.
+    pub register: u32 = 0
+    /// The length to declare a binding array with, instead of its own.
+    pub binding_array_size: Option<u32> = .None
+    /// The member of the group's buffer of dynamic offsets that has this buffer's.
+    pub dynamic_storage_buffer_offsets_index: Option<u32> = .None
+    /// Clamps indices into this uniform buffer.
+    pub restrict_indexing: bool = false
+}
+
+/// Where the dynamic offsets of a group's storage buffers are.
+@derive(Copy, Eq, Show)
+pub struct OffsetsBindTarget {
+    pub space: u8 = 0
+    pub register: u32 = 0
+    /// How many offsets it has.
+    pub size: u32 = 0
+}
+
+/// Where the planes and the parameters of an external texture live.
+@derive(Eq, Show)
+pub struct ExternalTextureBindTarget {
+    pub planes: [BindTarget; 3]
+    pub params: BindTarget
+}
+
+@derive(Copy, Eq, Show)
+pub struct SamplerHeapBindTargets {
+    pub standard_samplers: BindTarget = BindTarget {}
+    pub comparison_samplers: BindTarget = BindTarget { space: 1 }
+}
+
+// The maps below are lists. When a key is there twice, the last one counts.
+
+@derive(Copy, Eq, Show) pub struct Bound { pub resource: bnaga.ResourceBinding, pub target: BindTarget }
+@derive(Eq, Show) pub struct BoundExternal { pub resource: bnaga.ResourceBinding, pub target: ExternalTextureBindTarget }
+@derive(Copy, Eq, Show) pub struct BoundSamplers { pub group: u32, pub target: BindTarget }
+@derive(Copy, Eq, Show) pub struct BoundOffsets { pub group: u32, pub target: OffsetsBindTarget }
+
+pub struct Options {
+    pub shader_model: ShaderModel = .V5_1
+    pub binding_map: Vec<Bound> = []
+    /// Binds what `binding_map` and the other maps leave out to its own group and binding. Otherwise
+    /// only the entry points that need it fail.
+    pub fake_missing_bindings: bool = true
+    /// Where to read the first vertex and instance of a draw, or the workgroups of a dispatch.
+    pub special_constants_binding: Option<BindTarget> = .None
+    pub immediates_target: Option<BindTarget> = .None
+    pub sampler_heap_target: SamplerHeapBindTargets = SamplerHeapBindTargets {}
+    /// By group, the buffer of indices into the sampler heap.
+    pub sampler_buffer_binding_map: Vec<BoundSamplers> = []
+    pub dynamic_storage_buffer_offsets_targets: Vec<BoundOffsets> = []
+    pub external_texture_binding_map: Vec<BoundExternal> = []
+    pub zero_initialize_workgroup_memory: bool = true
+    /// Clamps indices into memory that shaders own.
+    pub restrict_indexing: bool = true
+    /// Keeps compilers from assuming that every loop ends.
+    pub force_loop_bounding: bool = true
+    pub task_dispatch_limits: Option<bnaga.back.TaskDispatchLimits> = .None
+    /// naga takes this option and does nothing with it, and so does this port.
+    pub mesh_shader_primitive_indices_clamp: bool = true
+    /// Makes using a ray query at the wrong time harmless.
+    pub ray_query_initialization_tracking: bool = true
+}
+
+pub struct PipelineOptions {
+    /// The only entry point to write, or all of them.
+    pub entry_point: Option<bnaga.EntryPointName> = .None
+    /// The pipeline renders to a multisampled target, where conservative depth has to be dropped.
+    pub multisampled: bool = false
+}
+
+/// The fragment shader that consumes a vertex shader's outputs, which leaves out those it does not.
+@derive(Copy)
+pub struct FragmentEntryPoint {
+    priv module: view bnaga.Module
+    priv index: u64
+}
+
+/// The fragment entry point `name` of `m`.
+pub fn FragmentEntryPoint.find(m: bnaga.Module, name: str) -> Option<FragmentEntryPoint> {
+    for i in 0..m.entry_points.len() {
+        if m.entry_points[i].name != name { continue }
+        return if m.entry_points[i].stage is .Fragment { .Some(FragmentEntryPoint { module: m, index: i }) } else { .None }
+    }
+    .None
+}
+
+/// What this back end can write.
+pub const SUPPORTED_CAPABILITIES: u64 = bnaga.CAP_IMMEDIATES | bnaga.CAP_FLOAT64 | bnaga.CAP_PRIMITIVE_INDEX
+    | bnaga.CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY | bnaga.CAP_STORAGE_TEXTURE_BINDING_ARRAY
+    | bnaga.CAP_ACCELERATION_STRUCTURE_BINDING_ARRAY | bnaga.CAP_STORAGE_TEXTURE_16BIT_NORM_FORMATS | bnaga.CAP_MULTIVIEW
+    | bnaga.CAP_EARLY_DEPTH_TEST | bnaga.CAP_MULTISAMPLED_SHADING | bnaga.CAP_RAY_QUERY | bnaga.CAP_DUAL_SOURCE_BLENDING
+    | bnaga.CAP_CUBE_ARRAY_TEXTURES | bnaga.CAP_SHADER_INT64 | bnaga.CAP_SUBGROUP | bnaga.CAP_SHADER_INT64_ATOMIC_MIN_MAX
+    | bnaga.CAP_SHADER_INT64_ATOMIC_ALL_OPS | bnaga.CAP_TEXTURE_ATOMIC | bnaga.CAP_TEXTURE_INT64_ATOMIC
+    | bnaga.CAP_SHADER_FLOAT16 | bnaga.CAP_SHADER_INT16 | bnaga.CAP_TEXTURE_EXTERNAL | bnaga.CAP_SHADER_BARYCENTRICS
+    | bnaga.CAP_MESH_SHADER | bnaga.CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING
+    | bnaga.CAP_STORAGE_TEXTURE_BINDING_ARRAY_NON_UNIFORM_INDEXING | bnaga.CAP_STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING
+    | bnaga.CAP_PER_VERTEX | bnaga.CAP_MEMORY_DECORATION_COHERENT | bnaga.CAP_LINEAR_INTERPOLATION
+    | bnaga.CAP_UNRESTRICTED_POINTER_PARAMETERS
+
+/// Why a module cannot be written.
+@derive(Eq, Show)
+pub enum Error {
+    UnsupportedScalar(bnaga.Scalar)
+    Unimplemented(str)
+    Custom(str)
+    /// The module still has overrides: [[bnaga.specialize]] it first.
+    Override
+    ArrayLengthNotPositive
+    ArrayLengthNotResolved
+    EntryPointNotFound { stage: bnaga.ShaderStage, name: str }
+    ShaderModelTooLow { reason: str, needed: ShaderModel }
+    /// Something no option or shader model makes possible, where naga panics.
+    Unsupported(str)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .UnsupportedScalar(s) => "A scalar with an unsupported width was requested: ${bnaga.rust_debug("$s")}"
+        .Unimplemented(text) => text.clone()
+        .Custom(text) => text.clone()
+        .Override => "overrides should not be present at this stage"
+        .ArrayLengthNotPositive => "array element count must be positive (> 0)"
+        .ArrayLengthNotResolved => "internal: array size override has not been resolved"
+        .EntryPointNotFound { stage, name } => "entry point with stage ${bnaga.rust_debug("$stage")} and name '$name' not found"
+        .ShaderModelTooLow { reason, needed } => "requires shader model V${needed.text()} for reason: $reason"
+        .Unsupported(text) => text.clone()
+    }
+}
+
+@cold priv fn unsupported(what: str) -> Error { .Unsupported("$what cannot be written in HLSL") }
+
+/// Why an entry point was left out.
+@derive(Copy, Eq, Show)
+pub enum EntryPointError { MissingBinding(bnaga.ResourceBinding) }
+
+pub fn EntryPointError.text(e: EntryPointError) -> str {
+    let .MissingBinding(b) = e
+    "mapping of ${bnaga.rust_debug("$b")} is missing"
+}
+
+/// The text of a module, and what each entry point written is called in it.
+pub struct Output {
+    pub text: str
+    pub entry_points: Vec<Result<str, EntryPointError>>
+}

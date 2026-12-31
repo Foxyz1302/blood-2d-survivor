@@ -1,0 +1,95 @@
+/// `bgpu`: a safe API for the GPU over Vulkan and Direct3D 12, ported from wgpu. Names, descriptors and what each call
+/// means are wgpu's, so its documentation serves too.
+///
+/// ```blood
+/// let instance = bgpu.Instance.new()
+/// defer instance.close()
+/// let adapter = instance.request_adapter()?
+/// defer adapter.close()
+/// let device = adapter.request_device()?
+/// defer device.close()
+/// let buffer = device.create_buffer(size: 256, usage: bgpu_types.BufferUsages.VERTEX)
+/// ```
+///
+/// - Descriptors are written as named arguments, and what is left out has a default.
+/// - Everything is asked of the device, which is also its queue: `device.create_view(texture)`, `device.submit(..)`.
+/// - What a device makes is a small value that copies, such as [[Buffer]] or [[RenderPipeline]]. Nobody has to let go of
+///   it: closing the device frees it all. [[Device.drop]] does it earlier, and a [[Scope]] for many at once.
+/// - What must come to an end is linear, so the compiler asks for it: instances, adapters, devices, surfaces, frames,
+///   encoders and passes.
+/// - A mistake stops the program and says why, unless there is an error scope ([[Device.push_error_scope]]) or
+///   [[Device.keep_errors]] was called.
+/// - Plain data, such as formats and blend states, is in `bgpu_types`.
+///
+/// The root of a program wires what the calls need with `provide { std.Unsafe } { provide { bgpu.Gpu } { .. } }`.
+namespace bgpu
+
+/// What it takes to call a GPU.
+pub bundle Gpu = { bgpu_hal.Gpu }
+
+/// Why something failed. `text` is what wgpu would print.
+@derive(Eq) pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    /// The pipeline label for a strict Metal archive miss, even when driver labels are disabled.
+    pub binary_archive_miss: Option<str> = .None
+}
+
+/// What an error is about.
+@derive(Copy, Eq, Show) pub enum ErrorKind {
+    /// A call that breaks a rule.
+    Validation,
+    OutOfMemory,
+    /// The driver could not do something that no rule forbids.
+    Internal,
+    DeviceLost,
+    /// This machine has nothing that will do.
+    Unavailable,
+}
+
+/// The message.
+pub fn Error.text(e: Error) -> str { e.message.clone() }
+
+fn error_kind(ty: bgpu_types.ErrorType) -> ErrorKind {
+    match ty { .Validation => .Validation, .OutOfMemory => .OutOfMemory, .Internal => .Internal, .DeviceLost => .DeviceLost }
+}
+
+fn error_of(e: bgpu_core.ContextError) -> Error {
+    let kind = error_kind(e.error_type())
+    let miss: Option<str> = if e.source is .CreatePipeline(.BinaryArchiveMiss { label, .. }) { .Some(label.clone()) } else { .None }
+    Error { kind, message: e.text(), binary_archive_miss: move miss }
+}
+
+/// The bytes of numbers, as the GPU reads them.
+pub fn bytes_of<T: Plain>(xs: [T]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len() * std.mem.size_of<T>())
+    for x in xs { x.push_to(mut out) }
+    out
+}
+
+/// What [[bytes_of]] takes. A struct of your own can have it: push each field in the order of the shader's struct.
+pub trait Plain { fn push_to(x: Self, mut out: Vec<u8>) }
+
+impl Plain for u8 { @inline fn push_to(x: u8, mut out: Vec<u8>) { out.push(x) } }
+impl Plain for i8 { @inline fn push_to(x: i8, mut out: Vec<u8>) { out.push(x.to_u8()) } }
+impl Plain for u16 { @inline fn push_to(x: u16, mut out: Vec<u8>) { out.push_u16_le(x) } }
+impl Plain for i16 { @inline fn push_to(x: i16, mut out: Vec<u8>) { out.push_u16_le(x.to_u16()) } }
+impl Plain for u32 { @inline fn push_to(x: u32, mut out: Vec<u8>) { out.push_u32_le(x) } }
+impl Plain for i32 { @inline fn push_to(x: i32, mut out: Vec<u8>) { out.push_u32_le(x.to_u32()) } }
+impl Plain for f32 { @inline fn push_to(x: f32, mut out: Vec<u8>) { out.push_u32_le(x.to_bits()) } }
+impl Plain for u64 { @inline fn push_to(x: u64, mut out: Vec<u8>) { out.push_u64_le(x) } }
+impl Plain for f64 { @inline fn push_to(x: f64, mut out: Vec<u8>) { out.push_u64_le(x.to_bits()) } }
+
+/// The numbers in bytes that came from the GPU. What is left at the end is ignored.
+pub fn to_u32s(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(bytes[i * 4].to_u32() | bytes[i * 4 + 1].to_u32() << 8 | bytes[i * 4 + 2].to_u32() << 16 | bytes[i * 4 + 3].to_u32() << 24) }
+    out
+}
+/// The same, as `f32`.
+pub fn to_f32s(bytes: [u8]) -> Vec<f32> { [f32.from_bits(x) for x in to_u32s(bytes)] }
+/// The same, as `u64`.
+pub fn to_u64s(bytes: [u8]) -> Vec<u64> {
+    let words = to_u32s(bytes)
+    [words[i * 2].to_u64() | words[i * 2 + 1].to_u64() << 32 for i in 0..words.len() / 2]
+}

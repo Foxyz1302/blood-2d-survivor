@@ -1,0 +1,316 @@
+/// Expressions.
+namespace bnaga.spv
+
+priv fn is_int(s: bnaga.Scalar) -> bool { s.kind is .Sint | .Uint }
+
+/// Writes expression `e`, unless nothing uses it.
+priv fn write_expr(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, e: bnaga.ExprId) fails { Error } {
+    let k = e.ix.to_u64()
+    if i.exprs[k].refs == 0 && !c.named[k] { return }
+    let ty = value_type(mut w, i.types[k])
+    w.values[k] = match f.exprs.items[k] {
+        .Literal(l) => scalar_constant(mut w, l)
+        .Constant(id) => w.constant_ids[m.constants[id.ix.to_u64()].init.ix.to_u64()]
+        .Override(_) => fail .Override
+        .ZeroValue(_) => null_constant(mut w, ty)
+        .Compose { ty: stored, components } => {
+            if c.constant[k] {
+                let ids: Vec<u32> = [value_id(w, x) for x in f.exprs.flatten(m.types, stored, components)]
+                composite_constant(mut w, .Stored(stored), ids)
+            } else {
+                let ids: Vec<u32> = [value_id(w, f.exprs.item(components, n)) for n in 0..components.len]
+                let id = new_id(mut w)
+                put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id], ids)
+                id
+            }
+        }
+        .Splat { size, value } => {
+            let v = value_id(w, value)
+            let parts: [u32; 4] = [v, v, v, v]
+            let n = size.count().to_u64()
+            if c.constant[k] {
+                let l = resolution_lookup(mut w, i.types[k])
+                composite_constant(mut w, l, parts[0..n])
+            } else {
+                let id = new_id(mut w)
+                put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id], parts[0..n])
+                id
+            }
+        }
+        .Access { base, index } => write_access(mut w, m, f, i, mut c, mut b, e, ty, base, .Expr(index))?
+        .AccessIndex { base, index } => write_access(mut w, m, f, i, mut c, mut b, e, ty, base, .Known(index))?
+        .GlobalVariable(g) => if m.types.inner(m.globals[g.ix.to_u64()].ty) is .Image { class: .External, .. } { 0 } else { w.globals[g.ix.to_u64()].access }
+        .LocalVariable(v) => c.local_ids[v.ix.to_u64()]
+        .FunctionArgument(a) => parameter_id(c, a)
+        .Swizzle { size, vector, pattern } => {
+            let v = value_id(w, vector)
+            let all: [u32; 4] = [pattern.x.index(), pattern.y.index(), pattern.z.index(), pattern.w.index()]
+            let id = new_id(mut w)
+            put2(mut b.body, OP_VECTOR_SHUFFLE, [ty, id, v, v], all[0..size.count().to_u64()])
+            id
+        }
+        .Unary { op, expr } => {
+            let id = new_id(mut w)
+            let code = match op {
+                .Negate => if inner_of(m, i, expr).scalar() is .Some(s) && s.kind is .Float { OP_F_NEGATE } else { OP_S_NEGATE }
+                .LogicalNot => OP_LOGICAL_NOT
+                .BitwiseNot => OP_NOT
+            }
+            put(mut b.body, code, [ty, id, value_id(w, expr)])
+            id
+        }
+        .Binary { op, left, right } => write_binary(mut w, m, i, mut b, ty, op, left, right)
+        .Math { .. } => write_math(mut w, m, i, mut b, ty, f.exprs.items[k])?
+        .Load { pointer } => checked_load(mut w, m, f, i, mut c, mut b, pointer, .None, ty)?
+        // Their statements have set these.
+        .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .RayQueryProceedResult | .SubgroupBallotResult | .SubgroupOperationResult { .. } => {
+            w.values[k]
+        }
+        .As { expr, target } => write_cast(mut w, m, i, mut b, ty, expr, target)?
+        .Bitcast { expr, ty: to } => {
+            if inner_of(m, i, expr) == m.types.inner(to) { value_id(w, expr) } else {
+                let id = new_id(mut w)
+                put(mut b.body, OP_BITCAST, [ty, id, value_id(w, expr)])
+                id
+            }
+        }
+        .ImageLoad { .. } => write_image_load(mut w, m, f, i, mut c, mut b, ty, f.exprs.items[k])?
+        .ImageSample { .. } => write_image_sample(mut w, m, f, i, mut c, mut b, ty, f.exprs.items[k])?
+        .ImageQuery { image, query } => write_image_query(mut w, m, f, i, c, mut b, ty, image, query)?
+        .Select { condition, accept, reject } => {
+            let id = new_id(mut w)
+            let when = value_id(w, condition)
+            if inner_of(m, i, condition) is .Scalar(_) && inner_of(m, i, accept) is .Vector { size, .. } {
+                // `OpSelect` wants a condition for each component.
+                let bools = vector_type(mut w, size, bnaga.BOOL)
+                let all = new_id(mut w)
+                let parts: [u32; 4] = [when, when, when, when]
+                put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [bools, all], parts[0..size.count().to_u64()])
+                when = all
+            }
+            put(mut b.body, OP_SELECT, [ty, id, when, value_id(w, accept), value_id(w, reject)])
+            id
+        }
+        .Derivative { axis, ctrl, expr } => {
+            if !(ctrl is .None) { require(mut w, "DerivativeControl", CAP_DERIVATIVE_CONTROL)? }
+            let id = new_id(mut w)
+            let code = match axis {
+                .X => match ctrl { .Coarse => OP_D_PDX_COARSE, .Fine => OP_D_PDX_FINE, .None => OP_D_PDX }
+                .Y => match ctrl { .Coarse => OP_D_PDY_COARSE, .Fine => OP_D_PDY_FINE, .None => OP_D_PDY }
+                .Width => match ctrl { .Coarse => OP_FWIDTH_COARSE, .Fine => OP_FWIDTH_FINE, .None => OP_FWIDTH }
+            }
+            put(mut b.body, code, [ty, id, value_id(w, expr)])
+            id
+        }
+        .Relational { fun, argument } => {
+            let id = new_id(mut w)
+            put(mut b.body, match fun { .All => OP_ALL, .Any => OP_ANY, .IsNan => OP_IS_NAN, .IsInf => OP_IS_INF }, [ty, id, value_id(w, argument)])
+            id
+        }
+        .ArrayLength(x) => runtime_length(mut w, m, f, mut b, x)?
+        .RayQueryGetIntersection { query, committed } => write_get_intersection(mut w, m, f, c, mut b, ty, query, committed)?
+        .RayQueryGetCurrentTMax { query } => write_current_t_max(mut w, f, c, mut b, ty, query)?
+        .RayQueryVertexPositions { query, committed } => {
+            require(mut w, "RayQueryVertexPositions", CAP_RAY_QUERY_POSITION_FETCH_KHR)?
+            write_vertex_positions(mut w, m, f, c, mut b, ty, query, committed)?
+        }
+        .HitObjectQuery { hit_object, query } => write_hit_object_query(mut w, m, mut b, ty, hit_object, query)?
+        .CooperativeLoad { data, .. } => {
+            require(mut w, "CooperativeMatrix", CAP_COOPERATIVE_MATRIX_KHR)?
+            let layout = index_constant(mut w, if data.row_major { COOP_LAYOUT_ROW_MAJOR_KHR } else { COOP_LAYOUT_COLUMN_MAJOR_KHR })
+            let stride = value_id(w, data.stride)
+            let p = pointer_to(mut w, m, f, i, mut c, mut b, data.pointer, .None)?
+            let s = Selection { ty }
+            if p.condition != 0 {
+                let zero = null_constant(mut w, ty)
+                only_if(mut w, mut c, mut b, mut s, p.condition, zero)
+                b.body.append_copy(p.access)
+            }
+            let id = new_id(mut w)
+            put(mut b.body, OP_COOPERATIVE_MATRIX_LOAD_KHR, [ty, id, p.id, layout, stride])
+            end_selection(mut w, mut c, mut b, move s, id)
+        }
+        .CooperativeMultiplyAdd { a, b: x, c: y } => {
+            require(mut w, "CooperativeMatrix", CAP_COOPERATIVE_MATRIX_KHR)?
+            let id = new_id(mut w)
+            put(mut b.body, OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, [ty, id, value_id(w, a), value_id(w, x), value_id(w, y)])
+            id
+        }
+    }
+}
+
+/// `base[index]`. Pointers give 0: whatever uses them writes the whole chain.
+priv fn write_access(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, e: bnaga.ExprId, ty: u32, base: bnaga.ExprId, move index: Index) -> u32 fails { Error } {
+    let t = inner_of(m, i, base)
+    if t is .Pointer { .. } | .ValuePointer { .. } { return 0 }
+    if c.spilled_accesses[base.ix.to_u64()] {
+        c.spilled_accesses[e.ix.to_u64()] = true
+        return spilled_part(mut w, m, f, i, mut c, mut b, e, ty)?
+    }
+    if t is .BindingArray { base: element, .. } {
+        let p = pointer_to(mut w, m, f, i, mut c, mut b, e, .Pointer(CLASS_UNIFORM_CONSTANT))?
+        if p.condition != 0 { fail .Unimplemented("Texture array out-of-bounds handling") }
+        let id = new_id(mut w)
+        put(mut b.body, OP_LOAD, [stored_type(w, element), id, p.id])
+        if index is .Expr(x) && i.exprs[x.ix.to_u64()].non_uniform.is_some() { decorate_non_uniform(mut w, id)? }
+        return id
+    }
+    if index is .Expr(x) {
+        if t is .Vector { .. } { return vector_element(mut w, m, f, i, mut c, mut b, ty, base, 0, index)? }
+        if index_of(m, f, x) is .Known(n) { index = .Known(n) }
+    }
+    if index is .Known(n) {
+        let id = new_id(mut w)
+        put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, id, value_id(w, base), n])
+        return id
+    }
+    spill(mut w, i, mut c, mut b, base)
+    c.spilled_accesses[e.ix.to_u64()] = true
+    spilled_part(mut w, m, f, i, mut c, mut b, e, ty)?
+}
+
+priv fn write_binary(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut b: Block, ty: u32, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId) -> u32 {
+    let id = new_id(mut w)
+    let x = value_id(w, left)
+    let y = value_id(w, right)
+    let lt = value_type(mut w, i.types[left.ix.to_u64()])
+    let rt = value_type(mut w, i.types[right.ix.to_u64()])
+    if op is .Divide | .Modulo && w.wrapped.lookup(.Binary { divide: op is .Divide, left: lt, right: rt }) is .Some(function) {
+        put(mut b.body, OP_FUNCTION_CALL, [ty, id, function, x, y])
+        return id
+    }
+    let a = inner_of(m, i, left)
+    let z = inner_of(m, i, right)
+    let kind: bnaga.ScalarKind = if a.scalar() is .Some(s) { s.kind } else { .Uint }
+    let float = kind is .Float
+    let signed = kind is .Sint
+    let boolean = kind is .Bool
+    if op is .Add | .Subtract && a is .Matrix { columns, rows, scalar } {
+        write_by_columns(mut w, mut b, id, ty, x, y, columns, rows, scalar, if op is .Add { OP_F_ADD } else { OP_F_SUB })
+        return id
+    }
+    let code = match op {
+        .Add => if float { OP_F_ADD } else { OP_I_ADD }
+        .Subtract => if float { OP_F_SUB } else { OP_I_SUB }
+        .Multiply => {
+            if a is .Scalar(_) && z is .Vector { size, .. } {
+                write_scale(mut w, mut b, id, ty, y, x, size, float)
+                return id
+            }
+            if a is .Vector { size, .. } && z is .Scalar(_) {
+                write_scale(mut w, mut b, id, ty, x, y, size, float)
+                return id
+            }
+            if a is .Scalar(_) && z is .Matrix { .. } | .CooperativeMatrix { .. } {
+                put(mut b.body, OP_MATRIX_TIMES_SCALAR, [ty, id, y, x])
+                return id
+            }
+            if a is .Matrix { .. } | .CooperativeMatrix { .. } && z is .Scalar(_) { OP_MATRIX_TIMES_SCALAR } else if a is .Vector { .. } && z is .Matrix { .. } { OP_VECTOR_TIMES_MATRIX }
+            else if a is .Matrix { .. } && z is .Vector { .. } { OP_MATRIX_TIMES_VECTOR } else if a is .Matrix { .. } { OP_MATRIX_TIMES_MATRIX }
+            else if float { OP_F_MUL } else { OP_I_MUL }
+        }
+        .Divide => if float { OP_F_DIV } else if signed { OP_S_DIV } else { OP_U_DIV }
+        .Modulo => if float { OP_F_REM } else { OP_U_MOD }
+        .Equal => if float { OP_F_ORD_EQUAL } else if boolean { OP_LOGICAL_EQUAL } else { OP_I_EQUAL }
+        .NotEqual => if float { OP_F_ORD_NOT_EQUAL } else if boolean { OP_LOGICAL_NOT_EQUAL } else { OP_I_NOT_EQUAL }
+        .Less => if float { OP_F_ORD_LESS_THAN } else if signed { OP_S_LESS_THAN } else { OP_U_LESS_THAN }
+        .LessEqual => if float { OP_F_ORD_LESS_THAN_EQUAL } else if signed { OP_S_LESS_THAN_EQUAL } else { OP_U_LESS_THAN_EQUAL }
+        .Greater => if float { OP_F_ORD_GREATER_THAN } else if signed { OP_S_GREATER_THAN } else { OP_U_GREATER_THAN }
+        .GreaterEqual => if float { OP_F_ORD_GREATER_THAN_EQUAL } else if signed { OP_S_GREATER_THAN_EQUAL } else { OP_U_GREATER_THAN_EQUAL }
+        .And => if boolean { OP_LOGICAL_AND } else { OP_BITWISE_AND }
+        .ExclusiveOr => OP_BITWISE_XOR
+        .InclusiveOr => if boolean { OP_LOGICAL_OR } else { OP_BITWISE_OR }
+        .LogicalAnd => OP_LOGICAL_AND
+        .LogicalOr => OP_LOGICAL_OR
+        .ShiftLeft => OP_SHIFT_LEFT_LOGICAL
+        .ShiftRight => if signed { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL }
+    }
+    put(mut b.body, code, [ty, id, x, y])
+    id
+}
+
+/// A matrix operation that SPIR-V only has for vectors.
+priv fn write_by_columns(mut w: Writer, mut b: Block, id: u32, ty: u32, x: u32, y: u32, columns: bnaga.VectorSize, rows: bnaga.VectorSize, scalar: bnaga.Scalar, op: u32) {
+    let column = vector_type(mut w, rows, scalar)
+    let ids: Vec<u32> = []
+    for k in 0..columns.count() {
+        let l = new_id(mut w)
+        let r = new_id(mut w)
+        let one = new_id(mut w)
+        put(mut b.body, OP_COMPOSITE_EXTRACT, [column, l, x, k])
+        put(mut b.body, OP_COMPOSITE_EXTRACT, [column, r, y, k])
+        put(mut b.body, op, [column, one, l, r])
+        ids.push(one)
+    }
+    put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id], ids)
+}
+
+/// A vector times a scalar.
+priv fn write_scale(mut w: Writer, mut b: Block, id: u32, ty: u32, vector: u32, scalar: u32, size: bnaga.VectorSize, float: bool) {
+    if float { return put(mut b.body, OP_VECTOR_TIMES_SCALAR, [ty, id, vector, scalar]) }
+    let all = new_id(mut w)
+    let parts: [u32; 4] = [scalar, scalar, scalar, scalar]
+    put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, all], parts[0..size.count().to_u64()])
+    put(mut b.body, OP_I_MUL, [ty, id, vector, all])
+}
+
+/// Converts each component of `e` to `to`.
+priv fn write_cast(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut b: Block, ty: u32, e: bnaga.ExprId, to: bnaga.Scalar) -> u32 fails { Error } {
+    let v = value_id(w, e)
+    let t = inner_of(m, i, e)
+    if t is .Matrix { columns, rows, scalar } {
+        if to.width == scalar.width { return v }
+        if !(to.kind is .Float) { fail bad_module("Matrices must be floats") }
+        let from_ty = vector_type(mut w, rows, scalar)
+        let to_ty = vector_type(mut w, rows, to)
+        let ids: Vec<u32> = []
+        for k in 0..columns.count() {
+            let column = new_id(mut w)
+            put(mut b.body, OP_COMPOSITE_EXTRACT, [from_ty, column, v, k])
+            let one = new_id(mut w)
+            put(mut b.body, OP_F_CONVERT, [to_ty, one, column])
+            ids.push(one)
+        }
+        let id = new_id(mut w)
+        put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id], ids)
+        return id
+    }
+    let .Some(n) = numeric_of(t) else { fail bad_module("Unexpected Expression::As source") }
+    let from = numeric_scalar(n)
+    if from == to { return v }
+    let words: Vec<u32> = [v]
+    let op: u32 = OP_BITCAST
+    if to.kind is .Bool {
+        op = if from.kind is .Float { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL }
+        let zero = small_constant(mut w, 0, from)
+        words.push(splat_constant(mut w, n, zero))
+    } else if from.kind is .Bool {
+        op = OP_SELECT
+        let zero = small_constant(mut w, 0, to)
+        let one = small_constant(mut w, 1, to)
+        let shape = with_scalar(n, to)
+        zero = splat_constant(mut w, shape, zero)
+        one = splat_constant(mut w, shape, one)
+        words.push(one)
+        words.push(zero)
+    } else if from.kind is .Float && !(to.kind is .Float) {
+        // Out of range, the conversion is undefined.
+        let range = bnaga.float_range_of(from, to)
+        let from_ty = value_type(mut w, i.types[e.ix.to_u64()])
+        let low = scalar_constant(mut w, range[0])
+        low = splat_constant(mut w, n, low)
+        let high = scalar_constant(mut w, range[1])
+        high = splat_constant(mut w, n, high)
+        let clamped = new_id(mut w)
+        put(mut b.body, OP_EXT_INST, [from_ty, clamped, w.gl, GL_F_CLAMP, v, low, high])
+        words[0] = clamped
+        op = if to.kind is .Sint { OP_CONVERT_F_TO_S } else { OP_CONVERT_F_TO_U }
+    } else if to.kind is .Float {
+        op = if from.kind is .Float { OP_F_CONVERT } else if from.kind is .Sint { OP_CONVERT_S_TO_F } else { OP_CONVERT_U_TO_F }
+    } else if from.width != to.width {
+        op = if to.kind is .Sint { OP_S_CONVERT } else { OP_U_CONVERT }
+    }
+    let id = new_id(mut w)
+    put2(mut b.body, op, [ty, id], words)
+    id
+}

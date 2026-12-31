@@ -1,0 +1,235 @@
+/// Recording compute passes.
+namespace bgpu_core
+
+/// `None` leaves that time out, but not both.
+@derive(Copy) pub struct PassTimestampWrites { pub query_set: QuerySetId, pub beginning_of_pass_write_index: Option<u32> = .None, pub end_of_pass_write_index: Option<u32> = .None }
+
+@derive(Copy) pub struct ComputePassDescriptor { pub label: view str = "", pub timestamp_writes: Option<PassTimestampWrites> = .None }
+
+/// Takes down the commands of a compute pass. Its encoder takes nothing else until [[ComputePass.end]].
+///
+/// - Every pass is given to `close` after `end`. Closing one that was not ended leaves its encoder of no use.
+/// - Setting again what is set already costs nothing: the command is left out.
+pub linear struct ComputePass {
+    priv link: DeviceLink
+    priv label: str
+    /// The number of its encoder.
+    priv encoder: u64
+    /// Until it is ended.
+    priv is_open: bool = true
+    priv error: Option<ComputePassError> = .None
+    priv timestamps: Option<NamedTimestamps> = .None
+    /// The time when it began, and of its last command.
+    priv start: u64
+    priv seen: u64
+    priv tape: ComputeTape
+    /// What was set last, to leave out what changes nothing.
+    priv pipeline: LastSet = LastSet {}
+    priv groups: [LastSet; 8] = [LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}]
+}
+
+/// The group or the pipeline that was set last, to leave out what changes nothing.
+@derive(Copy) struct LastSet { is_known: bool = false, is_some: bool = false, at: Ref = Ref {} }
+
+/// Notes what is set now, and says whether it already was. Dynamic offsets may be others each time.
+@inline(always)
+fn LastSet.is_set(mut l: LastSet, is_some: bool, at: Ref, has_offsets: bool) -> bool {
+    let is_set = l.is_known && !has_offsets && l.is_some == is_some && l.at.index == at.index && l.at.epoch == at.epoch && l.at.device == at.device
+    l.is_known = !has_offsets
+    l.is_some = is_some
+    l.at = at
+    is_set
+}
+
+@inline(always)
+fn LastSet.is_group_set(mut l: LastSet, group: Option<BindGroupId>, has_offsets: bool) -> bool {
+    if group is .Some(g) { l.is_set(true, g.at, has_offsets) } else { l.is_set(false, Ref {}, has_offsets) }
+}
+
+pub fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: ComputePassDescriptor) -> ComputePass {
+    let why: Option<EncoderStateError> = match e.state {
+        .Recording => .None,
+        .Locked => if e.fail_locked() { .Some(.Locked) } else { .Some(.Invalid) },
+        .Consumed => {
+            let label = desc.label.to_owned()
+            std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| { l.state[0].handle_error(.CommandEncoder(.State(.Ended)), label, "CommandEncoder::begin_compute_pass") })
+            .Some(.Ended)
+        }
+        .Error => .Some(.Invalid),
+    }
+    if why is .Some(state) {
+        let error: Option<ComputePassError> = .Some(ComputePassError { scope: .Pass, inner: .EncoderState(state) })
+        return ComputePass { link: e.link.share(), label: desc.label.to_owned(), encoder: e.number, error: move error, start: e.seen, seen: e.seen, tape: ComputeTape {} }
+    }
+    e.state = .Locked
+    let _ = e.link.new_time(mut e.seen)
+    // The encoder says it again, as it did not take this down.
+    e.tape.commands.push(.Clock(e.seen))
+    let tape = e.tape.spare_compute.try_pop() ?? ComputeTape {}
+    let timestamps: Option<NamedTimestamps> = .None
+    if desc.timestamp_writes is .Some(t) {
+        timestamps = .Some(NamedTimestamps { set: tape.more.name(t.query_set.at, e.link.tag), begin: t.beginning_of_pass_write_index, end: t.end_of_pass_write_index })
+    }
+    ComputePass { link: e.link.share(), label: desc.label.to_owned(), encoder: e.number, timestamps, start: e.seen, seen: e.seen, tape: move tape }
+}
+
+pub fn ComputePass.close(move p: ComputePass) needs { bgpu_hal.Gpu, std.Log } {
+    let ComputePass { link, .. } = move p
+    DeviceLink.close(move link)
+}
+
+@cold
+priv fn ComputePass.report(p: ComputePass, move source: ErrorSource, fn_ident: str) {
+    let label = p.label.clone()
+    std.sync.Shared.with_mutex(p.link.locked, |mut l: Locked| { l.state[0].handle_error(move source, label, fn_ident) })
+}
+
+/// Whether commands are being taken down. If the pass was ended that is an error.
+@inline(always)
+priv fn ComputePass.takes(p: ComputePass, scope: PassErrorScope, fn_ident: str) -> bool {
+    if !p.is_open {
+        p.report(.PassState(PassStateError { scope, inner: .Ended }), fn_ident)
+        return false
+    }
+    p.error.is_none()
+}
+
+@inline(always)
+priv fn ComputePass.push(mut p: ComputePass, c: ComputeCommand) {
+    if p.link.new_time(mut p.seen) { p.tape.commands.push(.Clock(p.seen)) }
+    p.tape.commands.push(c)
+}
+
+@inline(always)
+pub fn ComputePass.set_pipeline(mut p: ComputePass, pipeline: ComputePipelineId) {
+    let is_set = p.pipeline.is_set(true, pipeline.at, false)
+    if !p.takes(.SetPipelineCompute, "ComputePass::set_pipeline") || is_set { return }
+    let name = p.tape.more.name(pipeline.at, p.link.tag)
+    p.push(.SetPipeline(name))
+}
+
+/// Without a group it takes away the one there is.
+@inline(always)
+pub fn ComputePass.set_bind_group(mut p: ComputePass, index: u32, group: Option<BindGroupId>, dynamic_offsets: [u32]) {
+    if !p.takes(.SetBindGroup, "ComputePass::set_bind_group") { return }
+    if index < 8 && p.groups[index.to_u64()].is_group_set(group, !dynamic_offsets.is_empty()) { return }
+    for o in dynamic_offsets { p.tape.offsets.push(o) }
+    let offsets = dynamic_offsets.len().to_u32()
+    if group is .Some(g) {
+        let name = p.tape.more.name(g.at, p.link.tag)
+        p.push(.SetGroup { index, offsets, group: name })
+    } else {
+        p.push(.ClearGroup { index, offsets })
+    }
+}
+
+/// `offset` and the length of `data` are in bytes, and multiples of 4.
+pub fn ComputePass.set_immediates(mut p: ComputePass, offset: u32, data: [u8]) {
+    if !p.takes(.SetImmediate, "ComputePass::set_immediates") { return }
+    let align = bgpu_types.IMMEDIATE_DATA_ALIGNMENT
+    if offset % align != 0 || data.len() % align.to_u64() != 0 {
+        let why: ImmediateUploadError = if offset % align != 0 { .StartOffsetUnaligned(offset) } else { .SizeUnaligned(data.len()) }
+        p.error = .Some(ComputePassError { scope: .SetImmediate, inner: .ImmediateData(why) })
+        return
+    }
+    let words = data.len() / 4
+    for w in 0..words {
+        let k = w * 4
+        p.tape.words.push(data[k].to_u32() | data[k + 1].to_u32() << 8 | data[k + 2].to_u32() << 16 | data[k + 3].to_u32() << 24)
+    }
+    p.push(.SetImmediates { offset, words: words.to_u32() })
+}
+
+@inline(always)
+pub fn ComputePass.dispatch_workgroups(mut p: ComputePass, x: u32, y: u32, z: u32) {
+    if p.takes(.Dispatch { indirect: false }, "ComputePass::dispatch_workgroups") { p.push(.Dispatch { x, y, z }) }
+}
+
+/// Takes the three numbers from a buffer.
+pub fn ComputePass.dispatch_workgroups_indirect(mut p: ComputePass, buffer: BufferId, offset: u64) {
+    if !p.takes(.Dispatch { indirect: true }, "ComputePass::dispatch_workgroups_indirect") { return }
+    let name = p.tape.more.name(buffer.at, p.link.tag)
+    p.push(.DispatchIndirect { buffer: name, offset })
+}
+
+pub fn ComputePass.push_debug_group(mut p: ComputePass, label: str) {
+    if !p.takes(.PushDebugGroup, "ComputePass::push_debug_group") { return }
+    let n = p.tape.more.add_text(label)
+    p.push(.PushGroup(n))
+}
+
+pub fn ComputePass.pop_debug_group(mut p: ComputePass) { if p.takes(.PopDebugGroup, "ComputePass::pop_debug_group") { p.push(.PopGroup) } }
+
+pub fn ComputePass.insert_debug_marker(mut p: ComputePass, label: str) {
+    if !p.takes(.InsertDebugMarker, "ComputePass::insert_debug_marker") { return }
+    let n = p.tape.more.add_text(label)
+    p.push(.Marker(n))
+}
+
+pub fn ComputePass.write_timestamp(mut p: ComputePass, set: QuerySetId, index: u32) {
+    if !p.takes(.WriteTimestamp, "ComputePass::write_timestamp") { return }
+    let name = p.tape.more.name(set.at, p.link.tag)
+    p.push(.WriteTimestamp { set: name, index })
+}
+
+pub fn ComputePass.begin_pipeline_statistics_query(mut p: ComputePass, set: QuerySetId, index: u32) {
+    if !p.takes(.BeginPipelineStatisticsQuery, "ComputePass::begin_pipeline_statistics_query") { return }
+    let name = p.tape.more.name(set.at, p.link.tag)
+    p.push(.BeginStatistics { set: name, index })
+}
+
+pub fn ComputePass.end_pipeline_statistics_query(mut p: ComputePass) {
+    if p.takes(.EndPipelineStatisticsQuery, "ComputePass::end_pipeline_statistics_query") { p.push(.EndStatistics) }
+}
+
+/// Puts resources in the states that a call to the native API will find them in.
+pub fn ComputePass.transition_resources(mut p: ComputePass, buffers: [bgpu_types.BufferTransition<BufferId>], views: [bgpu_types.TextureTransition<TextureViewId>]) {
+    if !p.takes(.TransitionResources, "ComputePass::transition_resources") { return }
+    let first_buffer = p.tape.more.buffer_states.len().to_u32()
+    let first_view = p.tape.more.texture_states.len().to_u32()
+    for b in buffers {
+        let buffer = p.tape.more.name(b.buffer.at, p.link.tag)
+        p.tape.more.buffer_states.push(NamedBufferState { buffer, state: b.state })
+    }
+    for t in views {
+        let texture = p.tape.more.name(t.texture.at, p.link.tag)
+        p.tape.more.texture_states.push(NamedTextureState { texture, selector: t.selector, state: t.state })
+    }
+    p.push(.Transition { buffers: Span { first: first_buffer, count: buffers.len().to_u32() }, textures: Span { first: first_view, count: views.len().to_u32() } })
+}
+
+/// Ends the pass, and lets its encoder, `e`, go on.
+pub fn ComputePass.end(mut p: ComputePass, mut e: CommandEncoder) {
+    if !p.is_open {
+        p.report(.EncoderState(.Ended), "ComputePass::end")
+        return
+    }
+    if p.encoder != e.number || p.link.tag != e.link.tag {
+        // Another encoder is not waiting for this pass.
+        p.report(.EncoderState(.Unlocked), "ComputePass::end")
+        return
+    }
+    p.is_open = false
+    match e.state {
+        .Locked => e.state = .Recording,
+        .Consumed => {
+            p.report(.EncoderState(.Ended), "ComputePass::end")
+            return
+        }
+        .Recording => {
+            e.invalidate(.State(.Unlocked))
+            p.report(.EncoderState(.Unlocked), "ComputePass::end")
+            return
+        }
+        .Error => (),
+    }
+    let error = std.mem.take(mut p.error)
+    if error is .Some(x) && x.inner is .EncoderState(state) && state is .Locked | .Ended {
+        p.report(.EncoderState(state), "ComputePass::end")
+        return
+    }
+    if !(e.state is .Recording) { return }
+    let tape = std.mem.take(mut p.tape)
+    e.tape.compute_passes.push(ComputeRun { label: p.label.clone(), tape: move tape, clock: p.start, timestamps: p.timestamps, error: move error })
+    e.tape.commands.push(.Compute((e.tape.compute_passes.len() - 1).to_u32()))
+}

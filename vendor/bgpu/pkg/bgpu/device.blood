@@ -1,0 +1,121 @@
+/// Devices: what they tell, how errors come out, and how to wait for the GPU.
+namespace bgpu
+
+/// An open connection to a GPU, with its queue. Several threads can use it, each with a handle of its own ([[Device.share]]).
+pub linear struct Device { priv core: bgpu_core.Device }
+
+/// A device that does nothing, and checks everything as others do. For tests.
+pub fn Device.noop(desc: bgpu_types.DeviceDescriptor = bgpu_types.DeviceDescriptor {}) -> Device needs { Gpu, std.Log } fails { Error } {
+    let which = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP }
+    which.backend_options.noop.enable = true
+    let i = Instance.new(which)
+    defer i.close()
+    let a = i.request_adapter()?
+    defer a.close()
+    a.request_device(desc)?
+}
+
+/// Another handle to the same device.
+pub fn Device.share(d: Device) -> Device { Device { core: d.core.share() } }
+
+/// With the last handle it waits for the GPU, and frees everything the device made.
+pub fn Device.close(move d: Device) needs { Gpu, std.Log } {
+    let Device { core } = move d
+    bgpu_core.Device.close(move core)
+}
+
+/// For the parts of bgpu below.
+pub fn Device.as_core(d: Device) -> view bgpu_core.Device from { d } { d.core }
+
+/// The features that were asked for.
+pub fn Device.features(d: Device) -> bgpu_types.Features { d.core.features() }
+/// The limits that were asked for, which the device holds to even if the adapter can do more.
+pub fn Device.limits(d: Device) -> bgpu_types.Limits { d.core.limits() }
+/// The adapter it was opened on.
+pub fn Device.adapter_info(d: Device) -> bgpu_types.AdapterInfo { d.core.adapter_info() }
+
+/// Gives the device up at once. What was submitted still runs, and what comes after does nothing.
+pub fn Device.destroy_device(d: Device) { d.core.destroy() }
+
+/// Why the device is no longer good, or `.None` if it is.
+pub fn Device.lost(d: Device) -> Option<bgpu_core.DeviceLost> { d.core.lost() }
+
+/// Has a graphics debugger that is attached, such as RenderDoc, capture from here.
+pub fn Device.start_graphics_debugger_capture(d: Device) needs { Gpu, std.Log } { d.core.start_graphics_debugger_capture() }
+/// Ends the capture.
+pub fn Device.stop_graphics_debugger_capture(d: Device) needs { Gpu } { d.core.stop_graphics_debugger_capture() }
+/// How many of each thing the device holds in the native API.
+pub fn Device.get_internal_counters(d: Device) -> bgpu_types.HalCounters { d.core.get_internal_counters() }
+/// What memory the device has and what it is for, or `.None` if its API does not say.
+pub fn Device.generate_allocator_report(d: Device) -> Option<bgpu_types.AllocatorReport> { d.core.generate_allocator_report() }
+
+/// From now on, errors that no scope wants are kept for [[Device.take_errors]] instead of stopping the program.
+pub fn Device.keep_errors(d: Device) { d.core.keep_uncaptured_errors(true) }
+
+/// The errors that were kept since the last time.
+pub fn Device.take_errors(d: Device) -> Vec<Error> { [error_of(e) for e in d.core.take_uncaptured_errors()] }
+
+/// Stops the program if there was an error that nobody wants to see. Called after everything that can go wrong.
+fn Device.check(d: Device) needs { Gpu } { if d.core.take_fatal_error() is .Some(e) { stop("wgpu error: ${e.text()}") } }
+
+@cold
+fn stop(message: str) needs { Gpu } {
+    bgpu_vk.print_error("$message\n")
+    // Handling errors as fatal is the default. See `Device.push_error_scope` and `Device.keep_errors`.
+    assert false
+}
+
+/// Catches errors of one kind on this thread until [[ErrorScope.pop]].
+pub linear struct ErrorScope { priv index: u32 }
+
+/// Starts to catch errors of one kind on this thread. End it with [[ErrorScope.pop]].
+pub fn Device.push_error_scope(d: Device, filter: bgpu_types.ErrorFilter) -> ErrorScope { ErrorScope { index: d.core.push_error_scope(filter) } }
+
+/// Ends the scope, and gives the first error it caught. The last scope that was pushed on a thread has to end first.
+pub fn ErrorScope.pop(move s: ErrorScope, d: Device) -> Option<Error> needs { Gpu } {
+    let ErrorScope { index } = move s
+    let caught = try { d.core.pop_error_scope_checked(index)? } catch { e => {
+        stop(e.text())
+        return .None
+    } }
+    if caught is .Some(e) { .Some(error_of(e)) } else { .None }
+}
+
+/// Lets go of what the GPU has finished with, and completes what waited for it, such as mapping buffers. By default it
+/// waits for everything that was submitted. `.Poll` does not wait.
+pub fn Device.poll(d: Device, how: bgpu_types.PollType<u64> = WAIT) -> bgpu_types.PollStatus needs { Gpu, std.Log } fails { bgpu_core.WaitIdleError } {
+    let status = try d.core.poll(how)
+    d.check()
+    status?
+}
+/// Waits for everything that was submitted, for as long as it takes.
+pub const WAIT: bgpu_types.PollType<u64> = .Wait { submission_index: .None, timeout: .None }
+
+/// Submits the queue's own writes, and answers the submission to wait for until everything given to the queue so far is
+/// done, or `.None` if it is. [[Device.is_done]] tells after each poll.
+pub fn Device.on_submitted_work_done(d: Device) -> Option<u64> needs { Gpu, std.Log } { d.core.on_submitted_work_done() }
+/// Whether the GPU has finished a submission, as of the last poll.
+pub fn Device.is_done(d: Device, submission: u64) -> bool { d.core.is_done(submission) }
+
+/// Runs command buffers, in this order. Each can be submitted once, and is gone after that. The answer is what
+/// [[Device.poll]] can wait for, or `.None` if something was wrong.
+pub fn Device.submit(d: Device, commands: [CommandBuffer]) -> Option<u64> needs { Gpu, std.Log } {
+    // Most of the time there is one, and that takes no list.
+    let index: Option<u64> = .None
+    if commands.len() == 1 {
+        index = d.core.submit([commands[0].id])
+    } else {
+        let ids: Vec<bgpu_core.CommandBufferId> = [c.id for c in commands]
+        index = d.core.submit(ids)
+    }
+    for i in 0..commands.len() {
+        let is_again = false
+        for k in 0..i { if commands[k] == commands[i] { is_again = true } }
+        if !is_again { d.core.drop_command_buffer(commands[i].id) }
+    }
+    d.check()
+    index
+}
+
+/// The nanoseconds in one unit of a timestamp query.
+pub fn Device.get_timestamp_period(d: Device) -> f32 { d.core.get_timestamp_period() }

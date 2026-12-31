@@ -1,0 +1,222 @@
+/// Attributes and diagnostic filters: https://www.w3.org/TR/WGSL/#attributes
+namespace bnaga.wgsl
+
+/// Fills `slot`, or fails when the attribute `name` already did.
+priv fn set_once<T>(mut slot: Option<T>, move value: T, p: Parser, name: Word) fails { Error } {
+    if slot.is_some() { fail naming(p, name.span, "repeated attribute", "repeated attribute") }
+    slot = .Some(value)
+}
+
+/// `(` word `)`, with a trailing comma allowed.
+priv fn attribute_word(mut p: Parser) -> Word fails { Error } {
+    let _ = expect(mut p, '(')?
+    let w = ident(mut p)?
+    let _ = accept(mut p, ',')
+    let _ = expect(mut p, ')')?
+    w
+}
+
+// ---------------------------------------------------------------- bindings
+
+/// The input and output attributes seen so far on one item.
+@derive(Copy)
+priv struct BindingAttrs {
+    location: Option<ExprId> = .None
+    built_in: Option<bnaga.BuiltIn> = .None
+    interpolation: Option<bnaga.Interpolation> = .None
+    sampling: Option<bnaga.Sampling> = .None
+    invariant: Option<bool> = .None
+    blend_src: Option<ExprId> = .None
+    per_primitive: Option<bool> = .None
+}
+
+/// Reads the rest of the attribute `name`.
+priv fn binding_attribute(mut p: Parser, mut b: BindingAttrs, name: Word) fails { Error } {
+    let text = text_of(p, name.span)
+    match text {
+        "location" => {
+            let e = attribute_expr(mut p)?
+            set_once(mut b.location, e, p, name)?
+        }
+        "builtin" => {
+            let v = built_in(p, attribute_word(mut p)?)?
+            set_once(mut b.built_in, v, p, name)?
+        }
+        "interpolate" => {
+            let _ = expect(mut p, '(')?
+            let how = interpolation(p, ident(mut p)?)?
+            set_once(mut b.interpolation, how, p, name)?
+            if accept(mut p, ',') && !at(p, ')') {
+                let s = sampling(p, ident(mut p)?)?
+                set_once(mut b.sampling, s, p, name)?
+                let _ = accept(mut p, ',')
+            }
+            let _ = expect(mut p, ')')?
+        }
+        "invariant" => set_once(mut b.invariant, true, p, name)?
+        "blend_src" => {
+            require(p, .DualSourceBlending, name.span)?
+            let e = attribute_expr(mut p)?
+            set_once(mut b.blend_src, e, p, name)?
+        }
+        "per_primitive" => {
+            require(p, .MeshShader, name.span)?
+            set_once(mut b.per_primitive, true, p, name)?
+        }
+        _ => fail unknown_attribute(p, name)
+    }
+}
+
+@cold
+priv fn unknown_attribute(p: Parser, name: Word) -> Error {
+    naming(p, name.span, "unknown attribute", "unknown attribute")
+}
+
+priv fn built_in(p: Parser, w: Word) -> bnaga.BuiltIn fails { Error } {
+    let .Some(b) = find_built_in(p.ast.text(w.span)) else {
+        fail naming(p, w.span, "unknown builtin", "unknown builtin")
+    }
+    if b.needs is .Some(e) { require(p, e, w.span)? }
+    b.value
+}
+
+priv fn interpolation(p: Parser, w: Word) -> bnaga.Interpolation fails { Error } {
+    match p.ast.text(w.span) {
+        "perspective" => .Perspective
+        "linear" => .Linear
+        "flat" => .Flat
+        "per_vertex" => {
+            require(p, .PerVertex, w.span)?
+            .PerVertex
+        }
+        _ => fail unknown_attribute(p, w)
+    }
+}
+
+priv fn sampling(p: Parser, w: Word) -> bnaga.Sampling fails { Error } {
+    match p.ast.text(w.span) {
+        "center" => .Center
+        "centroid" => .Centroid
+        "sample" => .Sample
+        "first" => .First
+        "either" => .Either
+        _ => fail unknown_attribute(p, w)
+    }
+}
+
+/// The binding the attributes add up to. `span` covers all of them.
+priv fn finish_binding(b: BindingAttrs, span: bnaga.Span) -> Option<Binding> fails { Error } {
+    let per_primitive = b.per_primitive.is_some()
+    let invariant = b.invariant.is_some()
+    if b.location is .Some(location) && b.built_in.is_none() && !invariant {
+        return .Some(.Location { location, interpolation: b.interpolation, sampling: b.sampling, blend_src: b.blend_src, per_primitive })
+    }
+    let extras = b.location.is_some() || b.interpolation.is_some() || b.sampling.is_some() || b.blend_src.is_some() || per_primitive
+    if !extras {
+        if b.built_in is .Some(value) {
+            if value is .Position(_) { return .Some(.BuiltIn(.Position(invariant))) }
+            if !invariant { return .Some(.BuiltIn(value)) }
+        }
+        if b.built_in.is_none() && !invariant { return .None }
+    }
+    let what = "input/output binding is not consistent"
+    fail error_at(span, what, what)
+}
+
+/// The binding attributes in front of a parameter or a result.
+priv fn varying_binding(mut p: Parser) -> Option<Binding> fails { Error } {
+    let start = peek(p).start
+    let b = BindingAttrs {}
+    while at_attribute(p) {
+        p.pos += 1
+        let name = ident(mut p)?
+        binding_attribute(mut p, mut b, name)?
+    }
+    finish_binding(b, span_from(p, start))?
+}
+
+// ---------------------------------------------------------------- diagnostic filters
+
+/// What follows `diagnostic`: `(severity, rule)`. `start` is where its attribute or directive began.
+priv fn diagnostic_control(mut p: Parser, start: u32) -> Filter fails { Error } {
+    let _ = expect(mut p, '(')?
+    let level = ident(mut p)?
+    let severity: bnaga.Severity = match p.ast.text(level.span) {
+        "off" => .Off
+        "info" => .Info
+        "warning" => .Warning
+        "error" => .Error
+        _ => {
+            let e = error_at(level.span, "invalid `diagnostic(…)` severity", "not a valid severity level")
+            e.notes.push("See available severities at <https://www.w3.org/TR/WGSL/#diagnostic-severity>.")
+            fail e
+        }
+    }
+    let _ = expect(mut p, ',')?
+    let name = ident(mut p)?
+    let rule: FilterRule = if accept(mut p, '.') {
+        .User { owner: name.sym, rule: ident(mut p)?.sym }
+    } else if p.ast.text(name.span) == "derivative_uniformity" {
+        .DerivativeUniformity
+    } else {
+        let text = text_of(p, name.span)
+        let w = error_at(name.span, "unknown `diagnostic(…)` rule name `$text`", "not a valid diagnostic rule name")
+        w.notes.push("See available trigger rules at <https://www.w3.org/TR/WGSL/#filterable-triggering-rules>.")
+        p.ast.warnings.push(w)
+        .Unknown(name.sym)
+    }
+    let _ = accept(mut p, ',')
+    let _ = expect(mut p, ')')?
+    Filter { severity, rule, parent: .None, span: span_from(p, start) }
+}
+
+/// Adds `f`, unless it contradicts a filter for the same rule. Attributes may not even repeat one;
+/// directives may.
+priv fn add_filter(mut filters: Vec<Filter>, f: Filter, attribute: bool) fails { Error } {
+    for old in filters {
+        if old.rule == f.rule {
+            if old.severity == f.severity && !attribute { return }
+            let e = error_at(old.span, "found conflicting `diagnostic(…)` rule(s)", "first rule")
+            e.labels.push(Label { span: f.span, text: "second rule" })
+            e.notes.push("Multiple `diagnostic(…)` rules with the same rule name conflict unless they are directives and the severity is the same.")
+            e.notes.push("You should delete the rule you don't want.")
+            fail e
+        }
+    }
+    filters.push(f)
+}
+
+/// Links `filters` inside `parent`; answers the innermost.
+priv fn write_filters(mut p: Parser, filters: Vec<Filter>, parent: Option<u32>) -> Option<u32> {
+    let leaf = parent
+    for f in filters {
+        p.ast.filters.push(Filter { parent: leaf, ..f })
+        leaf = .Some((p.ast.filters.len() - 1).to_u32())
+    }
+    leaf
+}
+
+/// The attributes before a block. Only `@diagnostic` may appear there.
+priv fn diagnostic_attributes(mut p: Parser) -> Vec<Filter> fails { Error } {
+    let start = peek(p).start
+    let filters: Vec<Filter> = []
+    while at_attribute(p) {
+        p.pos += 1
+        let t = peek(p)
+        let name = ident(mut p)?
+        if name.sym != KW_DIAGNOSTIC { fail unexpected(p, t, "the `diagnostic` attribute identifier") }
+        let f = diagnostic_control(mut p, start)?
+        add_filter(mut filters, f, true)?
+    }
+    filters
+}
+
+@cold
+priv fn filters_unsupported(filters: Vec<Filter>, place: str) -> Error {
+    let e = Error { message: "`@diagnostic(…)` attribute(s) not yet implemented" }
+    for f in filters {
+        let text = if e.labels.is_empty() { "can't use this on $place (yet)" } else { "" }
+        e.labels.push(Label { span: f.span, text })
+    }
+    e
+}

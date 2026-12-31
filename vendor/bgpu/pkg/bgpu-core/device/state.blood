@@ -1,0 +1,180 @@
+/// What a device is made of.
+namespace bgpu_core
+
+/// What never changes.
+struct Facts {
+    /// Goes in every id, and no other device has it.
+    tag: u32
+    label: str
+    queue_label: str
+    features: bgpu_types.Features
+    limits: bgpu_types.Limits
+    /// `InstanceFlags` bits.
+    flags: u32
+    /// `DownlevelFlags` bits.
+    downlevel: u32
+    alignments: bgpu_hal.Alignments
+    adapter: bgpu_hal.Adapter
+    info: bgpu_types.AdapterInfo
+    adapter_limits: bgpu_types.Limits
+    matrices: Vec<bgpu_types.CooperativeMatrixProperties>
+    /// `BufferUses` and `TextureUses` bits that the hardware orders by itself.
+    ordered_buffer_uses: u16
+    ordered_texture_uses: u32
+    /// The back end wants to know which bottom-level structures each command buffer reads.
+    needs_structure_dependencies: bool
+}
+
+/// What the lock guards. Both are kept apart because the lock moves what it guards: each always has one.
+pub linear struct Locked { pub gear: Vec<Gear>, state: Vec<State> }
+
+/// The parts of the hal that calls are made on.
+pub linear struct Gear {
+    pub hal: bgpu_hal.Device
+    pub queue: bgpu_hal.Queue
+    /// All the encoders there are. [[State.idle_encoders]] says which can be taken.
+    pub encoders: Vec<bgpu_hal.CommandEncoder>
+    /// Another handle to `hal`, for what takes long and is done without the lock: see [[Making]].
+    unlocked: std.sync.Shared<bgpu_hal.Device>
+    /// What naga read of each shader module, by its place in [[State.shaders]]. Pipelines read it without the lock.
+    shaders: Vec<Option<std.sync.Shared<bgpu_hal.NagaShader>>>
+    /// The time of the last drop, as encoders see it.
+    clock: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Where the other devices are.
+    instance: std.sync.Shared<std.sync.Mutex<InstanceState>>
+}
+
+struct State {
+    facts: Facts
+    /// Set until the device is lost or destroyed.
+    valid: bool = true
+    lost: Option<DeviceLost> = .None
+    errors: ErrorSink = ErrorSink {}
+    trace: TraceLog = TraceLog {}
+    clock: Clock = Clock {}
+    fence: bgpu_hal.Fence
+    /// Textures of surfaces that the next submission draws on, each once.
+    drawn_surfaces: Vec<bgpu_hal.SurfaceTexture> = []
+    /// The number of the last submission that was tried, and of the last that succeeded.
+    active_submission: u64 = 0
+    last_submission: u64 = 0
+    life: Life = Life {}
+    idle_encoders: Vec<u32> = []
+    /// Things that are not in use, for the memory they have.
+    spare_tapes: Vec<EncoderTape> = []
+    spare_works: Vec<Vec<Work>> = []
+    spare_helds: Vec<Vec<Held>> = []
+    spare_passes: Vec<PassState> = []
+    buffer_clears: Vec<BufferClear> = []
+    hal_buffer_barriers: Vec<bgpu_hal.BufferBarrier> = []
+    hal_texture_barriers: Vec<bgpu_hal.TextureBarrier> = []
+    build_scratch: BuildScratch = BuildScratch {}
+    pending: Pending
+    internals: Internals
+    buffers: Table<Buffer> = Table {}
+    textures: Table<Texture> = Table {}
+    views: Table<TextureView> = Table {}
+    samplers: Table<Sampler> = Table {}
+    query_sets: Table<QuerySet> = Table {}
+    external_textures: Table<ExternalTexture> = Table {}
+    shaders: Table<ShaderModule> = Table {}
+    layouts: Table<GroupLayout> = Table {}
+    layout_pool: LayoutPool = LayoutPool.new()
+    pipeline_layouts: Table<PipelineLayout> = Table {}
+    groups: Table<BindGroup> = Table {}
+    group_scratch: GroupScratch = GroupScratch {}
+    compute_pipelines: Table<ComputePipeline> = Table {}
+    render_pipelines: Table<RenderPipeline> = Table {}
+    ray_pipelines: Table<RayTracingPipeline> = Table {}
+    blases: Table<Blas> = Table {}
+    /// For each of them, what builds need of many.
+    blas_facts: Vec<BlasFacts> = []
+    tlases: Table<Tlas> = Table {}
+    /// The number for the next build of acceleration structures that is submitted. A structure is older than another if its
+    /// number is less.
+    next_build: u64 = 1
+    /// The number of the last top level structure that was gone through: see [[BlasFacts.seen_in]].
+    tlas_mark: u64 = 0
+    /// Goes up with each command buffer that is submitted and each build in it. What was found out about a structure holds
+    /// until then.
+    ray_check: u64 = 0
+    /// Empty: only its memory is of use.
+    ray_undo: RayUndo = RayUndo {}
+    /// How many times a compacted size was asked for.
+    compact_requests: u64 = 0
+    command_buffers: Table<CommandBuffer> = Table {}
+    /// The number of the last command buffer that was made: see [[Table.mark]].
+    mark: u64 = 0
+    caches: Table<PipelineCache> = Table {}
+    bundles: Table<RenderBundle> = Table {}
+    /// The memory of bundle encoders that are gone.
+    spare_bundle_tapes: Vec<RenderTape> = []
+    /// The number of the last render pass or bundle that was recorded.
+    pass_number: u64 = 0
+    /// How many buffers and textures were ever destroyed.
+    destroys: u64 = 0
+    buffer_uses: DeviceBufferTracker
+    texture_uses: DeviceTextureTracker
+}
+
+/// Why a device is no longer good.
+@derive(Eq) pub struct DeviceLost { pub reason: bgpu_types.DeviceLostReason, pub message: str }
+
+/// The error if the device does not have all of `features`.
+@inline
+fn State.lacks(s: State, features: bgpu_types.Features) -> Option<MissingFeatures> {
+    if s.facts.features.contains(features) { .None } else { .Some(MissingFeatures { features }) }
+}
+
+/// The error if the adapter does not have all of `flags`, `DownlevelFlags` bits.
+@inline
+fn State.lacks_downlevel(s: State, flags: u32) -> Option<MissingDownlevelFlags> {
+    if s.facts.downlevel & flags == flags { .None } else { .Some(MissingDownlevelFlags { flags }) }
+}
+
+/// Acceleration structures come with any of two features. The error names the second.
+fn State.lacks_acceleration_structures(s: State) -> Option<MissingFeatures> {
+    let either = bgpu_types.Features.EXPERIMENTAL_RAY_QUERY.union(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES)
+    if s.facts.features.intersects(either) { .None } else { .Some(MissingFeatures { features: bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES }) }
+}
+
+fn State.label(s: State, label: view str) -> Option<view str> from { label } { hal_label(s.facts.flags, label) }
+
+fn DeviceError.from_hal(e: bgpu_hal.DeviceError) -> DeviceError {
+    match e {
+        .OutOfMemory => .OutOfMemory,
+        .Lost | .Unexpected => .Lost,
+    }
+}
+
+/// After any error of the hal the device is given up.
+@cold
+fn State.hal_error(mut s: State, e: bgpu_hal.DeviceError) -> DeviceError needs { std.Log } {
+    s.lose(e.text())
+    DeviceError.from_hal(e)
+}
+
+/// The same, but a resource that does not fit costs no more than that.
+@cold
+fn State.hal_error_unless_oom(mut s: State, e: bgpu_hal.DeviceError) -> DeviceError needs { std.Log } {
+    if e is .OutOfMemory { DeviceError.OutOfMemory } else { s.hal_error(e) }
+}
+
+@cold
+fn State.lose(mut s: State, message: str) needs { std.Log } {
+    if s.valid {
+        s.valid = false
+        let info = s.facts.info
+        let backend = info.backend.to_str()
+        std.Log.error("Device with '${s.facts.label}' label lost: $message. Adapter: ${info.name} ($backend, vendor ${info.vendor}, device ${info.device}), driver: ${info.driver} ${info.driver_info}")
+    }
+    if s.lost is .None { s.lost = .Some(DeviceLost { reason: .Unknown, message: message.clone() }) }
+}
+
+/// Takes an encoder to record with. It is closed.
+fn acquire_encoder(mut s: State, mut g: Gear) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if s.idle_encoders.try_pop() is .Some(e) { return e }
+    let made = g.hal.create_command_encoder(.None)?
+    g.encoders.push_linear(move made)
+    (g.encoders.len_linear() - 1).to_u32()
+}

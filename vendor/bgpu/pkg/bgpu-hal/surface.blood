@@ -1,0 +1,117 @@
+/// Windows to draw on.
+namespace bgpu_hal
+
+/// Where textures are shown. Any thread may use it; calls that present or configure also touch the device's queue, and
+/// the caller must keep those from overlapping with anything else on that queue. `Surface.close` it before its instance.
+pub linear struct Surface {
+    priv backend: Backend
+    /// One, or none if the back end is another.
+    priv vulkan: Vec<bgpu_hal.vulkan.Surface>
+    priv dx12: Vec<bgpu_hal.dx12.Surface>
+    priv gles: Vec<bgpu_hal.gles.Surface>
+    priv metal: Vec<bgpu_hal.metal.Surface>
+    priv web: Vec<bgpu_hal.web.Surface>
+}
+
+fn Surface.from_dx12(move s: bgpu_hal.dx12.Surface) -> Surface {
+    let one: Vec<bgpu_hal.dx12.Surface> = Vec.new_linear()
+    one.push_linear(move s)
+    Surface { backend: .Dx12, vulkan: Vec.new_linear(), dx12: move one, gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Surface.from_gles(move s: bgpu_hal.gles.Surface) -> Surface {
+    let one: Vec<bgpu_hal.gles.Surface> = Vec.new_linear()
+    one.push_linear(move s)
+    Surface { backend: .Gles, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: move one, metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Surface.from_vulkan(move s: bgpu_hal.vulkan.Surface) -> Surface {
+    let one: Vec<bgpu_hal.vulkan.Surface> = Vec.new_linear()
+    one.push_linear(move s)
+    Surface { backend: .Vulkan, vulkan: move one, dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Surface.from_metal(move s: bgpu_hal.metal.Surface) -> Surface {
+    let one: Vec<bgpu_hal.metal.Surface> = Vec.new_linear()
+    one.push_linear(move s)
+    Surface { backend: .Metal, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: move one, web: Vec.new_linear() }
+}
+
+fn Surface.from_web(move s: bgpu_hal.web.Surface) -> Surface {
+    let one: Vec<bgpu_hal.web.Surface> = Vec.new_linear()
+    one.push_linear(move s)
+    Surface { backend: .Web, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: move one }
+}
+
+/// The surface of the Vulkan back end, which `s` must be of.
+fn Surface.as_vulkan(s: Surface) -> view bgpu_hal.vulkan.Surface { s.vulkan[0] }
+
+pub fn Surface.close(move s: Surface) needs { Gpu } {
+    let Surface { vulkan: v, dx12: x, gles: g, metal: m, web: b, .. } = move s
+    v.drain_with(|move x: bgpu_hal.vulkan.Surface| { bgpu_hal.vulkan.Surface.close(move x) })
+    x.drain_with(|move x: bgpu_hal.dx12.Surface| { bgpu_hal.dx12.Surface.close(move x) })
+    g.drain_with(|move x: bgpu_hal.gles.Surface| { bgpu_hal.gles.Surface.close(move x) })
+    m.drain_with(|move x: bgpu_hal.metal.Surface| { bgpu_hal.metal.Surface.close(move x) })
+    b.drain_with(|move x: bgpu_hal.web.Surface| { bgpu_hal.web.Surface.close(move x) })
+}
+
+pub fn Surface.backend(s: Surface) -> Backend { s.backend }
+
+/// Makes the surface ready to give textures to `device`.
+///
+/// - The GPU must have finished everything that uses the surface.
+/// - No acquired texture, nor a view of one, may still exist.
+/// - The surface must not be configured for another device.
+pub fn Surface.configure(s: Surface, device: Device, config: SurfaceConfiguration) needs { Gpu, std.Log } fails { SurfaceError } {
+    if std.os.target() is .Wasm { return if s.backend is .Web { s.web[0].configure(device, config) } else { () } }
+    match s.backend {
+        .Noop | .Web => (),
+        .Vulkan => s.vulkan[0].configure(device.vulkan[0], config)?,
+        .Dx12 => s.dx12[0].configure(device.dx12[0], config)?,
+        .Gles => s.gles[0].configure(device.gles[0], config)?,
+        .Metal => s.metal[0].configure(device.metal[0], config)?,
+    }
+}
+
+/// Undoes `configure`, under the same conditions, with the device it was configured for.
+pub fn Surface.unconfigure(s: Surface, device: Device) needs { Gpu } {
+    if std.os.target() is .Wasm { return if s.backend is .Web { s.web[0].unconfigure(device) } else { () } }
+    match s.backend {
+        .Noop | .Web => (),
+        .Vulkan => s.vulkan[0].unconfigure(device.vulkan[0]),
+        .Dx12 => s.dx12[0].unconfigure(device.dx12[0]),
+        .Gles => s.gles[0].unconfigure(device.gles[0]),
+        .Metal => s.metal[0].unconfigure(),
+    }
+}
+
+/// Gives the next texture to draw on.
+///
+/// Waits for one until `timeout` passes, and then fails with `Timeout`; `.None` waits for ever. Every submission that
+/// draws on the texture must name it. Then pass it to `Queue.present`, or to `discard_texture` not to show it.
+///
+/// - The surface must be configured.
+/// - Only one texture may be acquired at a time.
+/// - `fence` must be the one passed to every submission that uses textures of this surface.
+pub fn Surface.acquire_texture(s: Surface, timeout: Option<std.time.Duration>, fence: Fence) -> AcquiredSurfaceTexture needs { Gpu, std.Log } fails { SurfaceError } {
+    if std.os.target() is .Wasm { return if s.backend is .Web { s.web[0].acquire_texture(timeout, fence)? } else { fail SurfaceError.Timeout } }
+    match s.backend {
+        .Noop | .Web => fail SurfaceError.Timeout,
+        .Vulkan => s.vulkan[0].acquire_texture(timeout, fence)?,
+        .Dx12 => s.dx12[0].acquire_texture(timeout)?,
+        .Gles => s.gles[0].acquire_texture()?,
+        .Metal => s.metal[0].acquire_texture()?,
+    }
+}
+
+/// Gives back an acquired texture without showing it.
+pub fn Surface.discard_texture(s: Surface, texture: SurfaceTexture) needs { Gpu, std.Log } {
+    if std.os.target() is .Wasm { return if s.backend is .Web { s.web[0].discard_texture(texture) } else { () } }
+    match s.backend {
+        .Noop | .Web => (),
+        .Vulkan => s.vulkan[0].discard_texture(texture),
+        .Dx12 => s.dx12[0].discard_texture(),
+        .Gles => (),
+        .Metal => s.metal[0].discard_texture(),
+    }
+}

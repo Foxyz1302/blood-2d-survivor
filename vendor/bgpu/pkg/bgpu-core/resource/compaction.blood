@@ -1,0 +1,160 @@
+/// Copying bottom level structures to where they take less memory.
+///
+/// Every build of a structure with `ALLOW_COMPACTION` has the GPU write down how large it is once compacted.
+/// [[Device.prepare_compact_blas]] has that read when the GPU is done, and then [[Device.compact_blas]] makes the copy.
+namespace bgpu_core
+
+/// Has the compacted size read. The answer is the submission to wait for ([[Device.poll]]), which is 0 if any poll will do,
+/// or `.None` after an error. [[Device.compaction_status]] says when it is ready.
+pub fn Device.prepare_compact_blas(d: Device, id: BlasId) -> Option<u64> needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<u64> {
+        match move try { prepare_compact(mut l.state[0], l.gear[0], id)? } {
+            .Ok(index) => .Some(index),
+            .Err(e) => {
+                l.state[0].handle_error(.PrepareCompact(move e), "", "Blas::prepare_compact_async")
+                .None
+            }
+        }
+    })
+}
+
+/// The place of a good structure. wgpu asks the device that has it, so another one's can only be unknown here.
+priv fn State.blas_to_compact(s: State, g: Gear, id: BlasId) -> u32 fails { BlasPrepareCompactError } {
+    let .Some(i) = s.blas_at(id) else {
+        match s.bad_id(g, .Blas, id.at, .None, true) {
+            .Device(e) => fail BlasPrepareCompactError.Device(e),
+            .Invalid(e) => fail BlasPrepareCompactError.InvalidResource(e),
+            .Destroyed(e) => fail BlasPrepareCompactError.InvalidResource(InvalidResource { res: e.res.clone() }),
+        }
+    }
+    if !s.blases.is_valid(i) { fail BlasPrepareCompactError.InvalidResource(InvalidResource { res: s.blas_ident(i) }) }
+    i
+}
+
+priv fn prepare_compact(mut s: State, g: Gear, id: BlasId) -> u64 fails { BlasPrepareCompactError } {
+    if !s.valid { fail BlasPrepareCompactError.Device(.Lost) }
+    let i = s.blas_to_compact(g, id)?
+    let at = i.to_u64()
+    if s.blas_facts[at].built == 0 { fail BlasPrepareCompactError.NotBuilt }
+    if s.blases.items[at].flags & bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION == 0 { fail BlasPrepareCompactError.CompactionUnsupported }
+    match s.blases.items[at].compaction {
+        .Compacted => fail BlasPrepareCompactError.DoubleCompaction,
+        .Waiting(_) | .Ready { .. } => fail BlasPrepareCompactError.CompactionPreparingAlready,
+        .Idle | .Failed => (),
+    }
+    s.compact_requests += 1
+    let request = CompactRequest { blas: i, number: s.compact_requests }
+    s.blases.items[at].compaction = .Waiting(request.number)
+    s.blases.hold(i)
+    let index = s.blases.slots[at].last_use
+    let .Some(n) = s.life.find(index) else {
+        s.life.ready_to_compact.push(request)
+        return 0
+    }
+    s.life.active[n].compacted.push(request)
+    index
+}
+
+/// Whether the size was read, so that it can be compacted now.
+pub fn Device.compaction_status(d: Device, id: BlasId) -> CompactionStatus {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> CompactionStatus {
+        match move try { l.state[0].blas_to_compact(l.gear[0], id)? } {
+            .Ok(i) => match l.state[0].blases.items[i.to_u64()].compaction {
+                .Idle => .Idle,
+                .Waiting(_) => .Waiting,
+                .Ready { .. } => .Ready,
+                .Failed => .Failed,
+                .Compacted => .Compacted,
+            },
+            .Err(e) => {
+                l.state[0].handle_error(.PrepareCompact(move e), "", "Blas::ready_for_compaction")
+                .Idle
+            }
+        }
+    })
+}
+
+/// Reads the sizes that the GPU has written by now.
+fn finish_compactions(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } {
+    if s.life.ready_to_compact.is_empty() { return }
+    let all = std.mem.take(mut s.life.ready_to_compact)
+    for r in all {
+        let at = r.blas.to_u64()
+        // A build has taken it back otherwise, and there may be another request since.
+        if s.blases.items[at].compaction == Compaction.Waiting(r.number) { s.blases.items[at].compaction = read_compact_size(s, g, r.blas) }
+        release(mut s, mut g, .Blas, r.blas)
+    }
+}
+
+priv fn read_compact_size(s: State, g: Gear, i: u32) -> Compaction needs { bgpu_hal.Gpu, std.Log } {
+    let .Some(buffer) = s.blases.items[i.to_u64()].size_buffer else { return .Failed }
+    let range = bgpu_hal.MemoryRange { start: 0, end: 8 }
+    let mapping: Option<bgpu_hal.BufferMapping> = try { g.hal.map_buffer(buffer, range)? }
+    let .Some(m) = mapping else { return .Failed }
+    if !m.is_coherent { g.hal.invalidate_mapped_ranges(buffer, [range]) }
+    let bytes = Vec.filled(8, 0u8)
+    m.read(0, mut bytes)
+    g.hal.unmap_buffer(buffer)
+    let size: u64 = 0
+    for k in 0u64..8 { size = size | bytes[k].to_u64() << (k * 8) }
+    .Ready { size }
+}
+
+/// A smaller copy of a structure, which cannot be built again. Top level structures must be built with it to use it, and then
+/// the first one can be dropped.
+pub fn Device.compact_blas(d: Device, id: BlasId) -> BlasId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BlasId {
+        if l.state[0].trace.is_on { std.Log.warn("A trace has no way to say that an acceleration structure was compacted, so this one cannot be played further than here") }
+        let i = add_compacted(mut l.state[0], mut l.gear[0], id)
+        BlasId { at: l.state[0].blases.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_compacted(mut s: State, mut g: Gear, id: BlasId) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    match move try { make_compacted(mut s, mut g, id)? } {
+        .Ok(i) => i,
+        .Err(e) => {
+            s.handle_error(.CompactBlas(move e), "", "Queue::compact_blas")
+            let label = if s.blas_at(id) is .Some(i) { s.blases.items[i.to_u64()].label.clone() } else { "" }
+            s.insert_blas(g, Blas { label: "$label (compacted)" }, false)
+        }
+    }
+}
+
+/// The queue comes first in the error.
+priv fn seen_from_the_queue(e: DeviceError) -> DeviceError {
+    let .DeviceMismatch(m) = e else { return e.clone() }
+    let queue = m.view().target ?? ResourceIdent { kind: .Queue, label: "" }
+    DeviceError.DeviceMismatch(Box.new(DeviceMismatch { res: queue.clone(), res_device: m.view().target_device.clone(), target: .Some(m.view().res.clone()), target_device: m.view().res_device.clone() }))
+}
+
+priv fn make_compacted(mut s: State, mut g: Gear, id: BlasId) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CompactBlasError } {
+    if !s.valid { fail CompactBlasError.Device(.Lost) }
+    if s.lacks_acceleration_structures() is .Some(m) { fail CompactBlasError.MissingFeatures(m) }
+    let .Some(i) = s.blas_at(id) else {
+        match s.bad_id(g, .Blas, id.at, .Some(s.queue_ident()), true) {
+            .Device(e) => fail CompactBlasError.Device(seen_from_the_queue(e)),
+            .Invalid(e) => fail CompactBlasError.InvalidResource(e),
+            .Destroyed(e) => fail CompactBlasError.InvalidResource(InvalidResource { res: e.res.clone() }),
+        }
+    }
+    let at = i.to_u64()
+    if !s.blases.is_valid(i) { fail CompactBlasError.InvalidResource(InvalidResource { res: s.blas_ident(i) }) }
+    let .Ready { size } = s.blases.items[at].compaction else { fail CompactBlasError.BlasNotReady }
+    let e = try { activate(mut s, mut g)? } catch { x => fail CompactBlasError.Device(move x) }
+    let label = "${s.blases.items[at].label} (compacted)"
+    let desc = bgpu_hal.AccelerationStructureDescriptor { label: s.label(label), size, format: .BottomLevel }
+    let raw = try { g.hal.create_acceleration_structure(desc)? } catch { x => fail CompactBlasError.Device(DeviceError.from_hal(x)) }
+    g.encoders[e].copy_acceleration_structure_to_acceleration_structure(s.blases.items[at].raw, raw, .Compact)
+    s.next_build += 1
+    let build_sizes = bgpu_hal.AccelerationStructureBuildSizes { acceleration_structure_size: size, ..s.blases.items[at].build_sizes }
+    let flags = s.blases.items[at].flags & ~bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION
+    let made = s.insert_blas(g, Blas {
+        raw, label: move label, sizes: s.blases.items[at].sizes.clone(), build_sizes, flags, compaction: .Compacted,
+    }, true, s.next_build)
+    for b in [i, made] {
+        s.blases.hold(b)
+        s.pending.blases.push(b)
+    }
+    made
+}

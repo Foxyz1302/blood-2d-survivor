@@ -1,0 +1,599 @@
+/// Rays: their description and its checks, ray queries, and ray tracing pipelines.
+namespace bnaga.spv
+
+/// What `RayDesc` says, taken apart.
+@derive(Copy)
+priv struct Ray {
+    flags: u32
+    mask: u32
+    t_min: u32
+    t_max: u32
+    origin: u32
+    direction: u32
+    /// Whether it can be traced, or 0 if nobody asked.
+    valid: u32 = 0
+}
+
+/// Which functions of ours exist, by a number for each.
+priv const QUERY_INITIALIZE: u32 = 0
+priv const QUERY_PROCEED: u32 = 1
+priv const QUERY_GENERATE: u32 = 2
+priv const QUERY_CONFIRM: u32 = 3
+priv const QUERY_TERMINATE: u32 = 4
+priv const QUERY_T_MAX: u32 = 5
+/// One more for the committed intersection.
+priv const QUERY_INTERSECTION: u32 = 6
+priv const QUERY_POSITIONS: u32 = 8
+
+// Operands and results of ray query instructions.
+priv const CANDIDATE: u32 = 0
+priv const COMMITTED: u32 = 1
+priv const CANDIDATE_TRIANGLE: u32 = 0
+priv const CANDIDATE_AABB: u32 = 1
+priv const COMMITTED_NONE: u32 = 0
+priv const COMMITTED_TRIANGLE: u32 = 1
+
+/// The result of an instruction with one or more operands.
+priv fn value_of(mut w: Writer, mut b: Block, op: u32, ty: u32, operands: [u32]) -> u32 {
+    let id = new_id(mut w)
+    put2(mut b.body, op, [ty, id], operands)
+    id
+}
+
+/// Whether `flags` has `bit`.
+priv fn has_flag(mut w: Writer, mut b: Block, flags: u32, bit: u32) -> u32 {
+    let mask = index_constant(mut w, bit)
+    let zero = index_constant(mut w, 0)
+    let u = u32_type(mut w)
+    let boolean = bool_type(mut w)
+    let both = value_of(mut w, mut b, OP_BITWISE_AND, u, [flags, mask])
+    value_of(mut w, mut b, OP_I_NOT_EQUAL, boolean, [both, zero])
+}
+
+priv fn both_hold(mut w: Writer, mut b: Block, x: u32, y: u32) -> u32 {
+    let id = new_id(mut w)
+    let boolean = bool_type(mut w)
+    put(mut b.body, OP_LOGICAL_AND, [boolean, id, x, y])
+    id
+}
+
+/// Whether at most one of `conditions` holds.
+priv fn at_most_one(mut w: Writer, mut b: Block, conditions: [u32]) -> u32 {
+    let boolean = bool_type(mut w)
+    let pairs: Vec<u32> = []
+    let left = conditions.len()
+    while left > 0 {
+        left -= 1
+        for k in 0..left { pairs.push(both_hold(mut w, mut b, conditions[left], conditions[k])) }
+    }
+    let any = pairs[pairs.len() - 1]
+    for k in 0..pairs.len() - 1 { any = value_of(mut w, mut b, OP_LOGICAL_OR, boolean, [any, pairs[k]]) }
+    value_of(mut w, mut b, OP_LOGICAL_NOT, boolean, [any])
+}
+
+/// Whether every component of `v` is a number and not infinite.
+priv fn all_finite(mut w: Writer, mut b: Block, v: u32) -> u32 {
+    let boolean = bool_type(mut w)
+    let bools = vector_type(mut w, .Tri, bnaga.BOOL)
+    let infinite = value_of(mut w, mut b, OP_IS_INF, bools, [v])
+    let any_infinite = value_of(mut w, mut b, OP_ANY, boolean, [infinite])
+    let nan = value_of(mut w, mut b, OP_IS_NAN, bools, [v])
+    let any_nan = value_of(mut w, mut b, OP_ANY, boolean, [nan])
+    let bad = value_of(mut w, mut b, OP_LOGICAL_OR, boolean, [any_nan, any_infinite])
+    value_of(mut w, mut b, OP_LOGICAL_NOT, boolean, [bad])
+}
+
+priv fn take_ray(mut w: Writer, mut b: Block, description: u32, check: bool) -> Ray {
+    let boolean = bool_type(mut w)
+    let _ = vector_type(mut w, .Tri, bnaga.BOOL)
+    let f = f32_type(mut w)
+    let u = u32_type(mut w)
+    let flags = value_of(mut w, mut b, OP_COMPOSITE_EXTRACT, u, [description, 0])
+    let mask = value_of(mut w, mut b, OP_COMPOSITE_EXTRACT, u, [description, 1])
+    let t_min = value_of(mut w, mut b, OP_COMPOSITE_EXTRACT, f, [description, 2])
+    let t_max = value_of(mut w, mut b, OP_COMPOSITE_EXTRACT, f, [description, 3])
+    let v = vector_type(mut w, .Tri, bnaga.F32)
+    let origin = value_of(mut w, mut b, OP_COMPOSITE_EXTRACT, v, [description, 4])
+    let direction = value_of(mut w, mut b, OP_COMPOSITE_EXTRACT, v, [description, 5])
+    let ray = Ray { flags, mask, t_min, t_max, origin, direction }
+    if !check { return ray }
+    let ordered = value_of(mut w, mut b, OP_F_ORD_LESS_THAN_EQUAL, boolean, [t_min, t_max])
+    let ahead = new_id(mut w)
+    let zero = scalar_constant(mut w, .F32(0.0))
+    put(mut b.body, OP_F_ORD_GREATER_THAN_EQUAL, [boolean, ahead, t_min, zero])
+    let good_origin = all_finite(mut w, mut b, origin)
+    let good_direction = all_finite(mut w, mut b, direction)
+    let no_triangles = has_flag(mut w, mut b, flags, bnaga.back.RAY_SKIP_TRIANGLES)
+    let no_aabbs = has_flag(mut w, mut b, flags, bnaga.back.RAY_SKIP_AABBS)
+    let some_shape = at_most_one(mut w, mut b, [no_triangles, no_aabbs])
+    let no_back = has_flag(mut w, mut b, flags, bnaga.back.RAY_CULL_BACK_FACING)
+    let no_front = has_flag(mut w, mut b, flags, bnaga.back.RAY_CULL_FRONT_FACING)
+    let some_face = at_most_one(mut w, mut b, [no_triangles, no_back, no_front])
+    let opaque = has_flag(mut w, mut b, flags, bnaga.back.RAY_OPAQUE)
+    let not_opaque = has_flag(mut w, mut b, flags, bnaga.back.RAY_NO_OPAQUE)
+    let no_opaque = has_flag(mut w, mut b, flags, bnaga.back.RAY_CULL_OPAQUE)
+    let only_opaque = has_flag(mut w, mut b, flags, bnaga.back.RAY_CULL_NO_OPAQUE)
+    let valid = at_most_one(mut w, mut b, [opaque, not_opaque, no_opaque, only_opaque])
+    for condition in [ordered, ahead, good_origin, good_direction, some_shape, some_face] { valid = both_hold(mut w, mut b, valid, condition) }
+    ray.valid = valid
+    ray
+}
+
+priv fn local_pointer(mut w: Writer, ty: u32) -> u32 { pointer_type(mut w, ty, CLASS_FUNCTION) }
+
+priv fn query_pointer(mut w: Writer) -> u32 {
+    let q = local_type(mut w, .RayQuery)
+    local_pointer(mut w, q)
+}
+
+priv fn hit_pointer(mut w: Writer) -> u32 {
+    let h = local_type(mut w, .HitObject)
+    local_pointer(mut w, h)
+}
+
+priv fn u32_pointer(mut w: Writer) -> u32 {
+    let u = u32_type(mut w)
+    local_pointer(mut w, u)
+}
+
+priv fn f32_pointer(mut w: Writer) -> u32 {
+    let f = f32_type(mut w)
+    local_pointer(mut w, f)
+}
+
+/// Goes on to `yes` if `condition` holds and to `no` otherwise, and has both meet at `merge`. With
+/// `condition` 0 it always goes to `yes`. `next` is written next.
+priv fn branch(mut w: Writer, mut c: Code, mut b: Block, condition: u32, yes: u32, no: u32, merge: u32, next: u32) {
+    if condition == 0 { return end_block(mut c, mut b, next, OP_BRANCH, [yes]) }
+    put(mut b.body, OP_SELECTION_MERGE, [merge, 0])
+    end_block(mut c, mut b, next, OP_BRANCH_CONDITIONAL, [condition, yes, no])
+}
+
+priv fn return_nothing(mut w: Writer, mut c: Code, mut b: Block) {
+    end_block(mut c, mut b, 0, OP_RETURN, [])
+    put_function(mut w.definitions, c)
+}
+
+/// Prints that a ray was ignored.
+priv fn print_ray(mut w: Writer, mut b: Block, r: Ray, function: str) {
+    print(mut w, mut b, "Naga ignored invalid arguments to $function with flags: %u t_min: %f t_max: %f origin: %v3f dir: %v3f", [r.flags, r.t_min, r.t_max, r.origin, r.direction])
+}
+
+// ---------------------------------------------------------------- ray queries
+
+/// Whether the query has proceeded, and is done or not as `finished` says. 0 without tracking.
+priv fn query_state(mut w: Writer, mut b: Block, state: u32, finished: bool) -> u32 {
+    let proceeded = has_flag(mut w, mut b, state, bnaga.back.QUERY_PROCEEDED)
+    let done = has_flag(mut w, mut b, state, bnaga.back.QUERY_FINISHED)
+    if !finished {
+        let boolean = bool_type(mut w)
+        done = value_of(mut w, mut b, OP_LOGICAL_NOT, boolean, [done])
+    }
+    both_hold(mut w, mut b, done, proceeded)
+}
+
+priv fn query_initialize(mut w: Writer, m: bnaga.Module) -> u32 fails { Error } {
+    if w.query_functions.lookup(QUERY_INITIALIZE) is .Some(id) { return id }
+    let .Some(description) = m.special.ray_desc else { fail bad_module("ray query without RayDesc") }
+    let q = query_pointer(mut w)
+    let a = local_type(mut w, .AccelerationStructure)
+    let pu = u32_pointer(mut w)
+    let pf = f32_pointer(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_initialize", [q, a, stored_type(w, description), pu, pf], ["ray_query", "as", "ray_desc", "init_tracker", "t_max_tracker"], w.void)
+    let b = Block { label: new_id(mut w) }
+    let r = take_ray(mut w, mut b, c.params[2].id, w.o.ray_query_initialization_tracking)
+    put(mut b.body, OP_STORE, [c.params[4].id, r.t_max])
+    let merge = new_id(mut w)
+    let invalid = new_id(mut w)
+    let valid = new_id(mut w)
+    branch(mut w, mut c, mut b, r.valid, valid, invalid, merge, valid)
+    put(mut b.body, OP_RAY_QUERY_INITIALIZE_KHR, [c.params[0].id, c.params[1].id, r.flags, r.mask, r.origin, r.t_min, r.direction, r.t_max])
+    let ready = index_constant(mut w, bnaga.back.QUERY_INITIALIZED)
+    put(mut b.body, OP_STORE, [c.params[3].id, ready])
+    end_block(mut c, mut b, invalid, OP_BRANCH, [merge])
+    if w.o.flags & PRINT_ON_RAY_QUERY_INITIALIZATION_FAIL != 0 { print_ray(mut w, mut b, r, "rayQueryInitialize") }
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.query_functions.insert(QUERY_INITIALIZE, id)
+    id
+}
+
+priv fn query_proceed(mut w: Writer) -> u32 {
+    if w.query_functions.lookup(QUERY_PROCEED) is .Some(id) { return id }
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let boolean = bool_type(mut w)
+    let pb = local_pointer(mut w, boolean)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_proceed", [q, pu], ["ray_query", "init_tracker"], boolean)
+    let b = Block { label: new_id(mut w) }
+    let result = new_id(mut w)
+    let no = scalar_constant(mut w, .Bool(false))
+    put(mut c.variables, OP_VARIABLE, [pb, result, CLASS_FUNCTION, no])
+    let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+    let merge = new_id(mut w)
+    let valid = new_id(mut w)
+    let ok: u32 = 0
+    if w.o.ray_query_initialization_tracking {
+        let ready = has_flag(mut w, mut b, state, bnaga.back.QUERY_INITIALIZED)
+        let done = has_flag(mut w, mut b, state, bnaga.back.QUERY_FINISHED)
+        let open = value_of(mut w, mut b, OP_LOGICAL_NOT, boolean, [done])
+        ok = both_hold(mut w, mut b, open, ready)
+    }
+    branch(mut w, mut c, mut b, ok, valid, merge, merge, valid)
+    let more = value_of(mut w, mut b, OP_RAY_QUERY_PROCEED_KHR, boolean, [c.params[0].id])
+    put(mut b.body, OP_STORE, [result, more])
+    let finished = index_constant(mut w, bnaga.back.QUERY_PROCEEDED | bnaga.back.QUERY_FINISHED)
+    let going = index_constant(mut w, bnaga.back.QUERY_PROCEEDED)
+    let added = value_of(mut w, mut b, OP_SELECT, u, [more, going, finished])
+    let new = value_of(mut w, mut b, OP_BITWISE_OR, u, [state, added])
+    put(mut b.body, OP_STORE, [c.params[1].id, new])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    let out = value_of(mut w, mut b, OP_LOAD, boolean, [result])
+    finish_function(mut w, mut c, mut b, out)
+    let _ = w.query_functions.insert(QUERY_PROCEED, id)
+    id
+}
+
+/// Puts the distance of the committed hit in `to`, or that of the end of the ray if `none` says there
+/// is no hit.
+priv fn store_nearest(mut w: Writer, mut c: Code, mut b: Block, query: u32, none: u32, t_max: u32, to: u32) {
+    let f = f32_type(mut w)
+    let merge = new_id(mut w)
+    let empty = new_id(mut w)
+    let hit = new_id(mut w)
+    branch(mut w, mut c, mut b, none, empty, hit, merge, empty)
+    let end = value_of(mut w, mut b, OP_LOAD, f, [t_max])
+    put(mut b.body, OP_STORE, [to, end])
+    end_block(mut c, mut b, hit, OP_BRANCH, [merge])
+    let committed = index_constant(mut w, COMMITTED)
+    let nearest = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_T_KHR, f, [query, committed])
+    put(mut b.body, OP_STORE, [to, nearest])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+}
+
+priv fn query_generate(mut w: Writer) -> u32 {
+    if w.query_functions.lookup(QUERY_GENERATE) is .Some(id) { return id }
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let f = f32_type(mut w)
+    let pf = local_pointer(mut w, f)
+    let boolean = bool_type(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_generate_intersection", [q, pu, f, pf], ["ray_query", "init_tracker", "depth", "t_max_tracker"], w.void)
+    let query = c.params[0].id
+    let depth = c.params[2].id
+    let b = Block { label: new_id(mut w) }
+    // naga declares this one twice, and uses the second.
+    let current = new_id(mut w)
+    put(mut c.variables, OP_VARIABLE, [pf, current, CLASS_FUNCTION])
+    current = new_id(mut w)
+    put(mut c.variables, OP_VARIABLE, [pf, current, CLASS_FUNCTION])
+    let valid = new_id(mut w)
+    let end = new_id(mut w)
+    let ok: u32 = 0
+    if w.o.ray_query_initialization_tracking {
+        let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+        ok = query_state(mut w, mut b, state, false)
+    }
+    branch(mut w, mut c, mut b, ok, valid, end, end, valid)
+    let candidate = index_constant(mut w, CANDIDATE)
+    let committed = index_constant(mut w, COMMITTED)
+    let kind = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, candidate])
+    let aabb = index_constant(mut w, CANDIDATE_AABB)
+    let is_aabb = value_of(mut w, mut b, OP_I_EQUAL, boolean, [kind, aabb])
+    let t_min = value_of(mut w, mut b, OP_RAY_QUERY_GET_RAY_T_MIN_KHR, f, [query])
+    let found = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, committed])
+    let none = new_id(mut w)
+    let nothing = index_constant(mut w, COMMITTED_NONE)
+    put(mut b.body, OP_I_EQUAL, [boolean, none, found, nothing])
+    store_nearest(mut w, mut c, mut b, query, none, c.params[3].id, current)
+    let after = value_of(mut w, mut b, OP_F_ORD_GREATER_THAN_EQUAL, boolean, [depth, t_min])
+    let nearest = value_of(mut w, mut b, OP_LOAD, f, [current])
+    let before = value_of(mut w, mut b, OP_F_ORD_LESS_THAN_EQUAL, boolean, [depth, nearest])
+    let inside = value_of(mut w, mut b, OP_LOGICAL_AND, boolean, [after, before])
+    let good = value_of(mut w, mut b, OP_LOGICAL_AND, boolean, [inside, is_aabb])
+    let generate = new_id(mut w)
+    let merge = new_id(mut w)
+    branch(mut w, mut c, mut b, good, generate, merge, merge, generate)
+    put(mut b.body, OP_RAY_QUERY_GENERATE_INTERSECTION_KHR, [query, depth])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    end_block(mut c, mut b, end, OP_BRANCH, [end])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.query_functions.insert(QUERY_GENERATE, id)
+    id
+}
+
+priv fn query_t_max(mut w: Writer) -> u32 {
+    if w.query_functions.lookup(QUERY_T_MAX) is .Some(id) { return id }
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let f = f32_type(mut w)
+    let pf = local_pointer(mut w, f)
+    let boolean = bool_type(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_get_current_t_max", [q, pu, pf], ["ray_query", "init_tracker", "t_max_tracker"], f)
+    let query = c.params[0].id
+    let b = Block { label: new_id(mut w) }
+    let result = new_id(mut w)
+    let zero = scalar_constant(mut w, .F32(0.0))
+    put(mut c.variables, OP_VARIABLE, [pf, result, CLASS_FUNCTION, zero])
+    let valid = new_id(mut w)
+    let end = new_id(mut w)
+    let ok: u32 = 0
+    if w.o.ray_query_initialization_tracking {
+        let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+        ok = has_flag(mut w, mut b, state, bnaga.back.QUERY_INITIALIZED)
+    }
+    branch(mut w, mut c, mut b, ok, valid, end, end, valid)
+    let committed = index_constant(mut w, COMMITTED)
+    let found = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, committed])
+    let nothing = index_constant(mut w, COMMITTED_NONE)
+    let none = value_of(mut w, mut b, OP_I_EQUAL, boolean, [found, nothing])
+    store_nearest(mut w, mut c, mut b, query, none, c.params[2].id, result)
+    end_block(mut c, mut b, end, OP_BRANCH, [end])
+    let out = value_of(mut w, mut b, OP_LOAD, f, [result])
+    finish_function(mut w, mut c, mut b, out)
+    let _ = w.query_functions.insert(QUERY_T_MAX, id)
+    id
+}
+
+priv fn query_confirm(mut w: Writer) -> u32 {
+    if w.query_functions.lookup(QUERY_CONFIRM) is .Some(id) { return id }
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let boolean = bool_type(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_confirm_intersection", [q, pu], ["ray_query", "init_tracker"], w.void)
+    let query = c.params[0].id
+    let b = Block { label: new_id(mut w) }
+    let valid = new_id(mut w)
+    let end = new_id(mut w)
+    let ok: u32 = 0
+    if w.o.ray_query_initialization_tracking {
+        let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+        ok = query_state(mut w, mut b, state, false)
+    }
+    branch(mut w, mut c, mut b, ok, valid, end, end, valid)
+    let candidate = index_constant(mut w, CANDIDATE)
+    let kind = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, candidate])
+    let triangle = index_constant(mut w, CANDIDATE_TRIANGLE)
+    let is_triangle = value_of(mut w, mut b, OP_I_EQUAL, boolean, [kind, triangle])
+    let confirm = new_id(mut w)
+    let merge = new_id(mut w)
+    branch(mut w, mut c, mut b, is_triangle, confirm, merge, merge, confirm)
+    put(mut b.body, OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR, [query])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    end_block(mut c, mut b, end, OP_BRANCH, [end])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.query_functions.insert(QUERY_CONFIRM, id)
+    id
+}
+
+priv fn query_terminate(mut w: Writer) -> u32 {
+    if w.query_functions.lookup(QUERY_TERMINATE) is .Some(id) { return id }
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let _ = bool_type(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_terminate", [q, pu], ["ray_query", "init_tracker"], w.void)
+    let b = Block { label: new_id(mut w) }
+    let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+    let merge = new_id(mut w)
+    let valid = new_id(mut w)
+    let ok: u32 = if w.o.ray_query_initialization_tracking { query_state(mut w, mut b, state, false) } else { 0 }
+    branch(mut w, mut c, mut b, ok, valid, merge, merge, valid)
+    put(mut b.body, OP_RAY_QUERY_TERMINATE_KHR, [c.params[0].id])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.query_functions.insert(QUERY_TERMINATE, id)
+    id
+}
+
+priv fn query_positions(mut w: Writer, m: bnaga.Module, committed: bool) -> u32 fails { Error } {
+    let key = QUERY_POSITIONS + if committed { 1 } else { 0 }
+    if w.query_functions.lookup(key) is .Some(id) { return id }
+    let .Some(result_ty) = m.special.ray_vertex_return else { fail bad_module("vertex positions without their type") }
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let ty = stored_type(w, result_ty)
+    let pointer = local_pointer(mut w, ty)
+    let boolean = bool_type(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_get_vertex_position", [q, pu], ["ray_query", "init_tracker"], ty)
+    let query = c.params[0].id
+    let b = Block { label: new_id(mut w) }
+    let result = new_id(mut w)
+    let zero = null_constant(mut w, ty)
+    put(mut c.variables, OP_VARIABLE, [pointer, result, CLASS_FUNCTION, zero])
+    let valid = new_id(mut w)
+    let end = new_id(mut w)
+    let ok: u32 = 0
+    if w.o.ray_query_initialization_tracking {
+        let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+        ok = query_state(mut w, mut b, state, committed)
+    }
+    branch(mut w, mut c, mut b, ok, valid, end, end, valid)
+    let which = index_constant(mut w, if committed { COMMITTED } else { CANDIDATE })
+    let kind = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, which])
+    let triangle = index_constant(mut w, if committed { COMMITTED_TRIANGLE } else { CANDIDATE_TRIANGLE })
+    let is_triangle = value_of(mut w, mut b, OP_I_EQUAL, boolean, [kind, triangle])
+    let take = new_id(mut w)
+    let merge = new_id(mut w)
+    branch(mut w, mut c, mut b, is_triangle, take, merge, merge, take)
+    let positions = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TRIANGLE_VERTEX_POSITIONS_KHR, ty, [query, which])
+    put(mut b.body, OP_STORE, [result, positions])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    end_block(mut c, mut b, end, OP_BRANCH, [end])
+    let out = value_of(mut w, mut b, OP_LOAD, ty, [result])
+    finish_function(mut w, mut c, mut b, out)
+    let _ = w.query_functions.insert(key, id)
+    id
+}
+
+/// Stores `value` in member `index` of the struct in `variable`.
+priv fn store_member(mut w: Writer, mut b: Block, pointer: u32, variable: u32, index: u32, value: u32) {
+    let k = index_constant(mut w, index)
+    let at = value_of(mut w, mut b, OP_ACCESS_CHAIN, pointer, [variable, k])
+    put(mut b.body, OP_STORE, [at, value])
+}
+
+priv fn query_intersection(mut w: Writer, m: bnaga.Module, committed: bool) -> u32 fails { Error } {
+    let key = QUERY_INTERSECTION + if committed { 1 } else { 0 }
+    if w.query_functions.lookup(key) is .Some(id) { return id }
+    let .Some(result_ty) = m.special.ray_intersection else { fail bad_module("ray query without RayIntersection") }
+    let ty = stored_type(w, result_ty)
+    let pointer = local_pointer(mut w, ty)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let matrix = numeric_type(mut w, .Matrix { columns: .Quad, rows: .Tri, scalar: bnaga.F32 })
+    let pm = local_pointer(mut w, matrix)
+    let pair = vector_type(mut w, .Bi, bnaga.F32)
+    let pp = local_pointer(mut w, pair)
+    let boolean = bool_type(mut w)
+    let pb = local_pointer(mut w, boolean)
+    let f = f32_type(mut w)
+    let pf = local_pointer(mut w, f)
+    let q = query_pointer(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "ray_query_get_intersection", [q, pu], ["ray_query", "flag"], ty)
+    let query = c.params[0].id
+    let b = Block { label: new_id(mut w) }
+    let blank = null_constant(mut w, ty)
+    let result = new_id(mut w)
+    put(mut c.variables, OP_VARIABLE, [pointer, result, CLASS_FUNCTION, blank])
+    let which = index_constant(mut w, if committed { COMMITTED } else { CANDIDATE })
+    let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[1].id])
+    let ok = query_state(mut w, mut b, state, committed)
+    let valid = new_id(mut w)
+    let end = new_id(mut w)
+    branch(mut w, mut c, mut b, ok, valid, end, end, valid)
+    let kind = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, which])
+    if !committed {
+        // Candidates count kinds in another way.
+        let is_triangle = new_id(mut w)
+        let raw = index_constant(mut w, CANDIDATE_TRIANGLE)
+        put(mut b.body, OP_I_EQUAL, [boolean, is_triangle, kind, raw])
+        let real = new_id(mut w)
+        let triangle = index_constant(mut w, bnaga.back.HIT_TRIANGLE)
+        let aabb = index_constant(mut w, bnaga.back.HIT_AABB)
+        put(mut b.body, OP_SELECT, [u, real, is_triangle, triangle, aabb])
+        kind = real
+    }
+    store_member(mut w, mut b, pu, result, 0, kind)
+    let any = new_id(mut w)
+    let none = index_constant(mut w, bnaga.back.HIT_NONE)
+    put(mut b.body, OP_I_NOT_EQUAL, [boolean, any, kind, none])
+    let hit = new_id(mut w)
+    let outer = new_id(mut w)
+    branch(mut w, mut c, mut b, any, hit, outer, outer, hit)
+    let getters: [u32; 5] = [
+        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET_KHR, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+    ]
+    let values: [u32; 5] = [0, 0, 0, 0, 0]
+    for k in 0..5u64 { values[k] = value_of(mut w, mut b, getters[k], u, [query, which]) }
+    let to_world = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR, matrix, [query, which])
+    let to_object = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR, matrix, [query, which])
+    for k in 0..5u32 { store_member(mut w, mut b, pu, result, k + 2, values[k.to_u64()]) }
+    store_member(mut w, mut b, pm, result, 9, to_world)
+    store_member(mut w, mut b, pm, result, 10, to_object)
+    let is_triangle = new_id(mut w)
+    let triangle = index_constant(mut w, bnaga.back.HIT_TRIANGLE)
+    put(mut b.body, OP_I_EQUAL, [boolean, is_triangle, kind, triangle])
+    let inside = new_id(mut w)
+    let merge = new_id(mut w)
+    // Only a triangle has a distance before it is committed.
+    if committed { store_distance(mut w, mut b, f, pf, result, query, which) }
+    branch(mut w, mut c, mut b, is_triangle, inside, merge, merge, inside)
+    if !committed { store_distance(mut w, mut b, f, pf, result, query, which) }
+    let barycentrics = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR, pair, [query, which])
+    let front = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR, boolean, [query, which])
+    store_member(mut w, mut b, pp, result, 7, barycentrics)
+    store_member(mut w, mut b, pb, result, 8, front)
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    end_block(mut c, mut b, outer, OP_BRANCH, [outer])
+    end_block(mut c, mut b, end, OP_BRANCH, [end])
+    let out = value_of(mut w, mut b, OP_LOAD, ty, [result])
+    finish_function(mut w, mut c, mut b, out)
+    let _ = w.query_functions.insert(key, id)
+    id
+}
+
+priv fn store_distance(mut w: Writer, mut b: Block, f: u32, pf: u32, result: u32, query: u32, which: u32) {
+    let t = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_T_KHR, f, [query, which])
+    store_member(mut w, mut b, pf, result, 1, t)
+}
+
+/// The variables with the state and the longest distance of query `e`.
+priv fn trackers(f: bnaga.Function, c: Code, e: bnaga.ExprId) -> (u32, u32) fails { Error } {
+    let .LocalVariable(v) = f.exprs.get(e) else { fail bad_module("ray query that is not a local variable") }
+    (c.query_state_ids[v.ix.to_u64()], c.query_t_max_ids[v.ix.to_u64()])
+}
+
+priv fn call(mut w: Writer, mut b: Block, ty: u32, function: u32, arguments: [u32]) -> u32 {
+    let id = new_id(mut w)
+    put2(mut b.body, OP_FUNCTION_CALL, [ty, id, function], arguments)
+    id
+}
+
+priv fn write_ray_query(mut w: Writer, m: bnaga.Module, f: bnaga.Function, c: Code, mut b: Block, query: bnaga.ExprId, fun: bnaga.RayQueryFunction) fails { Error } {
+    let q = value_id(w, query)
+    let (state, t_max) = trackers(f, c, query)?
+    match fun {
+        .Initialize { acceleration_structure, descriptor } => {
+            let function = query_initialize(mut w, m)?
+            let _ = call(mut w, mut b, w.void, function, [q, handle_id(w, f, c, acceleration_structure), value_id(w, descriptor), state, t_max])
+        }
+        .Proceed { result } => {
+            let id = new_id(mut w)
+            w.values[result.ix.to_u64()] = id
+            let boolean = bool_type(mut w)
+            let function = query_proceed(mut w)
+            put(mut b.body, OP_FUNCTION_CALL, [boolean, id, function, q, state])
+        }
+        .GenerateIntersection { hit_t } => {
+            let function = query_generate(mut w)
+            let _ = call(mut w, mut b, w.void, function, [q, state, value_id(w, hit_t), t_max])
+        }
+        .ConfirmIntersection => {
+            let function = query_confirm(mut w)
+            let _ = call(mut w, mut b, w.void, function, [q, state])
+        }
+        .Terminate => {
+            let id = new_id(mut w)
+            let function = query_terminate(mut w)
+            put(mut b.body, OP_FUNCTION_CALL, [w.void, id, function, q, state])
+        }
+        .Begin => if w.o.ray_query_initialization_tracking {
+            let zero = index_constant(mut w, 0)
+            put(mut b.body, OP_STORE, [state, zero])
+        }
+    }
+}
+
+priv fn write_get_intersection(mut w: Writer, m: bnaga.Module, f: bnaga.Function, c: Code, mut b: Block, ty: u32, query: bnaga.ExprId, committed: bool) -> u32 fails { Error } {
+    let (state, _) = trackers(f, c, query)?
+    let function = query_intersection(mut w, m, committed)?
+    call(mut w, mut b, ty, function, [value_id(w, query), state])
+}
+
+priv fn write_current_t_max(mut w: Writer, f: bnaga.Function, c: Code, mut b: Block, ty: u32, query: bnaga.ExprId) -> u32 fails { Error } {
+    let (state, t_max) = trackers(f, c, query)?
+    let function = query_t_max(mut w)
+    call(mut w, mut b, ty, function, [value_id(w, query), state, t_max])
+}
+
+priv fn write_vertex_positions(mut w: Writer, m: bnaga.Module, f: bnaga.Function, c: Code, mut b: Block, ty: u32, query: bnaga.ExprId, committed: bool) -> u32 fails { Error } {
+    let (state, _) = trackers(f, c, query)?
+    let function = query_positions(mut w, m, committed)?
+    call(mut w, mut b, ty, function, [value_id(w, query), state])
+}

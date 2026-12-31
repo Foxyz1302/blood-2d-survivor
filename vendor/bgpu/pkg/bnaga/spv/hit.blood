@@ -1,0 +1,280 @@
+/// Ray tracing pipelines and hit objects.
+namespace bnaga.spv
+
+// Functions of ours, in the high half of a key; the payload variable, if any, is in the low half.
+priv const TRACE_RAY: u64 = 0
+priv const HIT_TRACE_RAY: u64 = 1
+priv const HIT_RECORD_MISS: u64 = 2
+priv const HIT_RECORD_FROM_QUERY: u64 = 3
+priv const HIT_EXECUTE_SHADER: u64 = 4
+priv const HIT_INTERSECTION: u64 = 5
+
+/// What `HitKindEXT` says of the front of a triangle. Its back is one more, and nothing else is as high.
+priv const HIT_KIND_FRONT_FACING_TRIANGLE: u32 = 0xFE
+
+priv fn ray_key(what: u64, payload: bnaga.GlobalId) -> u64 { what << 32 | payload.ix.to_u64() }
+
+/// Ends the block that decides whether `r` is traced, and starts the one that traces it. Answers the
+/// labels of the block where it is not, and of the end.
+priv fn begin_trace(mut w: Writer, mut c: Code, mut b: Block, r: Ray) -> (u32, u32) {
+    let merge = new_id(mut w)
+    let invalid = new_id(mut w)
+    let valid = new_id(mut w)
+    branch(mut w, mut c, mut b, r.valid, valid, invalid, merge, valid)
+    (invalid, merge)
+}
+
+priv fn trace_ray(mut w: Writer, m: bnaga.Module, payload: bnaga.GlobalId) -> u32 fails { Error } {
+    let key = ray_key(TRACE_RAY, payload)
+    if w.ray_functions.lookup(key) is .Some(id) { return id }
+    let .Some(description) = m.special.ray_desc else { fail bad_module("traceRay without RayDesc") }
+    let a = local_type(mut w, .AccelerationStructure)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "trace_ray", [a, stored_type(w, description)], ["as", "ray_desc"], w.void)
+    let b = Block { label: new_id(mut w) }
+    let r = take_ray(mut w, mut b, c.params[1].id, w.o.trace_ray_argument_validation)
+    let (invalid, merge) = begin_trace(mut w, mut c, mut b, r)
+    let zero = index_constant(mut w, 0)
+    put(mut b.body, OP_TRACE_RAY_KHR, [
+        c.params[0].id, r.flags, r.mask, zero, zero, zero, r.origin, r.t_min, r.direction, r.t_max, w.globals[payload.ix.to_u64()].access,
+    ])
+    end_block(mut c, mut b, invalid, OP_BRANCH, [merge])
+    if w.o.flags & PRINT_ON_TRACE_RAYS_FAIL != 0 { print_ray(mut w, mut b, r, "traceRay") }
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.ray_functions.insert(key, id)
+    id
+}
+
+priv fn hit_trace_ray(mut w: Writer, m: bnaga.Module, payload: bnaga.GlobalId) -> u32 fails { Error } {
+    let key = ray_key(HIT_TRACE_RAY, payload)
+    if w.ray_functions.lookup(key) is .Some(id) { return id }
+    require_hit_objects(mut w)?
+    let .Some(description) = m.special.ray_desc else { fail bad_module("hitObjectTraceRay without RayDesc") }
+    let h = hit_pointer(mut w)
+    let a = local_type(mut w, .AccelerationStructure)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "hit_object_trace_ray", [h, a, stored_type(w, description)], ["hit_object", "as", "ray_desc"], w.void)
+    let b = Block { label: new_id(mut w) }
+    let r = take_ray(mut w, mut b, c.params[2].id, w.o.trace_ray_argument_validation)
+    let (invalid, merge) = begin_trace(mut w, mut c, mut b, r)
+    let zero = index_constant(mut w, 0)
+    put(mut b.body, OP_HIT_OBJECT_TRACE_RAY_EXT, [
+        c.params[0].id, c.params[1].id, r.flags, r.mask, zero, zero, zero, r.origin, r.t_min, r.direction, r.t_max, w.globals[payload.ix.to_u64()].access,
+    ])
+    end_block(mut c, mut b, invalid, OP_BRANCH, [merge])
+    if w.o.flags & PRINT_ON_TRACE_RAYS_FAIL != 0 { print_ray(mut w, mut b, r, "hitObjectTraceRay") }
+    put(mut b.body, OP_HIT_OBJECT_RECORD_EMPTY_EXT, [c.params[0].id])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.ray_functions.insert(key, id)
+    id
+}
+
+priv fn hit_record_miss(mut w: Writer, m: bnaga.Module) -> u32 fails { Error } {
+    let key = HIT_RECORD_MISS << 32
+    if w.ray_functions.lookup(key) is .Some(id) { return id }
+    require_hit_objects(mut w)?
+    let .Some(description) = m.special.ray_desc else { fail bad_module("hitObjectRecordMiss without RayDesc") }
+    let h = hit_pointer(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "hit_object_record_miss", [h, stored_type(w, description)], ["hit_object", "ray_desc"], w.void)
+    let b = Block { label: new_id(mut w) }
+    let r = take_ray(mut w, mut b, c.params[1].id, false)
+    let zero = index_constant(mut w, 0)
+    put(mut b.body, OP_HIT_OBJECT_RECORD_MISS_EXT, [c.params[0].id, r.flags, zero, r.origin, r.t_min, r.direction, r.t_max])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.ray_functions.insert(key, id)
+    id
+}
+
+priv fn hit_record_from_query(mut w: Writer) -> u32 fails { Error } {
+    let key = HIT_RECORD_FROM_QUERY << 32
+    if w.ray_functions.lookup(key) is .Some(id) { return id }
+    require_hit_objects(mut w)?
+    let h = hit_pointer(mut w)
+    let q = query_pointer(mut w)
+    let u = u32_type(mut w)
+    let pu = local_pointer(mut w, u)
+    let f = f32_type(mut w)
+    let pf = local_pointer(mut w, f)
+    let vector = vector_type(mut w, .Tri, bnaga.F32)
+    let pair = vector_type(mut w, .Bi, bnaga.F32)
+    let boolean = bool_type(mut w)
+    let attributes = hit_attributes(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "hit_object_record_from_query", [h, q, pu, pf], ["hit_object", "ray_query", "sbt_record_index", "attributes"], w.void)
+    let hit = c.params[0].id
+    let query = c.params[1].id
+    let b = Block { label: new_id(mut w) }
+    let state = value_of(mut w, mut b, OP_LOAD, u, [c.params[2].id])
+    let done = has_flag(mut w, mut b, state, bnaga.back.QUERY_FINISHED)
+    let merge = new_id(mut w)
+    let unusable = new_id(mut w)
+    let usable = new_id(mut w)
+    branch(mut w, mut c, mut b, done, usable, unusable, merge, usable)
+    let committed = index_constant(mut w, COMMITTED)
+    let kind = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, u, [query, committed])
+    let none = index_constant(mut w, COMMITTED_NONE)
+    let is_hit = value_of(mut w, mut b, OP_I_NOT_EQUAL, boolean, [kind, none])
+    let on_hit = new_id(mut w)
+    let on_miss = new_id(mut w)
+    let recorded = new_id(mut w)
+    branch(mut w, mut c, mut b, is_hit, on_hit, on_miss, recorded, on_hit)
+    let zero = index_constant(mut w, 0)
+    let table = value_of(mut w, mut b, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET_KHR, u, [query, committed])
+    let blank = null_constant(mut w, pair)
+    put(mut b.body, OP_STORE, [attributes, blank])
+    put(mut b.body, OP_HIT_OBJECT_RECORD_FROM_QUERY_EXT, [hit, query, table, attributes])
+    end_block(mut c, mut b, on_miss, OP_BRANCH, [recorded])
+    let flags = value_of(mut w, mut b, OP_RAY_QUERY_GET_RAY_FLAGS_KHR, u, [query])
+    let origin = value_of(mut w, mut b, OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR, vector, [query])
+    let t_min = value_of(mut w, mut b, OP_RAY_QUERY_GET_RAY_T_MIN_KHR, f, [query])
+    let direction = value_of(mut w, mut b, OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR, vector, [query])
+    let t_max = value_of(mut w, mut b, OP_LOAD, f, [c.params[3].id])
+    put(mut b.body, OP_HIT_OBJECT_RECORD_MISS_EXT, [hit, flags, zero, origin, t_min, direction, t_max])
+    end_block(mut c, mut b, recorded, OP_BRANCH, [recorded])
+    end_block(mut c, mut b, unusable, OP_BRANCH, [merge])
+    put(mut b.body, OP_HIT_OBJECT_RECORD_EMPTY_EXT, [hit])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.ray_functions.insert(key, id)
+    id
+}
+
+priv fn hit_execute_shader(mut w: Writer, payload: bnaga.GlobalId) -> u32 fails { Error } {
+    let key = ray_key(HIT_EXECUTE_SHADER, payload)
+    if w.ray_functions.lookup(key) is .Some(id) { return id }
+    require_hit_objects(mut w)?
+    let h = hit_pointer(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "hit_object_execute_shader", [h], ["hit_object"], w.void)
+    let b = Block { label: new_id(mut w) }
+    put(mut b.body, OP_HIT_OBJECT_EXECUTE_SHADER_EXT, [c.params[0].id, w.globals[payload.ix.to_u64()].access])
+    return_nothing(mut w, mut c, mut b)
+    let _ = w.ray_functions.insert(key, id)
+    id
+}
+
+priv fn hit_intersection(mut w: Writer, m: bnaga.Module) -> u32 fails { Error } {
+    let key = HIT_INTERSECTION << 32
+    if w.ray_functions.lookup(key) is .Some(id) { return id }
+    require_hit_objects(mut w)?
+    let .Some(result_ty) = m.special.ray_intersection else { fail bad_module("hitObjectGetIntersection without RayIntersection") }
+    let ty = stored_type(w, result_ty)
+    let u = u32_type(mut w)
+    let matrix = numeric_type(mut w, .Matrix { columns: .Quad, rows: .Tri, scalar: bnaga.F32 })
+    let pair = vector_type(mut w, .Bi, bnaga.F32)
+    let boolean = bool_type(mut w)
+    let f = f32_type(mut w)
+    let attributes = hit_attributes(mut w)
+    let h = hit_pointer(mut w)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "hit_object_get_intersection", [h], ["hit_object"], ty)
+    let hit = c.params[0].id
+    let entry = new_id(mut w)
+    let b = Block { label: entry }
+    let is_hit = value_of(mut w, mut b, OP_HIT_OBJECT_IS_HIT_EXT, boolean, [hit])
+    let on_hit = new_id(mut w)
+    let end = new_id(mut w)
+    branch(mut w, mut c, mut b, is_hit, on_hit, end, end, on_hit)
+    let hit_kind = value_of(mut w, mut b, OP_HIT_OBJECT_GET_HIT_KIND_EXT, u, [hit])
+    let front_kind = index_constant(mut w, HIT_KIND_FRONT_FACING_TRIANGLE)
+    let is_triangle = value_of(mut w, mut b, OP_U_GREATER_THAN_EQUAL, boolean, [hit_kind, front_kind])
+    let triangle = index_constant(mut w, bnaga.back.HIT_TRIANGLE)
+    let generated = index_constant(mut w, bnaga.back.HIT_GENERATED)
+    let kind = value_of(mut w, mut b, OP_SELECT, u, [is_triangle, triangle, generated])
+    let front = value_of(mut w, mut b, OP_I_EQUAL, boolean, [hit_kind, front_kind])
+    let t = value_of(mut w, mut b, OP_HIT_OBJECT_GET_RAY_T_MAX_EXT, f, [hit])
+    let getters: [u32; 5] = [
+        OP_HIT_OBJECT_GET_INSTANCE_CUSTOM_INDEX_EXT, OP_HIT_OBJECT_GET_INSTANCE_ID_EXT, OP_HIT_OBJECT_GET_SHADER_BINDING_TABLE_RECORD_INDEX_EXT,
+        OP_HIT_OBJECT_GET_GEOMETRY_INDEX_EXT, OP_HIT_OBJECT_GET_PRIMITIVE_INDEX_EXT,
+    ]
+    let v: [u32; 5] = [0, 0, 0, 0, 0]
+    for k in 0..5u64 { v[k] = value_of(mut w, mut b, getters[k], u, [hit]) }
+    let to_world = value_of(mut w, mut b, OP_HIT_OBJECT_GET_OBJECT_TO_WORLD_EXT, matrix, [hit])
+    let to_object = value_of(mut w, mut b, OP_HIT_OBJECT_GET_WORLD_TO_OBJECT_EXT, matrix, [hit])
+    let inside = new_id(mut w)
+    let merge = new_id(mut w)
+    branch(mut w, mut c, mut b, is_triangle, inside, merge, merge, inside)
+    put(mut b.body, OP_HIT_OBJECT_GET_ATTRIBUTES_EXT, [hit, attributes])
+    let loaded = value_of(mut w, mut b, OP_LOAD, pair, [attributes])
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    let zero = null_constant(mut w, pair)
+    let barycentrics = value_of(mut w, mut b, OP_PHI, pair, [loaded, inside, zero, on_hit])
+    let whole = value_of(mut w, mut b, OP_COMPOSITE_CONSTRUCT, ty, [kind, t, v[0], v[1], v[2], v[3], v[4], barycentrics, front, to_world, to_object])
+    end_block(mut c, mut b, end, OP_BRANCH, [end])
+    let blank = null_constant(mut w, ty)
+    let out = value_of(mut w, mut b, OP_PHI, ty, [blank, entry, whole, merge])
+    finish_function(mut w, mut c, mut b, out)
+    let _ = w.ray_functions.insert(key, id)
+    id
+}
+
+/// The variable a ray carries.
+priv fn payload_of(f: bnaga.Function, e: bnaga.ExprId) -> bnaga.GlobalId fails { Error } {
+    if f.exprs.get(e) is .GlobalVariable(g) { return g }
+    fail bad_module("ray payload that is not a variable")
+}
+
+priv fn write_ray_pipeline(mut w: Writer, m: bnaga.Module, f: bnaga.Function, c: Code, mut b: Block, fun: bnaga.RayPipelineFunction) fails { Error } {
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => {
+            let function = trace_ray(mut w, m, payload_of(f, payload)?)?
+            let _ = call(mut w, mut b, w.void, function, [handle_id(w, f, c, acceleration_structure), value_id(w, descriptor)])
+        }
+        .ReorderThread { hint, bits } => {
+            require_hit_objects(mut w)?
+            put(mut b.body, OP_REORDER_THREAD_WITH_HINT_EXT, [value_id(w, hint), value_id(w, bits)])
+        }
+    }
+}
+
+priv fn write_hit_object(mut w: Writer, m: bnaga.Module, f: bnaga.Function, c: Code, mut b: Block, hit_object: bnaga.ExprId, fun: bnaga.HitObjectFunction) fails { Error } {
+    let hit = value_id(w, hit_object)
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => {
+            let function = hit_trace_ray(mut w, m, payload_of(f, payload)?)?
+            let _ = call(mut w, mut b, w.void, function, [hit, handle_id(w, f, c, acceleration_structure), value_id(w, descriptor)])
+        }
+        .RecordMiss { descriptor } => {
+            let function = hit_record_miss(mut w, m)?
+            let _ = call(mut w, mut b, w.void, function, [hit, value_id(w, descriptor)])
+        }
+        .RecordFromQuery { query } => {
+            let (state, t_max) = trackers(f, c, query)?
+            let function = hit_record_from_query(mut w)?
+            let _ = call(mut w, mut b, w.void, function, [hit, value_id(w, query), state, t_max])
+        }
+        .RecordEmpty => {
+            require_hit_objects(mut w)?
+            put(mut b.body, OP_HIT_OBJECT_RECORD_EMPTY_EXT, [hit])
+        }
+        .ExecuteShader { payload } => {
+            let function = hit_execute_shader(mut w, payload_of(f, payload)?)?
+            let _ = call(mut w, mut b, w.void, function, [hit])
+        }
+        .Reorder { hint } => {
+            require_hit_objects(mut w)?
+            if hint is .Some(h) { put(mut b.body, OP_REORDER_THREAD_WITH_HIT_OBJECT_EXT, [hit, value_id(w, h.hint), value_id(w, h.bits)]) } else {
+                put(mut b.body, OP_REORDER_THREAD_WITH_HIT_OBJECT_EXT, [hit])
+            }
+        }
+    }
+}
+
+priv fn write_hit_object_query(mut w: Writer, m: bnaga.Module, mut b: Block, ty: u32, hit_object: bnaga.ExprId, query: bnaga.HitObjectQuery) -> u32 fails { Error } {
+    require_hit_objects(mut w)?
+    let hit = value_id(w, hit_object)
+    let op = match query {
+        .IsEmpty => OP_HIT_OBJECT_IS_EMPTY_EXT
+        .IsHit => OP_HIT_OBJECT_IS_HIT_EXT
+        .IsMiss => OP_HIT_OBJECT_IS_MISS_EXT
+        .Intersection => {
+            let function = hit_intersection(mut w, m)?
+            return call(mut w, mut b, ty, function, [hit])
+        }
+    }
+    let boolean = bool_type(mut w)
+    value_of(mut w, mut b, op, boolean, [hit])
+}

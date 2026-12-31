@@ -1,0 +1,112 @@
+/// The entries of bind group layouts, in the form that validation and comparison want.
+namespace bgpu_core
+
+/// The entries of a bind group layout, by binding, so that equal layouts are equal and hash the same.
+@derive(Eq, Hash) pub struct LayoutEntries { priv entries: Vec<bgpu_types.BindGroupLayoutEntry> = [] }
+
+/// Two entries have the same binding.
+@derive(Copy, Eq, Show) pub struct ConflictBinding { pub binding: u32 }
+
+pub fn ConflictBinding.text(e: ConflictBinding) -> str { "Conflicting binding at index ${e.binding}" }
+
+/// It does not check that the entries make sense on their own.
+pub fn LayoutEntries.from_slice(entries: [bgpu_types.BindGroupLayoutEntry]) -> LayoutEntries fails { ConflictBinding } {
+    let out = LayoutEntries {}
+    for e in entries {
+        let at = out.find(e.binding)
+        if at < out.entries.len() && out.entries[at].binding == e.binding { fail ConflictBinding { binding: e.binding } }
+        insert_at(mut out.entries, at, e)
+    }
+    out
+}
+
+pub fn LayoutEntries.new() -> LayoutEntries { LayoutEntries {} }
+pub fn LayoutEntries.len(l: LayoutEntries) -> u64 { l.entries.len() }
+pub fn LayoutEntries.is_empty(l: LayoutEntries) -> bool { l.entries.is_empty() }
+
+/// The entries, in ascending order of binding.
+pub fn LayoutEntries.entries(l: LayoutEntries) -> [bgpu_types.BindGroupLayoutEntry] from { l } { l.entries.view_of() }
+
+pub fn LayoutEntries.get(l: LayoutEntries, binding: u32) -> Option<bgpu_types.BindGroupLayoutEntry> { entry_with(l.entries, binding) }
+
+/// The bindings of buffers whose layout says no least size. It is checked at each draw or dispatch.
+pub fn LayoutEntries.late_sized_bindings(l: LayoutEntries) -> Vec<u32> {
+    [e.binding for e in l.entries if e.ty is .Buffer { min_binding_size: .None, .. }]
+}
+
+/// Where the first entry whose binding is not less than `binding` is.
+priv fn LayoutEntries.find(l: LayoutEntries, binding: u32) -> u64 { first_from(l.entries, binding) }
+
+priv fn first_from(entries: [bgpu_types.BindGroupLayoutEntry], binding: u32) -> u64 {
+    // Most layouts number their bindings from 0 without gaps.
+    let b = binding.to_u64()
+    if b < entries.len() && entries[b].binding == binding { return b }
+    let low: u64 = 0
+    let high = entries.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if entries[mid].binding < binding { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn entry_with(entries: [bgpu_types.BindGroupLayoutEntry], binding: u32) -> Option<bgpu_types.BindGroupLayoutEntry> {
+    let at = first_from(entries, binding)
+    if at < entries.len() && entries[at].binding == binding { .Some(entries[at]) } else { .None }
+}
+
+/// The entries of all the bind group layouts of a pipeline layout.
+@derive(Eq) pub struct PipelineLayoutEntries {
+    priv entries: Vec<bgpu_types.BindGroupLayoutEntry> = []
+    /// Where the entries of each group end.
+    priv ends: Vec<u32> = []
+    /// In bytes.
+    pub immediate_size: u32
+}
+
+pub fn PipelineLayoutEntries.new(immediate_size: u32) -> PipelineLayoutEntries { PipelineLayoutEntries { immediate_size } }
+
+/// Adds the next group. One that the layout leaves out has no entries.
+pub fn PipelineLayoutEntries.push_group(mut l: PipelineLayoutEntries, group: LayoutEntries) {
+    for e in group.entries { l.entries.push(e) }
+    l.ends.push(l.entries.len().to_u32())
+}
+
+pub fn PipelineLayoutEntries.get(l: PipelineLayoutEntries, group: u32, binding: u32) -> Option<bgpu_types.BindGroupLayoutEntry> {
+    if group.to_u64() >= l.ends.len() { return .None }
+    let start: u32 = if group == 0 { 0 } else { l.ends[(group - 1).to_u64()] }
+    entry_with(l.entries.view_of()[start.to_u64()..l.ends[group.to_u64()].to_u64()], binding)
+}
+
+/// A binding type as Rust's `Debug` shows it.
+@cold
+pub fn binding_type_debug(t: bgpu_types.BindingType) -> str {
+    match t {
+        .Buffer { ty, has_dynamic_offset, min_binding_size } => {
+            let kind = match ty { .Uniform => "Uniform", .Storage { read_only } => "Storage { read_only: $read_only }" }
+            let size = if min_binding_size is .Some(n) { "Some($n)" } else { "None" }
+            "Buffer { ty: $kind, has_dynamic_offset: $has_dynamic_offset, min_binding_size: $size }"
+        }
+        .Sampler(kind) => "Sampler(${bnaga.rust_debug("$kind")})",
+        .Texture { sample_type, view_dimension, multisampled } => {
+            let kind = match sample_type { .Float { filterable } => "Float { filterable: $filterable }", .Depth => "Depth", .Sint => "Sint", .Uint => "Uint" }
+            "Texture { sample_type: $kind, view_dimension: ${bnaga.rust_debug("$view_dimension")}, multisampled: $multisampled }"
+        }
+        .StorageTexture { access, format, view_dimension } => {
+            "StorageTexture { access: ${bnaga.rust_debug("$access")}, format: ${format_debug(format)}, view_dimension: ${bnaga.rust_debug("$view_dimension")} }"
+        }
+        .AccelerationStructure { vertex_return } => "AccelerationStructure { vertex_return: $vertex_return }",
+        .ExternalTexture => "ExternalTexture",
+    }
+}
+
+/// Makes `binding` visible to more stages, or adds it. The stages must need the same type.
+fn LayoutEntries.derive(mut l: LayoutEntries, binding: u32, ty: bgpu_types.BindingType, visibility: u64) fails { BindingError } {
+    let at = l.find(binding)
+    if at == l.entries.len() || l.entries[at].binding != binding {
+        insert_at(mut l.entries, at, bgpu_types.BindGroupLayoutEntry { binding, ty, visibility })
+        return
+    }
+    if l.entries[at].ty != ty { fail .InconsistentlyDerivedType }
+    l.entries[at].visibility |= visibility
+}

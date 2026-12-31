@@ -1,0 +1,496 @@
+/// The queue: it walks what encoders wrote down, and calls OpenGL. See `queue_copy.blood` for copies.
+namespace bgpu_hal.gles
+
+/// Any thread may submit: the context's lock keeps submissions apart.
+linear struct Queue {
+    common: Common
+    /// What the device was opened with.
+    features: bgpu_types.Features
+    clips_depth: bool
+    draws_lines: bool
+    /// The framebuffers that passes draw on, and that copies read from and resolve to.
+    draw_fbo: u32
+    copy_fbo: u32
+    /// `ZERO_BUFFER_SIZE` zeros.
+    zero_buffer: u32
+    clear_program: Option<ClearProgram>
+    fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>>
+    recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>>
+}
+
+fn Queue.close(move q: Queue) needs { bgpu_hal.Gpu } {
+    let Queue { common: c, draw_fbo, copy_fbo, zero_buffer, clear_program, fences, recorded, .. } = move q
+    {
+        c.context.lock()
+        defer c.context.unlock()
+        c.gl.delete_framebuffer(draw_fbo)
+        c.gl.delete_framebuffer(copy_fbo)
+        c.gl.delete_buffer(zero_buffer)
+        if clear_program is .Some(p) { c.gl.delete_program(p.program) }
+    }
+    std.sync.Shared.release_mutex(move fences)
+    std.sync.Shared.release_mutex(move recorded)
+}
+
+fn Queue.submit(q: Queue, buffers: [bgpu_hal.CommandBuffer], fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let c = q.base()
+    c.context.lock()
+    defer c.context.unlock()
+    for i in 0..buffers.len() {
+        let entry = buffers[i].entry
+        // Out of the table while it is walked, so that nobody waits for the table meanwhile.
+        let taken = std.sync.Shared.with_mutex(q.recorded, |mut t: bgpu_hal.Slab<Recorded>| -> Recorded {
+            if entry == 0 || entry.to_u64() > t.items.len() { return Recorded {} }
+            let nothing: Option<Recorded> = .None
+            std.mem.replace(mut t.items[entry.to_u64() - 1], move nothing) ?? Recorded {}
+        })
+        q.run(taken)
+        std.sync.Shared.with_mutex(q.recorded, |mut t: bgpu_hal.Slab<Recorded>| { if entry != 0 && entry.to_u64() <= t.items.len() { t.items[entry.to_u64() - 1] = .Some(move taken) } })
+    }
+    maintain_fence(q.fences, c, fence)
+    signal_fence(q.fences, c, fence, value)?
+    // Otherwise a context without a window may never reach the fence.
+    c.gl.flush()
+}
+
+fn Queue.wait_for_idle(q: Queue) needs { bgpu_hal.Gpu } {
+    q.common.context.lock()
+    defer q.common.context.unlock()
+    q.common.gl.finish()
+}
+
+/// Does all that a command buffer says.
+priv fn Queue.run(q: Queue, r: Recorded) needs { bgpu_hal.Gpu, std.Log } {
+    // One that does nothing depends on nothing.
+    if !r.commands.is_empty() { q.reset_state() }
+    let named = r.label is .Some && q.common.can(PrivateCapabilities.DEBUG_FNS)
+    if named { if r.label is .Some(name) { q.push_group(if name.is_empty() { "<empty>" } else { name }) } }
+    let w = Walk {}
+    let i = 0u64
+    let n = r.commands.len()
+    while i < n {
+        q.step(mut w, r, i)
+        i += w.length
+    }
+    if named { q.common.gl.pop_debug_group() }
+}
+
+/// What the walk through one command buffer remembers.
+@derive(Copy) struct Walk {
+    /// How many records the last command took.
+    length: u64 = 1
+    draw_buffers: u32 = 1
+    index_buffer: u32 = 0
+}
+
+/// Encoders expect the state that a context starts with.
+priv fn Queue.reset_state(q: Queue) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    g.use_program(0)
+    g.bind_framebuffer(bgpu_gl.FRAMEBUFFER, 0)
+    g.disable(bgpu_gl.DEPTH_TEST)
+    g.disable(bgpu_gl.STENCIL_TEST)
+    g.disable(bgpu_gl.SCISSOR_TEST)
+    g.disable(bgpu_gl.BLEND)
+    g.disable(bgpu_gl.CULL_FACE)
+    g.disable(bgpu_gl.POLYGON_OFFSET_FILL)
+    g.disable(bgpu_gl.SAMPLE_ALPHA_TO_COVERAGE)
+    if q.clips_depth { g.disable(bgpu_gl.DEPTH_CLAMP) }
+    if bgpu_hal.vulkan.has(q.features, bgpu_types.Features.CLIP_DISTANCES) { for i in 0..8u32 { g.disable(bgpu_gl.CLIP_DISTANCE0 + i) } }
+    g.bind_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, 0)
+}
+
+priv fn Queue.push_group(q: Queue, text: [u8]) needs { bgpu_hal.Gpu } {
+    if q.common.can(PrivateCapabilities.DEBUG_FNS) { q.common.gl.push_debug_group(bgpu_gl.DEBUG_SOURCE_APPLICATION, 0, text.len().to_i32(), text) }
+}
+
+/// Turns a capability on or off.
+@inline fn Common.switch(c: Common, capability: u32, on: bool) needs { bgpu_hal.Gpu } { if on { c.gl.enable(capability) } else { c.gl.disable(capability) } }
+
+/// Gives shaders the first instance, where a draw cannot. Location -1 is no uniform, and OpenGL ignores it.
+@inline priv fn Queue.set_first_instance(q: Queue, location: u32, first: u32) needs { bgpu_hal.Gpu } { if location != 0xFFFF_FFFF { q.common.gl.uniform1ui(location.to_i32(), first) } }
+
+@inline fn offset_ptr(n: u32) -> bgpu_gl.Ptr { bgpu_gl.Ptr { addr: n.to_u64() } }
+
+/// Does the command at `i`.
+priv fn Queue.step(q: Queue, mut w: Walk, r: Recorded, i: u64) needs { bgpu_hal.Gpu, std.Log } {
+    let c = r.commands[i]
+    let g = q.common.calls()
+    w.length = 1
+    match c.op & 0xFF {
+        OP_DRAW => {
+            if q.common.can(PrivateCapabilities.FULLY_FEATURED_INSTANCING) {
+                g.draw_arrays_instanced_base_instance(c.with8(), c.a.to_i32(), c.b.to_i32(), c.d.to_i32(), c.c)
+            } else {
+                q.set_first_instance(c.e, c.c)
+                // Also for one instance: the divisors of the buffers must count.
+                g.draw_arrays_instanced(c.with8(), c.a.to_i32(), c.b.to_i32(), c.d.to_i32())
+            }
+        }
+        OP_DRAW_INDEXED => {
+            if q.common.can(PrivateCapabilities.FULLY_FEATURED_INSTANCING) {
+                g.draw_elements_instanced_base_vertex_base_instance(c.with8(), c.a.to_i32(), c.with16(), offset_ptr(c.b), c.e.to_i32(), c.c.to_i32(), c.d)
+            } else {
+                q.set_first_instance(c.f, c.d)
+                if c.c == 0 {
+                    g.draw_elements_instanced(c.with8(), c.a.to_i32(), c.with16(), offset_ptr(c.b), c.e.to_i32())
+                } else {
+                    // The caller uses a base vertex only if the adapter said it could.
+                    g.draw_elements_instanced_base_vertex(c.with8(), c.a.to_i32(), c.with16(), offset_ptr(c.b), c.e.to_i32(), c.c.to_i32())
+                }
+            }
+        }
+        OP_DRAW_INDIRECT => {
+            q.set_first_instance(c.c, 0)
+            g.bind_buffer(bgpu_gl.DRAW_INDIRECT_BUFFER, c.a)
+            g.draw_arrays_indirect(c.with8(), offset_ptr(c.b))
+        }
+        OP_DRAW_INDEXED_INDIRECT => {
+            q.set_first_instance(c.c, 0)
+            g.bind_buffer(bgpu_gl.DRAW_INDIRECT_BUFFER, c.a)
+            g.draw_elements_indirect(c.with8(), c.with16(), offset_ptr(c.b))
+        }
+        OP_DISPATCH => g.dispatch_compute(c.a, c.b, c.c),
+        OP_DISPATCH_INDIRECT => {
+            g.bind_buffer(bgpu_gl.DISPATCH_INDIRECT_BUFFER, c.a)
+            g.dispatch_compute_indirect(c.b.to_i64())
+        }
+        OP_BIND_BUFFER => g.bind_buffer_range(c.a, c.with8(), c.b, c.c.to_i64(), c.d.to_i64()),
+        OP_BIND_SAMPLER => g.bind_sampler(c.with8(), c.a),
+        OP_BIND_TEXTURE => q.bind_texture(c),
+        OP_BIND_IMAGE => g.bind_image_texture(c.with8(), c.a, c.b.to_i32(), word_of(c.c == NO_LAYER).to_u8(), if c.c == NO_LAYER { 0 } else { c.c.to_i32() }, c.d, c.e),
+        OP_SET_IMMEDIATE => q.set_immediate(c, r.data),
+        OP_SET_VERTEX_BUFFER => {
+            g.vertex_binding_divisor(c.with8(), c.with16())
+            g.bind_vertex_buffer(c.with8(), c.a, c.b.to_i64(), c.c.to_i32())
+        }
+        OP_SET_INDEX_BUFFER => {
+            g.bind_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, c.a)
+            w.index_buffer = c.a
+        }
+        OP_SET_PROGRAM => g.use_program(c.a),
+        OP_SET_VIEWPORT => {
+            g.viewport(c.a.to_i32(), c.b.to_i32(), c.c.to_i32(), c.d.to_i32())
+            let (near, far) = (f32.from_bits(c.e), f32.from_bits(c.f))
+            if g.depth_rangef_fp != 0 { g.depth_rangef(near, far) } else { g.depth_range(near.to_f64(), far.to_f64()) }
+        }
+        OP_SET_SCISSOR => {
+            g.scissor(c.a.to_i32(), c.b.to_i32(), c.c.to_i32(), c.d.to_i32())
+            g.enable(bgpu_gl.SCISSOR_TEST)
+        }
+        OP_CLEAR_BUFFER | OP_COPY_BUFFER | OP_COPY_TEXTURE | OP_BUFFER_TO_TEXTURE | OP_TEXTURE_TO_BUFFER | OP_COPY_QUERIES => q.move_data(mut w, r, i),
+        _ => q.set_state(mut w, r, c),
+    }
+}
+
+priv fn Queue.bind_texture(q: Queue, c: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    g.active_texture(bgpu_gl.TEXTURE0 + c.with8())
+    g.bind_texture(c.b, c.a)
+    g.tex_parameteri(c.b, bgpu_gl.TEXTURE_BASE_LEVEL, c.c.to_i32())
+    g.tex_parameteri(c.b, bgpu_gl.TEXTURE_MAX_LEVEL, c.d.to_i32())
+    let aspects = c.with16()
+    if aspects != bgpu_hal.FormatAspects.DEPTH.to_u32() && aspects != bgpu_hal.FormatAspects.STENCIL.to_u32() { return }
+    if !q.common.version.has((3, 1), (4, 3)) { return }
+    let mode = if aspects == bgpu_hal.FormatAspects.DEPTH.to_u32() { bgpu_gl.DEPTH_COMPONENT } else { bgpu_gl.STENCIL_INDEX }
+    g.tex_parameteri(c.b, bgpu_gl.DEPTH_STENCIL_TEXTURE_MODE, mode.to_i32())
+}
+
+/// Commands that set something for the draws that follow, but those that nearly every draw has.
+priv fn Queue.set_state(q: Queue, mut w: Walk, r: Recorded, c: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    match c.op & 0xFF {
+        OP_BEGIN_QUERY => g.begin_query(c.b, c.a),
+        OP_END_QUERY => g.end_query(c.a),
+        OP_TIMESTAMP => g.query_counter(c.a, bgpu_gl.TIMESTAMP),
+        OP_RESET_FRAMEBUFFER => q.reset_framebuffer(c.with8() != 0),
+        OP_BIND_ATTACHMENT => q.attach_to(bgpu_gl.DRAW_FRAMEBUFFER, c.a & 0xFFFF, AttachmentOf.bind(c), c.with8()),
+        OP_RESOLVE => q.resolve(c),
+        OP_INVALIDATE => q.invalidate(c.a),
+        OP_SET_DRAW_BUFFERS => {
+            w.draw_buffers = c.a
+            q.set_draw_buffers(c.a)
+        }
+        OP_CLEAR_FLOAT => {
+            let color: [f32; 4] = [f32.from_bits(c.a), f32.from_bits(c.b), f32.from_bits(c.c), f32.from_bits(c.d)]
+            if c.with8() != 0 && q.clear_program is .Some(p) { q.clear_with_program(p, w, c.with16(), color) } else { g.clear_bufferfv(bgpu_gl.COLOR, c.with16().to_i32(), color) }
+        }
+        OP_CLEAR_UINT => g.clear_bufferuiv(bgpu_gl.COLOR, c.with16().to_i32(), [c.a, c.b, c.c, c.d]),
+        OP_CLEAR_SINT => g.clear_bufferiv(bgpu_gl.COLOR, c.with16().to_i32(), [c.a.to_i32(), c.b.to_i32(), c.c.to_i32(), c.d.to_i32()]),
+        OP_CLEAR_DEPTH_STENCIL => {
+            let bits = 0u32
+            if c.with8() & 1 != 0 {
+                let depth = f32.from_bits(c.a)
+                if g.clear_depthf_fp != 0 { g.clear_depthf(depth) } else { g.clear_depth(depth.to_f64()) }
+                bits |= bgpu_gl.DEPTH_BUFFER_BIT
+            }
+            if c.with8() & 2 != 0 {
+                g.clear_stencil(c.b.to_i32())
+                bits |= bgpu_gl.STENCIL_BUFFER_BIT
+            }
+            g.clear(bits)
+        }
+        OP_BUFFER_BARRIER => q.buffer_barrier(c.a, c.b.to_u16()),
+        OP_TEXTURE_BARRIER => q.texture_barrier(c.a),
+        OP_SET_STENCIL_FUNC => g.stencil_func_separate(c.a, c.b, c.c.to_i32(), c.d),
+        OP_SET_STENCIL_OPS => {
+            g.stencil_mask_separate(c.a, c.b)
+            g.stencil_op_separate(c.a, c.c, c.d, c.e)
+        }
+        OP_SET_DEPTH => {
+            g.depth_func(c.a)
+            g.depth_mask(c.b.to_u8())
+        }
+        OP_SET_DEPTH_BIAS => {
+            let slope = f32.from_bits(c.b)
+            q.common.switch(bgpu_gl.POLYGON_OFFSET_FILL, c.a != 0 || slope != 0.0)
+            if c.a != 0 || slope != 0.0 { g.polygon_offset(slope, c.a.to_i32().to_f32()) }
+        }
+        OP_SET_TESTS => {
+            q.common.switch(bgpu_gl.DEPTH_TEST, c.with8() & bgpu_hal.FormatAspects.DEPTH.to_u32() != 0)
+            q.common.switch(bgpu_gl.STENCIL_TEST, c.with8() & bgpu_hal.FormatAspects.STENCIL.to_u32() != 0)
+        }
+        OP_SET_ALPHA_TO_COVERAGE => q.common.switch(bgpu_gl.SAMPLE_ALPHA_TO_COVERAGE, c.with8() != 0),
+        OP_SET_ATTRIBUTE_FORMAT => {
+            let location = c.with8()
+            g.bind_buffer(bgpu_gl.ARRAY_BUFFER, 0)
+            // Before it is bound, for some contexts to take the binding.
+            g.enable_vertex_attrib_array(location)
+            if c.with16() != 0 { g.vertex_attrib_i_format(location, c.b.to_i32(), c.c, c.a) } else { g.vertex_attrib_format(location, c.b.to_i32(), c.c, 1, c.a) }
+            g.vertex_attrib_binding(location, c.d)
+        }
+        OP_SET_ATTRIBUTE_BUFFER => {
+            let location = c.with8()
+            g.bind_buffer(bgpu_gl.ARRAY_BUFFER, c.d)
+            g.enable_vertex_attrib_array(location)
+            if c.with16() != 0 {
+                g.vertex_attrib_i_pointer(location, c.b.to_i32(), c.c, c.e.to_i32(), offset_ptr(c.a))
+            } else {
+                g.vertex_attrib_pointer(location, c.b.to_i32(), c.c, 1, c.e.to_i32(), offset_ptr(c.a))
+            }
+            g.vertex_attrib_divisor(location, c.f)
+        }
+        OP_UNSET_ATTRIBUTE => g.disable_vertex_attrib_array(c.a),
+        OP_SET_PRIMITIVE => {
+            g.front_face(c.a)
+            q.common.switch(bgpu_gl.CULL_FACE, c.b != 0)
+            if c.b != 0 { g.cull_face(c.b) }
+            // To clamp is not to clip.
+            if q.clips_depth { q.common.switch(bgpu_gl.DEPTH_CLAMP, c.c != 0) }
+            if q.draws_lines { g.polygon_mode(bgpu_gl.FRONT_AND_BACK, c.d) }
+        }
+        OP_SET_BLEND_CONSTANT => g.blend_color(f32.from_bits(c.a), f32.from_bits(c.b), f32.from_bits(c.c), f32.from_bits(c.d)),
+        OP_SET_COLOR_TARGET => q.set_color_target(c),
+        OP_INSERT_MARKER => if q.common.can(PrivateCapabilities.DEBUG_FNS) {
+            let text: [u8] = r.text
+            g.debug_message_insert(
+                bgpu_gl.DEBUG_SOURCE_APPLICATION, bgpu_gl.DEBUG_TYPE_MARKER, 0, bgpu_gl.DEBUG_SEVERITY_NOTIFICATION, (c.b - c.a).to_i32(), text[c.a.to_u64()..c.b.to_u64()],
+            )
+        },
+        OP_PUSH_GROUP => {
+            let text: [u8] = r.text
+            q.push_group(text[c.a.to_u64()..c.b.to_u64()])
+        }
+        OP_POP_GROUP => if q.common.can(PrivateCapabilities.DEBUG_FNS) { g.pop_debug_group() },
+        OP_SET_CLIP_DISTANCES => {
+            for i in c.b..c.a { g.disable(bgpu_gl.CLIP_DISTANCE0 + i) }
+            for i in c.a..c.b { g.enable(bgpu_gl.CLIP_DISTANCE0 + i) }
+        }
+        _ => {
+            // Not one of the `OP_*`.
+            assert false
+        }
+    }
+}
+
+priv fn Queue.set_draw_buffers(q: Queue, count: u32) needs { bgpu_hal.Gpu } {
+    let all: [u32; 8] = [bgpu_gl.COLOR_ATTACHMENT0; 8]
+    for i in 0..count { all[i.to_u64()] = bgpu_gl.COLOR_ATTACHMENT0 + i }
+    q.common.gl.draw_buffers(count.to_i32(), all)
+}
+
+/// Clears by drawing a triangle over everything.
+priv fn Queue.clear_with_program(q: Queue, p: ClearProgram, w: Walk, draw_buffer: u32, color: [f32; 4]) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    g.use_program(p.program)
+    g.uniform4f(p.color, color[0], color[1], color[2], color[3])
+    g.disable(bgpu_gl.DEPTH_TEST)
+    g.disable(bgpu_gl.STENCIL_TEST)
+    g.disable(bgpu_gl.SCISSOR_TEST)
+    g.disable(bgpu_gl.BLEND)
+    g.disable(bgpu_gl.CULL_FACE)
+    g.draw_buffers(1, [bgpu_gl.COLOR_ATTACHMENT0 + draw_buffer])
+    g.draw_arrays(bgpu_gl.TRIANGLES, 0, 3)
+    if w.draw_buffers != 0 { q.set_draw_buffers(w.draw_buffers) }
+}
+
+priv fn Queue.set_color_target(q: Queue, c: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let mask = c.with8()
+    let red = gl_bool(mask & bgpu_types.ColorWrites.RED != 0)
+    let green = gl_bool(mask & bgpu_types.ColorWrites.GREEN != 0)
+    let blue = gl_bool(mask & bgpu_types.ColorWrites.BLUE != 0)
+    let alpha = gl_bool(mask & bgpu_types.ColorWrites.ALPHA != 0)
+    let blends = c.with16() & 1 != 0
+    let index = c.op >> 24
+    let is_same = c.a == c.b && c.c == c.e && c.d == c.f
+    if c.with16() & 2 != 0 {
+        g.color_maski(index, red, green, blue, alpha)
+        if !blends {
+            g.disablei(bgpu_gl.BLEND, index)
+            return
+        }
+        g.enablei(bgpu_gl.BLEND, index)
+        if is_same {
+            g.blend_equationi(index, c.a)
+            g.blend_funci(index, c.c, c.d)
+        } else {
+            g.blend_equation_separatei(index, c.a, c.b)
+            g.blend_func_separatei(index, c.c, c.d, c.e, c.f)
+        }
+        return
+    }
+    g.color_mask(red, green, blue, alpha)
+    q.common.switch(bgpu_gl.BLEND, blends)
+    if !blends { return }
+    if is_same {
+        g.blend_equation(c.a)
+        g.blend_func(c.c, c.d)
+    } else {
+        g.blend_equation_separate(c.a, c.b)
+        g.blend_func_separate(c.c, c.d, c.e, c.f)
+    }
+}
+
+// ---------------------------------------------------------------- framebuffers
+
+priv fn Queue.reset_framebuffer(q: Queue, is_default: bool) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let to = bgpu_gl.DRAW_FRAMEBUFFER
+    if is_default {
+        g.bind_framebuffer(to, 0)
+    } else {
+        g.bind_framebuffer(to, q.draw_fbo)
+        // Of both kinds, for a context may keep each apart.
+        g.framebuffer_renderbuffer(to, bgpu_gl.DEPTH_STENCIL_ATTACHMENT, bgpu_gl.RENDERBUFFER, 0)
+        g.framebuffer_texture2d(to, bgpu_gl.DEPTH_STENCIL_ATTACHMENT, bgpu_gl.TEXTURE_2D, 0, 0)
+        for i in 0..q.common.max_color_attachments {
+            g.framebuffer_renderbuffer(to, bgpu_gl.COLOR_ATTACHMENT0 + i, bgpu_gl.RENDERBUFFER, 0)
+            g.framebuffer_texture2d(to, bgpu_gl.COLOR_ATTACHMENT0 + i, bgpu_gl.TEXTURE_2D, 0, 0)
+        }
+    }
+    g.color_mask(1, 1, 1, 1)
+    g.depth_mask(1)
+    g.stencil_mask(0xFFFF_FFFF)
+    g.disable(bgpu_gl.DEPTH_TEST)
+    g.disable(bgpu_gl.STENCIL_TEST)
+    g.disable(bgpu_gl.SCISSOR_TEST)
+}
+
+/// What is attached, by the words of `OP_BIND_ATTACHMENT` or `OP_RESOLVE`.
+@derive(Copy) priv struct AttachmentOf { kind: u32, target: u32, name: u32, level: i32, layer: u32, has_layers: bool, slice: u32 }
+
+priv fn AttachmentOf.bind(c: Command) -> AttachmentOf {
+    AttachmentOf { kind: c.with16(), target: c.a >> 16, name: c.b, level: c.c.to_i32(), layer: c.d, has_layers: c.e > 1, slice: c.f }
+}
+
+/// The target that names one face of a cube, or the texture itself.
+fn target_of_layer(target: u32, layer: u32) -> u32 { if target == bgpu_gl.TEXTURE_CUBE_MAP { bgpu_gl.TEXTURE_CUBE_MAP_POSITIVE_X + layer } else { target } }
+
+priv fn Queue.attach_to(q: Queue, to: u32, attachment: u32, a: AttachmentOf, samples: u32) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    if a.kind == KIND_RENDERBUFFER {
+        g.framebuffer_renderbuffer(to, attachment, bgpu_gl.RENDERBUFFER, a.name)
+        return
+    }
+    if a.kind == KIND_FRAMEBUFFER {
+        g.bind_framebuffer(bgpu_gl.FRAMEBUFFER, a.name)
+        return
+    }
+    // The context's own framebuffer has nothing to attach.
+    assert a.kind == KIND_TEXTURE
+    // The adapter says that it draws to one layer at a time.
+    if a.has_layers { return }
+    if is_layered_target(a.target) {
+        g.framebuffer_texture_layer(to, attachment, a.name, a.level, if a.target == bgpu_gl.TEXTURE_3D { a.slice.to_i32() } else { a.layer.to_i32() })
+    } else if samples > 1 {
+        g.framebuffer_texture2d_multisample_ext(to, attachment, target_of_layer(a.target, a.layer), a.name, a.level, samples.to_i32())
+    } else {
+        g.framebuffer_texture2d(to, attachment, target_of_layer(a.target, a.layer), a.name, a.level)
+    }
+}
+
+priv fn Queue.resolve(q: Queue, c: Command) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.draw_fbo)
+    g.read_buffer(c.a & 0xFFFF)
+    g.bind_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, q.copy_fbo)
+    let to = AttachmentOf { kind: c.with16(), target: c.a >> 16, name: c.b, level: c.c.to_i32(), layer: c.d, has_layers: c.with8() != 0, slice: 0 }
+    q.attach_to(bgpu_gl.DRAW_FRAMEBUFFER, bgpu_gl.COLOR_ATTACHMENT0, to, 1)
+    // The scissors of the pass would cut this too.
+    g.disable(bgpu_gl.SCISSOR_TEST)
+    let (width, height) = (c.e.to_i32(), c.f.to_i32())
+    g.blit_framebuffer(0, 0, width, height, 0, 0, width, height, bgpu_gl.COLOR_BUFFER_BIT, bgpu_gl.NEAREST)
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, 0)
+    g.bind_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, q.draw_fbo)
+}
+
+priv fn Queue.invalidate(q: Queue, which: u32) needs { bgpu_hal.Gpu } {
+    if !q.common.can(PrivateCapabilities.INVALIDATE_FRAMEBUFFER) { return }
+    let list: [u32; 10] = [0; 10]
+    let n = 0u64
+    for i in 0..10u32 {
+        if which & (1 << i) == 0 { continue }
+        list[n] = if i == 8 { bgpu_gl.DEPTH_ATTACHMENT } else if i == 9 { bgpu_gl.STENCIL_ATTACHMENT } else { bgpu_gl.COLOR_ATTACHMENT0 + i }
+        n += 1
+    }
+    q.common.gl.invalidate_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, n.to_i32(), list)
+}
+
+// ---------------------------------------------------------------- barriers
+
+/// The barrier is of the kind of access. OpenGL ES wants the buffer bound that it is for.
+priv fn Queue.buffer_barrier(q: Queue, name: u32, uses: u16) needs { bgpu_hal.Gpu } {
+    let g = q.common.calls()
+    let bits = 0u32
+    if uses & bgpu_types.BufferUses.VERTEX != 0 {
+        bits |= bgpu_gl.VERTEX_ATTRIB_ARRAY_BARRIER_BIT
+        g.bind_buffer(bgpu_gl.ARRAY_BUFFER, name)
+        g.vertex_attrib_pointer(0, 1, bgpu_gl.BYTE, 1, 0, bgpu_gl.Ptr {})
+    }
+    if uses & bgpu_types.BufferUses.INDEX != 0 {
+        bits |= bgpu_gl.ELEMENT_ARRAY_BARRIER_BIT
+        g.bind_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, name)
+    }
+    if uses & bgpu_types.BufferUses.UNIFORM != 0 { bits |= bgpu_gl.UNIFORM_BARRIER_BIT }
+    if uses & bgpu_types.BufferUses.INDIRECT != 0 {
+        bits |= bgpu_gl.COMMAND_BARRIER_BIT
+        g.bind_buffer(bgpu_gl.DRAW_INDIRECT_BUFFER, name)
+    }
+    if uses & bgpu_types.BufferUses.COPY_SRC != 0 {
+        bits |= bgpu_gl.PIXEL_BUFFER_BARRIER_BIT
+        g.bind_buffer(bgpu_gl.PIXEL_UNPACK_BUFFER, name)
+    }
+    if uses & bgpu_types.BufferUses.COPY_DST != 0 {
+        bits |= bgpu_gl.PIXEL_BUFFER_BARRIER_BIT
+        g.bind_buffer(bgpu_gl.PIXEL_PACK_BUFFER, name)
+    }
+    if uses & MAPPABLE != 0 { bits |= bgpu_gl.BUFFER_UPDATE_BARRIER_BIT }
+    if uses & (bgpu_types.BufferUses.STORAGE_READ_ONLY | bgpu_types.BufferUses.STORAGE_READ_WRITE) != 0 { bits |= bgpu_gl.SHADER_STORAGE_BARRIER_BIT }
+    g.memory_barrier(bits)
+}
+
+priv const DRAWN_ON: u32 = bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.DEPTH_WRITE
+    | bgpu_types.TextureUses.STENCIL_READ | bgpu_types.TextureUses.STENCIL_WRITE
+
+priv fn Queue.texture_barrier(q: Queue, uses: u32) needs { bgpu_hal.Gpu } {
+    let bits = 0u32
+    if uses & bgpu_types.TextureUses.RESOURCE != 0 { bits |= bgpu_gl.TEXTURE_FETCH_BARRIER_BIT }
+    if uses & (bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE) != 0 {
+        bits |= bgpu_gl.SHADER_IMAGE_ACCESS_BARRIER_BIT
+    }
+    if uses & bgpu_types.TextureUses.COPY_SRC != 0 { bits |= bgpu_gl.PIXEL_BUFFER_BARRIER_BIT }
+    if uses & bgpu_types.TextureUses.COPY_DST != 0 { bits |= bgpu_gl.TEXTURE_UPDATE_BARRIER_BIT }
+    if uses & DRAWN_ON != 0 { bits |= bgpu_gl.FRAMEBUFFER_BARRIER_BIT }
+    q.common.gl.memory_barrier(bits)
+}

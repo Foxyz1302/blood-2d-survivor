@@ -1,0 +1,133 @@
+/// Errors about queries.
+namespace bgpu_core
+
+pub enum QueryError {
+    Device(DeviceError),
+    EncoderState(EncoderStateError),
+    MissingFeature(MissingFeatures),
+    Use(QueryUseError),
+    Resolve(ResolveError),
+    DestroyedResource(DestroyedResource),
+    InvalidResource(InvalidResource),
+}
+
+pub fn QueryError.text(e: QueryError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn QueryError.report(e: QueryError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .EncoderState(x) => x.report(mut r),
+        .MissingFeature(x) => x.report(mut r),
+        .Use(x) => {
+            r.line("Error encountered while trying to use queries")
+            r.enter()
+            x.report(mut r)
+            r.leave()
+        }
+        .Resolve(x) => {
+            r.line("Error encountered while trying to resolve a query")
+            r.enter()
+            x.report(mut r)
+            r.leave()
+        }
+        .DestroyedResource(x) => x.report(mut r),
+        .InvalidResource(x) => x.report(mut r),
+    }
+}
+
+pub fn QueryError.error_type(e: QueryError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .EncoderState(x) => x.error_type(),
+        .Use(x) => x.error_type(),
+        .Resolve(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+pub enum QueryUseError {
+    Device(DeviceError),
+    OutOfBounds { query_index: u32, query_set_size: u32 },
+    UsedTwiceInsideRenderpass { query_index: u32 },
+    AlreadyStarted { active_query_index: u32, new_query_index: u32 },
+    AlreadyStopped,
+    IncompatibleType { set_type: SimplifiedQueryType, query_type: SimplifiedQueryType },
+    MissingEnd { query_type: SimplifiedQueryType },
+    DestroyedResource(DestroyedResource),
+}
+
+pub fn QueryUseError.text(e: QueryUseError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn QueryUseError.report(e: QueryUseError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .OutOfBounds { query_index, query_set_size } => r.line("Query $query_index is out of bounds for a query set of size $query_set_size"),
+        .UsedTwiceInsideRenderpass { query_index } => r.line("Query $query_index has already been used within the same renderpass. Queries must only be used once per renderpass"),
+        .AlreadyStarted { active_query_index, new_query_index } => r.line("Query $new_query_index was started while query $active_query_index was already active. No more than one statistic or occlusion query may be active at once"),
+        .AlreadyStopped => r.line("Query was stopped while there was no active query"),
+        .IncompatibleType { set_type, query_type } => r.line("A query of type ${bnaga.rust_debug("$query_type")} was started using a query set of type ${bnaga.rust_debug("$set_type")}"),
+        .MissingEnd { query_type } => r.line("A query of type ${bnaga.rust_debug("$query_type")} was not ended before the encoder was finished"),
+        .DestroyedResource(x) => x.report(mut r),
+    }
+}
+
+pub fn QueryUseError.error_type(e: QueryUseError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+pub enum ResolveError {
+    MissingBufferUsage(MissingBufferUsage),
+    BufferOffsetAlignment,
+    QueryOverrun { start_query: u32, end_query: u64, query_set_size: u32 },
+    BufferOverrun { start_query: u32, end_query: u32, stride: u32, buffer_size: u64, buffer_start_offset: u64, bytes_used: u64 },
+}
+
+pub fn ResolveError.text(e: ResolveError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn ResolveError.report(e: ResolveError, mut r: Report) {
+    match e {
+        .MissingBufferUsage(x) => x.report(mut r),
+        .BufferOffsetAlignment => r.line("Resolve buffer offset has to be aligned to `QUERY_RESOLVE_BUFFER_ALIGNMENT"),
+        .QueryOverrun { start_query, end_query, query_set_size } => r.line("Resolving queries $start_query..$end_query would overrun the query set of size $query_set_size"),
+        .BufferOverrun { start_query, end_query, stride, buffer_size, buffer_start_offset, bytes_used } => r.line("Resolving queries $start_query..$end_query ($stride byte queries) will end up overrunning the bounds of the destination buffer of size $buffer_size using offsets $buffer_start_offset..(<start> + $bytes_used)"),
+    }
+}
+
+pub fn ResolveError.error_type(_: ResolveError) -> bgpu_types.ErrorType { .Validation }
+
+@derive(Copy) pub enum TimestampWritesError {
+    IndicesEqual { idx: u32 },
+    IndicesMissing,
+}
+
+pub fn TimestampWritesError.text(e: TimestampWritesError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn TimestampWritesError.report(e: TimestampWritesError, mut r: Report) {
+    match e {
+        .IndicesEqual { idx } => r.line("begin and end indices of pass timestamp writes are both set to $idx, which is not allowed"),
+        .IndicesMissing => r.line("no begin or end indices were specified for pass timestamp writes, expected at least one to be set"),
+    }
+}
+
+pub fn TimestampWritesError.error_type(_: TimestampWritesError) -> bgpu_types.ErrorType { .Validation }
+
+@derive(Copy, Eq, Show) pub enum SimplifiedQueryType { Occlusion, Timestamp, PipelineStatistics }

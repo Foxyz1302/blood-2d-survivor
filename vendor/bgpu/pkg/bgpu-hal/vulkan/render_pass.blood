@@ -1,0 +1,136 @@
+/// Render passes, and the framebuffers that go with them. Each device makes a pass once for all that begin alike.
+namespace bgpu_hal.vulkan
+
+/// How a pass begins and ends one attachment. `ops` is `AttachmentOps` bits.
+@derive(Copy, Eq, Hash) struct AttachmentKey { format: i32 = 0, layout: i32 = 0, ops: u8 = 0 }
+
+/// A key for a pass that only has to be compatible, as the one a pipeline is made for.
+fn AttachmentKey.compatible(format: bgpu_vk.Format, layout: bgpu_vk.ImageLayout) -> AttachmentKey {
+    AttachmentKey { format: format.raw, layout: layout.raw, ops: bgpu_hal.AttachmentOps.ALL_BITS }
+}
+
+fn AttachmentKey.of(a: bgpu_hal.Attachment, ops: u8) -> AttachmentKey {
+    AttachmentKey { format: a.view.raw_format, layout: derive_image_layout(a.usage, a.view.format).raw, ops }
+}
+
+/// `used` says whether the slot has an attachment, and `resolves` whether that has another to resolve to.
+@derive(Copy, Eq, Hash) struct ColorKey { used: bool = false, resolves: bool = false, base: AttachmentKey = AttachmentKey {}, resolve: AttachmentKey = AttachmentKey {} }
+
+@derive(Copy, Eq, Hash) struct RenderPassKey {
+    colors: [ColorKey; 8] = [ColorKey {}; 8]
+    color_count: u8 = 0
+    has_depth_stencil: bool = false
+    depth_stencil: AttachmentKey = AttachmentKey {}
+    stencil_ops: u8 = 0
+    depth_read_only: bool = false
+    stencil_read_only: bool = false
+    sample_count: u32 = 1
+    /// Zero for a pass without multiview.
+    multiview_mask: u32 = 0
+}
+
+@inline fn RenderPassKey.push_color(mut k: RenderPassKey, color: ColorKey) {
+    k.colors[k.color_count.to_u64()] = color
+    k.color_count += 1
+}
+
+@derive(Copy) struct LoadStore { load: bgpu_vk.AttachmentLoadOp, store: bgpu_vk.AttachmentStoreOp }
+
+fn map_attachment_ops(ops: u8) -> LoadStore {
+    let load = if ops & bgpu_hal.AttachmentOps.LOAD != 0 {
+        bgpu_vk.AttachmentLoadOp.LOAD
+    } else if ops & bgpu_hal.AttachmentOps.LOAD_DONT_CARE != 0 {
+        bgpu_vk.AttachmentLoadOp.DONT_CARE
+    } else {
+        bgpu_vk.AttachmentLoadOp.CLEAR
+    }
+    let store = if ops & bgpu_hal.AttachmentOps.STORE != 0 { bgpu_vk.AttachmentStoreOp.STORE } else { bgpu_vk.AttachmentStoreOp.DONT_CARE }
+    LoadStore { load, store }
+}
+
+priv fn AttachmentKey.describe(k: AttachmentKey, samples: bgpu_vk.SampleCountFlags) -> bgpu_vk.AttachmentDescription {
+    let ops = map_attachment_ops(k.ops)
+    let layout = bgpu_vk.ImageLayout { raw: k.layout }
+    bgpu_vk.AttachmentDescription {
+        format: bgpu_vk.Format { raw: k.format }, samples, load_op: ops.load, store_op: ops.store, initial_layout: layout, final_layout: layout,
+    }
+}
+
+priv fn Context.create_render_pass(c: Context, k: RenderPassKey) -> bgpu_vk.RenderPass needs { bgpu_hal.Gpu } fails { bgpu_vk.Error } {
+    let attachments: [bgpu_vk.AttachmentDescription; 17] = [bgpu_vk.AttachmentDescription {}; 17]
+    let count: u32 = 0
+    let unused = bgpu_vk.AttachmentReference { attachment: bgpu_vk.ATTACHMENT_UNUSED, layout: bgpu_vk.ImageLayout.UNDEFINED }
+    let color_refs: [bgpu_vk.AttachmentReference; 8] = [unused; 8]
+    let resolve_refs: [bgpu_vk.AttachmentReference; 8] = [unused; 8]
+    let samples = bgpu_vk.SampleCountFlags { bits: k.sample_count }
+    for i in 0..k.color_count.to_u64() {
+        let color = k.colors[i]
+        if !color.used { continue }
+        color_refs[i] = bgpu_vk.AttachmentReference { attachment: count, layout: bgpu_vk.ImageLayout { raw: color.base.layout } }
+        attachments[count.to_u64()] = color.base.describe(samples)
+        count += 1
+        if color.resolves {
+            resolve_refs[i] = bgpu_vk.AttachmentReference { attachment: count, layout: bgpu_vk.ImageLayout { raw: color.resolve.layout } }
+            attachments[count.to_u64()] = color.resolve.describe(bgpu_vk.SampleCountFlags.TYPE_1)
+            count += 1
+        }
+    }
+    let subpass = bgpu_vk.SubpassDescription {
+        pipeline_bind_point: bgpu_vk.PipelineBindPoint.GRAPHICS,
+        color_attachment_count: k.color_count.to_u32(),
+        p_color_attachments: bgpu_vk.At.attachment_reference_slice(color_refs),
+        p_resolve_attachments: bgpu_vk.At.attachment_reference_slice(resolve_refs),
+    }
+    if c.workarounds.empty_resolve_attachment_lists && k.color_count == 0 { subpass.p_resolve_attachments = bgpu_vk.AttachmentReferencePtr {} }
+    let depth_ref = bgpu_vk.AttachmentReference { attachment: count, layout: bgpu_vk.ImageLayout { raw: k.depth_stencil.layout } }
+    if k.has_depth_stencil {
+        let a = k.depth_stencil.describe(samples)
+        let stencil = map_attachment_ops(k.stencil_ops)
+        a.stencil_load_op = stencil.load
+        a.stencil_store_op = stencil.store
+        // What the pass only reads keeps its contents, without a write where the driver can say so.
+        let read_only = if c.private_caps.store_op_none { bgpu_vk.AttachmentStoreOp.NONE } else { bgpu_vk.AttachmentStoreOp.STORE }
+        if k.depth_read_only { a.store_op = read_only }
+        if k.stencil_read_only { a.stencil_store_op = read_only }
+        attachments[count.to_u64()] = a
+        count += 1
+        subpass.p_depth_stencil_attachment = bgpu_vk.At.attachment_reference(depth_ref)
+    }
+    let info = bgpu_vk.RenderPassCreateInfo {
+        attachment_count: count,
+        p_attachments: bgpu_vk.At.attachment_description_slice(attachments),
+        subpass_count: 1,
+        p_subpasses: bgpu_vk.At.subpass_description(subpass),
+    }
+    let mask: [u32; 1] = [k.multiview_mask]
+    let multiview = bgpu_vk.RenderPassMultiviewCreateInfo {
+        subpass_count: 1, p_view_masks: bgpu_vk.At.u32_slice(mask), correlation_mask_count: 1, p_correlation_masks: bgpu_vk.At.u32_slice(mask),
+    }
+    if k.multiview_mask != 0 { info.p_next = bgpu_vk.At.render_pass_multiview_create_info(multiview) }
+    c.raw.create_render_pass(info)?
+}
+
+/// The pass for `k`, made now if none has been.
+fn Context.make_render_pass(c: Context, r: Refs, k: RenderPassKey) -> bgpu_vk.RenderPass needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    std.sync.Shared.with_mutex(r.render_passes, |mut passes: Map<RenderPassKey, bgpu_vk.RenderPass>| -> bgpu_vk.RenderPass {
+        if passes.lookup(k) is .Some(pass) { return pass }
+        let pass = try { c.create_render_pass(k)? } catch { e => fail oom_error(e) }
+        passes.insert(k, pass)
+        pass
+    })
+}
+
+/// What a framebuffer is made for. Views are told apart by their ids, which are never used twice.
+@derive(Copy, Eq, Hash) struct FramebufferKey {
+    pass: u64 = 0
+    views: [u64; 17] = [0; 17]
+    count: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    layers: u32 = 0
+}
+
+/// A view of one slice of a 3D texture, which only this encoder uses.
+@derive(Copy, Eq, Hash) struct SliceKey { texture_id: u64, format: i32, mip_level: u32, depth_slice: u32 }
+
+@derive(Copy) struct IdentifiedView { raw: bgpu_vk.ImageView, id: u64 }

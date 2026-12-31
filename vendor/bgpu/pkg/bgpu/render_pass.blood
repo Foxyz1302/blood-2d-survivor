@@ -1,0 +1,167 @@
+/// Render passes.
+namespace bgpu
+
+/// A texture to draw on.
+@derive(Copy) pub struct RenderPassColorAttachment {
+    pub view: TextureView
+    /// The slice to draw on, if the view is 3D and only then.
+    pub depth_slice: Option<u32> = .None
+    /// Gets each pixel's samples as one.
+    pub resolve_target: Option<TextureView> = .None
+    pub ops: bgpu_types.Operations<bgpu_types.Color>
+}
+
+/// Without operations, the depth or the stencil is only read.
+@derive(Copy) pub struct RenderPassDepthStencilAttachment {
+    pub view: TextureView
+    pub depth_ops: Option<bgpu_types.Operations<f32>> = .None
+    pub stencil_ops: Option<bgpu_types.Operations<u32>> = .None
+}
+
+/// What [[CommandEncoder.begin_render_pass]] takes.
+pub struct RenderPassDescriptor {
+    pub label: str = ""
+    /// By the location of the outputs.
+    pub color_attachments: [Option<RenderPassColorAttachment>]
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment> = .None
+    pub timestamp_writes: Option<PassTimestampWrites> = .None
+    pub occlusion_query_set: Option<QuerySet> = .None
+    /// A bit for each layer of the attachments to draw to.
+    pub multiview_mask: Option<u32> = .None
+}
+
+/// Takes down draws. Its encoder takes nothing else until [[RenderPass.end]].
+pub linear struct RenderPass { priv core: bgpu_core.RenderPass, priv maps: Vec<DeferredMap> = [] }
+
+priv fn depth_channel(o: Option<bgpu_types.Operations<f32>>) -> bgpu_core.PassChannel<f32> {
+    let .Some(x) = o else { return bgpu_core.PassChannel { read_only: true } }
+    let load: bgpu_types.LoadOp<Option<f32>> = match x.load { .Clear(v) => .Clear(.Some(v)), .Load => .Load, .DontCare(t) => .DontCare(t) }
+    bgpu_core.PassChannel { load_op: .Some(load), store_op: .Some(x.store) }
+}
+
+priv fn stencil_channel(o: Option<bgpu_types.Operations<u32>>) -> bgpu_core.PassChannel<u32> {
+    let .Some(x) = o else { return bgpu_core.PassChannel { read_only: true } }
+    let load: bgpu_types.LoadOp<Option<u32>> = match x.load { .Clear(v) => .Clear(.Some(v)), .Load => .Load, .DontCare(t) => .DontCare(t) }
+    bgpu_core.PassChannel { load_op: .Some(load), store_op: .Some(x.store) }
+}
+
+/// Starts a pass. End it with [[RenderPass.end]].
+pub fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: RenderPassDescriptor) -> RenderPass {
+    // WebGPU allows no more than 8, and one that asks for more gets its error from the core.
+    let colors: [Option<bgpu_core.RenderPassColorAttachment>; 8] = [.None; 8]
+    let more: Vec<Option<bgpu_core.RenderPassColorAttachment>> = []
+    let count = desc.color_attachments.len()
+    for i in 0..count {
+        let c: Option<bgpu_core.RenderPassColorAttachment> = .None
+        if desc.color_attachments[i] is .Some(a) {
+            let resolve_target: Option<bgpu_core.TextureViewId> = if a.resolve_target is .Some(r) { .Some(r.id) } else { .None }
+            c = .Some(bgpu_core.RenderPassColorAttachment { view: a.view.id, depth_slice: a.depth_slice, resolve_target, load: a.ops.load, store: a.ops.store })
+        }
+        if count <= 8 { colors[i] = c } else { more.push(c) }
+    }
+    let depth: Option<bgpu_core.RenderPassDepthStencilAttachment> = .None
+    if desc.depth_stencil_attachment is .Some(a) { depth = .Some(bgpu_core.RenderPassDepthStencilAttachment { view: a.view.id, depth: depth_channel(a.depth_ops), stencil: stencil_channel(a.stencil_ops) }) }
+    let occlusion: Option<bgpu_core.QuerySetId> = if desc.occlusion_query_set is .Some(q) { .Some(q.id) } else { .None }
+    let timestamp_writes = core_timestamps(desc.timestamp_writes)
+    if count > 8 {
+        return RenderPass { core: e.core.begin_render_pass(bgpu_core.RenderPassDescriptor {
+            label: desc.label, color_attachments: more, depth_stencil_attachment: depth, timestamp_writes, occlusion_query_set: occlusion, multiview_mask: desc.multiview_mask,
+        }) }
+    }
+    RenderPass { core: e.core.begin_render_pass(bgpu_core.RenderPassDescriptor {
+        label: desc.label, color_attachments: colors[0..count], depth_stencil_attachment: depth, timestamp_writes, occlusion_query_set: occlusion, multiview_mask: desc.multiview_mask,
+    }) }
+}
+
+/// Ends the pass, and lets its encoder go on.
+pub fn RenderPass.end(move p: RenderPass, mut e: CommandEncoder) needs { Gpu, std.Log } {
+    let RenderPass { core, maps } = move p
+    e.defer_maps(maps)
+    core.end(mut e.core)
+    bgpu_core.RenderPass.close(move core)
+}
+
+/// The pipeline of the draws that come after.
+@inline(always) pub fn RenderPass.set_pipeline(mut p: RenderPass, pipeline: RenderPipeline) { p.core.set_pipeline(pipeline.id) }
+/// `offsets` has one for each binding of the group with a dynamic offset, by increasing binding.
+@inline(always) pub fn RenderPass.set_bind_group(mut p: RenderPass, index: u32, group: BindGroup, offsets: [u32] = NO_OFFSETS) { p.core.set_bind_group(index, .Some(group.id), offsets) }
+pub fn RenderPass.unset_bind_group(mut p: RenderPass, index: u32) { p.core.set_bind_group(index, .None, NO_OFFSETS) }
+/// Without a size it takes all from `offset` on.
+@inline(always) pub fn RenderPass.set_vertex_buffer(mut p: RenderPass, slot: u32, buffer: Buffer, offset: u64 = 0, size: Option<u64> = .None) { p.core.set_vertex_buffer(slot, .Some(buffer.id), offset, size) }
+pub fn RenderPass.unset_vertex_buffer(mut p: RenderPass, slot: u32) { p.core.set_vertex_buffer(slot, .None, 0, .None) }
+/// Where the indexed draws that come after take their indices from.
+@inline(always) pub fn RenderPass.set_index_buffer(mut p: RenderPass, buffer: Buffer, format: bgpu_types.IndexFormat, offset: u64 = 0, size: Option<u64> = .None) { p.core.set_index_buffer(buffer.id, format, offset, size) }
+/// `offset` and the length of `data` are multiples of 4.
+@inline pub fn RenderPass.set_immediates(mut p: RenderPass, offset: u32, data: [u8]) { p.core.set_immediates(offset, data) }
+/// What `BlendFactor.Constant` stands for.
+pub fn RenderPass.set_blend_constant(mut p: RenderPass, color: bgpu_types.Color) { p.core.set_blend_constant(color) }
+/// What the stencil is compared with, and what `StencilOperation.Replace` writes. At first 0.
+pub fn RenderPass.set_stencil_reference(mut p: RenderPass, reference: u32) { p.core.set_stencil_reference(reference) }
+/// Where on the target the picture goes. At first, on all of it.
+pub fn RenderPass.set_viewport(mut p: RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) { p.core.set_viewport(x, y, w, h, min_depth, max_depth) }
+/// Nothing is drawn outside of this rectangle.
+pub fn RenderPass.set_scissor_rect(mut p: RenderPass, x: u32, y: u32, width: u32, height: u32) { p.core.set_scissor_rect(x, y, width, height) }
+
+@inline(always)
+pub fn RenderPass.draw(mut p: RenderPass, vertices: std.Range, instances: std.Range = 0..1) {
+    let (first_vertex, vertex_count) = span(vertices)
+    let (first_instance, instance_count) = span(instances)
+    p.core.draw(vertex_count, instance_count, first_vertex, first_instance)
+}
+/// `base_vertex` is added to each index.
+@inline(always)
+pub fn RenderPass.draw_indexed(mut p: RenderPass, indices: std.Range, base_vertex: i32 = 0, instances: std.Range = 0..1) {
+    let (first_index, index_count) = span(indices)
+    let (first_instance, instance_count) = span(instances)
+    p.core.draw_indexed(index_count, instance_count, first_index, base_vertex, first_instance)
+}
+/// Needs `Features.EXPERIMENTAL_MESH_SHADER`.
+@inline pub fn RenderPass.draw_mesh_tasks(mut p: RenderPass, x: u32, y: u32, z: u32) { p.core.draw_mesh_tasks(x, y, z) }
+
+/// The same with the numbers in a buffer: see `bgpu_types.DrawIndirectArgs` and `DrawIndexedIndirectArgs`.
+pub fn RenderPass.draw_indirect(mut p: RenderPass, buffer: Buffer, offset: u64 = 0) { p.core.draw_indirect(.Draw, buffer.id, offset) }
+/// With indices.
+pub fn RenderPass.draw_indexed_indirect(mut p: RenderPass, buffer: Buffer, offset: u64 = 0) { p.core.draw_indirect(.DrawIndexed, buffer.id, offset) }
+/// Of mesh shaders.
+pub fn RenderPass.draw_mesh_tasks_indirect(mut p: RenderPass, buffer: Buffer, offset: u64 = 0) { p.core.draw_indirect(.DrawMeshTasks, buffer.id, offset) }
+/// `count` draws whose numbers follow each other.
+pub fn RenderPass.multi_draw_indirect(mut p: RenderPass, buffer: Buffer, offset: u64, count: u32) { p.core.multi_draw_indirect(.Draw, buffer.id, offset, count) }
+/// With indices.
+pub fn RenderPass.multi_draw_indexed_indirect(mut p: RenderPass, buffer: Buffer, offset: u64, count: u32) { p.core.multi_draw_indirect(.DrawIndexed, buffer.id, offset, count) }
+/// Of mesh shaders.
+pub fn RenderPass.multi_draw_mesh_tasks_indirect(mut p: RenderPass, buffer: Buffer, offset: u64, count: u32) { p.core.multi_draw_indirect(.DrawMeshTasks, buffer.id, offset, count) }
+/// As many as another buffer says, up to `max_count`. Needs `Features.MULTI_DRAW_INDIRECT_COUNT`.
+pub fn RenderPass.multi_draw_indirect_count(mut p: RenderPass, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) {
+    p.core.multi_draw_indirect_count(.Draw, buffer.id, offset, count_buffer.id, count_offset, max_count)
+}
+/// With indices.
+pub fn RenderPass.multi_draw_indexed_indirect_count(mut p: RenderPass, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) {
+    p.core.multi_draw_indirect_count(.DrawIndexed, buffer.id, offset, count_buffer.id, count_offset, max_count)
+}
+/// Of mesh shaders.
+pub fn RenderPass.multi_draw_mesh_tasks_indirect_count(mut p: RenderPass, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) {
+    p.core.multi_draw_indirect_count(.DrawMeshTasks, buffer.id, offset, count_buffer.id, count_offset, max_count)
+}
+
+/// Runs what was recorded before. What was set in the pass is forgotten.
+pub fn RenderPass.execute_bundles(mut p: RenderPass, bundles: [RenderBundle]) {
+    let ids: Vec<bgpu_core.RenderBundleId> = [b.id for b in bundles]
+    p.core.execute_bundles(ids)
+}
+
+/// Debuggers show what comes until [[RenderPass.pop_debug_group]] as one.
+pub fn RenderPass.push_debug_group(mut p: RenderPass, label: str) { p.core.push_debug_group(label) }
+/// Ends the last group that was pushed in this pass.
+pub fn RenderPass.pop_debug_group(mut p: RenderPass) { p.core.pop_debug_group() }
+/// Leaves a name at this point for debuggers.
+pub fn RenderPass.insert_debug_marker(mut p: RenderPass, label: str) { p.core.insert_debug_marker(label) }
+/// Needs `Features.TIMESTAMP_QUERY_INSIDE_PASSES`.
+pub fn RenderPass.write_timestamp(mut p: RenderPass, set: QuerySet, index: u32) { p.core.write_timestamp(set.id, index) }
+/// Counts the samples that pass all tests until it ends, in the pass's `occlusion_query_set`.
+pub fn RenderPass.begin_occlusion_query(mut p: RenderPass, index: u32) { p.core.begin_occlusion_query(index) }
+/// Writes the count down.
+pub fn RenderPass.end_occlusion_query(mut p: RenderPass) { p.core.end_occlusion_query() }
+/// Counts what `QueryType.PipelineStatistics` says until it ends. Needs `Features.PIPELINE_STATISTICS_QUERY`.
+pub fn RenderPass.begin_pipeline_statistics_query(mut p: RenderPass, set: QuerySet, index: u32) { p.core.begin_pipeline_statistics_query(set.id, index) }
+/// Writes the counts down.
+pub fn RenderPass.end_pipeline_statistics_query(mut p: RenderPass) { p.core.end_pipeline_statistics_query() }

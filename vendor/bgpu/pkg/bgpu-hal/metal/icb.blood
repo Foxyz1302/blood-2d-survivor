@@ -1,0 +1,385 @@
+/// Indirect command buffers: many indirect draws in one call.
+///
+/// Metal has no call for several indirect draws. Up to `MIN_DRAWS` a loop is as good. From there on a compute shader reads the
+/// arguments and writes a buffer of commands, which the pass runs as one. The pass is recorded first, and what writes the
+/// buffer goes in a command buffer that runs before it: see `encode_deferred_multi_draws`.
+namespace bgpu_hal.metal
+
+/// From here on the buffer is cheaper than the loop, as wgpu measured on five GPUs of Apple's.
+const MIN_DRAWS: u32 = 512
+/// The most memory one buffer may take. Larger draws are a loop.
+const MAX_ICB_BYTES: u64 = 64 << 20
+/// What is kept to be used again: how many, how much, and for how long, in nanoseconds.
+priv const POOL_ENTRIES: u64 = 8
+priv const POOL_BYTES: u64 = 128 << 20
+priv const POOL_IDLE: u64 = 2_000_000_000
+
+/// The kinds of draws, each with a shader of its own.
+const ICB_DRAW: u64 = 0
+const ICB_INDEXED_16: u64 = 1
+const ICB_INDEXED_32: u64 = 2
+const ICB_MESH: u64 = 3
+
+/// A shader that writes commands, with references to both objects. Zero if the device cannot do its kind.
+@derive(Copy) struct IcbShader { function: bgpu_metal.MTLFunction = bgpu_metal.MTLFunction {}, pipeline: bgpu_metal.MTLComputePipelineState = bgpu_metal.MTLComputePipelineState {}, bytes_per_command: u64 = 1 }
+
+/// None of its shaders is there if the device does not do it.
+@derive(Copy) struct Icb { shaders: [IcbShader; 4] = [IcbShader {}; 4] }
+
+@inline fn Icb.has(i: Icb, kind: u64) -> bool { !i.shaders[kind].pipeline.is_null() }
+
+/// A buffer of commands, and one that leads the shader to it. It has a reference to both.
+@derive(Copy) struct IcbAllocation { icb: bgpu_metal.MTLIndirectCommandBuffer, arguments: bgpu_metal.MTLBuffer, type_: u64, capacity: u32, bytes: u64, idle_since: u64 = 0 }
+
+/// Draws that a pass runs and nothing has written yet.
+@derive(Copy) struct IcbRequest { kind: u64, allocation: IcbAllocation, args: u64, args_offset: u64, count: u32, primitive: u32, indices: u64 = 0, indices_offset: u64 = 0, sizes: [u32; 6] = [0; 6] }
+
+fn IcbAllocation.release(a: IcbAllocation, o: bgpu_metal.Objc) needs { bgpu_hal.Gpu } {
+    o.release(a.icb.raw)
+    o.release(a.arguments.raw)
+}
+
+fn Icb.release(i: Icb, o: bgpu_metal.Objc) needs { bgpu_hal.Gpu } {
+    for k in 0..4 {
+        o.release(i.shaders[k].function.raw)
+        o.release(i.shaders[k].pipeline.raw)
+    }
+}
+
+/// Both kinds of indexed draws are one type of command.
+@inline priv fn command_type(kind: u64) -> bgpu_metal.MTLIndirectCommandType {
+    match kind {
+        0 => bgpu_metal.MTLIndirectCommandType.Draw,
+        3 => bgpu_metal.MTLIndirectCommandType.DrawMeshThreadgroups,
+        _ => bgpu_metal.MTLIndirectCommandType.DrawIndexed,
+    }
+}
+
+/// A buffer for `count` commands that take the pipeline and the buffers of the pass, or null.
+priv fn Context.new_icb(c: Context, kind: u64, count: u64) -> bgpu_metal.MTLIndirectCommandBuffer needs { bgpu_hal.Gpu } {
+    let o = c.objc.clone()
+    let how = bgpu_metal.MTLIndirectCommandBufferDescriptor.new(o)
+    how.set_inherit_pipeline_state(o, true)
+    how.set_inherit_buffers(o, true)
+    how.set_command_types(o, command_type(kind))
+    if kind == ICB_MESH {
+        how.set_max_fragment_buffer_bind_count(o, MAX_BUFFERS.to_u64())
+        how.set_max_object_buffer_bind_count(o, MAX_BUFFERS.to_u64())
+        how.set_max_mesh_buffer_bind_count(o, MAX_BUFFERS.to_u64())
+    } else {
+        how.set_max_vertex_buffer_bind_count(o, MAX_BUFFERS.to_u64())
+        how.set_max_fragment_buffer_bind_count(o, 0)
+    }
+    let icb = c.device.new_indirect_command_buffer(o, how, count, bgpu_metal.MTLResourceOptions.StorageModePrivate)
+    o.release(how.raw)
+    icb
+}
+
+/// A buffer that leads `function` to `icb`, or null.
+priv fn Context.new_icb_arguments(c: Context, function: bgpu_metal.MTLFunction, icb: bgpu_metal.MTLIndirectCommandBuffer) -> bgpu_metal.MTLBuffer needs { bgpu_hal.Gpu } {
+    let o = c.objc.clone()
+    let encoder = function.new_argument_encoder_with_buffer_index(o, 0)
+    let buffer = c.device.new_buffer_with_length_options(o, encoder.encoded_length(o), bgpu_metal.MTLResourceOptions.StorageModeShared)
+    encoder.set_argument_buffer_offset(o, buffer, 0)
+    encoder.set_indirect_command_buffer_at_index(o, icb, 0)
+    o.release(encoder.raw)
+    buffer
+}
+
+priv fn Context.icb_shader(c: Context, library: bgpu_metal.MTLLibrary, name: str, kind: u64) -> IcbShader needs { bgpu_hal.Gpu } {
+    let o = c.objc.clone()
+    let s = bgpu_metal.NSString.of(o, name)
+    let function = library.new_function_with_name(o, s)
+    o.release(s.raw)
+    if function.is_null() { return IcbShader {} }
+    let error = bgpu_metal.NSError {}
+    let pipeline = c.device.new_compute_pipeline_state_with_function_error(o, function, mut error)
+    // Nothing says how much a command takes until there is a buffer.
+    let sample = c.new_icb(kind, 512)
+    if pipeline.is_null() || sample.is_null() {
+        o.release(function.raw)
+        o.release(pipeline.raw)
+        o.release(sample.raw)
+        return IcbShader {}
+    }
+    let bytes = std.num.max((sample.allocated_size(o) + 511) / 512, 1)
+    o.release(sample.raw)
+    IcbShader { function, pipeline, bytes_per_command: bytes }
+}
+
+/// Makes the shaders, if the device draws with them as it should.
+fn Context.create_icb(c: Context) -> Icb needs { bgpu_hal.Gpu, std.Log } {
+    let i = Icb {}
+    if !c.caps.indirect_buffers { return i }
+    if !c.draws_with_icb() {
+        std.Log.debug("Metal did not execute the render ICB probe correctly, so multi-draws will use the per-draw loop")
+        return i
+    }
+    let library = try { c.compile(ICB_SHADER, false)? } catch { e => {
+        std.Log.error("failed to compile Metal ICB generation shader: ${e.why}")
+        return i
+    } }
+    i.shaders[ICB_DRAW] = c.icb_shader(library, "bgpu_generate_mdi_icb", ICB_DRAW)
+    i.shaders[ICB_INDEXED_16] = c.icb_shader(library, "bgpu_generate_indexed_mdi_icb_u16", ICB_INDEXED_16)
+    i.shaders[ICB_INDEXED_32] = c.icb_shader(library, "bgpu_generate_indexed_mdi_icb_u32", ICB_INDEXED_32)
+    c.objc.release(library.raw)
+    if c.caps.indirect_mesh {
+        let of_meshes = try { c.compile(ICB_MESH_SHADER, false)? } catch { Refused { .. } => return i }
+        i.shaders[ICB_MESH] = c.icb_shader(of_meshes, "bgpu_generate_mesh_mdi_icb", ICB_MESH)
+        c.objc.release(of_meshes.raw)
+    }
+    i
+}
+
+/// Draws one pixel with a command that a shader wrote, and looks at it. Some devices say they can and draw nothing.
+priv fn Context.draws_with_icb(c: Context) -> bool needs { bgpu_hal.Gpu, std.Log } {
+    let o = c.objc.clone()
+    let library = try { c.compile(ICB_PROBE_SHADER, false)? } catch { e => {
+        std.Log.debug("Metal render ICB probe shader compilation failed: ${e.why}")
+        return false
+    } }
+    let names = ["probe_vertex", "probe_fragment", "probe_generate"]
+    let functions: [bgpu_metal.MTLFunction; 3] = [bgpu_metal.MTLFunction {}; 3]
+    for i in 0..3 {
+        let s = bgpu_metal.NSString.of(o, names[i])
+        functions[i] = library.new_function_with_name(o, s)
+        o.release(s.raw)
+    }
+    let error = bgpu_metal.NSError {}
+    let generate = c.device.new_compute_pipeline_state_with_function_error(o, functions[2], mut error)
+    let p = bgpu_metal.MTLRenderPipelineDescriptor.new(o)
+    p.set_vertex_function(o, functions[0])
+    p.set_fragment_function(o, functions[1])
+    p.set_support_indirect_command_buffers(o, true)
+    p.color_attachments(o).object_at_indexed_subscript(o, 0).set_pixel_format(o, bgpu_metal.MTLPixelFormat.RGBA8Unorm)
+    let pipeline = c.device.new_render_pipeline(o, p, mut error)
+    let t = bgpu_metal.MTLTextureDescriptor.new(o)
+    t.set_texture_type(o, bgpu_metal.MTLTextureType.Type2D)
+    t.set_pixel_format(o, bgpu_metal.MTLPixelFormat.RGBA8Unorm)
+    t.set_width(o, 1)
+    t.set_height(o, 1)
+    t.set_storage_mode(o, bgpu_metal.MTLStorageMode.Private)
+    t.set_usage(o, bgpu_metal.MTLTextureUsage.RenderTarget)
+    let texture = c.device.new_texture_with_descriptor(o, t)
+    let shared = bgpu_metal.MTLResourceOptions.StorageModeShared
+    // Two corners are far out, so that one triangle covers it all. And red.
+    let positions: [u32; 6] = [(0.0 - 1.0f32).to_bits(), (0.0 - 1.0f32).to_bits(), 3.0f32.to_bits(), (0.0 - 1.0f32).to_bits(), (0.0 - 1.0f32).to_bits(), 3.0f32.to_bits()]
+    let color: [u32; 4] = [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()]
+    let vertices = c.device.new_buffer_with_bytes_length_options(o, positions, 24, shared)
+    let colors = c.device.new_buffer_with_bytes_length_options(o, color, 16, shared)
+    let pixels = c.device.new_buffer_with_length_options(o, 256, shared)
+    let icb = c.new_icb(ICB_DRAW, 1)
+    let arguments = if functions[2].is_null() || icb.is_null() { bgpu_metal.MTLBuffer {} } else { c.new_icb_arguments(functions[2], icb) }
+    let queue = c.device.new_command_queue(o)
+    let made: [u64; 12] = [generate.raw, pipeline.raw, texture.raw, vertices.raw, colors.raw, pixels.raw, icb.raw, arguments.raw, queue.raw, functions[0].raw, functions[1].raw, functions[2].raw]
+    let is_red = false
+    let is_whole = true
+    for i in 0..made.len() { if made[i] == 0 { is_whole = false } }
+    if is_whole {
+        let r = bgpu_metal.MTLResource { raw: icb.raw }
+        let one = bgpu_metal.MTLSize { width: 1, height: 1, depth: 1 }
+        let only = bgpu_metal.NSRange { location: 0, length: 1 }
+        let commands = queue.command_buffer(o)
+        let compute = commands.compute_command_encoder(o)
+        compute.set_compute_pipeline_state(o, generate)
+        compute.set_buffer_offset_at_index(o, arguments, 0, 0)
+        compute.use_resource_usage(o, r, bgpu_metal.MTLResourceUsage.Write)
+        compute.dispatch(o, one, one)
+        compute.end_encoding(o)
+        if c.caps.optimize_icb {
+            let blit = commands.blit_command_encoder(o)
+            blit.optimize_indirect_command_buffer_with_range(o, icb, only)
+            blit.end_encoding(o)
+        }
+        let pass = bgpu_metal.MTLRenderPassDescriptor.new(o)
+        let at = pass.color_attachments(o).object_at_indexed_subscript(o, 0)
+        at.set_texture(o, texture)
+        at.set_load_action(o, bgpu_metal.MTLLoadAction.Clear)
+        at.set_store_action(o, bgpu_metal.MTLStoreAction.Store)
+        let render = commands.render_command_encoder_with_descriptor(o, pass)
+        o.release(pass.raw)
+        render.set_render_pipeline_state(o, pipeline)
+        render.set_vertex_buffer_offset_at_index(o, vertices, 0, 30)
+        render.set_fragment_buffer_offset_at_index(o, colors, 0, 0)
+        render.use_resource_usage(o, r, bgpu_metal.MTLResourceUsage.Read)
+        render.execute_commands_in_buffer_with_range(o, icb, only)
+        render.end_encoding(o)
+        let back = commands.blit_command_encoder(o)
+        back.copy_texture_to_buffer(o, texture, 0, 0, bgpu_metal.MTLOrigin {}, one, pixels, 0, 256, 256, bgpu_metal.MTLBlitOption.None)
+        back.end_encoding(o)
+        commands.commit(o)
+        commands.wait_until_completed(o)
+        let first: [u64; 1] = [0]
+        pixels.contents(o).read_words(mut first)
+        is_red = commands.status(o) == bgpu_metal.MTLCommandBufferStatus.Completed && first[0] & 0xFFFF_FFFF == 0xFF00_00FF
+    }
+    for i in 0..made.len() { o.release(made[i]) }
+    o.release(p.raw)
+    o.release(t.raw)
+    o.release(library.raw)
+    is_red
+}
+
+/// Takes the smallest buffer that is kept and has room.
+priv fn Line.take_icb(mut l: Line, type_: u64, count: u32) -> Option<IcbAllocation> {
+    let best: Option<u64> = .None
+    for i in 0..l.icbs.len() {
+        if l.icbs[i].type_ != type_ || l.icbs[i].capacity < count { continue }
+        if best is .Some(b) && l.icbs[b].capacity <= l.icbs[i].capacity { continue }
+        best = .Some(i)
+    }
+    let .Some(at) = best else { return .None }
+    let found = l.icbs[at]
+    bgpu_hal.take_at(mut l.icbs, at)
+    .Some(found)
+}
+
+/// Gives up the buffers nobody used for a while.
+fn Line.drop_idle_icbs(mut l: Line, c: Context) needs { bgpu_hal.Gpu } {
+    if l.icbs.is_empty() { return }
+    let now = c.clock.read()
+    let i: u64 = 0
+    while i < l.icbs.len() {
+        if now - std.num.min(now, l.icbs[i].idle_since) < POOL_IDLE {
+            i += 1
+            continue
+        }
+        l.icbs[i].release(c.objc)
+        bgpu_hal.take_at(mut l.icbs, i)
+    }
+}
+
+/// Keeps a buffer that the GPU is done with, and the largest of the others.
+fn Line.give_icb(mut l: Line, a: IcbAllocation, c: Context) needs { bgpu_hal.Gpu } {
+    l.drop_idle_icbs(c)
+    loop {
+        let total = a.bytes
+        let smallest: u64 = 0
+        for i in 0..l.icbs.len() {
+            total += l.icbs[i].bytes
+            if l.icbs[i].bytes < l.icbs[smallest].bytes { smallest = i }
+        }
+        if l.icbs.len() < POOL_ENTRIES && total <= POOL_BYTES { break () }
+        if l.icbs.is_empty() || l.icbs[smallest].bytes >= a.bytes {
+            a.release(c.objc)
+            return
+        }
+        l.icbs[smallest].release(c.objc)
+        bgpu_hal.take_at(mut l.icbs, smallest)
+    }
+    let kept = a
+    kept.idle_since = c.clock.read()
+    l.icbs.push(kept)
+}
+
+/// Records draws as one call, and notes what must be written before it. Whether it did: if not, the caller has to loop.
+fn CommandEncoder.defer_multi_draw(mut e: CommandEncoder, kind: u64, buffer: bgpu_hal.Buffer, offset: u64, count: u32) -> bool needs { bgpu_hal.Gpu } {
+    if count < MIN_DRAWS || !e.icb.has(kind) || e.pass.pipeline.icb_raw == 0 { return false }
+    let o = e.c.objc.clone()
+    let shader = e.icb.shaders[kind]
+    let most = std.num.min(MAX_ICB_BYTES / shader.bytes_per_command, 0xFFFF_FFFF).to_u32()
+    if count > most { return false }
+    let type_ = command_type(kind).raw
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let allocation = match std.sync.Shared.with_mutex(e.line, |mut l: Line| -> Option<IcbAllocation> { l.take_icb(type_, count) }) {
+        .Some(a) => a,
+        .None => {
+            let capacity: u32 = MIN_DRAWS
+            while capacity < count && capacity < 0x8000_0000 { capacity *= 2 }
+            capacity = std.num.min(std.num.max(capacity, count), most)
+            let icb = e.c.new_icb(kind, capacity.to_u64())
+            if icb.is_null() { return false }
+            let arguments = e.c.new_icb_arguments(shader.function, icb)
+            if arguments.is_null() {
+                o.release(icb.raw)
+                return false
+            }
+            IcbAllocation { icb, arguments, type_, capacity, bytes: icb.allocated_size(o) + arguments.allocated_size(o) }
+        }
+    }
+    let p = e.pass.pipeline
+    let r = IcbRequest { kind, allocation, args: buffer.raw, args_offset: offset, count, primitive: p.primitive.to_u32() }
+    e.render.set_render_pipeline_state(o, bgpu_metal.MTLRenderPipelineState { raw: p.icb_raw })
+    e.render.use_resource_usage(o, bgpu_metal.MTLResource { raw: allocation.icb.raw }, bgpu_metal.MTLResourceUsage.Read)
+    if kind == ICB_INDEXED_16 || kind == ICB_INDEXED_32 {
+        r.indices = e.pass.index_buffer
+        r.indices_offset = e.pass.index_offset
+        e.render.use_resource_usage_stages(o, bgpu_metal.MTLResource { raw: r.indices }, bgpu_metal.MTLResourceUsage.Read, bgpu_metal.MTLRenderStages.Vertex)
+    }
+    if kind == ICB_MESH {
+        let (a, b) = (p.group_size, p.mesh_group_size)
+        r.sizes = [a.width.to_u32(), a.height.to_u32(), a.depth.to_u32(), b.width.to_u32(), b.height.to_u32(), b.depth.to_u32()]
+    }
+    e.render.execute_commands_in_buffer_with_range(o, allocation.icb, bgpu_metal.NSRange { location: 0, length: count.to_u64() })
+    e.render.set_render_pipeline_state(o, bgpu_metal.MTLRenderPipelineState { raw: p.raw })
+    e.deferred.push(r)
+    true
+}
+
+/// Records what writes the buffers of the draws that were put off.
+fn CommandEncoder.encode_deferred_multi_draws(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.deferred.is_empty() { return }
+    e.leave_structures()
+    e.leave_blit()
+    let o = e.c.objc.clone()
+    let pool = o.open_pool()
+    let compute = e.raw.compute_command_encoder(o)
+    for r in e.deferred {
+        let shader = e.icb.shaders[r.kind]
+        compute.set_compute_pipeline_state(o, shader.pipeline)
+        compute.set_buffer_offset_at_index(o, r.allocation.arguments, 0, 0)
+        compute.set_buffer_offset_at_index(o, bgpu_metal.MTLBuffer { raw: r.args }, r.args_offset, 1)
+        let primitive: [u32; 1] = [r.primitive]
+        let count: [u32; 1] = [r.count]
+        match r.kind {
+            0 => {
+                compute.set_bytes_length_at_index(o, primitive, 4, 2)
+                compute.set_bytes_length_at_index(o, count, 4, 3)
+            }
+            3 => {
+                compute.set_bytes_length_at_index(o, r.sizes, 24, 2)
+                compute.set_bytes_length_at_index(o, count, 4, 3)
+            }
+            _ => {
+                compute.set_buffer_offset_at_index(o, bgpu_metal.MTLBuffer { raw: r.indices }, r.indices_offset, 2)
+                compute.set_bytes_length_at_index(o, primitive, 4, 3)
+                compute.set_bytes_length_at_index(o, count, 4, 4)
+            }
+        }
+        compute.use_resource_usage(o, bgpu_metal.MTLResource { raw: r.allocation.icb.raw }, bgpu_metal.MTLResourceUsage.Write)
+        let width = std.num.max(shader.pipeline.thread_execution_width(o), 1)
+        compute.dispatch(o, bgpu_metal.MTLSize { width: (r.count.to_u64() + width - 1) / width, height: 1, depth: 1 }, bgpu_metal.MTLSize { width, height: 1, depth: 1 })
+    }
+    compute.end_encoding(o)
+    if e.c.caps.optimize_icb {
+        let blit = e.raw.blit_command_encoder(o)
+        for r in e.deferred { blit.optimize_indirect_command_buffer_with_range(o, r.allocation.icb, bgpu_metal.NSRange { location: 0, length: r.count.to_u64() }) }
+        blit.end_encoding(o)
+    }
+    o.close_pool(move pool)
+    for r in e.deferred { e.written.push(r.allocation) }
+    e.deferred.clear()
+}
+
+/// Gives up the buffers of what will never run.
+fn CommandEncoder.drop_deferred(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    for r in e.deferred { r.allocation.release(e.c.objc) }
+    for a in e.written { a.release(e.c.objc) }
+    e.deferred.clear()
+    e.written.clear()
+}
+
+/// Puts back the buffers that the command buffer `raw` wrote.
+fn CommandEncoder.give_back_icbs(mut e: CommandEncoder, raw: u64) needs { bgpu_hal.Gpu } {
+    let i: u64 = 0
+    while i < e.held.len() {
+        if e.held[i].0 != raw {
+            i += 1
+            continue
+        }
+        let a = e.held[i].1
+        std.sync.Shared.with_mutex(e.line, |mut l: Line| { l.give_icb(a, e.c) })
+        bgpu_hal.take_at(mut e.held, i)
+    }
+}

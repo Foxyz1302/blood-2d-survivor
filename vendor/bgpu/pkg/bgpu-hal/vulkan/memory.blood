@@ -1,0 +1,280 @@
+/// Memory for buffers and images, in large blocks because drivers allow only so many. Ported from `gpu-allocator` 0.28
+/// (Traverse Research, MIT or Apache-2.0).
+namespace bgpu_hal.vulkan
+
+const MB: u64 = 1024 * 1024
+
+/// How large blocks are. Each type of memory starts with small ones, and doubles them up to the largest.
+@derive(Copy) struct AllocationSizes { min_device: u64, max_device: u64, min_host: u64, max_host: u64 }
+
+fn AllocationSizes.from_memory_hints(hints: bgpu_types.MemoryHints) -> AllocationSizes needs { std.Log } {
+    match hints {
+        .Performance => AllocationSizes { min_device: 128 * MB, max_device: 256 * MB, min_host: 64 * MB, max_host: 128 * MB },
+        .MemoryUsage => AllocationSizes { min_device: 8 * MB, max_device: 64 * MB, min_host: 4 * MB, max_host: 32 * MB },
+        .Manual { suballocated_device_memory_block_size: size } => AllocationSizes {
+            min_device: adjust_block_size(size.start, "Device"),
+            max_device: adjust_block_size(size.end, "Device"),
+            min_host: adjust_block_size(size.start / 2, "Host"),
+            max_host: adjust_block_size(size.end / 2, "Host"),
+        }.ordered(),
+    }
+}
+
+/// For memory that is soon given back. The last block of a type is never freed, so the first ones are smaller.
+fn AllocationSizes.for_transient(s: AllocationSizes) -> AllocationSizes needs { std.Log } {
+    AllocationSizes {
+        min_device: adjust_block_size(s.min_device / 4, "Device"), max_device: s.max_device,
+        min_host: adjust_block_size(s.min_host / 4, "Host"), max_host: s.max_host,
+    }.ordered()
+}
+
+priv fn AllocationSizes.ordered(s: AllocationSizes) -> AllocationSizes {
+    AllocationSizes { min_device: s.min_device, max_device: std.num.max(s.max_device, s.min_device), min_host: s.min_host, max_host: std.num.max(s.max_host, s.min_host) }
+}
+
+/// From 4 to 256 MB, in steps of 4.
+priv fn adjust_block_size(size: u64, kind: str) -> u64 needs { std.Log } {
+    let s = std.num.clamp(size, 4 * MB, 256 * MB)
+    if s % (4 * MB) == 0 { return s }
+    let rounded = (s / (4 * MB) + 1) * 4 * MB
+    std.Log.warn("$kind memory block size must be a multiple of 4MB, clamping to ${rounded / MB}MB")
+    rounded
+}
+
+/// The size of the next block of a type that already has `count`.
+fn AllocationSizes.block_size(s: AllocationSizes, is_host: bool, count: u32) -> u64 {
+    let shift = std.num.min(count, 7)
+    if is_host { std.num.min(s.min_host << shift, s.max_host) } else { std.num.min(s.min_device << shift, s.max_device) }
+}
+
+@derive(Copy, Eq) enum MemoryLocation { GpuOnly, CpuToGpu, GpuToCpu }
+
+fn MemoryLocation.preferred(l: MemoryLocation) -> bgpu_vk.MemoryPropertyFlags {
+    match l {
+        .GpuOnly => bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL,
+        .CpuToGpu => bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE.or(bgpu_vk.MemoryPropertyFlags.HOST_COHERENT).or(bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL),
+        .GpuToCpu => bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE.or(bgpu_vk.MemoryPropertyFlags.HOST_COHERENT).or(bgpu_vk.MemoryPropertyFlags.HOST_CACHED),
+    }
+}
+
+fn MemoryLocation.required(l: MemoryLocation) -> bgpu_vk.MemoryPropertyFlags {
+    match l {
+        .GpuOnly => bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL,
+        .CpuToGpu | .GpuToCpu => bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE.or(bgpu_vk.MemoryPropertyFlags.HOST_COHERENT),
+    }
+}
+
+/// Memory of the driver, all mapped if it can be. One without memory is a free place in the list of a type.
+struct Block {
+    memory: bgpu_vk.DeviceMemory
+    size: u64
+    mapped: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+    /// Made for one allocation too large for a block that others share.
+    is_personal: bool
+    list: FreeList
+}
+
+struct MemoryType { properties: bgpu_vk.MemoryPropertyFlags, heap_size: u64, blocks: Vec<Block> = [], shared_blocks: u32 = 0 }
+
+/// What a buffer or image is bound to.
+@derive(Copy) struct Allocation {
+    memory: bgpu_vk.DeviceMemory = bgpu_vk.DeviceMemory {}
+    offset: u64 = 0
+    size: u64 = 0
+    /// Null if the CPU cannot reach it.
+    mapped: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+    is_coherent: bool = false
+    ty: u32 = 0
+    block: u32 = 0
+    chunk: u32 = 0
+    /// Buffers are linear, and images are not.
+    is_image: bool = false
+    /// The caller made this memory, for one resource alone.
+    is_dedicated: bool = false
+}
+
+struct Allocator {
+    types: Vec<MemoryType>
+    granularity: u64
+    addressable: bool
+    sizes: AllocationSizes
+    allocations: bgpu_hal.Slab<Allocation>
+}
+
+@derive(Eq) enum AllocationError { OutOfMemory, FailedToMap(str), NoCompatibleMemoryType, InvalidRequest, Internal(str) }
+
+@cold fn AllocationError.to_device(e: AllocationError) -> bgpu_hal.DeviceError needs { std.Log } {
+    match e {
+        .OutOfMemory => return .OutOfMemory,
+        .FailedToMap(why) => std.Log.error("gpu-allocator: Failed to map: $why"),
+        .NoCompatibleMemoryType => std.Log.error("gpu-allocator: No Compatible Memory Type Found"),
+        .InvalidRequest => std.Log.error("gpu-allocator: Invalid Allocation Creation Description"),
+        .Internal(why) => std.Log.error("gpu-allocator: Internal Error: $why"),
+    }
+    .Lost
+}
+
+/// `granularity` is how far apart buffers and images must be, and `addressable` says whether shaders use addresses.
+fn Allocator.new(m: bgpu_vk.PhysicalDeviceMemoryProperties, granularity: u64, addressable: bool, sizes: AllocationSizes) -> Allocator {
+    let types: Vec<MemoryType> = []
+    for i in 0..m.memory_type_count.to_u64() {
+        let t = m.memory_types[i]
+        types.push(MemoryType { properties: t.property_flags, heap_size: m.memory_heaps[t.heap_index.to_u64()].size })
+    }
+    Allocator { types: move types, granularity, addressable, sizes, allocations: bgpu_hal.Slab.new<Allocation>() }
+}
+
+priv fn Block.new(c: Context, size: u64, ty: u32, is_host: bool, addressable: bool, is_personal: bool) -> Block needs { bgpu_hal.Gpu } fails { AllocationError } {
+    let info = bgpu_vk.MemoryAllocateInfo { allocation_size: size, memory_type_index: ty }
+    let flags = bgpu_vk.MemoryAllocateFlagsInfo { flags: bgpu_vk.MemoryAllocateFlags.DEVICE_ADDRESS }
+    if addressable { info.p_next = bgpu_vk.At.memory_allocate_flags_info(flags) }
+    let memory = try { c.raw.allocate_memory(info)? } catch {
+        e => {
+            if e.result == bgpu_vk.VkResult.ERROR_OUT_OF_DEVICE_MEMORY { fail AllocationError.OutOfMemory }
+            let name = e.result.name()
+            fail AllocationError.Internal("Unexpected error in vkAllocateMemory: $name")
+        }
+    }
+    let mapped = bgpu_vk.Ptr {}
+    if is_host {
+        mapped = try { c.raw.map_memory(memory, 0, bgpu_vk.WHOLE_SIZE, bgpu_vk.MemoryMapFlags {})? } catch {
+            e => {
+                c.raw.free_memory(memory)
+                fail AllocationError.FailedToMap(e.result.name())
+            }
+        }
+        if mapped.is_null() { fail AllocationError.FailedToMap("Returned mapped pointer is null") }
+    }
+    Block { memory, size, mapped, is_personal, list: FreeList.new(size) }
+}
+
+priv fn Block.destroy(b: Block, c: Context) needs { bgpu_hal.Gpu } {
+    if !b.mapped.is_null() { c.raw.unmap_memory(b.memory) }
+    c.raw.free_memory(b.memory)
+}
+
+priv fn Block.allocation(b: Block, properties: bgpu_vk.MemoryPropertyFlags, ty: u32, at: u64, r: Request, piece: Piece) -> Allocation {
+    Allocation {
+        memory: b.memory, offset: piece.offset, size: r.size, mapped: if b.mapped.is_null() { b.mapped } else { b.mapped.add(piece.offset) },
+        is_coherent: properties.contains(bgpu_vk.MemoryPropertyFlags.HOST_COHERENT), ty, block: at.to_u32(), chunk: piece.chunk,
+        is_image: r.use_ is .NonLinear,
+    }
+}
+
+/// Puts a block in a place that is free, and says which.
+priv fn MemoryType.add(mut t: MemoryType, move b: Block) -> u64 {
+    for i in 0..t.blocks.len() {
+        if t.blocks[i].memory.raw == 0 {
+            t.blocks[i] = move b
+            return i
+        }
+    }
+    t.blocks.push(move b)
+    t.blocks.len() - 1
+}
+
+@derive(Copy) struct Request { size: u64, alignment: u64, type_bits: u32, use_: ChunkUse, location: MemoryLocation }
+
+priv fn MemoryType.allocate(mut t: MemoryType, c: Context, ty: u32, r: Request, granularity: u64, addressable: bool, sizes: AllocationSizes, name: str) -> Allocation needs { bgpu_hal.Gpu } fails { AllocationError } {
+    let is_host = t.properties.contains(bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE)
+    let block_size = sizes.block_size(is_host, t.shared_blocks)
+    if r.size > block_size {
+        let at = t.add(Block.new(c, r.size, ty, is_host, addressable, true)?)
+        return t.take_from(at, ty, r, granularity, name) ?? fail AllocationError.Internal("a block does not hold what it was made for")
+    }
+    let i = t.blocks.len()
+    while i > 0 {
+        i -= 1
+        if t.take_from(i, ty, r, granularity, name) is .Some(a) { return a }
+    }
+    let at = t.add(Block.new(c, block_size, ty, is_host, addressable, false)?)
+    t.shared_blocks += 1
+    t.take_from(at, ty, r, granularity, name) ?? fail AllocationError.Internal("Allocation that must succeed failed. This is a bug in the allocator.")
+}
+
+/// Allocates from block `at`, if there is one and it has room.
+priv fn MemoryType.take_from(mut t: MemoryType, at: u64, ty: u32, r: Request, granularity: u64, name: str) -> Option<Allocation> {
+    if t.blocks[at].memory.raw == 0 { return .None }
+    // One allocation has all of a personal block.
+    if t.blocks[at].is_personal && !t.blocks[at].list.is_empty() { return .None }
+    let .Some(piece) = t.blocks[at].list.take(r.size, r.alignment, r.use_, granularity, name) else { return .None }
+    .Some(t.blocks[at].allocation(t.properties, ty, at, r, piece))
+}
+
+priv fn Allocator.find_type(a: Allocator, bits: u32, wanted: bgpu_vk.MemoryPropertyFlags) -> Option<u32> {
+    for i in 0..a.types.len() {
+        if bits & (1u32 << i.to_u32()) != 0 && a.types[i].properties.contains(wanted) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn Allocator.allocate_in(mut a: Allocator, c: Context, ty: u32, r: Request, name: str) -> Allocation needs { bgpu_hal.Gpu } fails { AllocationError } {
+    if r.size > a.types[ty.to_u64()].heap_size { fail AllocationError.OutOfMemory }
+    a.types[ty.to_u64()].allocate(c, ty, r, a.granularity, a.addressable, a.sizes, name)?
+}
+
+/// Finds memory, and gives the number the allocation goes by.
+fn Allocator.allocate(mut a: Allocator, c: Context, r: Request, name: str) -> u32 needs { bgpu_hal.Gpu } fails { AllocationError } {
+    if r.size == 0 || !bgpu_hal.is_power_of_two(r.alignment) { fail AllocationError.InvalidRequest }
+    let ty = a.find_type(r.type_bits, r.location.preferred()) ?? a.find_type(r.type_bits, r.location.required()) ?? fail AllocationError.NoCompatibleMemoryType
+    let found = try { a.allocate_in(c, ty, r, name)? } catch {
+        e => {
+            if r.location != MemoryLocation.CpuToGpu { fail e }
+            // Little of what is the GPU's own may be visible to the CPU.
+            let other = a.find_type(r.type_bits, r.location.required()) ?? fail AllocationError.NoCompatibleMemoryType
+            a.allocate_in(c, other, r, name)?
+        }
+    }
+    a.allocations.insert(found)
+}
+
+/// Keeps memory that something else allocated, to free it with the resource it is bound to.
+fn Allocator.adopt(mut a: Allocator, memory: bgpu_vk.DeviceMemory, offset: u64, size: u64, is_image: bool) -> u32 {
+    a.allocations.insert(Allocation { memory, offset, size, is_image, is_dedicated: true })
+}
+
+fn Allocator.get(a: Allocator, at: u32) -> Allocation { a.allocations.items[at.to_u64() - 1] ?? Allocation {} }
+
+fn Allocator.release(mut a: Allocator, c: Context, at: u32) needs { bgpu_hal.Gpu } {
+    let .Some(x) = a.allocations.remove(at) else { return }
+    if x.is_dedicated {
+        c.raw.free_memory(x.memory)
+        return
+    }
+    let b = x.block.to_u64()
+    let ty = x.ty.to_u64()
+    a.types[ty].blocks[b].list.release(x.chunk)
+    let is_personal = a.types[ty].blocks[b].is_personal
+    // The last block that is shared stays for what comes next.
+    if !a.types[ty].blocks[b].list.is_empty() || (!is_personal && a.types[ty].shared_blocks <= 1) { return }
+    if !is_personal { a.types[ty].shared_blocks -= 1 }
+    a.types[ty].blocks[b].destroy(c)
+    a.types[ty].blocks[b] = Block { memory: bgpu_vk.DeviceMemory {}, size: 0, is_personal: false, list: FreeList.new(0) }
+}
+
+/// Frees every block. Nothing that is bound to them may be used again.
+fn Allocator.destroy(a: Allocator, c: Context) needs { bgpu_hal.Gpu } {
+    for t in a.types { for b in t.blocks { if b.memory.raw != 0 { b.destroy(c) } } }
+}
+
+/// Adds how many buffers and images have memory of it, and how much.
+fn Allocator.count(a: Allocator, mut out: bgpu_hal.MemoryCount) {
+    for x in a.allocations.items { if x is .Some(m) { out.add(m.is_image, m.size) } }
+}
+
+/// Adds what it holds to a report.
+fn Allocator.report(a: Allocator, mut out: bgpu_types.AllocatorReport) {
+    for t in a.types {
+        for block in t.blocks {
+            if block.memory.raw == 0 { continue }
+            let first = out.allocations.len()
+            for k in block.list.chunks {
+                if k.size == 0 || k.use_ == ChunkUse.Free { continue }
+                out.allocations.push(bgpu_types.AllocationReport { name: k.name.clone(), offset: k.offset, size: k.size })
+                out.total_allocated_bytes += k.size
+            }
+            out.blocks.push(bgpu_types.MemoryBlockReport { size: block.size, allocations: bgpu_types.U64Range { start: first, end: out.allocations.len() } })
+            out.total_reserved_bytes += block.size
+        }
+    }
+}

@@ -1,0 +1,71 @@
+/// `continue` inside a `switch`, for drivers and compilers that get it wrong. The `switch` becomes a
+/// loop that runs once, `continue` sets a variable and leaves it, and the loop outside looks at it.
+namespace bnaga.back
+
+priv enum Nesting { Loop, Switch { variable: str, continues: bool } }
+
+/// What to write after a `switch`.
+pub enum AfterSwitch {
+    Nothing
+    /// `if (variable) { continue; }`
+    Continue { variable: str }
+    /// `if (variable) { break; }`
+    Break { variable: str }
+}
+
+/// The loops and switches around the statement being written.
+pub struct Forwarding { priv stack: Vec<Nesting> = [] }
+
+pub fn Forwarding.new() -> Forwarding { Forwarding {} }
+
+pub fn Forwarding.enter_loop(mut f: Forwarding) { f.stack.push(.Loop) }
+pub fn Forwarding.exit_loop(mut f: Forwarding) { f.stack.truncate(f.stack.len() - 1) }
+
+/// Answers the variable to declare before the `switch`, if it needs one.
+pub fn Forwarding.enter_switch(mut f: Forwarding, mut n: Namer) -> Option<str> {
+    if f.stack.is_empty() { return .None }
+    let outer: Option<str> = if f.stack[f.stack.len() - 1] is .Switch { variable, .. } { .Some(variable.clone()) } else { .None }
+    if outer is .Some(variable) {
+        f.stack.push(.Switch { variable: variable.clone(), continues: false })
+        return .None
+    }
+    let variable = n.call("should_continue")
+    f.stack.push(.Switch { variable: variable.clone(), continues: false })
+    .Some(variable)
+}
+
+pub fn Forwarding.exit_switch(mut f: Forwarding) -> AfterSwitch {
+    if f.stack.is_empty() { return .Nothing }
+    let last = f.stack.len() - 1
+    let inner: Option<str> = if f.stack[last] is .Switch { variable, continues: true } { .Some(variable.clone()) } else { .None }
+    f.stack.truncate(last)
+    let .Some(variable) = inner else { return .Nothing }
+    if last > 0 && f.stack[last - 1] is .Switch { .. } {
+        f.stack[last - 1] = .Switch { variable: variable.clone(), continues: true }
+        return .Break { variable }
+    }
+    .Continue { variable }
+}
+
+/// Answers the variable to set before leaving the `switch`, or `None` to write `continue`.
+pub fn Forwarding.on_continue(mut f: Forwarding) -> Option<str> {
+    if f.stack.is_empty() { return .None }
+    let last = f.stack.len() - 1
+    let variable: Option<str> = if f.stack[last] is .Switch { variable: v, .. } { .Some(v.clone()) } else { .None }
+    if variable is .Some(v) { f.stack[last] = .Switch { variable: v.clone(), continues: true } }
+    variable
+}
+
+test "continue inside nested switches" {
+    let n = Namer.plain()
+    let f = Forwarding {}
+    assert f.enter_switch(mut n).is_none()
+    assert f.on_continue().is_none()
+    f.enter_loop()
+    assert f.enter_switch(mut n) == Option<str>.Some("should_continue")
+    assert f.enter_switch(mut n).is_none()
+    assert f.on_continue() == Option<str>.Some("should_continue")
+    assert f.exit_switch() is .Break { .. }
+    assert f.exit_switch() is .Continue { .. }
+    f.exit_loop()
+}

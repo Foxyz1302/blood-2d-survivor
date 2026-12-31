@@ -1,0 +1,74 @@
+/// Checks on the state of render pipelines that need no shader: vertex buffers and primitives.
+namespace bgpu_core
+
+/// The most an offset in a vertex buffer can be.
+priv const MAX_ATTRIBUTE_OFFSET: u64 = 0x10000000
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFF).to_u32() }
+
+/// <https://gpuweb.github.io/gpuweb/#abstract-opdef-validating-gpuvertexbufferlayout>. It answers how to
+/// step through each, and `io` gets what each location has.
+fn check_vertex_buffers(s: State, buffers: [Option<VertexBufferLayout>], mut io: StageIo) -> Vec<Option<VertexStep>> fails { CreatePipelineError } {
+    let limits = s.facts.limits
+    let count = buffers.len()
+    if count > limits.max_vertex_buffers.to_u64() { fail CreatePipelineError.Render(.TooManyVertexBuffers { given: count.to_u32(), limit: limits.max_vertex_buffers }) }
+    let out: Vec<Option<VertexStep>> = []
+    let total: u64 = 0
+    for i in 0..count {
+        let .Some(b) = buffers[i] else {
+            out.push(.None)
+            continue
+        }
+        let last_stride = check_vertex_buffer(limits, i.to_u32(), b)?
+        out.push(.Some(VertexStep { stride: b.array_stride, last_stride, mode: b.step_mode }))
+        for k in 0..b.attributes.len() {
+            let a = b.attributes[k]
+            if a.offset >= MAX_ATTRIBUTE_OFFSET { fail CreatePipelineError.Render(.InvalidVertexAttributeOffset { location: a.shader_location, offset: a.offset }) }
+            if a.format is .Float64 | .Float64x2 | .Float64x3 | .Float64x4 {
+                if s.lacks(bgpu_types.Features.VERTEX_ATTRIBUTE_64BIT) is .Some(m) { fail CreatePipelineError.MissingFeatures(m) }
+            }
+            if io.set(a.shader_location, InterfaceVar.vertex_attribute(a.format)) { fail CreatePipelineError.Render(.ShaderLocationClash(a.shader_location)) }
+        }
+        total += b.attributes.len()
+    }
+    if total > limits.max_vertex_attributes.to_u64() { fail CreatePipelineError.Render(.TooManyVertexAttributes { given: total.to_u32(), limit: limits.max_vertex_attributes }) }
+    out
+}
+
+/// Answers where the last attribute ends.
+priv fn check_vertex_buffer(limits: bgpu_types.Limits, index: u32, b: VertexBufferLayout) -> u64 fails { CreatePipelineError } {
+    let limit = limits.max_vertex_buffer_array_stride
+    if b.array_stride > limit.to_u64() { fail CreatePipelineError.Render(.VertexStrideTooLarge { index, given: low_u32(b.array_stride), limit }) }
+    if b.array_stride % bgpu_types.VERTEX_ALIGNMENT != 0 { fail CreatePipelineError.Render(.UnalignedVertexStride { index, stride: b.array_stride }) }
+    let most = if b.array_stride == 0 { limit.to_u64() } else { b.array_stride }
+    let last: u64 = 0
+    for k in 0..b.attributes.len() {
+        let a = b.attributes[k]
+        let location = a.shader_location
+        let end = a.offset.wrapping_add(a.format.size())
+        if end > most { fail CreatePipelineError.Render(.VertexAttributeStrideTooLarge { location, given: low_u32(end), limit: low_u32(most) }) }
+        if a.offset % std.num.min(a.format.size(), 4) != 0 { fail CreatePipelineError.Render(.InvalidVertexAttributeOffset { location, offset: a.offset }) }
+        if location >= limits.max_vertex_attributes { fail CreatePipelineError.Render(.VertexAttributeLocationTooLarge { given: location, limit: limits.max_vertex_attributes }) }
+        last = std.num.max(last, end)
+    }
+    last
+}
+
+fn check_primitive(s: State, p: bgpu_types.PrimitiveState) fails { CreatePipelineError } {
+    if p.strip_index_format.is_some() && !p.topology.is_strip() {
+        fail CreatePipelineError.Render(.StripIndexFormatForNonStripTopology { strip_index_format: p.strip_index_format, topology: p.topology })
+    }
+    if p.unclipped_depth { s.require(bgpu_types.Features.DEPTH_CLIP_CONTROL)? }
+    match p.polygon_mode {
+        .Line => s.require(bgpu_types.Features.POLYGON_MODE_LINE)?,
+        .Point => s.require(bgpu_types.Features.POLYGON_MODE_POINT)?,
+        .Fill => {}
+    }
+    if p.conservative {
+        s.require(bgpu_types.Features.CONSERVATIVE_RASTERIZATION)?
+        if !(p.polygon_mode is .Fill) { fail CreatePipelineError.Render(.ConservativeRasterizationNonFillPolygonMode) }
+    }
+}
+
+fn State.require(s: State, features: bgpu_types.Features) fails { CreatePipelineError } { if s.lacks(features) is .Some(m) { fail CreatePipelineError.MissingFeatures(m) } }
+fn State.require_downlevel(s: State, flags: u32) fails { CreatePipelineError } { if s.lacks_downlevel(flags) is .Some(m) { fail CreatePipelineError.MissingDownlevelFlags(m) } }

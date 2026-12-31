@@ -1,0 +1,191 @@
+/// GLSL output, for OpenGL, OpenGL ES and WebGL: https://registry.khronos.org/OpenGL/specs/gl/
+namespace bnaga.glsl_out
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    /// `core` GLSL, for desktops: 140, 150, 330 or 400 to 460.
+    Desktop(u16)
+    /// `es` GLSL: 300, 310 or 320.
+    Embedded { version: u16, is_webgl: bool }
+}
+
+pub fn Version.gles(version: u16) -> Version { .Embedded { version, is_webgl: false } }
+
+pub fn Version.is_es(v: Version) -> bool { v is .Embedded { .. } }
+pub fn Version.is_webgl(v: Version) -> bool { v is .Embedded { is_webgl: true, .. } }
+
+pub fn Version.is_supported(v: Version) -> bool {
+    match v {
+        .Desktop(n) => n == 140 || n == 150 || n == 330 || n >= 400 && n <= 460 && n % 10 == 0
+        .Embedded { version, .. } => version == 300 || version == 310 || version == 320
+    }
+}
+
+/// As `#version` takes it.
+pub fn Version.text(v: Version) -> str {
+    match v { .Desktop(n) => "$n core", .Embedded { version, .. } => "$version es" }
+}
+
+/// Whether it is an older version of desktop GLSL than `n`.
+pub fn Version.desktop_before(v: Version, n: u16) -> bool { v is .Desktop(x) && x < n }
+
+/// Whether it is at least `desktop`, or at least `es` for OpenGL ES.
+pub fn Version.at_least(v: Version, desktop: u16, es: u16) -> bool {
+    match v { .Desktop(n) => n >= desktop, .Embedded { version, .. } => version >= es }
+}
+
+/// `location` on inputs and outputs that are not between two shaders.
+pub fn Version.has_io_locations(v: Version) -> bool { v.at_least(330, 300) }
+/// `location` on every input and output, and `binding` on resources.
+pub fn Version.has_explicit_locations(v: Version) -> bool { v.at_least(420, 310) }
+pub fn Version.has_early_depth_test(v: Version) -> bool { v.at_least(130, 310) }
+/// Integer functions, `frexp` and the packing of four bytes.
+pub fn Version.has_gpu_shader5(v: Version) -> bool { v.at_least(400, 310) }
+/// `mix` that picks integers with booleans.
+pub fn Version.has_integer_mix(v: Version) -> bool { v.at_least(450, 310) }
+pub fn Version.has_packed_2x16(v: Version) -> bool { v.at_least(420, 300) }
+
+/// Turns WebGPU's coordinate space into OpenGL's: Y points the other way, and depth goes from -1 to 1.
+pub const ADJUST_COORDINATE_SPACE: u32 = 0x1
+/// The host has `GL_EXT_texture_shadow_lod`.
+pub const TEXTURE_SHADOW_LOD: u32 = 0x2
+/// The host has `ARB_shader_draw_parameters`.
+pub const DRAW_PARAMETERS: u32 = 0x4
+/// Also writes the variables and functions the entry point does not use.
+pub const INCLUDE_UNUSED_ITEMS: u32 = 0x10
+/// Writes a point size of 1 from every vertex shader that writes none.
+pub const FORCE_POINT_SIZE: u32 = 0x20
+
+/// The uniform that holds the first instance of a draw, without `DRAW_PARAMETERS`.
+pub const FIRST_INSTANCE_BINDING: str = "naga_vs_first_instance"
+
+/// Where a WGSL binding goes.
+@derive(Copy, Eq, Show)
+pub struct Remapping { pub from: bnaga.ResourceBinding, pub to: u8 }
+
+pub struct Options {
+    pub version: Version = .Embedded { version: 310, is_webgl: false }
+    pub writer_flags: u32 = ADJUST_COORDINATE_SPACE
+    /// Resources without a [[Remapping]] get no `binding`.
+    pub binding_map: Vec<Remapping> = []
+    /// One invocation zeroes workgroup memory while the others wait.
+    pub zero_initialize_workgroup_memory: bool = true
+}
+
+/// What this back end can write. OpenGL has no way to do some of it.
+pub const SUPPORTED_CAPABILITIES: u64 = bnaga.CAP_IMMEDIATES | bnaga.CAP_FLOAT64 | bnaga.CAP_PRIMITIVE_INDEX
+    | bnaga.CAP_CLIP_DISTANCES | bnaga.CAP_MULTIVIEW | bnaga.CAP_EARLY_DEPTH_TEST | bnaga.CAP_MULTISAMPLED_SHADING
+    | bnaga.CAP_DUAL_SOURCE_BLENDING | bnaga.CAP_CUBE_ARRAY_TEXTURES | bnaga.CAP_SHADER_INT64
+    | bnaga.CAP_SHADER_INT64_ATOMIC_ALL_OPS | bnaga.CAP_TEXTURE_ATOMIC | bnaga.CAP_TEXTURE_INT64_ATOMIC | bnaga.CAP_SUBGROUP
+    | bnaga.CAP_SUBGROUP_BARRIER | bnaga.CAP_SHADER_FLOAT16 | bnaga.CAP_SHADER_INT16 | bnaga.CAP_SHADER_BARYCENTRICS
+    | bnaga.CAP_DRAW_INDEX | bnaga.CAP_MEMORY_DECORATION_COHERENT | bnaga.CAP_MEMORY_DECORATION_VOLATILE
+    | bnaga.CAP_STORAGE_TEXTURE_16BIT_NORM_FORMATS | bnaga.CAP_LINEAR_INTERPOLATION
+    | bnaga.CAP_UNRESTRICTED_POINTER_PARAMETERS
+
+/// What changes from pipeline to pipeline.
+pub struct PipelineOptions {
+    pub shader_stage: bnaga.ShaderStage
+    pub entry_point: str
+    /// How many views are drawn at once, if several are.
+    pub multiview: Option<u32> = .None
+    /// Optional instrumentation for callers that require bounded loops and WGSL integer division.
+    pub force_loop_bounding: bool = false
+    pub int_div_checks: bool = false
+    /// Preserve body values across continuing blocks even without instrumentation.
+    /// Leave off for naga compatibility. Either runtime check also enables this.
+    pub preserve_loop_values: bool = false
+}
+
+// ---------------------------------------------------------------- reflection
+
+/// GLSL has no textures without a sampler, so each texture name stands for both.
+@derive(Eq, Show)
+pub struct TextureMapping {
+    pub name: str
+    pub texture: bnaga.GlobalId
+    /// Storage images have none, and neither do textures that are only loaded.
+    pub sampler: Option<bnaga.GlobalId>
+}
+
+/// The interface block of a uniform or storage buffer.
+@derive(Eq, Show)
+pub struct Uniform { pub global: bnaga.GlobalId, pub name: str }
+
+/// Where an input or output goes, for versions whose GLSL cannot say it.
+@derive(Eq, Show)
+pub struct Varying {
+    pub name: str
+    pub location: u32
+    /// For dual source blending.
+    pub index: u32
+}
+
+/// One scalar, vector or matrix of the immediate data, which is a set of plain uniforms.
+@derive(Eq, Show)
+pub struct ImmediateItem {
+    /// How a shader refers to it, such as `_immediates_binding_cs.array[0]`.
+    pub access_path: str
+    pub ty: bnaga.TypeInner
+    /// In bytes, like `size`.
+    pub offset: u32
+    pub size: u32
+}
+
+/// What the host must know to bind anything to the shader.
+@derive(Eq, Show)
+pub struct Reflection {
+    /// By sampler use first, then in the order of the module's variables.
+    pub textures: Vec<TextureMapping> = []
+    /// In the order of the module's variables.
+    pub uniforms: Vec<Uniform> = []
+    pub varyings: Vec<Varying> = []
+    pub immediates: Vec<ImmediateItem> = []
+    /// How many clip planes a vertex shader has.
+    pub clip_distance_count: u32 = 0
+}
+
+pub struct Output { pub text: str, pub reflection: Reflection }
+
+// ---------------------------------------------------------------- errors
+
+pub enum Error {
+    /// `FEATURE_*` bits that the version lacks.
+    MissingFeatures { features: u32, version: Version }
+    MultipleImmediateData
+    VersionNotSupported
+    EntryPointNotFound
+    /// A function the version does not have.
+    UnsupportedExternal(str)
+    UnsupportedScalar(bnaga.Scalar)
+    ImageMultipleSamplers
+    Custom(str)
+    /// An override still has no value.
+    Override
+    FirstSamplingNotSupported
+    /// An array's length is still an override.
+    ArraySizeNotResolved
+    ArraySizeNotPositive
+    /// Something GLSL has no way to say. naga panics here, since its validator is told to refuse it.
+    Unsupported(str)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .MissingFeatures { features, version } => "GLSL ${version.text()} doesn't support the required feature(s): ${features_text(features)}"
+        .MultipleImmediateData => "Multiple immediates aren't supported"
+        .VersionNotSupported => "The specified version isn't supported"
+        .EntryPointNotFound => "The requested entry point couldn't be found"
+        .UnsupportedExternal(name) => "A call was made to an unsupported external: $name"
+        .UnsupportedScalar(s) => "A scalar with an unsupported width was requested: ${bnaga.rust_debug("$s")}"
+        .ImageMultipleSamplers => "A image was used with multiple samplers"
+        .Custom(text) => text.clone()
+        .Override => "overrides should not be present at this stage"
+        .FirstSamplingNotSupported => "`First` sampling is unsupported"
+        .ArraySizeNotResolved => "internal: array size override has not been resolved"
+        .ArraySizeNotPositive => "array element count must be positive (> 0)"
+        .Unsupported(what) => "GLSL cannot express $what"
+    }
+}
+
+@cold priv fn custom(text: str) -> Error { .Custom(text.clone()) }
+@cold priv fn unsupported(what: str) -> Error { .Unsupported(what.clone()) }

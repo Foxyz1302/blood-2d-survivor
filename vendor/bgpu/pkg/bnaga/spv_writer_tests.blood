@@ -1,0 +1,134 @@
+/// naga's other tests of its SPIR-V writer, in `tests/naga`: `spirv_matrix_parameters.rs`,
+/// `spirv_debug_info.rs` and `spirv_roundtrip.rs`.
+namespace bnaga
+
+/// The opcodes of each function, sorted by how often each appears, in module order.
+priv fn naga_opcodes(words: [u32]) -> Vec<Vec<u64>> {
+    let functions: Vec<Vec<u64>> = []
+    let at: u64 = 5
+    let inside = false
+    while at < words.len() {
+        let op = (words[at] & 0xFFFF).to_u64()
+        if op == 54 {
+            let counts: Vec<u64> = []
+            for _ in 0..512 { counts.push(0) }
+            functions.push(counts)
+            inside = true
+        }
+        if inside && op < 512 { functions[functions.len() - 1][op] += 1 }
+        if op == 56 { inside = false }
+        at += (words[at] >> 16).to_u64()
+    }
+    functions
+}
+
+priv fn naga_matrix_shader() -> str {
+    """
+    @group(0) @binding(0) var<uniform> view: mat4x4f;
+    // Uses its matrix parameters itself: no copies.
+    fn inner(m: mat4x4f, normal: mat3x3f, p: vec3f) -> vec4f {
+        return m * vec4f(normal * p, 1.0);
+    }
+    // Passes its matrix parameters on, in a loop: one copy of each, on entry.
+    fn outer(m: mat4x4f, normal: mat3x3f, p: vec3f) -> vec4f {
+        var sum = m[1];
+        for (var i = 0; i < 4; i++) {
+            sum += inner(m, normal, p * f32(i));
+        }
+        return sum;
+    }
+    // Passes on values computed from its matrix parameter: no copy.
+    fn transformed(m: mat4x4f, p: vec3f) -> vec4f {
+        return inner(transpose(m), mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz), p);
+    }
+    @fragment
+    fn main(@location(0) p: vec3f) -> @location(0) vec4f {
+        return outer(view, mat3x3f(view[0].xyz, view[1].xyz, view[2].xyz), p) + transformed(view, p);
+    }
+    """
+}
+
+test "spirv_copies_only_forwarded_matrix_parameters" {
+    let m = parse_str(naga_matrix_shader())?
+    let info = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+    let flags = bnaga.spv.Options {}.flags
+    let without = naga_opcodes(bnaga.spv.write(m, info, bnaga.spv.Options {}, .None)?)
+    let copying = bnaga.spv.Options { flags: flags | bnaga.spv.COPY_MATRIX_PARAMETERS }
+    let with_copies = naga_opcodes(bnaga.spv.write(m, info, copying, .None)?)
+    assert without.len() == 4 && with_copies.len() == 4
+    // `inner`, `outer`, `transformed`, `main`: only `outer` passes its two matrix parameters on.
+    for f in 0..4 {
+        let copies: u64 = if f == 1 { 2 } else { 0 }
+        for op in 0..512 {
+            // OpVariable, OpLoad, OpStore.
+            let added = if op == 59 || op == 61 || op == 62 { copies } else { 0 }
+            assert with_copies[f][op] == without[f][op] + added
+        }
+    }
+}
+
+/// Whether the SPIR-V of an empty shader with these debug strings can be read from instruction to
+/// instruction. naga asks `spirv-val`.
+priv fn naga_debug_info_reads(file_name: str, text: str) -> bool fails { bnaga.wgsl.Error, bnaga.spv.Error, ValidationError } {
+    let m = parse_str("@compute @workgroup_size(1) fn main() {}")?
+    let info = validate(m, ValidationOptions {})?
+    let o = bnaga.spv.Options {
+        flags: bnaga.spv.Options {}.flags | bnaga.spv.DEBUG,
+        source: .Some(bnaga.spv.Source { file_name: file_name.clone(), text: text.clone() }),
+    }
+    let words = bnaga.spv.write(m, info, o, .None)?
+    let at: u64 = 5
+    while at < words.len() {
+        let count = (words[at] >> 16).to_u64()
+        if count == 0 { return false }
+        // OpString and OpSource end in their string, whose first zero is in the last word.
+        let op = words[at] & 0xFFFF
+        let first: u64 = if op == 7 { 2 } else if op == 3 { 4 } else { count }
+        for k in first..count {
+            let word = words[at + k]
+            let zero = word & 0xFF == 0 || word & 0xFF00 == 0 || word & 0xFF0000 == 0 || word >> 24 == 0
+            if zero != (k + 1 == count) { return false }
+        }
+        at += count
+    }
+    at == words.len()
+}
+
+test "spirv_debug_info_with_embedded_nul" {
+    let shader = "@compute @workgroup_size(1) fn main() {}"
+    assert naga_debug_info_reads("shader.wgsl", shader)?
+    // The label of https://github.com/gfx-rs/wgpu/issues/8082, as a file name.
+    assert naga_debug_info_reads("\0)@\u{1}\u{1}ompute\n@workgroup_size(1)\nfn main() {\n}\u{15}\0\0\u{1}\0", shader)?
+    assert naga_debug_info_reads("shader.wgsl", "before\0after")?
+    // A zero on a word boundary.
+    assert naga_debug_info_reads("abcd\0efgh", shader)?
+}
+
+test "spirv_atomic_compare_exchange_roundtrip" {
+    let source = """
+        @group(0) @binding(1)
+        var<storage, read_write> arr_u32: array<atomic<u32>, 128>;
+        @compute @workgroup_size(1)
+        fn test_atomic_compare_exchange_u32() {
+            for (var i = 0u; i < 128u; i++) {
+                var old = atomicLoad(&arr_u32[i]);
+                var exchanged = false;
+                while (!exchanged) {
+                    let new_ = bitcast<u32>(bitcast<f32>(old) + 1.0);
+                    let result = atomicCompareExchangeWeak(&arr_u32[i], old, new_);
+                    old = result.old_value;
+                    exchanged = result.exchanged;
+                }
+            }
+        }
+        """
+    let m = parse_str(source)?
+    let info = validate(m, ValidationOptions { capabilities: 0 })?
+    let words = bnaga.spv.write(m, info, bnaga.spv.Options {}, .None)?
+    let bytes: Vec<u8> = []
+    for w in words { for k in 0..4 { bytes.push(((w >> (k * 8).to_u32()) & 0xFF).to_u8()) } }
+    let parsed = bnaga.spv_in.parse_bytes(bytes, bnaga.spv_in.Options {})?
+    let parsed_info = validate(parsed, ValidationOptions { capabilities: 0 })?
+    let again = bnaga.spv.write(parsed, parsed_info, bnaga.spv.Options {}, .None)?
+    assert again.len() > 5
+}

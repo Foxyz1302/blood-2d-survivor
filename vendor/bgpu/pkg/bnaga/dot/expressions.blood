@@ -1,0 +1,258 @@
+/// The nodes of a function's expressions, and the edges from their operands.
+namespace bnaga.dot
+
+/// naga keeps the edges of one expression in a hash map that it empties and fills again for the next, and
+/// writes them in the map's order. This is that map: hashbrown's layout, with `rustc-hash` 1.1's hash.
+priv struct Edges {
+    /// A power of two of slots, or none yet; an empty key is marked by `full`.
+    keys: Vec<str> = []
+    values: Vec<u32> = []
+    full: Vec<bool> = []
+    len: u64 = 0
+}
+
+priv fn mix(hash: u64, word: u64) -> u64 { (((hash << 5) | (hash >> 59)) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95) }
+
+/// How Rust hashes a `&str`: its bytes, by eight, four, two and one, then `0xff`.
+priv fn hash_of(key: str) -> u64 {
+    let hash = 0u64
+    let i = 0u64
+    for width in [8u64, 4, 2, 1] {
+        while key.len() - i >= width {
+            let word = 0u64
+            for k in 0..width { word |= key.byte(i + k).to_u64() << (8 * k) }
+            hash = mix(hash, word)
+            i += width
+        }
+    }
+    mix(hash, 0xff)
+}
+
+/// The slot that `key` goes into: the first free one from where its hash points.
+priv fn place(mut e: Edges, move key: str, value: u32) {
+    let mask = e.full.len() - 1
+    let at = hash_of(key) & mask
+    while e.full[at] { at = (at + 1) & mask }
+    e.full[at] = true
+    e.keys[at] = key
+    e.values[at] = value
+    e.len += 1
+}
+
+priv fn Edges.insert(mut e: Edges, key: str, x: bnaga.ExprId) {
+    let slots = e.full.len()
+    let capacity = if slots == 0 { 0 } else if slots < 8 { slots - 1 } else { slots / 8 * 7 }
+    if e.len == capacity {
+        let wanted = capacity + 1
+        let new: u64 = if wanted < 4 { 4 } else if wanted < 8 { 8 } else if wanted < 15 { 16 } else { 32 }
+        let old = Edges { keys: e.keys.clone(), values: e.values.clone(), full: e.full.clone() }
+        e.keys = ["" for _ in 0..new]
+        e.values = Vec.filled(new, 0)
+        e.full = Vec.filled(new, false)
+        e.len = 0
+        for i in 0..old.full.len() { if old.full[i] { place(mut e, old.keys[i].clone(), old.values[i]) } }
+    }
+    place(mut e, key.clone(), x.ix)
+}
+
+priv fn Edges.optional(mut e: Edges, key: str, x: Option<bnaga.ExprId>) {
+    if x is .Some(v) { e.insert(key, v) }
+}
+
+/// Writes the edges into expression `to`, and empties the map.
+priv fn drain(mut e: Edges, mut out: str, prefix: str, to: u64) {
+    for i in 0..e.full.len() {
+        if !e.full[i] { continue }
+        out.push("\t\t${prefix}_e${e.values[i]} -> ${prefix}_e$to [ label=\"${e.keys[i]}\" ]\n")
+        e.full[i] = false
+    }
+    e.len = 0
+}
+
+priv fn write_expressions(mut out: str, prefix: str, f: bnaga.Function, info: [bnaga.ExprInfo]) {
+    let edges = Edges {}
+    for i in 0..f.exprs.items.len() {
+        let x = f.exprs.items[i]
+        let (label, color) = describe(mut edges, x)
+        // Uniform expressions are filled, the others outlined.
+        let attribute = if i < info.len() && info[i].non_uniform.is_none() { "fillcolor" } else { "color" }
+        out.push("\t\t${prefix}_e$i [ $attribute=\"${COLORS[color]}\" label=\"[$i] $label\" ]\n")
+        drain(mut edges, mut out, prefix, i)
+        match x {
+            .Compose { components, .. } => {
+                out.push("\t\t{")
+                for k in components.start.to_u64()..components.start.to_u64() + components.len.to_u64() {
+                    if k < f.exprs.lists.len() { out.push(" ${prefix}_e${f.exprs.lists[k].ix}") }
+                }
+                out.push(" } -> ${prefix}_e$i\n")
+            }
+            .LocalVariable(v) => out.push("\t\t${prefix}_l${v.ix} -> ${prefix}_e$i\n")
+            .GlobalVariable(g) => out.push("\t\tg${g.ix} -> ${prefix}_e$i [fillcolor=gray]\n")
+            _ => {}
+        }
+    }
+}
+
+/// The label and color of `x`, whose operands are put in `edges`.
+priv fn describe(mut edges: Edges, x: bnaga.Expr) -> (str, u64) {
+    match x {
+        .Literal(_) => ("Literal", 2)
+        .Constant(_) => ("Constant", 2)
+        .Override(_) => ("Override", 2)
+        .ZeroValue(_) => ("ZeroValue", 2)
+        .Compose { .. } => ("Compose", 3)
+        .Access { base, index } => {
+            edges.insert("base", base)
+            edges.insert("index", index)
+            ("Access", 1)
+        }
+        .AccessIndex { base, index } => {
+            edges.insert("base", base)
+            ("AccessIndex[$index]", 1)
+        }
+        .Splat { size, value } => {
+            edges.insert("value", value)
+            let size = bnaga.rust_debug("$size")
+            ("Splat$size", 3)
+        }
+        .Swizzle { size, vector, pattern } => {
+            edges.insert("vector", vector)
+            let parts: Vec<str> = []
+            for c in [pattern.x, pattern.y, pattern.z, pattern.w] {
+                if parts.len() < size.count().to_u64() { parts.push(bnaga.rust_debug("$c")) }
+            }
+            let listed = std.text.join(parts, ", ")
+            ("Swizzle[$listed]", 3)
+        }
+        .FunctionArgument(index) => ("Argument[$index]", 1)
+        .GlobalVariable(_) => ("Global", 2)
+        .LocalVariable(_) => ("Local", 1)
+        .Load { pointer } => {
+            edges.insert("pointer", pointer)
+            ("Load", 4)
+        }
+        .ImageSample { image, sampler, gather, coordinate, array_index, level, depth_ref, .. } => {
+            edges.insert("image", image)
+            edges.insert("sampler", sampler)
+            edges.insert("coordinate", coordinate)
+            edges.optional("array_index", array_index)
+            match level {
+                .Auto | .Zero => {}
+                .Exact(e) => edges.insert("level", e)
+                .Bias(e) => edges.insert("bias", e)
+                .Gradient { x: dx, y: dy } => {
+                    edges.insert("grad_x", dx)
+                    edges.insert("grad_y", dy)
+                }
+            }
+            edges.optional("depth_ref", depth_ref)
+            if gather is .Some(component) {
+                let c = bnaga.rust_debug("$component")
+                ("ImageGather$c", 5)
+            } else {
+                ("ImageSample", 5)
+            }
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            edges.insert("image", image)
+            edges.insert("coordinate", coordinate)
+            edges.optional("array_index", array_index)
+            edges.optional("sample", sample)
+            edges.optional("level", level)
+            ("ImageLoad", 5)
+        }
+        .ImageQuery { image, query } => {
+            edges.insert("image", image)
+            if query is .Size { level } {
+                edges.optional("level", level)
+                ("ImageSize", 7)
+            } else {
+                (bnaga.rust_debug("$query"), 7)
+            }
+        }
+        .Unary { op, expr } => {
+            edges.insert("expr", expr)
+            (bnaga.rust_debug("$op"), 6)
+        }
+        .Binary { op, left, right } => {
+            edges.insert("left", left)
+            edges.insert("right", right)
+            (bnaga.rust_debug("$op"), 6)
+        }
+        .Select { condition, accept, reject } => {
+            edges.insert("condition", condition)
+            edges.insert("accept", accept)
+            edges.insert("reject", reject)
+            ("Select", 3)
+        }
+        .Derivative { axis, ctrl, expr } => {
+            edges.insert("", expr)
+            let axis = bnaga.rust_debug("$axis")
+            let ctrl = bnaga.rust_debug("$ctrl")
+            ("d$axis$ctrl", 8)
+        }
+        .Relational { fun, argument } => {
+            edges.insert("arg", argument)
+            (bnaga.rust_debug("$fun"), 6)
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            edges.insert("arg", arg)
+            edges.optional("arg1", arg1)
+            edges.optional("arg2", arg2)
+            edges.optional("arg3", arg3)
+            (bnaga.rust_debug("$fun"), 7)
+        }
+        .As { expr, target } => {
+            edges.insert("", expr)
+            let kind = bnaga.rust_debug("${target.kind}")
+            ("Convert<$kind,${target.width}>", 3)
+        }
+        .Bitcast { expr, ty } => {
+            edges.insert("", expr)
+            ("Bitcast<[${ty.ix}]>", 3)
+        }
+        .CallResult(_) => ("CallResult", 4)
+        .AtomicResult { .. } => ("AtomicResult", 4)
+        .WorkGroupUniformLoadResult { .. } => ("WorkGroupUniformLoadResult", 4)
+        .ArrayLength(e) => {
+            edges.insert("", e)
+            ("ArrayLength", 7)
+        }
+        .RayQueryProceedResult => ("rayQueryProceedResult", 4)
+        .RayQueryGetIntersection { query, committed } => {
+            edges.insert("", query)
+            (if committed { "rayQueryGetCommittedIntersection" } else { "rayQueryGetCandidateIntersection" }, 4)
+        }
+        .RayQueryGetCurrentTMax { query } => {
+            edges.insert("", query)
+            ("rayQueryGetCurrentTMax", 4)
+        }
+        .SubgroupBallotResult => ("SubgroupBallotResult", 4)
+        .SubgroupOperationResult { .. } => ("SubgroupOperationResult", 4)
+        .RayQueryVertexPositions { query, committed } => {
+            edges.insert("", query)
+            (if committed { "getCommittedHitVertexPositions" } else { "getCandidateHitVertexPositions" }, 4)
+        }
+        .HitObjectQuery { hit_object, query } => {
+            edges.insert("", hit_object)
+            let name = match query {
+                .IsEmpty => "hitObjectIsEmpty"
+                .IsHit => "hitObjectIsHit"
+                .IsMiss => "hitObjectIsMiss"
+                .Intersection => "hitObjectGetIntersection"
+            }
+            (name, 4)
+        }
+        .CooperativeLoad { data, .. } => {
+            edges.insert("pointer", data.pointer)
+            edges.insert("stride", data.stride)
+            (if data.row_major { "coopLoadT " } else { "coopLoad" }, 4)
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            edges.insert("a", a)
+            edges.insert("b", b)
+            edges.insert("c", c)
+            ("cooperativeMultiplyAdd", 4)
+        }
+    }
+}

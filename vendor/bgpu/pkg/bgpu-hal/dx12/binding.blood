@@ -1,0 +1,524 @@
+/// Bind groups, their layouts, and root signatures, which are what Direct3D has for pipeline layouts.
+///
+/// A root signature has these parameters, all in register space 0 but the immediates, in this order:
+///
+/// - The immediates, as constants.
+/// - For each group: a table with a descriptor for each binding, with 3 textures and a uniform buffer for an external
+///   texture, and one more for the places of the group's samplers if it has any. Then a descriptor for each uniform buffer
+///   with a dynamic offset, for that is easier than moving it in the shader. Then the offsets of its dynamic storage
+///   buffers, as constants.
+/// - A table of every sampler there is, once in registers 0 to 2047 and once, as comparison samplers, in 2048 to 4095.
+/// - Three constants for what Direct3D does not tell shaders: the first vertex and instance, or the count of workgroups.
+namespace bgpu_hal.dx12
+
+const SAMPLER_REGISTERS: u32 = 2048
+
+/// What a binding is to a root signature.
+@derive(Copy, Eq) enum Slot { Uniform, DynamicUniform, Storage { writable: bool, dynamic: bool }, Texture, StorageTexture, Sampler, AccelerationStructure, ExternalTexture }
+
+@inline priv fn slot_of(ty: bgpu_types.BindingType) -> Slot {
+    match ty {
+        .Buffer { ty: .Uniform, has_dynamic_offset, .. } => if has_dynamic_offset { .DynamicUniform } else { .Uniform },
+        .Buffer { ty: .Storage { read_only }, has_dynamic_offset, .. } => .Storage { writable: !read_only, dynamic: has_dynamic_offset },
+        .Texture { .. } => .Texture,
+        .StorageTexture { .. } => .StorageTexture,
+        .Sampler(_) => .Sampler,
+        .AccelerationStructure { .. } => .AccelerationStructure,
+        .ExternalTexture => .ExternalTexture,
+    }
+}
+
+fn Device.create_bind_group_layout(d: Device, desc: bgpu_hal.BindGroupLayoutDescriptor) -> bgpu_hal.BindGroupLayout {
+    let entries: Vec<bgpu_types.BindGroupLayoutEntry> = Vec.with_capacity(desc.entries.len())
+    for i in 0..desc.entries.len() { entries.push(desc.entries[i]) }
+    bgpu_hal.BindGroupLayout { entry: std.sync.Shared.with_mutex(d.group_layouts, |mut t: SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> u32 { t.insert(move entries) }) }
+}
+
+fn Device.destroy_bind_group_layout(d: Device, layout: bgpu_hal.BindGroupLayout) { std.sync.Shared.with_mutex(d.group_layouts, |mut t: SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| { t.remove(layout.entry) }) }
+
+/// The next free register of a kind, and what it was.
+priv fn take_registers(mut next: bnaga.hlsl.BindTarget, count: u32) -> bnaga.hlsl.BindTarget {
+    let t = next
+    next.register += count
+    t
+}
+
+/// A root signature as it is put together. A table points into `ranges`, which may move as it grows, so `tables` has where
+/// each one's ranges start until all are there.
+priv struct LayoutBuilder {
+    parameters: Vec<bgpu_d3d12.D3D12_ROOT_PARAMETER> = []
+    ranges: Vec<bgpu_d3d12.D3D12_DESCRIPTOR_RANGE> = []
+    /// A parameter, and its first range.
+    tables: Vec<(u64, u64)> = []
+    cbv: bnaga.hlsl.BindTarget = bnaga.hlsl.BindTarget {}
+    srv: bnaga.hlsl.BindTarget = bnaga.hlsl.BindTarget {}
+    uav: bnaga.hlsl.BindTarget = bnaga.hlsl.BindTarget {}
+    bound: Vec<bnaga.hlsl.Bound> = []
+    external: Vec<bnaga.hlsl.BoundExternal> = []
+    samplers: Vec<bnaga.hlsl.BoundSamplers> = []
+    offsets: Vec<bnaga.hlsl.BoundOffsets> = []
+    record: LayoutRecord = LayoutRecord {}
+    dynamic_storage_buffers: u32 = 0
+    has_samplers: bool = false
+}
+
+priv fn LayoutBuilder.range(mut b: LayoutBuilder, ty: bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE, at: bnaga.hlsl.BindTarget, count: u32) {
+    b.ranges.push(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE {
+        range_type: ty, num_descriptors: count, base_shader_register: at.register, register_space: at.space.to_u32(),
+        offset_in_descriptors_from_table_start: bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    })
+}
+
+/// Adds words that recording sets, and gives where shaders find them.
+priv fn LayoutBuilder.constants(mut b: LayoutBuilder, count: u32, visibility: bgpu_d3d12.D3D12_SHADER_VISIBILITY) -> bnaga.hlsl.BindTarget {
+    let at = take_registers(mut b.cbv, 1)
+    b.parameters.push(bgpu_d3d12.D3D12_ROOT_PARAMETER {
+        parameter_type: bgpu_d3d12.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, shader_visibility: visibility,
+        anonymous: bgpu_d3d12.D3D12_ROOT_PARAMETER_0 { constants: bgpu_d3d12.D3D12_ROOT_CONSTANTS { shader_register: at.register, register_space: at.space.to_u32(), num32_bit_values: count } },
+    })
+    at
+}
+
+/// Adds a table with the ranges from `first` on.
+priv fn LayoutBuilder.table(mut b: LayoutBuilder, first: u64, visibility: bgpu_d3d12.D3D12_SHADER_VISIBILITY) {
+    b.tables.push((b.parameters.len(), first))
+    b.parameters.push(bgpu_d3d12.D3D12_ROOT_PARAMETER {
+        parameter_type: bgpu_d3d12.D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, shader_visibility: visibility,
+        anonymous: bgpu_d3d12.D3D12_ROOT_PARAMETER_0 { descriptor_table: bgpu_d3d12.D3D12_ROOT_DESCRIPTOR_TABLE { num_descriptor_ranges: (b.ranges.len() - first).to_u32() } },
+    })
+}
+
+priv fn LayoutBuilder.group(mut b: LayoutBuilder, group: u32, entries: Vec<bgpu_types.BindGroupLayoutEntry>) {
+    let info = GroupInfo { base_root_index: b.parameters.len().to_u32() }
+    let first = b.ranges.len()
+    let in_table: u64 = 0
+    let uniform_stages: u64 = 0
+    let storage_stages: u64 = 0
+    let offsets: u32 = 0
+    let samplers: u32 = 0
+    for e in entries {
+        let count = e.count ?? 1
+        let resource = bnaga.ResourceBinding { group, binding: e.binding }
+        match slot_of(e.ty) {
+            .DynamicUniform => uniform_stages |= e.visibility,
+            .Sampler => {
+                in_table |= bgpu_types.ShaderStages.ALL_BITS
+                samplers += 1
+            }
+            .ExternalTexture => {
+                in_table |= e.visibility
+                let y = take_registers(mut b.srv, count)
+                let u = take_registers(mut b.srv, count)
+                let v = take_registers(mut b.srv, count)
+                let params = take_registers(mut b.cbv, count)
+                b.external.push(bnaga.hlsl.BoundExternal { resource, target: bnaga.hlsl.ExternalTextureBindTarget { planes: [y, u, v], params } })
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_SRV, y, count)
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_SRV, u, count)
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_SRV, v, count)
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_CBV, params, count)
+            }
+            .Uniform => {
+                in_table |= e.visibility
+                let at = take_registers(mut b.cbv, count)
+                b.bound.push(bnaga.hlsl.Bound { resource, target: bnaga.hlsl.BindTarget { binding_array_size: e.count, ..at } })
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_CBV, at, count)
+            }
+            .Texture | .AccelerationStructure | .Storage { writable: false, .. } => {
+                let index = b.offset_index(e, mut offsets, mut in_table, mut storage_stages)
+                let at = take_registers(mut b.srv, count)
+                b.bound.push(bnaga.hlsl.Bound { resource, target: bnaga.hlsl.BindTarget { binding_array_size: e.count, dynamic_storage_buffer_offsets_index: index, ..at } })
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_SRV, at, count)
+            }
+            .StorageTexture | .Storage { writable: true, .. } => {
+                let index = b.offset_index(e, mut offsets, mut in_table, mut storage_stages)
+                let at = take_registers(mut b.uav, count)
+                b.bound.push(bnaga.hlsl.Bound { resource, target: bnaga.hlsl.BindTarget { binding_array_size: e.count, dynamic_storage_buffer_offsets_index: index, ..at } })
+                b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_UAV, at, count)
+            }
+        }
+    }
+    if samplers > 0 {
+        b.has_samplers = true
+        let place: u32 = 0
+        for e in entries {
+            if slot_of(e.ty) != Slot.Sampler { continue }
+            // naga does not look at the space of a sampler.
+            b.bound.push(bnaga.hlsl.Bound { resource: bnaga.ResourceBinding { group, binding: e.binding }, target: bnaga.hlsl.BindTarget { space: 255, register: place } })
+            place += 1
+        }
+        let at = take_registers(mut b.srv, 1)
+        b.samplers.push(bnaga.hlsl.BoundSamplers { group, target: at })
+        b.range(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_SRV, at, 1)
+    }
+    if b.ranges.len() > first {
+        info.has_table = 1
+        b.table(first, map_visibility(in_table))
+    }
+    let visibility = map_visibility(uniform_stages)
+    for e in entries {
+        if slot_of(e.ty) != Slot.DynamicUniform { continue }
+        let at = take_registers(mut b.cbv, e.count ?? 1)
+        b.bound.push(bnaga.hlsl.Bound { resource: bnaga.ResourceBinding { group, binding: e.binding }, target: bnaga.hlsl.BindTarget { binding_array_size: e.count, restrict_indexing: true, ..at } })
+        b.parameters.push(bgpu_d3d12.D3D12_ROOT_PARAMETER {
+            parameter_type: bgpu_d3d12.D3D12_ROOT_PARAMETER_TYPE_CBV, shader_visibility: visibility,
+            anonymous: bgpu_d3d12.D3D12_ROOT_PARAMETER_0 { descriptor: bgpu_d3d12.D3D12_ROOT_DESCRIPTOR { shader_register: at.register, register_space: at.space.to_u32() } },
+        })
+    }
+    if offsets > 0 {
+        info.offsets_root = b.parameters.len().to_u32()
+        info.offsets_start = b.dynamic_storage_buffers
+        b.dynamic_storage_buffers += offsets
+        info.offsets_end = b.dynamic_storage_buffers
+        let at = b.constants(offsets, map_visibility(storage_stages))
+        b.offsets.push(bnaga.hlsl.BoundOffsets { group, target: bnaga.hlsl.OffsetsBindTarget { space: at.space, register: at.register, size: offsets } })
+    }
+    b.record.groups[group.to_u64()] = info
+}
+
+/// Which of the group's offsets a storage buffer has, if its offset is dynamic. Those are only seen where the offsets are.
+priv fn LayoutBuilder.offset_index(_b: LayoutBuilder, e: bgpu_types.BindGroupLayoutEntry, mut offsets: u32, mut in_table: u64, mut storage_stages: u64) -> Option<u32> {
+    if !e.ty.has_dynamic_offset() {
+        in_table |= e.visibility
+        return .None
+    }
+    // Binding arrays have no dynamic offsets.
+    assert e.count is .None
+    storage_stages |= e.visibility
+    offsets += 1
+    .Some(offsets - 1)
+}
+
+/// The signature of the finished layout.
+priv fn LayoutBuilder.serialize(mut b: LayoutBuilder, c: Context) -> bgpu_d3d12.ID3D12RootSignature needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let l = c.libraries
+    let ranges = bgpu_d3d12.At.d3d12_descriptor_range_slice(b.ranges)
+    for i in 0..b.tables.len() {
+        let (p, first) = b.tables[i]
+        let end = if i + 1 < b.tables.len() { b.tables[i + 1].1 } else { b.ranges.len() }
+        b.parameters[p].anonymous = bgpu_d3d12.D3D12_ROOT_PARAMETER_0 {
+            descriptor_table: bgpu_d3d12.D3D12_ROOT_DESCRIPTOR_TABLE {
+                num_descriptor_ranges: (end - first).to_u32(), p_descriptor_ranges: ranges.add(first * std.mem.size_of<bgpu_d3d12.D3D12_DESCRIPTOR_RANGE>()),
+            },
+        }
+    }
+    let desc = bgpu_d3d12.D3D12_ROOT_SIGNATURE_DESC {
+        num_parameters: b.parameters.len().to_u32(), p_parameters: bgpu_d3d12.At.d3d12_root_parameter_slice(b.parameters),
+        flags: bgpu_d3d12.D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    }
+    let (blob, errors) = (bgpu_d3d12.ID3DBlob {}, bgpu_d3d12.ID3DBlob {})
+    let done = try {
+        l.d3d12.d3d12_serialize_root_signature(desc, bgpu_d3d12.D3D_ROOT_SIGNATURE_VERSION_1_0, mut blob, mut errors)?
+        bgpu_d3d12.S_OK
+    } catch { e => e.result }
+    bgpu_d3d12.keep(b.ranges)
+    bgpu_d3d12.keep(b.parameters)
+    defer release(blob.raw)
+    if !errors.is_null() {
+        std.Log.error("Root signature serialization error: ${bgpu_d3d12.CStrPtr { addr: errors.get_buffer_pointer().addr }.to_str()}")
+        release(errors.raw)
+    }
+    if !done.is_ok() { fail l.failed("Root signature serialization", bgpu_d3d12.Error { result: done }) }
+    if !errors.is_null() || blob.is_null() { fail bgpu_hal.DeviceError.Unexpected }
+    try { c.raw.create_root_signature(0, blob.bytes())? } catch { e => fail l.failed("Root signature creation", e) }
+}
+
+/// Signatures of indirect calls that also set the constants for what Direct3D does not tell shaders.
+priv fn Context.create_indirect_signatures(c: Context, mut s: LayoutShared) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let root = bgpu_d3d12.ID3D12RootSignature { raw: s.signature }
+    let constant = bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC {
+        r#type: bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+        anonymous: bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC_0 { constant: bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC_0_1 { root_parameter_index: s.special_constants, num32_bit_values_to_set: 3 } },
+    }
+    let kinds: [(bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE, u32); 3] = [
+        (bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, DRAW_ARGS), (bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, DRAW_INDEXED_ARGS),
+        (bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, DISPATCH_ARGS),
+    ]
+    for i in 0..3 {
+        let (ty, bytes) = kinds[i]
+        let both: [bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC; 2] = [constant, bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC { r#type: ty }]
+        let made = c.libraries.create_command_signature(c.raw, root, bytes + 12, both)?.raw
+        if i == 0 { s.draw = made } else if i == 1 { s.draw_indexed = made } else { s.dispatch = made }
+    }
+}
+
+fn Device.create_pipeline_layout(d: Device, desc: bgpu_hal.PipelineLayoutDescriptor) -> bgpu_hal.PipelineLayout needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let b = LayoutBuilder {}
+    let all = bgpu_d3d12.D3D12_SHADER_VISIBILITY_ALL
+    let immediates_target: Option<bnaga.hlsl.BindTarget> = .None
+    if desc.immediate_size != 0 {
+        b.record.shared.immediates = 0
+        b.record.shared.immediates_size = desc.immediate_size / 4
+        immediates_target = .Some(b.constants(desc.immediate_size / 4, all))
+        b.cbv.space += 1
+    }
+    for i in 0..desc.bind_group_layouts.len() {
+        let .Some(layout) = desc.bind_group_layouts[i] else { continue }
+        let shared = std.sync.Shared.with_mutex(d.group_layouts, |mut t: SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> std.sync.Shared<Vec<bgpu_types.BindGroupLayoutEntry>> { t.get(layout.entry) })
+        std.sync.Shared.with(shared, |entries: Vec<bgpu_types.BindGroupLayoutEntry>| { b.group(i.to_u32(), entries) })
+        std.sync.Shared.release(move shared)
+    }
+    if b.has_samplers {
+        // Hardware of tier 2 lets a sampler be of the wrong kind where no shader uses it. And HLSL does not let two arrays
+        // have the same registers. So the same samplers are there twice.
+        b.record.shared.sampler_heap = b.parameters.len().to_u32()
+        let first = b.ranges.len()
+        for k in 0..2u32 {
+            b.ranges.push(bgpu_d3d12.D3D12_DESCRIPTOR_RANGE { range_type: bgpu_d3d12.D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, num_descriptors: SAMPLER_REGISTERS, base_shader_register: k * SAMPLER_REGISTERS })
+        }
+        b.table(first, all)
+    }
+    let special: Option<bnaga.hlsl.BindTarget> = .None
+    if desc.flags & (bgpu_hal.PipelineLayoutFlags.FIRST_VERTEX_INSTANCE | bgpu_hal.PipelineLayoutFlags.NUM_WORK_GROUPS) != 0 {
+        b.record.shared.special_constants = b.parameters.len().to_u32()
+        special = .Some(b.constants(3, all))
+    }
+    b.record.shared.total_root_elements = b.parameters.len().to_u32()
+    b.record.shared.signature = b.serialize(d.c)?.raw
+    let raw = try {
+        if special is .Some && desc.flags & bgpu_hal.PipelineLayoutFlags.INDIRECT_BUILTIN_UPDATE != 0 { d.c.create_indirect_signatures(mut b.record.shared)? }
+        d.c.set_name(b.record.shared.signature, desc.label)?
+        b.record.keep()?
+    } catch {
+        e => {
+            b.record.shared.release()
+            fail e
+        }
+    }
+    let options = bnaga.hlsl.Options {
+        shader_model: d.c.private_caps.shader_model,
+        binding_map: std.mem.take(mut b.bound),
+        fake_missing_bindings: false,
+        special_constants_binding: special,
+        immediates_target,
+        sampler_heap_target: bnaga.hlsl.SamplerHeapBindTargets { standard_samplers: bnaga.hlsl.BindTarget {}, comparison_samplers: bnaga.hlsl.BindTarget { register: SAMPLER_REGISTERS } },
+        sampler_buffer_binding_map: std.mem.take(mut b.samplers),
+        dynamic_storage_buffer_offsets_targets: std.mem.take(mut b.offsets),
+        external_texture_binding_map: std.mem.take(mut b.external),
+        task_dispatch_limits: .Some(bnaga.back.TaskDispatchLimits { max_mesh_workgroups_per_dim: d.limits.max_mesh_workgroups_per_dimension, max_mesh_workgroups_total: d.limits.max_mesh_workgroup_total_count }),
+    }
+    bgpu_hal.PipelineLayout { raw, entry: std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: SharedTable<bnaga.hlsl.Options>| -> u32 { t.insert(move options) }) }
+}
+
+fn Device.destroy_pipeline_layout(d: Device, layout: bgpu_hal.PipelineLayout) needs { bgpu_hal.Gpu } {
+    if layout.raw == 0 { return }
+    std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: SharedTable<bnaga.hlsl.Options>| { t.remove(layout.entry) })
+    let x = LayoutRecord {}
+    x.load(layout.raw)
+    x.shared.release()
+    forget(layout.raw)
+}
+
+/// Where the descriptors of a bind group go, one after the other.
+@derive(Copy) priv struct Cursor { heap: DescriptorHeap, next: u64 }
+
+@inline priv fn Cursor.take(mut w: Cursor) -> bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE {
+    let at = w.heap.cpu_at(w.next)
+    w.next += 1
+    at
+}
+
+/// How many descriptors an entry of a group fills. An array of textures that has holes is filled with views of nothing.
+priv fn descriptors_of(slot: Slot, declared: u32, given: u32) -> u32 {
+    match slot {
+        .DynamicUniform | .Sampler => 0,
+        .Uniform | .Storage { .. } | .AccelerationStructure => given,
+        .Texture | .StorageTexture => std.num.max(declared, given),
+        .ExternalTexture => 4,
+    }
+}
+
+priv fn find_entry(entries: Vec<bgpu_types.BindGroupLayoutEntry>, binding: u32) -> bgpu_types.BindGroupLayoutEntry {
+    // Both lists are sorted, but not every binding of the layout need be there.
+    for e in entries { if e.binding == binding { return e } }
+    assert false
+    entries[0]
+}
+
+@inline priv fn address_of(b: bgpu_hal.BufferBinding) -> u64 needs { bgpu_hal.Gpu } { resource(b.buffer.raw).get_gpu_virtual_address() + b.offset }
+
+/// The size of a uniform binding must be a multiple of 256.
+@inline priv fn uniform_size(size: u32) -> u32 {
+    let mask = bgpu_d3d12.D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1
+    ((size - 1) | mask) + 1
+}
+
+priv fn Device.write_uniform(d: Device, mut w: Cursor, b: bgpu_hal.BufferBinding, size: u32) needs { bgpu_hal.Gpu } {
+    let v = bgpu_d3d12.D3D12_CONSTANT_BUFFER_VIEW_DESC { buffer_location: address_of(b), size_in_bytes: uniform_size(size) }
+    d.c.raw.create_constant_buffer_view(bgpu_d3d12.At.d3d12_constant_buffer_view_desc(v), w.take())
+}
+
+priv fn Device.write_storage(d: Device, mut w: Cursor, b: bgpu_hal.BufferBinding, size: u32, writable: bool) needs { bgpu_hal.Gpu } {
+    let format = bgpu_d3d12.DXGI_FORMAT_R32_TYPELESS
+    if writable {
+        let v = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format, view_dimension: bgpu_d3d12.D3D12_UAV_DIMENSION_BUFFER,
+            anonymous: bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { buffer: bgpu_d3d12.D3D12_BUFFER_UAV { first_element: b.offset / 4, num_elements: size / 4, flags: bgpu_d3d12.D3D12_BUFFER_UAV_FLAG_RAW } },
+        }
+        d.c.raw.create_unordered_access_view(resource(b.buffer.raw), resource(0), bgpu_d3d12.At.d3d12_unordered_access_view_desc(v), w.take())
+    } else {
+        let v = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format, shader4_component_mapping: bgpu_d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, view_dimension: bgpu_d3d12.D3D12_SRV_DIMENSION_BUFFER,
+            anonymous: bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { buffer: bgpu_d3d12.D3D12_BUFFER_SRV { first_element: b.offset / 4, num_elements: size / 4, flags: bgpu_d3d12.D3D12_BUFFER_SRV_FLAG_RAW } },
+        }
+        d.c.raw.create_shader_resource_view(resource(b.buffer.raw), bgpu_d3d12.At.d3d12_shader_resource_view_desc(v), w.take())
+    }
+}
+
+/// Copies descriptors made when their views were.
+priv fn Device.copy_descriptors(d: Device, mut w: Cursor, from_: Vec<bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE>) needs { bgpu_hal.Gpu } {
+    if from_.is_empty() { return }
+    let to: [bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE; 1] = [w.heap.cpu_at(w.next)]
+    let count: [u32; 1] = [from_.len().to_u32()]
+    w.next += from_.len()
+    // Without sizes, each range of the source is one descriptor.
+    d.c.raw.copy_descriptors(1, to, bgpu_d3d12.At.u32_slice(count), count[0], from_, bgpu_d3d12.Ptr {}, bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+}
+
+priv fn Device.write_nothing(d: Device, mut w: Cursor, writable: bool) needs { bgpu_hal.Gpu } {
+    let format = bgpu_d3d12.DXGI_FORMAT_R8G8B8A8_UNORM
+    if writable {
+        let v = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format, view_dimension: bgpu_d3d12.D3D12_UAV_DIMENSION_TEXTURE2D, anonymous: bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_UAV {} },
+        }
+        d.c.raw.create_unordered_access_view(resource(0), resource(0), bgpu_d3d12.At.d3d12_unordered_access_view_desc(v), w.take())
+    } else {
+        let v = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format, shader4_component_mapping: bgpu_d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, view_dimension: bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE2D,
+            anonymous: bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_SRV { mip_levels: 1 } },
+        }
+        d.c.raw.create_shader_resource_view(resource(0), bgpu_d3d12.At.d3d12_shader_resource_view_desc(v), w.take())
+    }
+}
+
+/// Fills the group's descriptors straight in the heap the GPU reads. The original makes them in a heap of the layout's and
+/// copies them, for which it must hold the layout's lock.
+priv fn Device.write_group(d: Device, desc: bgpu_hal.BindGroupDescriptor, entries: Vec<bgpu_types.BindGroupLayoutEntry>, mut g: GroupRecord, mut w: Cursor, mut samplers: Vec<u32>) needs { bgpu_hal.Gpu } {
+    let views: Vec<bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE> = []
+    for i in 0..desc.entries.len() {
+        let e = desc.entries[i]
+        let layout = find_entry(entries, e.binding)
+        let start = e.resource_index.to_u64()
+        let end = start + e.count.to_u64()
+        let slot = slot_of(layout.ty)
+        match slot {
+            .Uniform => for k in start..end { d.write_uniform(mut w, desc.buffers[k], desc.buffers[k].size.to_u32()) },
+            .DynamicUniform => for k in start..end { g.push_dynamic(address_of(desc.buffers[k])) },
+            .Storage { writable, dynamic } => for k in start..end {
+                let b = desc.buffers[k]
+                let size = b.size
+                if dynamic {
+                    // The offset moves the binding, so the shader may reach the end of the buffer.
+                    size = resource(b.buffer.raw).get_desc().width - b.offset
+                    g.push_dynamic(0)
+                }
+                d.write_storage(mut w, b, size.to_u32(), writable)
+            },
+            .Texture | .StorageTexture => {
+                views.clear()
+                for k in start..end {
+                    let v = ViewRecord.at(desc.textures[k].view.raw)
+                    views.push(if slot == Slot.Texture { v.srv.raw() } else { v.uav.raw() })
+                }
+                d.copy_descriptors(mut w, views)
+                for _ in e.count..std.num.max(e.count, layout.count ?? 1) { d.write_nothing(mut w, slot == Slot.StorageTexture) }
+            }
+            .Sampler => for k in start..end { samplers.push(desc.samplers[k].entry) },
+            .AccelerationStructure => for k in start..end {
+                let v = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    shader4_component_mapping: bgpu_d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, view_dimension: bgpu_d3d12.D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                    anonymous: bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        raytracing_acceleration_structure: bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { location: resource(desc.acceleration_structures[k].raw).get_gpu_virtual_address() },
+                    },
+                }
+                d.c.raw.create_shader_resource_view(resource(0), bgpu_d3d12.At.d3d12_shader_resource_view_desc(v), w.take())
+            },
+            .ExternalTexture => {
+                // There are no arrays of these yet: https://github.com/gfx-rs/wgpu/issues/8027
+                assert e.count == 1
+                let x = desc.external_textures[start]
+                views.clear()
+                for p in 0..3 { views.push(ViewRecord.at(x.planes[p].view.raw).srv.raw()) }
+                d.copy_descriptors(mut w, views)
+                d.write_uniform(mut w, x.params, bgpu_hal.EXTERNAL_TEXTURE_PARAMS_SIZE.to_u32())
+            }
+        }
+    }
+}
+
+priv fn GroupRecord.push_dynamic(mut g: GroupRecord, address: u64) {
+    g.dynamic[g.dynamic_count.to_u64()] = address
+    g.dynamic_count += 1
+}
+
+/// A buffer with the places of the group's samplers, and its view.
+priv fn Device.write_samplers(d: Device, label: Option<view str>, mut g: GroupRecord, mut w: Cursor, samplers: Vec<u32>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let name = match label {
+        .Some(text) => "$text (Internal Sampler Index Buffer)",
+        .None => "Internal Sampler Index Buffer",
+    }
+    let made = try { d.c.create_raw_buffer(d.refs, samplers.len() * 4, bgpu_types.BufferUses.STORAGE_READ_ONLY | bgpu_types.BufferUses.MAP_WRITE, name)? } catch { e => fail d.c.refused(e) }
+    g.sampler_buffer = made.resource.raw
+    g.sampler_memory = made.memory
+    d.c.set_name(made.resource.raw, .Some(name))?
+    let p = bgpu_d3d12.Ptr {}
+    try { made.resource.map(0, bgpu_d3d12.Ptr {}, mut p)? } catch { e => fail d.c.failed("Map", e) }
+    p.upload_u32(samplers)
+    made.resource.unmap(0, bgpu_d3d12.Ptr {})
+    let v = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC {
+        shader4_component_mapping: bgpu_d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, view_dimension: bgpu_d3d12.D3D12_SRV_DIMENSION_BUFFER,
+        anonymous: bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { buffer: bgpu_d3d12.D3D12_BUFFER_SRV { num_elements: samplers.len().to_u32(), structure_byte_stride: 4 } },
+    }
+    d.c.raw.create_shader_resource_view(made.resource, bgpu_d3d12.At.d3d12_shader_resource_view_desc(v), w.take())
+}
+
+fn Device.create_bind_group(d: Device, desc: bgpu_hal.BindGroupDescriptor) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let shared = std.sync.Shared.with_mutex(d.group_layouts, |mut t: SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> std.sync.Shared<Vec<bgpu_types.BindGroupLayoutEntry>> { t.get(desc.layout.entry) })
+    let result = std.sync.Shared.with(shared, |entries: Vec<bgpu_types.BindGroupLayoutEntry>| -> Result<bgpu_hal.BindGroup, bgpu_hal.DeviceError> { try d.make_bind_group(desc, entries) })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+priv fn Device.make_bind_group(d: Device, desc: bgpu_hal.BindGroupDescriptor, entries: Vec<bgpu_types.BindGroupLayoutEntry>) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let g = GroupRecord {}
+    let has_samplers = false
+    for i in 0..desc.entries.len() {
+        let layout = find_entry(entries, desc.entries[i].binding)
+        let slot = slot_of(layout.ty)
+        if slot == Slot.Sampler && desc.entries[i].count > 0 { has_samplers = true }
+        g.count += descriptors_of(slot, layout.count ?? 1, desc.entries[i].count)
+    }
+    if has_samplers { g.count += 1 }
+    if g.count > 0 {
+        let count = g.count
+        let .Some(first) = std.sync.Shared.with_mutex(d.ranges, |mut a: RangeAllocator| -> Option<u32> { a.take(count) }) else {
+            std.Log.error("Unable to allocate descriptors: $count of ${d.c.views.total}")
+            fail bgpu_hal.DeviceError.OutOfMemory
+        }
+        g.first = first
+        g.table = d.c.views.gpu_at(first.to_u64())
+    }
+    let w = Cursor { heap: d.c.views, next: g.first.to_u64() }
+    let samplers: Vec<u32> = []
+    d.write_group(desc, entries, mut g, mut w, mut samplers)
+    let raw = try {
+        if !samplers.is_empty() { d.write_samplers(desc.label, mut g, mut w, samplers)? }
+        g.keep()?
+    } catch {
+        e => {
+            d.free_group(g)
+            fail e
+        }
+    }
+    bgpu_hal.BindGroup { raw }
+}
+
+priv fn Device.free_group(d: Device, g: GroupRecord) needs { bgpu_hal.Gpu } {
+    if g.count > 0 { std.sync.Shared.with_mutex(d.ranges, |mut a: RangeAllocator| { a.give(g.first, g.count) }) }
+    if g.sampler_buffer != 0 { d.c.free_resource(d.refs, g.sampler_buffer, g.sampler_memory) }
+}
+
+fn Device.destroy_bind_group(d: Device, group: bgpu_hal.BindGroup) needs { bgpu_hal.Gpu } {
+    if group.raw == 0 { return }
+    d.free_group(GroupRecord.at(group.raw))
+    forget(group.raw)
+}

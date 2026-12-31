@@ -1,0 +1,310 @@
+/// Mapping: buffers whose memory the CPU reads or writes.
+namespace bgpu_core
+
+@derive(Copy) enum MapState {
+    Idle,
+    /// Mapped at creation. What is written goes to the buffer when it is unmapped.
+    Init(Staging),
+    /// Asked for, until the GPU has finished with the buffer and the device is polled.
+    Waiting { range: bgpu_hal.MemoryRange, mode: bgpu_types.MapMode },
+    Active { mapping: bgpu_hal.BufferMapping, range: bgpu_hal.MemoryRange, mode: bgpu_types.MapMode },
+}
+
+pub const MAP_READ: u32 = 1
+pub const MAP_WRITE: u32 = 2
+
+/// How the mapping of a buffer stands.
+pub enum MapStatus {
+    Unmapped,
+    /// [[Device.poll]] will change it when the GPU is done.
+    Pending,
+    Mapped(bgpu_types.MapMode),
+    /// The last one that was asked for came to nothing.
+    Failed(BufferAccessError),
+}
+
+/// Asks for part of a buffer to be mapped, up to its end if there is no `size`. `mode` is `MAP_READ` or `MAP_WRITE`.
+///
+/// It answers the submission to wait for, or `.None` if it cannot be. [[Device.map_status]] tells when it is done.
+pub fn Device.map_async(d: Device, id: BufferId, mode: u32, offset: u64, size: Option<u64>) -> Option<u64> needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<u64> {
+        if l.state[0].buffer_at(id) is .None {
+            l.state[0].report_bad_id(l.gear[0], .Buffer, id.at, "Buffer::map_async")
+            return .None
+        }
+        map_deferred(mut l, DeferredMap { buffer: id, mode, offset, size })
+    })
+}
+
+/// A mapping to be asked for once a command buffer is submitted.
+@derive(Copy) struct DeferredMap { buffer: BufferId, mode: u32, offset: u64, size: Option<u64> }
+
+/// Asks for a mapping, unless the buffer was dropped: then nobody could read it.
+fn map_deferred(mut l: Locked, m: DeferredMap) -> Option<u64> needs { bgpu_hal.Gpu, std.Log } {
+    let i = l.state[0].buffer_at(m.buffer)?
+    try { .Some(begin_mapping(mut l.state[0], mut l.gear[0], i, m.mode, m.offset, m.size)?) } catch { e => {
+        let label = l.state[0].buffers.items[i.to_u64()].label.clone()
+        l.state[0].handle_error(ErrorSource.BufferAccess(move e), label, "Buffer::map_async")
+        .None
+    } }
+}
+
+/// Does as [[Device.map_async]] once the command buffer of this encoder is submitted, whether or not that goes well.
+pub fn CommandEncoder.map_buffer_on_submit(mut e: CommandEncoder, id: BufferId, mode: u32, offset: u64, size: Option<u64>) { e.maps.push(DeferredMap { buffer: id, mode, offset, size }) }
+
+/// The same for a command buffer that is not submitted yet. It does nothing if it was.
+pub fn Device.map_buffer_on_submit(d: Device, commands: CommandBufferId, id: BufferId, mode: u32, offset: u64, size: Option<u64>) {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let s = l.state[0]
+        let .Some(i) = s.command_buffers.find(commands.at, s.facts.tag, s.clock.now) else { return }
+        l.state[0].command_buffers.items[i.to_u64()].maps.push(DeferredMap { buffer: id, mode, offset, size })
+    })
+}
+
+fn State.take_maps(mut s: State, commands: CommandBufferId, mut all: Vec<DeferredMap>) {
+    let .Some(i) = s.command_buffers.find(commands.at, s.facts.tag, s.clock.now) else { return }
+    if s.command_buffers.items[i.to_u64()].maps.is_empty() { return }
+    all.append_copy(std.mem.take(mut s.command_buffers.items[i.to_u64()].maps))
+}
+
+priv fn begin_mapping(mut s: State, mut g: Gear, i: u32, mode: u32, offset: u64, size: Option<u64>) -> u64 needs { bgpu_hal.Gpu, std.Log } fails { BufferAccessError } {
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    let range_size = size ?? buffer_size.saturating_sub(offset)
+    if !s.valid { fail BufferAccessError.Device(.Lost) }
+    if !s.buffers.is_valid(i) { fail BufferAccessError.InvalidResource(InvalidResource { res: s.buffer_ident(i) }) }
+    if offset % bgpu_types.MAP_ALIGNMENT != 0 { fail BufferAccessError.UnalignedOffset { offset } }
+    if range_size % bgpu_types.COPY_BUFFER_ALIGNMENT != 0 { fail BufferAccessError.UnalignedRangeSize { range_size } }
+    if offset > buffer_size { fail BufferAccessError.MapStartOffsetOverrun { offset, buffer_size } }
+    if range_size > buffer_size - offset { fail BufferAccessError.MapEndOffsetOverrun { offset, size: range_size, buffer_size } }
+    let (kind, needed, state): (bgpu_types.MapMode, u64, u16) = match mode {
+        1 => (.Read, bgpu_types.BufferUsages.MAP_READ, bgpu_types.BufferUses.MAP_READ),
+        2 => (.Write, bgpu_types.BufferUsages.MAP_WRITE, bgpu_types.BufferUses.MAP_WRITE),
+        _ => fail BufferAccessError.InvalidMapMode(BadMapMode { mode }),
+    }
+    try { s.check_buffer_usage(i, needed)? } catch { e => fail BufferAccessError.MissingBufferUsage(move e) }
+    if s.buffers.is_destroyed(i) { fail BufferAccessError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    match s.buffers.items[i.to_u64()].map {
+        .Init(_) | .Active { .. } => fail BufferAccessError.AlreadyMapped,
+        .Waiting { .. } => fail BufferAccessError.MapAlreadyPending,
+        .Idle => (),
+    }
+    s.buffers.items[i.to_u64()].map = MapState.Waiting { range: bgpu_hal.MemoryRange { start: offset, end: offset + range_size }, mode: kind }
+    s.buffers.items[i.to_u64()].map_error = .None
+    s.buffers.slots[i.to_u64()].is_busy = true
+    try { flush_writes_to(mut s, mut g, i)? } catch { e => {
+        s.buffers.items[i.to_u64()].map = .Idle
+        s.buffers.slots[i.to_u64()].is_busy = false
+        fail BufferAccessError.Device(move e)
+    } }
+    // Let the browser map while the submission is in flight. finish_mapping still decides when
+    // the program may read it, and unmapping a pending request cancels the browser operation too.
+    if std.os.target() is .Wasm && kind is .Read && range_size != 0 {
+        g.hal.prepare_read(s.buffers.items[i.to_u64()].raw, bgpu_hal.MemoryRange { start: offset, end: offset + range_size })
+    }
+    // Until it is mapped nothing may take it away.
+    s.buffers.hold(i)
+    let index = s.map_after(i)
+    let _ = s.buffer_uses.set_single(i, state)
+    index
+}
+
+/// Puts a buffer in line to be mapped after the last submission that uses it, and answers which that is, or 0.
+priv fn State.map_after(mut s: State, i: u32) -> u64 {
+    if s.life.find(s.buffers.slots[i.to_u64()].last_use) is .Some(n) {
+        s.life.active[n].mapped.push(i)
+        return s.life.active[n].index
+    }
+    s.life.ready_to_map.push(i)
+    0
+}
+
+/// Maps the buffers whose turn has come.
+fn finish_mappings(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } {
+    if s.life.ready_to_map.is_empty() { return }
+    let ready = std.mem.take(mut s.life.ready_to_map)
+    for i in move ready {
+        // It may have been unmapped meanwhile.
+        if s.buffers.items[i.to_u64()].map is .Waiting { range, mode } {
+            finish_mapping(mut s, g, i, range, mode)
+        }
+        release(mut s, mut g, .Buffer, i)
+    }
+}
+
+priv fn finish_mapping(mut s: State, g: Gear, i: u32, range: bgpu_hal.MemoryRange, mode: bgpu_types.MapMode) needs { bgpu_hal.Gpu, std.Log } {
+    let mapping = bgpu_hal.BufferMapping.empty()
+    try {
+        if !s.valid { fail BufferAccessError.Device(.Lost) }
+        if range.end > range.start { mapping = map_range(mut s, g, i, range, mode)? }
+        s.buffers.items[i.to_u64()].map = MapState.Active { mapping, range, mode }
+    } catch { e => {
+        s.buffers.items[i.to_u64()].map = .Idle
+        s.buffers.slots[i.to_u64()].is_busy = false
+        s.buffers.items[i.to_u64()].map_error = .Some(move e)
+    } }
+}
+
+/// Maps `range`, which is not empty, and writes zeros where nothing was ever written.
+fn map_range(mut s: State, g: Gear, i: u32, range: bgpu_hal.MemoryRange, mode: bgpu_types.MapMode) -> bgpu_hal.BufferMapping needs { bgpu_hal.Gpu, std.Log } fails { BufferAccessError } {
+    if s.buffers.is_destroyed(i) { fail BufferAccessError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    let raw = s.buffers.items[i.to_u64()].raw
+    let mapping = try { g.hal.map_buffer(raw, range)? } catch { e => fail BufferAccessError.Device(s.hal_error(e)) }
+    let reads = mode is .Read
+    if !mapping.is_coherent && reads && !g.hal.finish_read(raw, range) { fail BufferAccessError.MapAborted }
+    let can_write = s.buffers.items[i.to_u64()].usage & bgpu_types.BufferUsages.MAP_WRITE != 0
+    if !mapping.is_coherent && reads && !can_write {
+        // The zeros cannot be sent to the GPU, so they count for this mapping alone.
+        for r in s.buffers.items[i.to_u64()].init.uninitialized(range) { mapping.clear(r.start - range.start, r.end - r.start) }
+        return mapping
+    }
+    let holes: Vec<bgpu_hal.MemoryRange> = []
+    s.buffers.items[i.to_u64()].init.drain(mut holes, range)
+    for r in holes {
+        mapping.clear(r.start - range.start, r.end - r.start)
+        if !mapping.is_coherent && reads && can_write { g.hal.flush_mapped_ranges(raw, [r]) }
+    }
+    mapping
+}
+
+pub fn Device.map_status(d: Device, id: BufferId) -> MapStatus {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> MapStatus {
+        let .Some(i) = l.state[0].buffer_at(id) else { return .Unmapped }
+        match l.state[0].buffers.items[i.to_u64()].map {
+            .Init(_) => .Mapped(.Write),
+            .Active { mode, .. } => .Mapped(mode),
+            .Waiting { .. } => .Pending,
+            .Idle => if l.state[0].buffers.items[i.to_u64()].map_error is .Some(e) { .Failed(e.clone()) } else { .Unmapped },
+        }
+    })
+}
+
+/// Part of a buffer that was mapped when this was made. Each use of it checks that it still is.
+@derive(Copy) pub struct MappedRange { priv buffer: BufferId, pub offset: u64, pub size: u64, pub mode: bgpu_types.MapMode }
+
+/// Part of what is mapped, up to the end of the buffer if there is no `size`.
+pub fn Device.get_mapped_range(d: Device, id: BufferId, offset: u64, size: Option<u64>) -> MappedRange needs { bgpu_hal.Gpu } fails { BufferAccessError } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> MappedRange {
+        let (_, bytes, mode) = mapped_at(l.state[0], l.gear[0], id, offset, size)?
+        MappedRange { buffer: id, offset, size: bytes, mode }
+    })
+}
+
+/// Where the CPU sees part of a buffer, its size and what the mapping is for.
+priv fn mapped_at(s: State, g: Gear, id: BufferId, offset: u64, size: Option<u64>) -> (bgpu_hal.BufferMapping, u64, bgpu_types.MapMode) fails { BufferAccessError } {
+    let .Some(i) = s.buffer_at(id) else {
+        match s.bad_id(g, .Buffer, id.at, .None, true) {
+            .Device(e) => fail BufferAccessError.Device(e),
+            .Invalid(e) => fail BufferAccessError.InvalidResource(e),
+            .Destroyed(e) => fail BufferAccessError.DestroyedResource(e),
+        }
+    }
+    if !s.buffers.is_valid(i) { fail BufferAccessError.InvalidResource(InvalidResource { res: s.buffer_ident(i) }) }
+    if s.buffers.is_destroyed(i) { fail BufferAccessError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    let bytes = size ?? buffer_size.saturating_sub(offset)
+    if offset % bgpu_types.MAP_ALIGNMENT != 0 { fail BufferAccessError.UnalignedOffset { offset } }
+    if bytes % bgpu_types.COPY_BUFFER_ALIGNMENT != 0 { fail BufferAccessError.UnalignedRangeSize { range_size: bytes } }
+    match s.buffers.items[i.to_u64()].map {
+        .Init(staging) => {
+            if offset > buffer_size { fail BufferAccessError.MapStartOffsetOverrun { offset, buffer_size } }
+            if bytes > buffer_size - offset { fail BufferAccessError.MapEndOffsetOverrun { offset, size: bytes, buffer_size } }
+            (staging.mapping.from_offset(offset), bytes, .Write)
+        }
+        .Active { mapping, range, mode } => {
+            if offset > range.end { fail BufferAccessError.OutOfBoundsStartOffsetOverrun { index: offset, max: range.end } }
+            if offset < range.start { fail BufferAccessError.OutOfBoundsStartOffsetUnderrun { index: offset, min: range.start } }
+            if bytes > range.end - offset { fail BufferAccessError.OutOfBoundsEndOffsetOverrun { index: offset, size: bytes, max: range.end } }
+            (mapping.from_offset(offset - range.start), bytes, mode)
+        }
+        .Idle | .Waiting { .. } => fail BufferAccessError.NotMapped,
+    }
+}
+
+/// Where in `r` the `n` bytes from `at` are, if it has them and is still mapped for `mode`.
+priv fn within(s: State, g: Gear, r: MappedRange, at: u64, n: u64, mode: bgpu_types.MapMode) -> bgpu_hal.BufferMapping fails { BufferAccessError } {
+    let (m, bytes, has) = mapped_at(s, g, r.buffer, r.offset, .Some(r.size))?
+    if has != mode { fail BufferAccessError.NotMapped }
+    if at > bytes || n > bytes - at { fail BufferAccessError.OutOfBoundsEndOffsetOverrun { index: r.offset.saturating_add(at), size: n, max: r.offset + bytes } }
+    m
+}
+
+/// Where the CPU sees part of a buffer that is mapped, for callers that cannot do with a copy, such as C. It is good until the buffer is unmapped,
+/// and nothing checks that.
+pub fn Device.mapped_address(d: Device, id: BufferId, offset: u64, size: Option<u64>) -> u64 needs { bgpu_hal.Gpu, std.Unsafe } fails { BufferAccessError } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u64 {
+        let (m, _, _) = mapped_at(l.state[0], l.gear[0], id, offset, size)?
+        m.ptr.addr
+    })
+}
+
+/// What `n` bytes of the range are, from `at`. It must be mapped to read.
+pub fn Device.read_mapped(d: Device, r: MappedRange, at: u64, n: u64) -> Vec<u8> needs { bgpu_hal.Gpu } fails { BufferAccessError } {
+    if n == 0 { return [] }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Vec<u8> {
+        let m = within(l.state[0], l.gear[0], r, at, n, .Read)?
+        let out = Vec.filled(n, 0u8)
+        m.read(at, mut out)
+        out
+    })
+}
+
+/// Writes `bytes` to the range from `at`. It must be mapped to write.
+pub fn Device.write_mapped(d: Device, r: MappedRange, at: u64, bytes: [u8]) needs { bgpu_hal.Gpu } fails { BufferAccessError } {
+    if bytes.is_empty() { return }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let m = within(l.state[0], l.gear[0], r, at, bytes.len(), .Write)?
+        m.write(at, bytes)
+    })
+}
+
+/// Ends the mapping, or takes back what was asked for: that one fails.
+pub fn Device.unmap_buffer(d: Device, id: BufferId) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].buffer_at(id) else {
+            l.state[0].report_bad_id(l.gear[0], .Buffer, id.at, "Buffer::unmap")
+            return
+        }
+        end_mapping(mut l.state[0], mut l.gear[0], i)
+    })
+}
+
+fn end_mapping(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu, std.Log } {
+    if !s.buffers.is_usable(i) { return }
+    let was = s.buffers.items[i.to_u64()].map
+    let raw = s.buffers.items[i.to_u64()].raw
+    s.buffers.items[i.to_u64()].map = .Idle
+    s.buffers.slots[i.to_u64()].is_busy = false
+    match was {
+        .Idle => (),
+        .Waiting { range, mode } => {
+            if std.os.target() is .Wasm && mode is .Read && range.start != range.end {
+                g.hal.prepare_read(raw, bgpu_hal.MemoryRange { start: 0, end: 0 })
+            }
+            s.buffers.items[i.to_u64()].map_error = .Some(BufferAccessError.MapAborted)
+        }
+        .Init(staging) => {
+            if !s.valid {
+                staging.dispose(g)
+                return
+            }
+            if s.trace.is_on { s.trace_mapped(i, staging.mapping, 0, s.buffers.items[i.to_u64()].size, true) }
+            staging.flush(g)
+            // Nothing used the buffer while it was mapped, so this copy can come first. Its barrier is its own.
+            let e = try { activate(mut s, mut g)? } catch { DeviceError.Lost | DeviceError.OutOfMemory | DeviceError.DeviceMismatch(_) => {
+                g.hal.destroy_buffer(staging.raw)
+                return
+            } }
+            let usage = bgpu_hal.StateTransition { from: 0u16, to: bgpu_types.BufferUses.COPY_DST }
+            g.encoders[e].transition_buffers([bgpu_hal.BufferBarrier { buffer: raw, usage }])
+            g.encoders[e].copy_buffer_to_buffer(staging.raw, raw, [bgpu_hal.BufferCopy { size: staging.size }])
+            s.pending.staging.push(staging.raw)
+            s.note_pending_buffer(i)
+        }
+        .Active { mapping, range, mode } => {
+            if range.end == range.start { return }
+            if s.valid && mode is .Write && s.trace.is_on { s.trace_mapped(i, mapping, range.start, range.end - range.start, false) }
+            if s.valid && mode is .Write && !mapping.is_coherent { g.hal.flush_mapped_ranges(raw, [range]) }
+            g.hal.unmap_buffer(raw)
+        }
+    }
+}

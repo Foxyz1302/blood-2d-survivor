@@ -1,0 +1,187 @@
+/// Recording render bundles.
+namespace bgpu_core
+
+@derive(Copy) pub struct RenderBundleEncoderDescriptor {
+    pub label: view str = ""
+    /// Those of the passes it will run in, by index.
+    pub color_formats: [Option<bgpu_types.TextureFormat>]
+    pub depth_stencil: Option<bgpu_types.RenderBundleDepthStencil> = .None
+    pub sample_count: u32 = 1
+    /// As in the passes it will run in.
+    pub multiview_mask: Option<u32> = .None
+}
+
+/// Takes down commands to be run in any number of render passes. A mistake is told by [[RenderBundleEncoder.finish]].
+pub linear struct RenderBundleEncoder {
+    priv link: DeviceLink
+    priv label: str
+    /// Its number for the clock of the device.
+    priv number: u64
+    /// It could not be made. Nothing is taken down.
+    priv is_dead: bool
+    priv target: BundleTarget
+    priv error: Option<RenderBundleError> = .None
+    priv r: RenderRecorder
+}
+
+/// The passes that a bundle is for.
+@derive(Copy) struct BundleTarget { context: PassContext = PassContext {}, is_depth_read_only: bool = false, is_stencil_read_only: bool = false }
+
+priv struct FreshBundle { number: u64, seen: u64, target: Option<BundleTarget>, tape: RenderTape }
+
+pub fn Device.create_render_bundle_encoder(d: Device, desc: RenderBundleEncoderDescriptor) -> RenderBundleEncoder needs { bgpu_hal.Gpu } {
+    let fresh = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> FreshBundle { open_bundle(mut l.state[0], desc) })
+    // One that is of no use has no label.
+    let label = if fresh.target.is_none() { "" } else { desc.label.to_owned() }
+    let FreshBundle { number, seen, target, tape } = move fresh
+    RenderBundleEncoder { link: d.link.share(), label, number, is_dead: target.is_none(), target: target ?? BundleTarget {}, r: RenderRecorder { seen, tape: move tape } }
+}
+
+priv fn open_bundle(mut s: State, desc: RenderBundleEncoderDescriptor) -> FreshBundle needs { bgpu_hal.Gpu } {
+    let target: Option<BundleTarget> = .None
+    try { target = .Some(check_bundle_target(s, desc)?) } catch { e => s.handle_error(.CreateRenderBundle(move e), desc.label, "Device::create_render_bundle_encoder") }
+    FreshBundle { number: s.clock.open_encoder(), seen: s.clock.now, target, tape: s.spare_bundle_tapes.try_pop() ?? RenderTape {} }
+}
+
+priv fn check_bundle_target(s: State, desc: RenderBundleEncoderDescriptor) -> BundleTarget needs { bgpu_hal.Gpu } fails { CreateRenderBundleError } {
+    let formats: Vec<bgpu_types.TextureFormat> = []
+    for i in 0..desc.color_formats.len() { if desc.color_formats[i] is .Some(f) { formats.push(f) } }
+    for f in formats { if s.lacks(f.required_features()) is .Some(m) { fail CreateRenderBundleError.MissingFeatures(m) } }
+    if desc.depth_stencil is .Some(d) && s.lacks(d.format.required_features()) is .Some(m) { fail CreateRenderBundleError.MissingFeatures(m) }
+    if !s.valid { fail CreateRenderBundleError.Device(.Lost) }
+    try { check_color_attachment_count(desc.color_formats.len(), s.facts.limits.max_color_attachments)? } catch { e => fail CreateRenderBundleError.ColorAttachment(e) }
+    for f in formats {
+        if !f.has_color_aspect() { fail CreateRenderBundleError.FormatNotColor(f) }
+        let features = try { s.describe_format(f)? } catch { e => fail CreateRenderBundleError.MissingFeatures(e) }
+        if features.allowed_usages & bgpu_types.TextureUsages.RENDER_ATTACHMENT == 0 { fail CreateRenderBundleError.FormatNotRenderable(f) }
+    }
+    try { check_color_attachment_bytes_per_sample(formats, s.facts.limits.max_color_attachment_bytes_per_sample)? } catch { e => fail CreateRenderBundleError.ColorAttachment(e) }
+    // Without such an attachment it does not matter, and a bundle that only reads goes with every pass.
+    let out = BundleTarget { is_depth_read_only: true, is_stencil_read_only: true }
+    if desc.depth_stencil is .Some(d) {
+        let has_depth = d.format.has_depth_aspect()
+        let has_stencil = d.format.has_stencil_aspect()
+        if !has_depth && !has_stencil { fail CreateRenderBundleError.FormatNotDepthOrStencil(d.format) }
+        out.is_depth_read_only = !has_depth || d.depth_read_only
+        out.is_stencil_read_only = !has_stencil || d.stencil_read_only
+        out.context.depth_stencil = .Some(d.format)
+    }
+    if formats.is_empty() && desc.depth_stencil.is_none() { fail CreateRenderBundleError.NoAttachment }
+    for i in 0..desc.color_formats.len() { out.context.colors[i] = desc.color_formats[i] }
+    out.context.color_count = desc.color_formats.len().to_u32()
+    out.context.sample_count = desc.sample_count
+    out.context.multiview_mask = desc.multiview_mask ?? 0
+    out
+}
+
+/// Gives it up. What it took down is forgotten.
+pub fn RenderBundleEncoder.close(move e: RenderBundleEncoder) needs { bgpu_hal.Gpu, std.Log } {
+    let RenderBundleEncoder { link, number, r, .. } = move e
+    let RenderRecorder { tape, .. } = move r
+    std.sync.Shared.with_mutex(link.locked, |mut l: Locked| { close_bundle_encoder(mut l.state[0], mut l.gear[0], number, move tape) })
+    DeviceLink.close(move link)
+}
+
+priv fn close_bundle_encoder(mut s: State, mut g: Gear, number: u64, move tape: RenderTape) needs { bgpu_hal.Gpu } {
+    tape.clear()
+    s.spare_bundle_tapes.push(move tape)
+    s.clock.close_encoder(number)
+    unpark(mut s, mut g)
+}
+
+/// Whether commands are being taken down. If the encoder could not be made that is an error each time.
+@inline(always)
+priv fn RenderBundleEncoder.takes(e: RenderBundleEncoder, scope: PassErrorScope, fn_ident: str) -> bool {
+    if e.is_dead {
+        e.refuse(scope, fn_ident)
+        return false
+    }
+    e.error.is_none()
+}
+
+@cold
+priv fn RenderBundleEncoder.refuse(e: RenderBundleEncoder, scope: PassErrorScope, fn_ident: str) {
+    let label = e.label.clone()
+    std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| { l.state[0].handle_error(.PassState(PassStateError { scope, inner: .Ended }), label, fn_ident) })
+}
+
+@inline(always)
+pub fn RenderBundleEncoder.set_pipeline(mut e: RenderBundleEncoder, pipeline: RenderPipelineId) { if e.takes(.SetPipelineRender, "RenderBundleEncoder::set_pipeline") && !e.r.is_pipeline_set(pipeline) { e.r.set_pipeline(e.link, pipeline) } }
+
+/// Without a group it takes away the one there is.
+@inline(always)
+pub fn RenderBundleEncoder.set_bind_group(mut e: RenderBundleEncoder, index: u32, group: Option<BindGroupId>, dynamic_offsets: [u32]) {
+    if e.takes(.SetBindGroup, "RenderBundleEncoder::set_bind_group") { e.r.set_bind_group(e.link, index, group, dynamic_offsets) }
+}
+
+/// Without a buffer it takes away the one there is, and without a size it takes all from `offset` on.
+@inline(always)
+pub fn RenderBundleEncoder.set_vertex_buffer(mut e: RenderBundleEncoder, slot: u32, buffer: Option<BufferId>, offset: u64, size: Option<u64>) {
+    if e.takes(.SetVertexBuffer, "RenderBundleEncoder::set_vertex_buffer") { e.r.set_vertex_buffer(e.link, slot, buffer, offset, size) }
+}
+
+pub fn RenderBundleEncoder.set_index_buffer(mut e: RenderBundleEncoder, buffer: BufferId, format: bgpu_types.IndexFormat, offset: u64, size: Option<u64>) {
+    if e.takes(.SetIndexBuffer, "RenderBundleEncoder::set_index_buffer") { e.r.set_index_buffer(e.link, buffer, format, offset, size) }
+}
+
+/// `offset` and the length of `data` are in bytes, and multiples of 4.
+pub fn RenderBundleEncoder.set_immediates(mut e: RenderBundleEncoder, offset: u32, data: [u8]) {
+    if !e.takes(.SetImmediate, "RenderBundleEncoder::set_immediates") { return }
+    if data.len() % 4 != 0 {
+        e.error = .Some(RenderBundleError { scope: .SetImmediate, inner: .RenderCommand(.ImmediateData(.SizeUnaligned(data.len()))) })
+        return
+    }
+    e.r.set_immediates(e.link, offset, data)
+}
+
+@inline(always)
+pub fn RenderBundleEncoder.draw(mut e: RenderBundleEncoder, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    if e.takes(.Draw { kind: .Draw, family: .Draw }, "RenderBundleEncoder::draw") { e.r.push(e.link, .Draw { first_vertex, vertices, first_instance, instances }) }
+}
+
+@inline(always)
+pub fn RenderBundleEncoder.draw_indexed(mut e: RenderBundleEncoder, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    if e.takes(.Draw { kind: .Draw, family: .DrawIndexed }, "RenderBundleEncoder::draw_indexed") { e.r.push(e.link, .DrawIndexed { first_index, indices, base_vertex, first_instance, instances }) }
+}
+
+pub fn RenderBundleEncoder.draw_indirect(mut e: RenderBundleEncoder, buffer: BufferId, offset: u64) { if e.takes(.Draw { kind: .DrawIndirect, family: .Draw }, "RenderBundleEncoder::draw_indirect") { e.r.draw_indirect(e.link, buffer, offset, 1, .Draw, false) } }
+pub fn RenderBundleEncoder.draw_indexed_indirect(mut e: RenderBundleEncoder, buffer: BufferId, offset: u64) { if e.takes(.Draw { kind: .DrawIndirect, family: .DrawIndexed }, "RenderBundleEncoder::draw_indexed_indirect") { e.r.draw_indirect(e.link, buffer, offset, 1, .DrawIndexed, false) } }
+
+pub fn RenderBundleEncoder.push_debug_group(mut e: RenderBundleEncoder, label: str) { if e.takes(.PushDebugGroup, "RenderBundleEncoder::push_debug_group") { e.r.push_group(e.link, label) } }
+pub fn RenderBundleEncoder.pop_debug_group(mut e: RenderBundleEncoder) { if e.takes(.PopDebugGroup, "RenderBundleEncoder::pop_debug_group") { e.r.push(e.link, .PopGroup) } }
+pub fn RenderBundleEncoder.insert_debug_marker(mut e: RenderBundleEncoder, label: str) { if e.takes(.InsertDebugMarker, "RenderBundleEncoder::insert_debug_marker") { e.r.add_marker(e.link, label) } }
+
+/// Checks everything, once for all the times it will run. `label` is that of the bundle.
+pub fn RenderBundleEncoder.finish(move e: RenderBundleEncoder, label: str) -> RenderBundleId needs { bgpu_hal.Gpu, std.Log } {
+    let RenderBundleEncoder { link, label: encoder_label, number, is_dead, target, error, r } = move e
+    let RenderRecorder { tape, .. } = move r
+    let id = std.sync.Shared.with_mutex(link.locked, |mut l: Locked| -> RenderBundleId {
+        let i = add_bundle(mut l.state[0], l.gear[0], label, encoder_label, target, tape, error, is_dead)
+        if l.state[0].trace.is_on { l.state[0].trace_bundle(i, target) }
+        close_bundle_encoder(mut l.state[0], mut l.gear[0], number, move tape)
+        RenderBundleId { at: l.state[0].bundles.ref_to(i, l.state[0].facts.tag) }
+    })
+    DeviceLink.close(move link)
+    id
+}
+
+priv fn add_bundle(mut s: State, g: Gear, label: str, encoder_label: str, target: BundleTarget, tape: RenderTape, error: Option<RenderBundleError>, is_dead: bool) -> u32 needs { bgpu_hal.Gpu } {
+    match move try {
+        if is_dead { fail RenderBundleError { scope: .Bundle, inner: .Ended } }
+        make_bundle(mut s, g, label, target, tape, error)?
+    } {
+        .Ok(b) => return s.bundles.insert(move b, true),
+        .Err(e) => s.handle_error(.RenderBundle(move e), encoder_label, "RenderBundleEncoder::finish"),
+    }
+    s.bundles.insert(RenderBundle { label: label.clone() }, false)
+}
+
+fn State.bundle_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .RenderBundle, label: s.bundles.items[i.to_u64()].label.clone() } }
+
+pub fn Device.drop_render_bundle(d: Device, id: RenderBundleId) needs { bgpu_hal.Gpu } { d.drop_resource(.RenderBundle, id.at) }
+
+fn free_bundle(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let b = s.bundles.remove(i, RenderBundle {})
+    let RenderBundle { held, .. } = move b
+    held.let_go(mut s, mut g)
+}

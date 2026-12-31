@@ -1,0 +1,125 @@
+/// Surfaces: where textures are shown.
+namespace bgpu_core
+
+/// A window, or another thing that can show textures, as each API of the instance sees it.
+///
+/// Several threads may use it. It keeps the device it is configured for. Close each handle, before the window goes.
+pub linear struct Surface {
+    priv locked: std.sync.Shared<std.sync.Mutex<SurfaceState>>
+    priv instance: std.sync.Shared<std.sync.Mutex<InstanceState>>
+}
+
+/// Whoever locks a surface and a device locks the surface first.
+pub linear struct SurfaceState {
+    /// One for each API of the instance that takes it.
+    pub raws: Vec<bgpu_hal.Surface>
+    /// The device it is configured for, or none.
+    device: Vec<DeviceLink>
+    /// What traces call it.
+    number: u64
+    config: Option<bgpu_types.SurfaceConfiguration> = .None
+    /// The texture it gave that was neither shown nor given back. It is held.
+    acquired: Option<u32> = .None
+}
+
+/// A window as its system names it. Both must be good for as long as the surface is.
+@derive(Copy) pub struct WindowHandle {
+    /// By default the one that the instance was made with. If it has one, another is refused.
+    pub display: Option<bgpu_types.RawDisplayHandle> = .None
+    pub window: bgpu_types.RawWindowHandle
+}
+
+pub fn Instance.create_surface(i: Instance, target: WindowHandle) -> Surface needs { bgpu_hal.Gpu, std.Log } fails { CreateSurfaceError } {
+    let own = std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> Option<bgpu_types.RawDisplayHandle> { s.display })
+    if own is .Some(a) && target.display is .Some(b) && a != b { fail .MismatchingDisplayHandle }
+    let .Some(display) = if own is .Some { own } else { target.display } else { fail .MissingDisplayHandle }
+    let errors: Vec<BackendError> = []
+    let raws = std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> Vec<bgpu_hal.Surface> {
+        let raws: Vec<bgpu_hal.Surface> = Vec.new_linear()
+        for b in s.backends {
+            match move try { b.create_surface(display, target.window)? } {
+                .Ok(raw) => raws.push_linear(move raw),
+                .Err(e) => {
+                    let backend = b.backend().to_types()
+                    std.Log.debug("Instance::create_surface: failed to create surface for ${backend.to_str()}: ${e.text()}")
+                    errors.push(BackendError { backend, message: e.message.clone() })
+                }
+            }
+        }
+        raws
+    })
+    if raws.len_linear() == 0 {
+        raws.drain_with(|move r: bgpu_hal.Surface| { bgpu_hal.Surface.close(move r) })
+        fail .FailedForAnyBackend(move errors)
+    }
+    Surface { locked: std.sync.Shared.new_mutex(move SurfaceState { raws: move raws, device: Vec.new_linear(), number: std.sync.next_unique_id() }), instance: i.link.share() }
+}
+
+/// A surface of one API, which was made by other means: see `bgpu_hal.dx12.create_surface_from_visual`.
+pub fn Instance.create_surface_from_hal(i: Instance, move raw: bgpu_hal.Surface) -> Surface {
+    let raws: Vec<bgpu_hal.Surface> = Vec.new_linear()
+    raws.push_linear(move raw)
+    Surface { locked: std.sync.Shared.new_mutex(move SurfaceState { raws: move raws, device: Vec.new_linear(), number: std.sync.next_unique_id() }), instance: i.link.share() }
+}
+
+pub fn Surface.share(s: Surface) -> Surface { Surface { locked: s.locked.share(), instance: s.instance.share() } }
+
+/// With the last handle, the device it is configured for finishes its work and lets go of it.
+pub fn Surface.close(move s: Surface) needs { bgpu_hal.Gpu, std.Log } {
+    let Surface { locked, instance } = move s
+    std.sync.Shared.release_mutex_with(move locked, |move x: SurfaceState| {
+        x.unconfigure()
+        let SurfaceState { raws, device, .. } = move x
+        device.drain_with(|move d: DeviceLink| { DeviceLink.close(move d) })
+        raws.drain_with(|move r: bgpu_hal.Surface| { bgpu_hal.Surface.close(move r) })
+    })
+    close_instance(move instance)
+}
+
+/// The place of the surface of an API.
+fn SurfaceState.raw_of(s: SurfaceState, b: bgpu_hal.Backend) -> Option<u64> {
+    for i in 0..s.raws.len_linear() { if s.raws[i].backend() == b { return .Some(i) } }
+    .None
+}
+
+/// What the adapter can show there.
+fn SurfaceState.capabilities(s: SurfaceState, a: bgpu_hal.Adapter) -> bgpu_hal.SurfaceCapabilities needs { bgpu_hal.Gpu, std.Log } fails { GetSurfaceSupportError } {
+    let .Some(i) = s.raw_of(a.backend()) else { fail GetSurfaceSupportError.NotSupportedByBackend(a.backend().to_types()) }
+    let .Some(caps) = a.surface_capabilities(s.raws[i]) else { fail GetSurfaceSupportError.FailedToRetrieveSurfaceCapabilitiesForAdapter }
+    caps
+}
+
+fn SurfaceState.is_supported(s: SurfaceState, a: bgpu_hal.Adapter) -> bool needs { bgpu_hal.Gpu, std.Log } { try { s.capabilities(a)? } is .Ok }
+
+/// What the adapter can show on the surface.
+pub fn Surface.get_capabilities(s: Surface, a: Adapter) -> bgpu_types.SurfaceCapabilities needs { bgpu_hal.Gpu, std.Log } fails { GetSurfaceSupportError } {
+    let found = std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> Result<bgpu_hal.SurfaceCapabilities, GetSurfaceSupportError> { try { x.capabilities(a.exposed.adapter)? } })
+    let caps = found?
+    // Those with sRGB first, and otherwise in the same order.
+    let all: Vec<bgpu_types.SurfaceFormatCapabilities> = []
+    for f in caps.formats { if f.format.has_srgb_suffix() { all.push(f) } }
+    for f in caps.formats { if !f.format.has_srgb_suffix() { all.push(f) } }
+    bgpu_types.SurfaceCapabilities {
+        formats: [f.format for f in all if resolve_auto_color_space(f.format, f.color_spaces) is .Some],
+        format_capabilities: move all, present_modes: caps.present_modes.clone(), alpha_modes: caps.composite_alpha_modes.clone(),
+        usages: map_texture_usage_from_hal(caps.usage),
+    }
+}
+
+/// Whether the adapter can show anything on the surface.
+pub fn Adapter.is_surface_supported(a: Adapter, s: Surface) -> bool needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> bool { x.is_supported(a.exposed.adapter) })
+}
+
+/// What the system says now of the display the surface is on, which may be nothing.
+pub fn Surface.display_hdr_info(s: Surface, a: Adapter) -> bgpu_types.DisplayHdrInfo needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> bgpu_types.DisplayHdrInfo {
+        let .Some(i) = x.raw_of(a.exposed.adapter.backend()) else { return bgpu_types.DisplayHdrInfo {} }
+        a.exposed.adapter.surface_display_hdr_info(x.raws[i]) ?? bgpu_types.DisplayHdrInfo {}
+    })
+}
+
+/// What it was configured with last.
+pub fn Surface.get_configuration(s: Surface) -> Option<bgpu_types.SurfaceConfiguration> {
+    std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> Option<bgpu_types.SurfaceConfiguration> { x.config.clone() })
+}

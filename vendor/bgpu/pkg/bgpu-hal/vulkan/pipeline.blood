@@ -1,0 +1,233 @@
+/// Pipelines and their cache.
+namespace bgpu_hal.vulkan
+
+@cold priv fn pipeline_error(e: bgpu_vk.Error) -> bgpu_hal.PipelineError needs { std.Log } { .Device(oom_error(e)) }
+
+priv fn raw_cache(cache: Option<bgpu_hal.PipelineCache>) -> bgpu_vk.PipelineCache {
+    match cache {
+        .Some(c) => bgpu_vk.PipelineCache { raw: c.raw },
+        .None => bgpu_vk.PipelineCache {},
+    }
+}
+
+/// The part of a pipeline's state about depth, and the attachment of the pass it is compatible with.
+priv fn map_depth_stencil(ds: bgpu_types.DepthStencilState) -> bgpu_vk.PipelineDepthStencilStateCreateInfo {
+    let out = bgpu_vk.PipelineDepthStencilStateCreateInfo {}
+    if ds.is_depth_enabled() {
+        out.depth_test_enable = 1
+        out.depth_write_enable = bool32(ds.depth_write_enabled ?? false)
+        out.depth_compare_op = map_comparison(ds.depth_compare ?? bgpu_types.CompareFunction.Always)
+    }
+    if ds.stencil.is_enabled() {
+        out.stencil_test_enable = 1
+        out.front = map_stencil_face(ds.stencil.front, ds.stencil.read_mask, ds.stencil.write_mask)
+        out.back = map_stencil_face(ds.stencil.back, ds.stencil.read_mask, ds.stencil.write_mask)
+    }
+    out
+}
+
+priv fn read_only_layout(depth: bool, stencil: bool) -> bgpu_vk.ImageLayout {
+    if depth {
+        if stencil { bgpu_vk.ImageLayout.DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { bgpu_vk.ImageLayout.DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL }
+    } else {
+        if stencil { bgpu_vk.ImageLayout.DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL } else { bgpu_vk.ImageLayout.DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
+    }
+}
+
+priv fn map_color_target(t: bgpu_types.ColorTargetState) -> bgpu_vk.PipelineColorBlendAttachmentState {
+    let out = bgpu_vk.PipelineColorBlendAttachmentState { color_write_mask: bgpu_vk.ColorComponentFlags { bits: t.write_mask } }
+    if t.blend is .Some(b) {
+        out.blend_enable = 1
+        out.color_blend_op = map_blend_op(b.color.operation)
+        out.src_color_blend_factor = map_blend_factor(b.color.src_factor)
+        out.dst_color_blend_factor = map_blend_factor(b.color.dst_factor)
+        out.alpha_blend_op = map_blend_op(b.alpha.operation)
+        out.src_alpha_blend_factor = map_blend_factor(b.alpha.src_factor)
+        out.dst_alpha_blend_factor = map_blend_factor(b.alpha.dst_factor)
+    }
+    out
+}
+
+fn Device.create_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescriptor) -> bgpu_hal.RenderPipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stages = d.stages(desc.layout)
+    defer stages.destroy(d.c)
+    let buffers: Vec<bgpu_vk.VertexInputBindingDescription> = []
+    defer bgpu_vk.keep(buffers)
+    let attributes: Vec<bgpu_vk.VertexInputAttributeDescription> = []
+    defer bgpu_vk.keep(attributes)
+    match desc.vertex_processor {
+        .Standard { vertex_buffers, vertex_stage } => {
+            for i in 0..vertex_buffers.len() {
+                let .Some(b) = vertex_buffers[i] else { continue }
+                buffers.push(bgpu_vk.VertexInputBindingDescription {
+                    binding: i.to_u32(), stride: b.array_stride.to_u32(),
+                    input_rate: match b.step_mode {
+                        .Vertex => bgpu_vk.VertexInputRate.VERTEX,
+                        .Instance => bgpu_vk.VertexInputRate.INSTANCE,
+                    },
+                })
+                for k in 0..b.attributes.len() {
+                    let a = b.attributes[k]
+                    attributes.push(bgpu_vk.VertexInputAttributeDescription { location: a.shader_location, binding: i.to_u32(), format: map_vertex_format(a.format), offset: a.offset.to_u32() })
+                }
+            }
+            let _ = stages.add(d, vertex_stage, .Vertex)?
+        }
+        .Mesh { task_stage, mesh_stage } => {
+            if task_stage is .Some(t) { let _ = stages.add(d, t, .Task)? }
+            let _ = stages.add(d, mesh_stage, .Mesh)?
+        }
+    }
+    if desc.fragment_stage is .Some(f) { let _ = stages.add(d, f, .Fragment)? }
+
+    let vertex_input = bgpu_vk.PipelineVertexInputStateCreateInfo {}
+    vertex_input.set_vertex_binding_descriptions(buffers)
+    vertex_input.set_vertex_attribute_descriptions(attributes)
+    let assembly = bgpu_vk.PipelineInputAssemblyStateCreateInfo {
+        topology: map_topology(desc.primitive.topology), primitive_restart_enable: bool32(desc.primitive.strip_index_format is .Some),
+    }
+    let rasterization = bgpu_vk.PipelineRasterizationStateCreateInfo {
+        depth_clamp_enable: bool32(desc.primitive.unclipped_depth), polygon_mode: map_polygon_mode(desc.primitive.polygon_mode),
+        front_face: map_front_face(desc.primitive.front_face), line_width: 1.0,
+    }
+    if desc.primitive.cull_mode is .Some(face) { rasterization.cull_mode = map_cull_face(face) }
+    let conservative = bgpu_vk.PipelineRasterizationConservativeStateCreateInfoEXT { conservative_rasterization_mode: bgpu_vk.ConservativeRasterizationModeEXT.OVERESTIMATE }
+    if desc.primitive.conservative { rasterization.p_next = bgpu_vk.At.pipeline_rasterization_conservative_state_create_info_ext(conservative) }
+
+    let key = RenderPassKey { sample_count: desc.multisample.count, multiview_mask: desc.multiview_mask ?? 0 }
+    let depth_stencil = bgpu_vk.PipelineDepthStencilStateCreateInfo {}
+    if desc.depth_stencil is .Some(ds) {
+        key.depth_read_only = ds.is_depth_read_only()
+        key.stencil_read_only = ds.is_stencil_read_only(desc.primitive.cull_mode)
+        key.has_depth_stencil = true
+        key.depth_stencil = AttachmentKey.compatible(d.c.private_caps.map_texture_format(ds.format), read_only_layout(key.depth_read_only, key.stencil_read_only))
+        key.stencil_ops = bgpu_hal.AttachmentOps.ALL_BITS
+        depth_stencil = map_depth_stencil(ds)
+        if ds.bias.is_enabled() {
+            rasterization.depth_bias_enable = 1
+            rasterization.depth_bias_constant_factor = ds.bias.constant.to_f32()
+            rasterization.depth_bias_clamp = ds.bias.clamp
+            rasterization.depth_bias_slope_factor = ds.bias.slope_scale
+        }
+    }
+    let viewport = bgpu_vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }
+    let sample_mask: [u32; 2] = [(desc.multisample.mask & 0xFFFF_FFFF).to_u32(), (desc.multisample.mask >> 32).to_u32()]
+    let multisample = bgpu_vk.PipelineMultisampleStateCreateInfo {
+        rasterization_samples: bgpu_vk.SampleCountFlags { bits: desc.multisample.count }, p_sample_mask: bgpu_vk.At.u32_slice(sample_mask),
+        alpha_to_coverage_enable: bool32(desc.multisample.alpha_to_coverage_enabled),
+    }
+    let blend_attachments: [bgpu_vk.PipelineColorBlendAttachmentState; 8] = [bgpu_vk.PipelineColorBlendAttachmentState {}; 8]
+    for i in 0..desc.color_targets.len() {
+        let .Some(t) = desc.color_targets[i] else {
+            key.push_color(ColorKey {})
+            continue
+        }
+        blend_attachments[i] = map_color_target(t)
+        let base = AttachmentKey.compatible(d.c.private_caps.map_texture_format(t.format), bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL)
+        key.push_color(ColorKey { used: true, base })
+    }
+    let blend = bgpu_vk.PipelineColorBlendStateCreateInfo {
+        attachment_count: desc.color_targets.len().to_u32(), p_attachments: bgpu_vk.At.pipeline_color_blend_attachment_state_slice(blend_attachments),
+    }
+    let dynamic_states: [bgpu_vk.DynamicState; 4] = [
+        bgpu_vk.DynamicState.VIEWPORT, bgpu_vk.DynamicState.SCISSOR, bgpu_vk.DynamicState.BLEND_CONSTANTS, bgpu_vk.DynamicState.STENCIL_REFERENCE,
+    ]
+    let dynamic = bgpu_vk.PipelineDynamicStateCreateInfo { dynamic_state_count: 4, p_dynamic_states: bgpu_vk.At.dynamic_state_slice(dynamic_states) }
+    let pass = try { d.c.make_render_pass(d.refs, key)? } catch { e => fail bgpu_hal.PipelineError.Device(e) }
+
+    let info: [bgpu_vk.GraphicsPipelineCreateInfo; 1] = [bgpu_vk.GraphicsPipelineCreateInfo {
+        stage_count: stages.infos.len().to_u32(),
+        p_stages: stages.finish(),
+        p_vertex_input_state: bgpu_vk.At.pipeline_vertex_input_state_create_info(vertex_input),
+        p_input_assembly_state: bgpu_vk.At.pipeline_input_assembly_state_create_info(assembly),
+        p_viewport_state: bgpu_vk.At.pipeline_viewport_state_create_info(viewport),
+        p_rasterization_state: bgpu_vk.At.pipeline_rasterization_state_create_info(rasterization),
+        p_multisample_state: bgpu_vk.At.pipeline_multisample_state_create_info(multisample),
+        p_depth_stencil_state: bgpu_vk.At.pipeline_depth_stencil_state_create_info(depth_stencil),
+        p_color_blend_state: bgpu_vk.At.pipeline_color_blend_state_create_info(blend),
+        p_dynamic_state: bgpu_vk.At.pipeline_dynamic_state_create_info(dynamic),
+        layout: bgpu_vk.PipelineLayout { raw: desc.layout.raw },
+        render_pass: pass,
+    }]
+    let made: [bgpu_vk.Pipeline; 1] = [bgpu_vk.Pipeline {}]
+    let _ = try { d.c.raw.create_graphics_pipelines(raw_cache(desc.cache), info, mut made)? } catch { e => fail pipeline_error(e) }
+    d.c.set_label(bgpu_vk.ObjectType.PIPELINE, made[0].raw, desc.label)
+    bgpu_hal.RenderPipeline { raw: made[0].raw, is_multiview: desc.multiview_mask is .Some }
+}
+
+fn Device.create_compute_pipeline(d: Device, desc: bgpu_hal.ComputePipelineDescriptor) -> bgpu_hal.ComputePipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stages = d.stages(desc.layout)
+    defer stages.destroy(d.c)
+    let _ = stages.add(d, desc.stage, .Compute)?
+    let _ = stages.finish()
+    let info: [bgpu_vk.ComputePipelineCreateInfo; 1] = [bgpu_vk.ComputePipelineCreateInfo { stage: stages.infos[0], layout: bgpu_vk.PipelineLayout { raw: desc.layout.raw } }]
+    let made: [bgpu_vk.Pipeline; 1] = [bgpu_vk.Pipeline {}]
+    let _ = try { d.c.raw.create_compute_pipelines(raw_cache(desc.cache), info, mut made)? } catch { e => fail pipeline_error(e) }
+    d.c.set_label(bgpu_vk.ObjectType.PIPELINE, made[0].raw, desc.label)
+    bgpu_hal.ComputePipeline { raw: made[0].raw }
+}
+
+/// A group of one shader, which is not of a hit.
+priv fn general_group(shader: u32) -> bgpu_vk.RayTracingShaderGroupCreateInfoKHR {
+    bgpu_vk.RayTracingShaderGroupCreateInfoKHR {
+        ty: bgpu_vk.RayTracingShaderGroupTypeKHR.GENERAL, general_shader: shader, closest_hit_shader: bgpu_vk.SHADER_UNUSED_KHR,
+        any_hit_shader: bgpu_vk.SHADER_UNUSED_KHR, intersection_shader: bgpu_vk.SHADER_UNUSED_KHR,
+    }
+}
+
+fn Device.create_ray_tracing_pipeline(d: Device, desc: bgpu_hal.RayTracingPipelineDescriptor) -> bgpu_hal.RayTracingPipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stages = d.stages(desc.layout)
+    defer stages.destroy(d.c)
+    let groups: Vec<bgpu_vk.RayTracingShaderGroupCreateInfoKHR> = []
+    defer bgpu_vk.keep(groups)
+    groups.push(general_group(stages.add(d, desc.ray_generation, .RayGeneration)?))
+    groups.push(general_group(stages.add(d, desc.miss, .Miss)?))
+    for i in 0..desc.intersection.len() {
+        let hit = desc.intersection[i]
+        let group = general_group(bgpu_vk.SHADER_UNUSED_KHR)
+        group.ty = bgpu_vk.RayTracingShaderGroupTypeKHR.TRIANGLES_HIT_GROUP
+        group.closest_hit_shader = stages.add(d, hit.closest_hit, .ClosestHit)?
+        if hit.any_hit is .Some(any) { group.any_hit_shader = stages.add(d, any, .AnyHit)? }
+        groups.push(group)
+    }
+    let info: [bgpu_vk.RayTracingPipelineCreateInfoKHR; 1] = [bgpu_vk.RayTracingPipelineCreateInfoKHR {
+        stage_count: stages.infos.len().to_u32(),
+        p_stages: stages.finish(),
+        group_count: groups.len().to_u32(),
+        p_groups: bgpu_vk.At.ray_tracing_shader_group_create_info_khr_slice(groups),
+        max_pipeline_ray_recursion_depth: desc.max_recursion_depth,
+        layout: bgpu_vk.PipelineLayout { raw: desc.layout.raw },
+    }]
+    let made: [bgpu_vk.Pipeline; 1] = [bgpu_vk.Pipeline {}]
+    let _ = try { d.c.ray_tracing_pipeline.create_ray_tracing_pipelines(bgpu_vk.DeferredOperationKHR {}, raw_cache(desc.cache), info, mut made)? } catch { e => fail pipeline_error(e) }
+    d.c.set_label(bgpu_vk.ObjectType.PIPELINE, made[0].raw, desc.label)
+    bgpu_hal.RayTracingPipeline { raw: made[0].raw }
+}
+
+fn Device.destroy_pipeline(d: Device, raw: u64) needs { bgpu_hal.Gpu } { d.c.raw.destroy_pipeline(bgpu_vk.Pipeline { raw }) }
+
+fn Device.get_raytracing_pipeline_group_data(d: Device, pipeline: bgpu_hal.RayTracingPipeline, groups: bgpu_hal.IndexRange) -> Vec<u8> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let count = groups.end - groups.start
+    let out: Vec<u8> = Vec.filled((count * d.c.private_caps.ray_tracing_pipeline_group_data_size).to_u64(), 0)
+    try {
+        d.c.ray_tracing_pipeline.get_ray_tracing_shader_group_handles(bgpu_vk.Pipeline { raw: pipeline.raw }, groups.start, count, out.len(), bgpu_vk.At.u8_slice(out).any())?
+    } catch { e => fail oom_error(e) }
+    out
+}
+
+fn Device.create_pipeline_cache(d: Device, desc: bgpu_hal.PipelineCacheDescriptor) -> bgpu_hal.PipelineCache needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineCacheError } {
+    let info = bgpu_vk.PipelineCacheCreateInfo {}
+    if desc.data is .Some(data) {
+        info.initial_data_size = data.len()
+        info.p_initial_data = bgpu_vk.At.u8_slice(data).any()
+    }
+    let raw = try { d.c.raw.create_pipeline_cache(info)? } catch { e => fail bgpu_hal.PipelineCacheError.Device(oom_error(e)) }
+    d.c.set_label(bgpu_vk.ObjectType.PIPELINE_CACHE, raw.raw, desc.label)
+    bgpu_hal.PipelineCache { raw: raw.raw }
+}
+
+fn Device.destroy_pipeline_cache(d: Device, cache: bgpu_hal.PipelineCache) needs { bgpu_hal.Gpu } { d.c.raw.destroy_pipeline_cache(bgpu_vk.PipelineCache { raw: cache.raw }) }
+
+fn Device.pipeline_cache_get_data(d: Device, cache: bgpu_hal.PipelineCache) -> Option<Vec<u8>> needs { bgpu_hal.Gpu } {
+    try { .Some(d.c.raw.get_pipeline_cache_data(bgpu_vk.PipelineCache { raw: cache.raw })?) } catch { bgpu_vk.Error { .. } => .None }
+}

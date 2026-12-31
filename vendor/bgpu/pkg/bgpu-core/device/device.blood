@@ -1,0 +1,209 @@
+/// Devices, from opening to closing.
+namespace bgpu_core
+
+/// What every handle to a device has. An encoder has one too, so that the device outlives it.
+linear struct DeviceLink {
+    locked: std.sync.Shared<std.sync.Mutex<Locked>>
+    clock: std.sync.Shared<std.sync.Atomic<u64>>
+    instance: std.sync.Shared<std.sync.Mutex<InstanceState>>
+    tag: u32
+}
+
+/// An open connection to an adapter, with its queue. Several threads can use it. Close each handle.
+pub linear struct Device { priv link: DeviceLink }
+
+fn close_open_device(move open: bgpu_hal.OpenDevice) needs { bgpu_hal.Gpu } {
+    let (hal, queue) = bgpu_hal.OpenDevice.into_parts(move open)
+    bgpu_hal.Queue.close(move queue)
+    bgpu_hal.Device.close(move hal)
+}
+
+priv fn close_gear(move g: Gear) needs { bgpu_hal.Gpu, std.Log } {
+    let Gear { hal, queue, encoders, unlocked, shaders, clock, instance } = move g
+    shaders.drain_with(|move x: Option<std.sync.Shared<bgpu_hal.NagaShader>>| { release_shader(move x) })
+    encoders.drain_with(|move e: bgpu_hal.CommandEncoder| { bgpu_hal.CommandEncoder.close(move e) })
+    bgpu_hal.Queue.close(move queue)
+    close_unlocked(move unlocked)
+    bgpu_hal.Device.close(move hal)
+    std.sync.Shared.release_atomic(move clock)
+    close_instance(move instance)
+}
+
+fn open_device(move open: bgpu_hal.OpenDevice, move facts: Facts, instance: std.sync.Shared<std.sync.Mutex<InstanceState>>) -> Device needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
+    let (hal, queue) = bgpu_hal.OpenDevice.into_parts(move open)
+    let unlocked = std.sync.Shared.new(hal.share())
+    let gear = Gear { hal: move hal, queue: move queue, encoders: Vec.new_linear(), unlocked: move unlocked, shaders: Vec.new_linear(), clock: std.sync.Shared.new_atomic(1u64), instance: instance.share() }
+    let state = match move try { new_state(mut gear, move facts)? } {
+        .Ok(s) => move s,
+        .Err(e) => {
+            close_gear(move gear)
+            fail RequestDeviceError.Device(DeviceError.from_hal(e))
+        }
+    }
+    try { state.set_up_internals(mut gear)? } catch { e => {
+        tear_down(mut state, mut gear)
+        close_gear(move gear)
+        fail move e
+    } }
+    let tag = state.facts.tag
+    let clock = gear.clock.share()
+    let one: Vec<Gear> = Vec.new_linear()
+    one.push_linear(move gear)
+    let locked = std.sync.Shared.new_mutex(move Locked { gear: move one, state: [move state] })
+    let entry = DeviceEntry { tag, locked: locked.share() }
+    std.sync.Shared.with_mutex(instance, |mut i: InstanceState| { i.devices.push_linear(move entry) })
+    Device { link: DeviceLink { locked: move locked, clock: move clock, instance: instance.share(), tag } }
+}
+
+priv fn new_state(mut g: Gear, move facts: Facts) -> State needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let fence = g.hal.create_fence()?
+    let buffer_uses = DeviceBufferTracker.new(facts.ordered_buffer_uses)
+    let texture_uses = DeviceTextureTracker.new(facts.ordered_texture_uses)
+    State {
+        facts: move facts, fence, pending: Pending { encoder: 0 }, internals: Internals {}, buffer_uses: move buffer_uses, texture_uses: move texture_uses,
+    }
+}
+
+fn DeviceLink.share(l: DeviceLink) -> DeviceLink {
+    DeviceLink { locked: l.locked.share(), clock: l.clock.share(), instance: l.instance.share(), tag: l.tag }
+}
+
+/// Another handle, for another thread or for whoever needs the device to stay.
+pub fn Device.share(d: Device) -> Device { Device { link: d.link.share() } }
+
+/// With the last handle it waits for the GPU, and everything the device made goes.
+pub fn Device.close(move d: Device) needs { bgpu_hal.Gpu, std.Log } {
+    let Device { link } = move d
+    DeviceLink.close(move link)
+}
+
+fn DeviceLink.close(move l: DeviceLink) needs { bgpu_hal.Gpu, std.Log } {
+    let DeviceLink { locked, clock, instance, tag } = move l
+    std.sync.Shared.release_atomic(move clock)
+    release_device(move locked, tag, instance)
+    close_instance(move instance)
+}
+
+/// Gives up a handle to a device that is still on the instance's list.
+fn release_device(move locked: std.sync.Shared<std.sync.Mutex<Locked>>, tag: u32, instance: std.sync.Shared<std.sync.Mutex<InstanceState>>) needs { bgpu_hal.Gpu, std.Log } {
+    // The list has a handle as well, so if there are two, this is the last of the others. Handles are only counted and
+    // given up with the instance locked.
+    let last = std.sync.Shared.with_mutex(instance, |mut i: InstanceState| -> Vec<std.sync.Shared<std.sync.Mutex<Locked>>> { i.give_up(tag, move locked) })
+    last.drain_with(|move x: std.sync.Shared<std.sync.Mutex<Locked>>| { drop_locked(move x) })
+}
+
+/// Gives up `locked`, and takes the device off the list if nobody else has a handle. The answer is that last one.
+priv fn InstanceState.give_up(mut i: InstanceState, tag: u32, move locked: std.sync.Shared<std.sync.Mutex<Locked>>) -> Vec<std.sync.Shared<std.sync.Mutex<Locked>>> needs { bgpu_hal.Gpu, std.Log } {
+    let out: Vec<std.sync.Shared<std.sync.Mutex<Locked>>> = Vec.new_linear()
+    if locked.strong_count() == 2 {
+        let n = i.devices.len_linear()
+        for at in 0..n {
+            if i.devices[at].tag != tag { continue }
+            if at + 1 < n { i.devices.swap(at, n - 1) }
+            match try { i.devices.pop_linear()? } {
+                .Ok(e) => { let DeviceEntry { locked: x, .. } = move e; out.push_linear(move x) },
+                .Err(_) => (),
+            }
+            break
+        }
+    }
+    // Not the last: there is the one in `out`, or that of whoever else has one.
+    std.sync.Shared.release_mutex_with(move locked, |move x: Locked| { Locked.dispose(move x) })
+    out
+}
+
+fn drop_locked(move l: std.sync.Shared<std.sync.Mutex<Locked>>) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.release_mutex_with(move l, |move x: Locked| { Locked.dispose(move x) })
+}
+
+fn Locked.dispose(move x: Locked) needs { bgpu_hal.Gpu, std.Log } {
+    let Locked { gear, state } = move x
+    tear_down(mut state[0], mut gear[0])
+    gear.drain_with(|move g: Gear| { close_gear(move g) })
+}
+
+/// Waits for the GPU and destroys everything.
+priv fn tear_down(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } {
+    try { g.queue.wait_for_idle()? } catch { e => { let _ = s.hal_error(e) } }
+    if s.pending.is_recording {
+        g.encoders[s.pending.encoder.to_u64()].discard_encoding()
+        s.pending.is_recording = false
+    }
+    s.clock.open.clear()
+    s.clock.gone = 0
+    retire_submissions(mut s, mut g, u64.MAX)
+    for t in move std.mem.take(mut s.pending.temps) { t.destroy(mut s, mut g) }
+    for b in s.pending.staging { g.hal.destroy_buffer(b) }
+    free_all(mut s, mut g)
+    s.internals.destroy(g)
+    s.trace.finish()
+    g.hal.destroy_fence(s.fence)
+}
+
+pub fn Device.features(d: Device) -> bgpu_types.Features {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_types.Features { l.state[0].facts.features })
+}
+pub fn Device.limits(d: Device) -> bgpu_types.Limits {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_types.Limits { l.state[0].facts.limits.clone() })
+}
+/// `DownlevelFlags` bits.
+pub fn Device.downlevel_flags(d: Device) -> u32 {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u32 { l.state[0].facts.downlevel })
+}
+pub fn Device.adapter_info(d: Device) -> bgpu_types.AdapterInfo {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_types.AdapterInfo { l.state[0].facts.info.clone() })
+}
+
+/// Whether it is neither lost nor destroyed.
+pub fn Device.is_valid(d: Device) -> bool {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bool { l.state[0].valid })
+}
+
+/// Why the device is no longer good. After [[Device.destroy]] it says so once the GPU has finished and it was polled.
+pub fn Device.lost(d: Device) -> Option<DeviceLost> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<DeviceLost> { l.state[0].lost.clone() })
+}
+
+/// Gives the device up. What was submitted still runs, and everything after this does nothing.
+pub fn Device.destroy(d: Device) {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { l.state[0].valid = false })
+}
+
+/// Tells a graphics debugger to record from here.
+pub fn Device.start_graphics_debugger_capture(d: Device) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        if l.state[0].valid { let _ = l.gear[0].hal.start_graphics_debugger_capture() }
+    })
+}
+pub fn Device.stop_graphics_debugger_capture(d: Device) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { if l.state[0].valid { l.gear[0].hal.stop_graphics_debugger_capture() } })
+}
+
+/// How many things the device has now. Buffers and textures are told by the hal, with the device's own among them.
+pub fn Device.get_internal_counters(d: Device) -> bgpu_types.HalCounters {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_types.HalCounters {
+        let out = l.gear[0].hal.get_internal_counters()
+        let s = l.state[0]
+        out.texture_views = bgpu_types.InternalCounter.of(s.views.count())
+        out.bind_groups = bgpu_types.InternalCounter.of(s.groups.count())
+        out.bind_group_layouts = bgpu_types.InternalCounter.of(s.layouts.count())
+        out.pipeline_layouts = bgpu_types.InternalCounter.of(s.pipeline_layouts.count())
+        out.render_pipelines = bgpu_types.InternalCounter.of(s.render_pipelines.count())
+        out.compute_pipelines = bgpu_types.InternalCounter.of(s.compute_pipelines.count())
+        out.ray_tracing_pipelines = bgpu_types.InternalCounter.of(s.ray_pipelines.count())
+        out.samplers = bgpu_types.InternalCounter.of(s.samplers.count())
+        out.shader_modules = bgpu_types.InternalCounter.of(s.shaders.count())
+        out.query_sets = bgpu_types.InternalCounter.of(s.query_sets.count())
+        out.command_encoders = bgpu_types.InternalCounter.of(l.gear[0].encoders.len_linear())
+        out
+    })
+}
+pub fn Device.generate_allocator_report(d: Device) -> Option<bgpu_types.AllocatorReport> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_types.AllocatorReport> { l.gear[0].hal.generate_allocator_report() })
+}
+
+/// The calls that reached the back end since the last time, if it is the one that does nothing and the instance was told
+/// to have them written down.
+pub fn Device.take_hal_calls(d: Device) -> Vec<str> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Vec<str> { l.gear[0].hal.take_calls() })
+}

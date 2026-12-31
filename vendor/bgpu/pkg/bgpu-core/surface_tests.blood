@@ -1,0 +1,60 @@
+/// Surfaces, on the back end that does nothing.
+namespace bgpu_core
+
+/// Asks an instance on `own` for a surface of a window on `other`. Says why not if there is none.
+priv fn try_surface(own: Option<bgpu_types.RawDisplayHandle>, other: Option<bgpu_types.RawDisplayHandle>) -> str needs { bgpu_hal.Gpu, std.Log } {
+    let desc = noop_desc(0)
+    // These displays are not there, so nothing else may see them.
+    desc.backends = bgpu_types.Backends.NOOP
+    desc.display = own
+    let i = Instance.new("test", desc)
+    let said = match try { i.create_surface(WindowHandle { display: other, window: .Xlib { window: 7 } })? } {
+        .Ok(s) => {
+            s.close()
+            "a surface"
+        }
+        .Err(e) => e.text(),
+    }
+    i.close()
+    said
+}
+
+test "a surface is on the display of the instance, or on its own if that has none" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let one: Option<bgpu_types.RawDisplayHandle> = .Some(.Xlib { display: 1, screen: 0 })
+        let two: Option<bgpu_types.RawDisplayHandle> = .Some(.Xlib { display: 2, screen: 0 })
+        assert try_surface(one, one) == "a surface" && try_surface(one, .None) == "a surface" && try_surface(.None, two) == "a surface"
+        assert try_surface(one, two) == "The display handle used to create this Instance does not match the one used to create a surface on it"
+        assert try_surface(.None, .None).starts_with("No `DisplayHandle` is available to create this surface with.  When creating a surface with `create_surface()` you must specify")
+    } }
+}
+
+priv fn why_nothing_shows(s: Surface, a: Adapter) -> str needs { bgpu_hal.Gpu, std.Log } {
+    if a.is_surface_supported(s) { return "supported" }
+    match try { s.get_capabilities(a)? } { .Ok(_) => "capabilities", .Err(e) => e.text() }
+}
+
+test "a surface says why an adapter can show nothing there" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let desc = noop_desc(0)
+        desc.backends = bgpu_types.Backends.NOOP
+        let i = Instance.new("test", desc)
+        let with_api = ""
+        let without = ""
+        if move try { i.create_surface(WindowHandle { display: .Some(.Xlib { display: 1, screen: 0 }), window: .Xlib { window: 7 } })? } is .Ok(s) {
+            if move try { i.request_adapter(AdapterRequest {}, bgpu_types.Backends.ALL_BITS)? } is .Ok(a) {
+                with_api = why_nothing_shows(s, a)
+                // As if the API of the adapter could not make one for the window.
+                std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| {
+                    match move try { x.raws.pop_linear()? } { .Ok(r) => bgpu_hal.Surface.close(move r), .Err(_) => {} }
+                })
+                without = why_nothing_shows(s, a)
+                Adapter.close(move a)
+            }
+            s.close()
+        }
+        i.close()
+        assert with_api == "Failed to retrieve surface capabilities for the specified adapter."
+        assert without == "Surface is not supported for the specified backend noop"
+    } }
+}

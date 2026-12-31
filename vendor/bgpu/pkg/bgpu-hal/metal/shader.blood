@@ -1,0 +1,264 @@
+/// Shader modules, and the functions pipelines are made from. A module from naga waits for a pipeline to say which entry
+/// point it needs, for the text depends on the slots of the pipeline's layout.
+namespace bgpu_hal.metal
+
+/// The size of a workgroup, by entry point, of shaders that naga did not write.
+struct GroupSize { entry_point: str, size: [u32; 3] }
+
+enum ShaderSource {
+    Naga(bgpu_hal.NagaShader),
+    /// A library of Metal's, with a reference.
+    Library { raw: u64, sizes: Vec<GroupSize> },
+}
+
+struct ShaderModule { source: ShaderSource, checks: bgpu_types.ShaderRuntimeChecks }
+
+fn Capabilities.lang_version(c: Capabilities) -> bnaga.msl.Version { bnaga.msl.Version { major: (c.msl.raw >> 16).to_u8(), minor: (c.msl.raw & 0xFFFF).to_u8() } }
+
+/// What Metal says of a shader it does not take.
+struct Refused { why: str }
+
+/// Compiles text. Fails with what Metal says of it.
+fn Context.compile(c: Context, source: str, from_naga: bool) -> bgpu_metal.MTLLibrary needs { bgpu_hal.Gpu } fails { Refused } {
+    let o = c.objc.clone()
+    let how = bgpu_metal.MTLCompileOptions.new(o)
+    how.set_language_version(o, c.caps.msl)
+    if from_naga {
+        how.set_preserve_invariance(o, true)
+        if o.responds(how.raw, c"setMathMode:") { how.set_math_mode(o, bgpu_metal.MTLMathMode.Relaxed) } else { how.set_fast_math_enabled(o, false) }
+        if has(c.features, bgpu_types.Features.DEBUG_PRINTF) && c.caps.debug_printf { how.set_enable_logging(o, true) }
+    }
+    let text = bgpu_metal.NSString.of(o, source)
+    let error = bgpu_metal.NSError {}
+    let library = c.device.new_library(o, text, how, mut error)
+    let why = if library.is_null() { error.text(o) } else { "" }
+    o.release(text.raw)
+    o.release(how.raw)
+    if library.is_null() { fail Refused { why } }
+    library
+}
+
+priv fn sizes_of(all: [bgpu_hal.NumWorkgroups]) -> Vec<GroupSize> {
+    let out: Vec<GroupSize> = []
+    for i in 0..all.len() { out.push(GroupSize { entry_point: all[i].entry_point.to_owned(), size: all[i].size }) }
+    out
+}
+
+fn Device.create_shader_module(d: Device, desc: bgpu_hal.ShaderModuleDescriptor, move shader: bgpu_hal.ShaderInput) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    let pool = d.c.objc.open_pool()
+    defer d.c.objc.close_pool(move pool)
+    let source: ShaderSource = match move shader {
+        .Naga(s) => .Naga(move s),
+        .MetalLib { file, num_workgroups } => {
+            let error = bgpu_metal.NSError {}
+            let library = d.c.device.new_library_with_data(d.c.objc, file, mut error)
+            if library.is_null() { fail bgpu_hal.ShaderError.Compilation("Metallib: ${error.text(d.c.objc)}") }
+            .Library { raw: library.raw, sizes: sizes_of(num_workgroups) }
+        }
+        .Msl { shader: text, num_workgroups } => {
+            let library = try { d.c.compile(text, false)? } catch { e => fail bgpu_hal.ShaderError.Compilation("MSL: ${e.why}") }
+            .Library { raw: library.raw, sizes: sizes_of(num_workgroups) }
+        }
+        _ => {
+            bgpu_hal.vulkan.usage_error("Metal takes shaders from naga, as a Metal library or as MSL")
+            fail bgpu_hal.ShaderError.Device(.Unexpected)
+        }
+    }
+    let m = ShaderModule { source: move source, checks: desc.runtime_checks }
+    bgpu_hal.ShaderModule { entry: std.sync.Shared.with_mutex(d.shaders, |mut t: bgpu_hal.dx12.SharedTable<ShaderModule>| -> u32 { t.insert(move m) }) }
+}
+
+/// Pipelines do not need the module, so nothing else can be reading it.
+fn Device.destroy_shader_module(d: Device, module: bgpu_hal.ShaderModule) needs { bgpu_hal.Gpu } {
+    let shared = d.shader(module)
+    let library = std.sync.Shared.with(shared, |m: ShaderModule| -> u64 { if m.source is .Library { raw, .. } { raw } else { 0 } })
+    std.sync.Shared.release(move shared)
+    std.sync.Shared.with_mutex(d.shaders, |mut t: bgpu_hal.dx12.SharedTable<ShaderModule>| { t.remove(module.entry) })
+    d.c.objc.release(library)
+}
+
+priv fn Device.shader(d: Device, module: bgpu_hal.ShaderModule) -> std.sync.Shared<ShaderModule> {
+    std.sync.Shared.with_mutex(d.shaders, |mut t: bgpu_hal.dx12.SharedTable<ShaderModule>| -> std.sync.Shared<ShaderModule> { t.get(module.entry) })
+}
+
+/// A function of a library, and what the pipeline must do for it.
+struct Compiled {
+    /// With a reference to release.
+    function: bgpu_metal.MTLFunction
+    group_size: [u32; 3] = [0; 3]
+    memory: Vec<u32> = []
+    /// See `StageLists.sized_start`: pairs of the group, and the binding with the element.
+    sized: Vec<(u64, u64)> = []
+    /// A bit for each slot with a buffer that the shader only reads.
+    immutable: u32 = 0
+}
+
+/// One stage to compile.
+@derive(Copy) struct StageJob { stage: bgpu_hal.ProgrammableStage, kind: bnaga.ShaderStage, stage_index: u64, is_points: bool }
+
+priv fn Device.function_of(d: Device, library: bgpu_metal.MTLLibrary, name: str, kind: bnaga.ShaderStage) -> bgpu_metal.MTLFunction needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let s = bgpu_metal.NSString.of(d.c.objc, name)
+    let f = library.new_function_with_name(d.c.objc, s)
+    d.c.objc.release(s.raw)
+    if f.is_null() {
+        std.Log.error("Function '$name' does not exist")
+        fail bgpu_hal.PipelineError.EntryPoint(kind)
+    }
+    f
+}
+
+/// Compiles one stage. `buffers` are the vertex buffers, which naga reads itself. A pool must be open.
+fn Device.load_shader(d: Device, layout: ShaderLayout, j: StageJob, buffers: Vec<bnaga.msl.VertexBufferMapping>) -> Compiled needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let shared = d.shader(j.stage.module)
+    let result = std.sync.Shared.with(shared, |m: ShaderModule| -> Result<Compiled, bgpu_hal.PipelineError> {
+        try {
+            match m.source {
+                .Naga(s) => {
+                    let Translation { source, metadata } = d.translate_naga(s, m.checks, layout, j, buffers)?
+                    let library = try { d.library_for(source.text)? } catch { e => fail bgpu_hal.PipelineError.Linkage { stages: bgpu_hal.map_naga_stage(j.kind), why: "Metal: ${e.why}" } }
+                    defer d.c.objc.release(library.raw)
+                    metadata.function = d.function_of(library, source.entry_point, j.kind)?
+                    metadata
+                }
+                .Library { raw, sizes } => {
+                    let out = Compiled { function: d.function_of(bgpu_metal.MTLLibrary { raw }, j.stage.entry_point, j.kind)? }
+                    for x in sizes { if x.entry_point == j.stage.entry_point { out.group_size = x.size } }
+                    out
+                }
+            }
+        }
+    })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+priv fn Device.options_for(d: Device, layout: ShaderLayout, checks: bgpu_types.ShaderRuntimeChecks, j: StageJob) -> bnaga.msl.Options {
+    let policy: bnaga.back.BoundsCheck = if checks.bounds_checks { .Restrict } else { .Unchecked }
+    let o = bnaga.msl.Options {
+        lang_version: d.c.caps.lang_version(),
+        fake_missing_bindings: false,
+        bounds_checks: bnaga.back.BoundsChecks { index: policy, buffer: policy, image_load: policy, binding_array: .Unchecked },
+        zero_initialize_workgroup_memory: j.stage.zero_initialize_workgroup_memory,
+        force_loop_bounding: checks.force_loop_bounding,
+        mesh_shader_primitive_indices_clamp: checks.mesh_shader_primitive_indices_clamp,
+        emit_int_div_checks: checks.int_div_checks,
+        ray_query_initialization_tracking: checks.ray_query_initialization_tracking,
+    }
+    if checks.task_shader_dispatch_tracking {
+        o.task_dispatch_limits = .Some(bnaga.back.TaskDispatchLimits { max_mesh_workgroups_per_dim: d.limits.max_mesh_workgroups_per_dimension, max_mesh_workgroups_total: d.limits.max_mesh_workgroup_total_count })
+    }
+    let _ = o.per_entry_point.insert(j.stage.entry_point.to_owned(), layout.stages[j.stage_index].clone())
+    o
+}
+
+struct Translation { source: bgpu_hal.MetalSource, metadata: Compiled }
+
+fn Device.source_for(d: Device, layout: ShaderLayout, j: StageJob, buffers: Vec<bnaga.msl.VertexBufferMapping>) -> bgpu_hal.MetalSource needs { std.Log } fails { bgpu_hal.PipelineError } {
+    let shared = d.shader(j.stage.module)
+    let result = std.sync.Shared.with(shared, |m: ShaderModule| -> Result<bgpu_hal.MetalSource, bgpu_hal.PipelineError> {
+        try {
+            let .Naga(s) = m.source else { fail bgpu_hal.PipelineError.Linkage { stages: bgpu_hal.map_naga_stage(j.kind), why: "MSL export requires a naga module" } }
+            let Translation { source, .. } = d.translate_naga(s, m.checks, layout, j, buffers)?
+            source
+        }
+    })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+priv fn Device.translate_naga(d: Device, s: bgpu_hal.NagaShader, checks: bgpu_types.ShaderRuntimeChecks, layout: ShaderLayout, j: StageJob, buffers: Vec<bnaga.msl.VertexBufferMapping>) -> Translation needs { std.Log } fails { bgpu_hal.PipelineError } {
+    let bits = bgpu_hal.map_naga_stage(j.kind)
+    let special = try { bnaga.specialize(s.module, .Some(bnaga.EntryPointName { stage: j.kind, name: j.stage.entry_point.to_owned() }), j.stage.constants)? } catch {
+        e => fail bgpu_hal.PipelineError.PipelineConstants { stages: bits, why: "MSL: ${e.text()}" }
+    }
+    match special {
+        .Some(x) => d.compile_module(x.module, x.info, checks, layout, j, buffers)?,
+        .None => d.compile_module(s.module, s.info, checks, layout, j, buffers)?,
+    }
+}
+
+priv fn Device.compile_module(d: Device, m: bnaga.Module, info: bnaga.ModuleInfo, checks: bgpu_types.ShaderRuntimeChecks, layout: ShaderLayout, j: StageJob, buffers: Vec<bnaga.msl.VertexBufferMapping>) -> Translation needs { std.Log } fails { bgpu_hal.PipelineError } {
+    let bits = bgpu_hal.map_naga_stage(j.kind)
+    let how = bnaga.msl.PipelineOptions {
+        entry_point: .Some(bnaga.msl.EntryPointKey { stage: j.kind, name: j.stage.entry_point.to_owned() }),
+        allow_and_force_point_size: j.is_points, vertex_pulling_transform: true, vertex_buffer_mappings: buffers.clone(), binding_array_lengths: layout.lengths.clone(),
+    }
+    let written = try { bnaga.msl.write(m, info, d.options_for(layout, checks, j), how)? } catch { e => fail bgpu_hal.PipelineError.Linkage { stages: bits, why: "MSL: ${e.text()}" } }
+    std.Log.debug("Naga generated shader for entry point '${j.stage.entry_point}':\n${written.text}")
+    let at: u64 = 0
+    while at < m.entry_points.len() && !(m.entry_points[at].stage == j.kind && m.entry_points[at].name == j.stage.entry_point) { at += 1 }
+    if at == m.entry_points.len() { fail bgpu_hal.PipelineError.EntryPoint(j.kind) }
+    let name = match written.info.entry_point_names[0] {
+        .Ok(n) => n.clone(),
+        .Err(e) => fail bgpu_hal.PipelineError.Linkage { stages: bits, why: e.text() },
+    }
+    let size = m.entry_points[at].workgroup_size
+    let out = Compiled { function: bgpu_metal.MTLFunction {}, group_size: [size.x, size.y, size.z] }
+    let uses = info.entry_points[at].global_uses.clone()
+    for g in 0..m.globals.len() { out.add_global(m, g, uses[g] != 0, layout, j.stage_index) }
+    let bnaga.msl.Output { text, .. } = move written
+    Translation { source: bgpu_hal.MetalSource { stage: j.kind, text: move text, entry_point: move name }, metadata: move out }
+}
+
+/// Notes what a variable of the module asks of the pipeline.
+priv fn Compiled.add_global(mut c: Compiled, m: bnaga.Module, g: u64, is_used: bool, layout: ShaderLayout, stage: u64) {
+    let v = m.globals[g].clone()
+    let inner = m.types.inner(v.ty)
+    match v.space {
+        .WorkGroup => if is_used { c.memory.push(m.type_size(inner)) },
+        .Uniform | .Storage { .. } => {
+            let .Some(binding) = v.binding else { return }
+            let writes = v.space is .Storage { access } && access & bnaga.ACCESS_STORE != 0
+            if is_used && !writes {
+                for r in layout.stages[stage].resources { if r.binding == binding { if r.target.buffer is .Some(slot) { c.immutable |= 1 << slot.to_u32() } } }
+            }
+            if !bnaga.msl.needs_size(m.types, v.ty) { return }
+            let n: u32 = 1
+            if inner is .BindingArray { size, .. } {
+                if size is .Constant(k) { n = std.num.max(n, k) }
+                for x in layout.lengths { if x.binding == binding { n = std.num.max(n, x.count) } }
+            }
+            for i in 0..n { c.sized.push((binding.group.to_u64(), (binding.binding.to_u64() << 32) | i.to_u64())) }
+        }
+        _ => (),
+    }
+}
+
+/// Each library keeps a reference until the device's last share goes away or the table is replaced.
+@derive(Copy) struct Library { hash: u64, raw: u64 }
+struct Libraries { all: Vec<Library> = [] }
+
+fn Device.set_metal_libraries(d: Device, entries: [bgpu_hal.MetalLibrary]) needs { bgpu_hal.Gpu } fails { bgpu_hal.ShaderError } {
+    let o = d.c.objc.clone()
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let loaded = Libraries {}
+    for entry in entries {
+        for previous in loaded.all {
+            if previous.hash == entry.hash {
+                for x in loaded.all { o.release(x.raw) }
+                fail bgpu_hal.ShaderError.Compilation("Duplicate metallib key")
+            }
+        }
+        let error = bgpu_metal.NSError {}
+        let library = d.c.device.new_library_with_data(o, entry.data, mut error)
+        if library.is_null() {
+            for x in loaded.all { o.release(x.raw) }
+            fail bgpu_hal.ShaderError.Compilation("Metallib: ${error.text(o)}")
+        }
+        loaded.all.push(Library { hash: entry.hash, raw: library.raw })
+    }
+    let old = std.sync.Shared.with_mutex(d.libraries, |mut table: Libraries| -> Libraries { std.mem.replace(mut table, move loaded) })
+    for x in old.all { o.release(x.raw) }
+}
+
+priv fn Device.library_for(d: Device, text: str) -> bgpu_metal.MTLLibrary needs { bgpu_hal.Gpu } fails { Refused } {
+    let raw = std.sync.Shared.with_mutex(d.libraries, |mut table: Libraries| -> u64 {
+        if table.all.is_empty() { return 0 }
+        let hash = bgpu_hal.metal_source_hash(text)
+        for x in table.all { if x.hash == hash { return d.c.objc.retain(x.raw) } }
+        0
+    })
+    if raw != 0 { return bgpu_metal.MTLLibrary { raw } }
+    d.c.compile(text, true)?
+}

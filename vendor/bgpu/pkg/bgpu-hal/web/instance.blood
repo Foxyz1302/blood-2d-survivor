@@ -1,0 +1,145 @@
+/// The back end of browsers: WebGPU, through JavaScript.
+///
+/// The browser checks everything again and tracks states by itself, so barriers are nothing here. What waits, such as mapping a
+/// buffer, stops the program until JavaScript's promise is done, so the program must have been started by `bgpu.js`.
+namespace bgpu_hal.web
+
+@derive(Copy) struct Instance {}
+@derive(Copy) struct Adapter { id: u32, features: bgpu_types.Features }
+
+/// The limits that WebGPU has, in the order in which [[limits_of]] takes them.
+priv const LIMITS: str = "maxTextureDimension1D,maxTextureDimension2D,maxTextureDimension3D,maxTextureArrayLayers,maxBindGroups,maxBindGroupsPlusVertexBuffers,maxBindingsPerBindGroup,maxDynamicUniformBuffersPerPipelineLayout,maxDynamicStorageBuffersPerPipelineLayout,maxSampledTexturesPerShaderStage,maxSamplersPerShaderStage,maxStorageBuffersPerShaderStage,maxStorageTexturesPerShaderStage,maxUniformBuffersPerShaderStage,maxUniformBufferBindingSize,maxStorageBufferBindingSize,maxVertexBuffers,maxBufferSize,maxVertexAttributes,maxVertexBufferArrayStride,maxInterStageShaderVariables,minUniformBufferOffsetAlignment,minStorageBufferOffsetAlignment,maxColorAttachments,maxColorAttachmentBytesPerSample,maxComputeWorkgroupStorageSize,maxComputeInvocationsPerWorkgroup,maxComputeWorkgroupSizeX,maxComputeWorkgroupSizeY,maxComputeWorkgroupSizeZ,maxComputeWorkgroupsPerDimension,maxImmediateSize"
+priv const LIMIT_COUNT: u64 = 32
+
+/// The features that WebGPU has and this back end carries through, with their names there.
+priv const FEATURES: [(str, bgpu_types.Features); 17] = [
+    ("depth-clip-control", bgpu_types.Features.DEPTH_CLIP_CONTROL),
+    ("depth32float-stencil8", bgpu_types.Features.DEPTH32FLOAT_STENCIL8),
+    ("texture-compression-bc", bgpu_types.Features.TEXTURE_COMPRESSION_BC),
+    ("texture-compression-bc-sliced-3d", bgpu_types.Features.TEXTURE_COMPRESSION_BC_SLICED_3D),
+    ("texture-compression-etc2", bgpu_types.Features.TEXTURE_COMPRESSION_ETC2),
+    ("texture-compression-astc", bgpu_types.Features.TEXTURE_COMPRESSION_ASTC),
+    ("texture-compression-astc-sliced-3d", bgpu_types.Features.TEXTURE_COMPRESSION_ASTC_SLICED_3D),
+    ("timestamp-query", bgpu_types.Features.TIMESTAMP_QUERY),
+    ("indirect-first-instance", bgpu_types.Features.INDIRECT_FIRST_INSTANCE),
+    ("shader-f16", bgpu_types.Features.SHADER_F16),
+    ("rg11b10ufloat-renderable", bgpu_types.Features.RG11B10UFLOAT_RENDERABLE),
+    ("bgra8unorm-storage", bgpu_types.Features.BGRA8UNORM_STORAGE),
+    ("float32-filterable", bgpu_types.Features.FLOAT32_FILTERABLE),
+    ("float32-blendable", bgpu_types.Features.FLOAT32_BLENDABLE),
+    ("dual-source-blending", bgpu_types.Features.DUAL_SOURCE_BLENDING),
+    ("clip-distances", bgpu_types.Features.CLIP_DISTANCES),
+    ("primitive-index", bgpu_types.Features.PRIMITIVE_INDEX),
+]
+
+fn Instance.enumerate_adapters(_i: Instance) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu } {
+    let names: Vec<str> = [f.0.clone() for f in FEATURES]
+    let limit_names = std.bytes.of_str(LIMITS)
+    let feature_names = std.bytes.of_str(std.text.join(names, ","))
+    let numbers: Vec<f64> = Vec.filled(LIMIT_COUNT, 0.0)
+    let has: Vec<u8> = Vec.filled(FEATURES.len(), 0u8)
+    let about: Vec<u8> = Vec.filled(512, 0u8)
+    // The fast one: a game is what this is for.
+    let id = Js.adapter(1, limit_names, mut numbers, feature_names, mut has, mut about)
+    let out: Vec<bgpu_hal.ExposedAdapter> = []
+    if id == 0 { return out }
+    let features = bgpu_types.Features.CORE_FEATURES_AND_LIMITS
+    // Immediates are a limit in WebGPU, not an optional feature to pass to requestDevice.
+    if numbers[31] > 0.0 { features = features.union(bgpu_types.Features.IMMEDIATES) }
+    for i in 0..FEATURES.len() { if has[i] != 0 { features = features.union(FEATURES[i].1) } }
+    let info = bgpu_types.AdapterInfo.new(.Other, .BrowserWebGpu)
+    info.name = bgpu_vk.text(about)
+    info.queue_families = [bgpu_types.QueueFamilyInfo { capabilities: bgpu_types.QueueFlags.ALL_BITS, num_queues: 1 }]
+    out.push(bgpu_hal.ExposedAdapter {
+        adapter: .Web(Adapter { id, features }), info: move info, features,
+        capabilities: bgpu_hal.Capabilities {
+            limits: limits_of(numbers),
+            alignments: bgpu_hal.Alignments { buffer_copy_offset: 4, buffer_copy_pitch: 256, uniform_bounds_check_alignment: 16 },
+            downlevel: bgpu_types.DownlevelCapabilities {},
+        },
+    })
+    out
+}
+
+priv fn limits_of(n: [f64]) -> bgpu_types.Limits {
+    let l = bgpu_types.Limits {}
+    l.max_texture_dimension_1d = n[0].to_u32()
+    l.max_texture_dimension_2d = n[1].to_u32()
+    l.max_texture_dimension_3d = n[2].to_u32()
+    l.max_texture_array_layers = n[3].to_u32()
+    l.max_bind_groups = n[4].to_u32()
+    l.max_bind_groups_plus_vertex_buffers = n[5].to_u32()
+    l.max_bindings_per_bind_group = n[6].to_u32()
+    l.max_dynamic_uniform_buffers_per_pipeline_layout = n[7].to_u32()
+    l.max_dynamic_storage_buffers_per_pipeline_layout = n[8].to_u32()
+    l.max_sampled_textures_per_shader_stage = n[9].to_u32()
+    l.max_samplers_per_shader_stage = n[10].to_u32()
+    l.max_storage_buffers_per_shader_stage = n[11].to_u32()
+    l.max_storage_buffers_in_vertex_stage = n[11].to_u32()
+    l.max_storage_buffers_in_fragment_stage = n[11].to_u32()
+    l.max_storage_textures_per_shader_stage = n[12].to_u32()
+    l.max_storage_textures_in_vertex_stage = n[12].to_u32()
+    l.max_storage_textures_in_fragment_stage = n[12].to_u32()
+    l.max_uniform_buffers_per_shader_stage = n[13].to_u32()
+    l.max_uniform_buffer_binding_size = n[14].to_u64()
+    l.max_storage_buffer_binding_size = n[15].to_u64()
+    l.max_vertex_buffers = n[16].to_u32()
+    l.max_buffer_size = n[17].to_u64()
+    l.max_vertex_attributes = n[18].to_u32()
+    l.max_vertex_buffer_array_stride = n[19].to_u32()
+    l.max_inter_stage_shader_variables = n[20].to_u32()
+    l.min_uniform_buffer_offset_alignment = n[21].to_u32()
+    l.min_storage_buffer_offset_alignment = n[22].to_u32()
+    l.max_color_attachments = n[23].to_u32()
+    l.max_color_attachment_bytes_per_sample = n[24].to_u32()
+    l.max_compute_workgroup_storage_size = n[25].to_u32()
+    l.max_compute_invocations_per_workgroup = n[26].to_u32()
+    l.max_compute_workgroup_size_x = n[27].to_u32()
+    l.max_compute_workgroup_size_y = n[28].to_u32()
+    l.max_compute_workgroup_size_z = n[29].to_u32()
+    l.max_compute_workgroups_per_dimension = n[30].to_u32()
+    l.max_immediate_size = n[31].to_u32()
+    l
+}
+
+/// Asks for all the limits of the adapter: bgpu holds programs to those that they asked for by itself.
+fn Adapter.open(a: Adapter, features: bgpu_types.Features, _limits: bgpu_types.Limits) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let names: Vec<str> = []
+    for f in FEATURES { if features.contains(f.1) { names.push("\"${f.0}\"") } }
+    let j = Json.new()
+    j.list("requiredFeatures", names)
+    let json = std.bytes.of_str(j.done())
+    let id = Js.device(a.id, json)
+    if id == 0 { fail bgpu_hal.DeviceError.Lost }
+    let d = Device { id, counts: std.sync.Shared.new_mutex(bgpu_hal.MemoryCount {}) }
+    bgpu_hal.OpenDevice.new(bgpu_hal.Device.from_web(move d), bgpu_hal.Queue.from_web(move Queue { device: id }))
+}
+
+/// What WebGPU promises of a format, as WebGPU has no way to ask for more.
+fn Adapter.texture_format_capabilities(a: Adapter, format: bgpu_types.TextureFormat) -> u32 {
+    if !a.features.contains(format.required_features()) { return 0 }
+    let f = format.guaranteed_format_features(a.features)
+    let out: u32 = 0
+    for (from_, to) in USAGE_CAPABILITIES { if f.allowed_usages & from_ != 0 { out = out | to } }
+    for (from_, to) in FLAG_CAPABILITIES { if f.flags & from_ != 0 { out = out | to } }
+    if f.allowed_usages & bgpu_types.TextureUsages.RENDER_ATTACHMENT != 0 && format.is_depth_stencil_format() {
+        out = (out & ~bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT) | bgpu_hal.TextureFormatCapabilities.DEPTH_STENCIL_ATTACHMENT
+    }
+    out
+}
+
+priv const USAGE_CAPABILITIES: [(u32, u32); 4] = [
+    (bgpu_types.TextureUsages.COPY_SRC, bgpu_hal.TextureFormatCapabilities.COPY_SRC),
+    (bgpu_types.TextureUsages.COPY_DST, bgpu_hal.TextureFormatCapabilities.COPY_DST),
+    (bgpu_types.TextureUsages.TEXTURE_BINDING, bgpu_hal.TextureFormatCapabilities.SAMPLED),
+    (bgpu_types.TextureUsages.RENDER_ATTACHMENT, bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT),
+]
+priv const FLAG_CAPABILITIES: [(u32, u32); 7] = [
+    (bgpu_types.TextureFormatFeatureFlags.FILTERABLE, bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR),
+    (bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4, bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X4),
+    (bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE, bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_RESOLVE),
+    (bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_ONLY, bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY),
+    (bgpu_types.TextureFormatFeatureFlags.STORAGE_WRITE_ONLY, bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY),
+    (bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_WRITE, bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE),
+    (bgpu_types.TextureFormatFeatureFlags.BLENDABLE, bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT_BLEND),
+]

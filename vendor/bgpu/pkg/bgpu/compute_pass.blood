@@ -1,0 +1,61 @@
+/// Compute passes.
+namespace bgpu
+
+/// One of the two may be left out.
+@derive(Copy) pub struct PassTimestampWrites { pub query_set: QuerySet, pub beginning_of_pass_write_index: Option<u32> = .None, pub end_of_pass_write_index: Option<u32> = .None }
+
+fn core_timestamps(t: Option<PassTimestampWrites>) -> Option<bgpu_core.PassTimestampWrites> {
+    let .Some(w) = t else { return .None }
+    .Some(bgpu_core.PassTimestampWrites { query_set: w.query_set.id, beginning_of_pass_write_index: w.beginning_of_pass_write_index, end_of_pass_write_index: w.end_of_pass_write_index })
+}
+
+/// What [[CommandEncoder.begin_compute_pass]] takes.
+pub struct ComputePassDescriptor { pub label: str = "", pub timestamp_writes: Option<PassTimestampWrites> = .None }
+
+/// Takes down dispatches. Its encoder takes nothing else until [[ComputePass.end]].
+pub linear struct ComputePass { priv core: bgpu_core.ComputePass, priv maps: Vec<DeferredMap> = [] }
+
+/// Starts a pass. End it with [[ComputePass.end]].
+pub fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: ComputePassDescriptor = ComputePassDescriptor {}) -> ComputePass {
+    ComputePass { core: e.core.begin_compute_pass(bgpu_core.ComputePassDescriptor { label: desc.label, timestamp_writes: core_timestamps(desc.timestamp_writes) }) }
+}
+
+/// Ends the pass, and lets its encoder go on.
+pub fn ComputePass.end(move p: ComputePass, mut e: CommandEncoder) needs { Gpu, std.Log } {
+    let ComputePass { core, maps } = move p
+    e.defer_maps(maps)
+    core.end(mut e.core)
+    bgpu_core.ComputePass.close(move core)
+}
+
+/// The pipeline of the dispatches that come after.
+@inline pub fn ComputePass.set_pipeline(mut p: ComputePass, pipeline: ComputePipeline) { p.core.set_pipeline(pipeline.id) }
+/// `offsets` has one for each binding of the group with a dynamic offset, by increasing binding.
+@inline pub fn ComputePass.set_bind_group(mut p: ComputePass, index: u32, group: BindGroup, offsets: [u32] = NO_OFFSETS) { p.core.set_bind_group(index, .Some(group.id), offsets) }
+pub fn ComputePass.unset_bind_group(mut p: ComputePass, index: u32) { p.core.set_bind_group(index, .None, NO_OFFSETS) }
+/// `offset` and the length of `data` are multiples of 4.
+@inline pub fn ComputePass.set_immediates(mut p: ComputePass, offset: u32, data: [u8]) { p.core.set_immediates(offset, data) }
+@inline pub fn ComputePass.dispatch_workgroups(mut p: ComputePass, x: u32, y: u32 = 1, z: u32 = 1) { p.core.dispatch_workgroups(x, y, z) }
+/// Takes the three numbers from a buffer: see `bgpu_types.DispatchIndirectArgs`.
+pub fn ComputePass.dispatch_workgroups_indirect(mut p: ComputePass, buffer: Buffer, offset: u64 = 0) { p.core.dispatch_workgroups_indirect(buffer.id, offset) }
+
+/// Debuggers show what comes until [[ComputePass.pop_debug_group]] as one.
+pub fn ComputePass.push_debug_group(mut p: ComputePass, label: str) { p.core.push_debug_group(label) }
+/// Ends the last group that was pushed in this pass.
+pub fn ComputePass.pop_debug_group(mut p: ComputePass) { p.core.pop_debug_group() }
+/// Leaves a name at this point for debuggers.
+pub fn ComputePass.insert_debug_marker(mut p: ComputePass, label: str) { p.core.insert_debug_marker(label) }
+/// Puts resources in the states that a call to the native API will find them in.
+pub fn ComputePass.transition_resources(mut p: ComputePass, buffers: [bgpu_types.BufferTransition<Buffer>], textures: [bgpu_types.TextureTransition<TextureView>]) {
+    let b: Vec<bgpu_types.BufferTransition<bgpu_core.BufferId>> = [bgpu_types.BufferTransition { buffer: x.buffer.id, state: x.state } for x in buffers]
+    let t: Vec<bgpu_types.TextureTransition<bgpu_core.TextureViewId>> = [bgpu_types.TextureTransition { texture: x.texture.id, selector: x.selector, state: x.state } for x in textures]
+    p.core.transition_resources(b, t)
+}
+/// Needs `Features.TIMESTAMP_QUERY_INSIDE_PASSES`.
+pub fn ComputePass.write_timestamp(mut p: ComputePass, set: QuerySet, index: u32) { p.core.write_timestamp(set.id, index) }
+/// Counts what `QueryType.PipelineStatistics` says until it ends. Needs `Features.PIPELINE_STATISTICS_QUERY`.
+pub fn ComputePass.begin_pipeline_statistics_query(mut p: ComputePass, set: QuerySet, index: u32) { p.core.begin_pipeline_statistics_query(set.id, index) }
+/// Writes the counts down.
+pub fn ComputePass.end_pipeline_statistics_query(mut p: ComputePass) { p.core.end_pipeline_statistics_query() }
+
+const NO_OFFSETS: [u32; 0] = []

@@ -1,0 +1,155 @@
+/// The compilers that make HLSL into what the driver takes: DXC if the program brings it, and FXC, which Windows has.
+namespace bgpu_hal.dx12
+
+@derive(Copy) struct Compiler {
+    fxc: bgpu_d3d12.D3dcompilerDll = bgpu_d3d12.D3dcompilerDll {}
+    dxc: bgpu_d3d12.DxcompilerDll = bgpu_d3d12.DxcompilerDll {}
+    /// Whether it is DXC.
+    is_dxc: bool = false
+    dxc_major: u32 = 1
+    dxc_minor: u32 = 0
+}
+
+fn Compiler.close(c: Compiler) needs { bgpu_hal.Gpu } {
+    if c.is_dxc {
+        c.dxc.close()
+    } else if c.fxc.library != 0 {
+        c.fxc.close()
+    }
+}
+
+/// The last model the compiler knows. `.None` for FXC, which stops at 5.1.
+fn Compiler.max_shader_model(c: Compiler) -> Option<bgpu_types.DxcShaderModel> {
+    if !c.is_dxc { return .None }
+    .Some(bgpu_types.DxcShaderModel.from_dxc_version(c.dxc_major, c.dxc_minor))
+}
+
+priv fn load_fxc() -> Compiler needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let fxc = try { bgpu_d3d12.D3dcompilerDll.load()? } catch {
+        bgpu_d3d12.LoadError { .. } => fail bgpu_hal.InstanceError { message: "Failed to load FXC: Failed to load d3dcompiler_47.dll" }
+    }
+    if fxc.d3d_compile_fp == 0 { fail bgpu_hal.InstanceError { message: "Failed to load FXC: ${bgpu_hal.DeviceError.Unexpected.text()}" } }
+    Compiler { fxc }
+}
+
+/// `.None` if the library is not there. It fails if it is and does not work.
+priv fn Libraries.load_dxc(l: Libraries, path: str) -> Option<Compiler> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let dxc = try { bgpu_d3d12.DxcompilerDll.load_from(path)? } catch { bgpu_d3d12.LoadError { .. } => return .None }
+    if dxc.dxc_create_instance_fp == 0 { fail bgpu_hal.InstanceError { message: "Failed to load dynamic DXC: ${bgpu_hal.DeviceError.Unexpected.text()}" } }
+    let compiler: bgpu_d3d12.IDxcCompiler3 = try { dxc.dxc_create_instance(bgpu_d3d12.CLSID_DxcCompiler)? } catch {
+        e => {
+            let error = l.failed("DxcCreateInstance", e)
+            fail bgpu_hal.InstanceError { message: "Failed to load dynamic DXC: ${error.text()}" }
+        }
+    }
+    let (major, minor) = (1u32, 0u32)
+    let info: bgpu_d3d12.IDxcVersionInfo = compiler.cast() ?? bgpu_d3d12.IDxcVersionInfo {}
+    if !info.is_null() {
+        info.get_version(mut major, mut minor) ?? ()
+        release(info.raw)
+    }
+    release(compiler.raw)
+    .Some(Compiler { dxc, is_dxc: true, dxc_major: major, dxc_minor: minor })
+}
+
+fn Libraries.create_compiler(l: Libraries, which: bgpu_types.Dx12Compiler) -> Compiler needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let c = match which {
+        .Fxc => load_fxc()?,
+        .DynamicDxc { dxc_path } => l.load_dxc(dxc_path)? ?? fail bgpu_hal.InstanceError { message: "Failed to load dynamic DXC: Failed to load dxcompiler.dll" },
+        // Without it, the original panics here too.
+        .StaticDxc => fail bgpu_hal.InstanceError { message: "Attempted to create a static DXC shader compiler, but the static-dxc feature was not enabled" },
+        .Auto => l.load_dxc("dxcompiler.dll")? ?? load_fxc()?,
+    }
+    std.Log.debug(if c.is_dxc { "Using dynamic DXC for shader compilation" } else { "Using FXC for shader compilation" })
+    c
+}
+
+/// HLSL to compile. `profile` is the stage and shader model, such as `ps_5_1`.
+@derive(Copy) struct Job { source: view str, name: view str, entry_point: view str, profile: view str }
+
+/// Compiles, or says why not.
+fn Compiler.compile(c: Compiler, l: Libraries, caps: PrivateCapabilities, has_16_bits: bool, j: Job) -> Vec<u8> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    if c.is_dxc { c.compile_dxc(l, caps, has_16_bits, j)? } else { c.compile_fxc(l, caps, j)? }
+}
+
+priv fn Compiler.compile_fxc(c: Compiler, l: Libraries, caps: PrivateCapabilities, j: Job) -> Vec<u8> needs { bgpu_hal.Gpu } fails { bgpu_hal.ShaderError } {
+    let flags = bgpu_d3d12.D3DCOMPILE_ENABLE_STRICTNESS
+    if caps.instance_flags & bgpu_types.InstanceFlags.DEBUG != 0 { flags |= bgpu_d3d12.D3DCOMPILE_DEBUG | bgpu_d3d12.D3DCOMPILE_SKIP_OPTIMIZATION }
+    let source: [u8] = j.source
+    let (name, entry_point, profile) = (c_string(j.name), c_string(j.entry_point), c_string(j.profile))
+    defer bgpu_d3d12.keep(name)
+    defer bgpu_d3d12.keep(entry_point)
+    defer bgpu_d3d12.keep(profile)
+    let nothing = bgpu_d3d12.Ptr {}
+    let (code, errors) = (bgpu_d3d12.ID3DBlob {}, bgpu_d3d12.ID3DBlob {})
+    let done = try {
+        c.fxc.d3d_compile(
+            bgpu_d3d12.At.u8_slice(source), source.len(), if j.name.is_empty() { bgpu_d3d12.CStrPtr {} } else { c_string_ptr(name) }, nothing, nothing,
+            c_string_ptr(entry_point), c_string_ptr(profile), flags, 0, mut code, mut errors,
+        )?
+        bgpu_d3d12.S_OK
+    } catch { e => e.result }
+    let said = if errors.is_null() { "" } else { std.text.from_utf8_lossy(errors.bytes()) }
+    let has_errors = !errors.is_null()
+    release(errors.raw)
+    if !done.is_ok() {
+        release(code.raw)
+        let why = l.explain(done)
+        fail bgpu_hal.ShaderError.Compilation(if has_errors { "FXC D3DCompile error ($why): $said" } else { "FXC D3DCompile error ($why)" })
+    }
+    if code.is_null() { fail bgpu_hal.ShaderError.Device(.Unexpected) }
+    let out = code.bytes()
+    release(code.raw)
+    out
+}
+
+/// DXC writes a file name into the code, and finds includes beside it. So nothing in it may lead elsewhere.
+priv fn sanitize_source_name(name: str) -> str {
+    let out = "./"
+    for n in name.chars() {
+        let is_unsafe = n < 0x20 || (n >= 0x7F && n < 0xA0) || n == '/' || n == '\\' || n == ':' || n == 0xA0 || n == 0x1680 || (n >= 0x2000 && n <= 0x200A) || n == 0x2028 || n == 0x2029
+            || n == 0x202F || n == 0x205F || n == 0x3000
+        if is_unsafe { out.push("-") } else { std.text.push_char(mut out, n) }
+    }
+    out
+}
+
+priv fn Compiler.compile_dxc(c: Compiler, l: Libraries, caps: PrivateCapabilities, has_16_bits: bool, j: Job) -> Vec<u8> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    let args: Vec<bgpu_d3d12.WideStr> = []
+    defer bgpu_d3d12.keep(args)
+    if !j.name.is_empty() { args.push(bgpu_d3d12.WideStr.new(sanitize_source_name(j.name))) }
+    // naga writes HLSL as it was in 2018.
+    let (entry_point, profile) = (j.entry_point.to_owned(), j.profile.to_owned())
+    for a in ["-E", entry_point, "-T", profile, "-HV", "2018", "-no-warnings", bgpu_d3d12.DXC_ARG_ENABLE_STRICTNESS] { args.push(bgpu_d3d12.WideStr.new(a)) }
+    if caps.instance_flags & bgpu_types.InstanceFlags.DEBUG != 0 && !caps.avoid_shader_debug_info {
+        args.push(bgpu_d3d12.WideStr.new(bgpu_d3d12.DXC_ARG_DEBUG))
+        args.push(bgpu_d3d12.WideStr.new(bgpu_d3d12.DXC_ARG_SKIP_OPTIMIZATIONS))
+    }
+    if has_16_bits { args.push(bgpu_d3d12.WideStr.new("-enable-16bit-types")) }
+    let pointers: Vec<bgpu_d3d12.WStrPtr> = []
+    for i in 0..args.len() { pointers.push(args[i].ptr()) }
+    let source: [u8] = j.source
+    let buffer = bgpu_d3d12.DxcBuffer { ptr: bgpu_d3d12.At.u8_slice(source), size: source.len(), encoding: bgpu_d3d12.DXC_CP_UTF8.raw }
+    // What DXC makes is for one thread, and several may compile at once.
+    let compiler: bgpu_d3d12.IDxcCompiler3 = try { c.dxc.dxc_create_instance(bgpu_d3d12.CLSID_DxcCompiler)? } catch { e => fail bgpu_hal.ShaderError.Device(l.failed("DxcCreateInstance", e)) }
+    defer release(compiler.raw)
+    let result: bgpu_d3d12.IDxcResult = try { compiler.compile(buffer, pointers, bgpu_d3d12.IDxcIncludeHandler {})? } catch { e => fail bgpu_hal.ShaderError.Device(l.failed("Compile", e)) }
+    defer release(result.raw)
+    let name = bgpu_d3d12.IDxcBlobUtf16 {}
+    let errors: bgpu_d3d12.IDxcBlobUtf8 = try { result.get_output(bgpu_d3d12.DXC_OUT_ERRORS, mut name)? } catch { e => fail bgpu_hal.ShaderError.Device(l.failed("GetOutput", e)) }
+    release(name.raw)
+    if errors.is_null() { fail bgpu_hal.ShaderError.Device(.Unexpected) }
+    defer release(errors.raw)
+    if errors.get_string_length() != 0 {
+        let said = errors.get_string_pointer().to_str()
+        fail bgpu_hal.ShaderError.Compilation("DXC compile error: $said")
+    }
+    let file = bgpu_d3d12.IDxcBlobUtf16 {}
+    let code: bgpu_d3d12.IDxcBlob = try { result.get_output(bgpu_d3d12.DXC_OUT_OBJECT, mut file)? } catch { e => fail bgpu_hal.ShaderError.Device(l.failed("GetOutput", e)) }
+    release(file.raw)
+    if code.is_null() { fail bgpu_hal.ShaderError.Device(.Unexpected) }
+    defer release(code.raw)
+    let out: Vec<u8> = Vec.filled(code.get_buffer_size(), 0)
+    if !out.is_empty() { code.get_buffer_pointer().download_u8(mut out) }
+    out
+}

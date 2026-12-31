@@ -1,0 +1,280 @@
+/// Recording render passes.
+namespace bgpu_core
+
+@derive(Copy) pub struct RenderPassColorAttachment {
+    pub view: TextureViewId
+    /// The slice to draw on, if the view is 3D and only then.
+    pub depth_slice: Option<u32> = .None
+    /// Gets each pixel's samples as one.
+    pub resolve_target: Option<TextureViewId> = .None
+    pub load: bgpu_types.LoadOp<bgpu_types.Color>
+    pub store: bgpu_types.StoreOp = .Store
+}
+
+/// What a pass does with the depth or the stencil of an attachment. If it only reads it, there are no operations. If not,
+/// there must be both.
+@derive(Copy) pub struct PassChannel<V> {
+    pub load_op: Option<bgpu_types.LoadOp<Option<V>>> = .None
+    pub store_op: Option<bgpu_types.StoreOp> = .None
+    pub read_only: bool = false
+}
+
+@derive(Copy) pub struct RenderPassDepthStencilAttachment { pub view: TextureViewId, pub depth: PassChannel<f32>, pub stencil: PassChannel<u32> }
+
+@derive(Copy) pub struct RenderPassDescriptor {
+    pub label: view str = ""
+    pub color_attachments: [Option<RenderPassColorAttachment>]
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment> = .None
+    pub timestamp_writes: Option<PassTimestampWrites> = .None
+    pub occlusion_query_set: Option<QuerySetId> = .None
+    /// A bit for each layer of the attachments to draw to. 0 is the same as none.
+    pub multiview_mask: Option<u32> = .None
+}
+
+/// Takes down the commands of a render pass. Its encoder takes nothing else until [[RenderPass.end]].
+///
+/// - Every pass is given to `close` after `end`. Closing one that was not ended leaves its encoder of no use.
+/// - Setting again the pipeline or the bind group that is set already costs nothing: the command is left out.
+pub linear struct RenderPass {
+    priv link: DeviceLink
+    priv label: str
+    /// The number of its encoder.
+    priv encoder: u64
+    /// Until it is ended.
+    priv is_open: bool = true
+    priv error: Option<RenderPassError> = .None
+    priv depth_stencil: Option<NamedDepthStencil> = .None
+    priv timestamps: Option<NamedTimestamps> = .None
+    priv occlusion: Option<Name> = .None
+    priv multiview_mask: u32 = 0
+    /// The time when it began.
+    priv clock: u64 = 0
+    priv r: RenderRecorder = RenderRecorder {}
+}
+
+pub fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: RenderPassDescriptor) -> RenderPass {
+    let why: Option<EncoderStateError> = match e.state {
+        .Recording => .None,
+        .Locked => if e.fail_locked() { .Some(.Locked) } else { .Some(.Invalid) },
+        .Consumed => {
+            let label = desc.label.to_owned()
+            std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| { l.state[0].handle_error(.CommandEncoder(.State(.Ended)), label, "CommandEncoder::begin_render_pass") })
+            .Some(.Ended)
+        }
+        .Error => .Some(.Invalid),
+    }
+    if why is .Some(state) {
+        let error: Option<RenderPassError> = .Some(RenderPassError { scope: .Pass, inner: .EncoderState(state) })
+        return RenderPass { link: e.link.share(), label: desc.label.to_owned(), encoder: e.number, error: move error }
+    }
+    e.state = .Locked
+    let _ = e.link.new_time(mut e.seen)
+    // The encoder says it again, as it did not take this down.
+    e.tape.commands.push(.Clock(e.seen))
+    let tag = e.link.tag
+    let tape = e.tape.spare_render.try_pop() ?? RenderTape {}
+    for i in 0..desc.color_attachments.len() {
+        let .Some(a) = desc.color_attachments[i] else {
+            tape.colors.push(.None)
+            continue
+        }
+        let at = tape.more.name(a.view.at, tag)
+        let resolve: Option<Name> = .None
+        if a.resolve_target is .Some(t) { resolve = .Some(tape.more.name(t.at, tag)) }
+        tape.colors.push(.Some(NamedColor { view: at, resolve, depth_slice: a.depth_slice, load: a.load, store: a.store }))
+    }
+    let depth_stencil: Option<NamedDepthStencil> = .None
+    if desc.depth_stencil_attachment is .Some(d) { depth_stencil = .Some(NamedDepthStencil { view: tape.more.name(d.view.at, tag), depth: d.depth, stencil: d.stencil }) }
+    let timestamps: Option<NamedTimestamps> = .None
+    if desc.timestamp_writes is .Some(t) { timestamps = .Some(NamedTimestamps { set: tape.more.name(t.query_set.at, tag), begin: t.beginning_of_pass_write_index, end: t.end_of_pass_write_index }) }
+    let occlusion: Option<Name> = .None
+    if desc.occlusion_query_set is .Some(q) { occlusion = .Some(tape.more.name(q.at, tag)) }
+    RenderPass {
+        link: e.link.share(), label: desc.label.to_owned(), encoder: e.number, depth_stencil, timestamps, occlusion, multiview_mask: desc.multiview_mask ?? 0, clock: e.seen,
+        r: RenderRecorder { tape: move tape, seen: e.seen },
+    }
+}
+
+pub fn RenderPass.close(move p: RenderPass) needs { bgpu_hal.Gpu, std.Log } {
+    let RenderPass { link, .. } = move p
+    DeviceLink.close(move link)
+}
+
+@cold
+priv fn RenderPass.report(p: RenderPass, move source: ErrorSource, fn_ident: str) {
+    let label = p.label.clone()
+    std.sync.Shared.with_mutex(p.link.locked, |mut l: Locked| { l.state[0].handle_error(move source, label, fn_ident) })
+}
+
+/// Whether commands are being taken down. If the pass was ended that is an error.
+@inline(always)
+priv fn RenderPass.takes(p: RenderPass, scope: PassErrorScope, fn_ident: str) -> bool {
+    if !p.is_open {
+        p.report(.PassState(PassStateError { scope, inner: .Ended }), fn_ident)
+        return false
+    }
+    p.error.is_none()
+}
+
+@inline(always)
+pub fn RenderPass.set_pipeline(mut p: RenderPass, pipeline: RenderPipelineId) {
+    let is_set = p.r.is_pipeline_set(pipeline)
+    if !p.takes(.SetPipelineRender, "RenderPass::set_pipeline") || is_set { return }
+    p.r.set_pipeline(p.link, pipeline)
+}
+
+/// Without a group it takes away the one there is.
+@inline(always)
+pub fn RenderPass.set_bind_group(mut p: RenderPass, index: u32, group: Option<BindGroupId>, dynamic_offsets: [u32]) {
+    if p.takes(.SetBindGroup, "RenderPass::set_bind_group") { p.r.set_bind_group(p.link, index, group, dynamic_offsets) }
+}
+
+/// Without a buffer it takes away the one there is, and without a size it takes all from `offset` on.
+@inline(always)
+pub fn RenderPass.set_vertex_buffer(mut p: RenderPass, slot: u32, buffer: Option<BufferId>, offset: u64, size: Option<u64>) {
+    if p.takes(.SetVertexBuffer, "RenderPass::set_vertex_buffer") { p.r.set_vertex_buffer(p.link, slot, buffer, offset, size) }
+}
+
+pub fn RenderPass.set_index_buffer(mut p: RenderPass, buffer: BufferId, format: bgpu_types.IndexFormat, offset: u64, size: Option<u64>) {
+    if p.takes(.SetIndexBuffer, "RenderPass::set_index_buffer") { p.r.set_index_buffer(p.link, buffer, format, offset, size) }
+}
+
+/// `offset` and the length of `data` are in bytes, and multiples of 4.
+pub fn RenderPass.set_immediates(mut p: RenderPass, offset: u32, data: [u8]) {
+    if !p.takes(.SetImmediate, "RenderPass::set_immediates") { return }
+    try { check_immediates_alignment(offset, data.len())? } catch { e => {
+        p.error = .Some(RenderPassError { scope: .SetImmediate, inner: .RenderCommand(.ImmediateData(e)) })
+        return
+    } }
+    p.r.set_immediates(p.link, offset, data)
+}
+
+pub fn RenderPass.set_blend_constant(mut p: RenderPass, c: bgpu_types.Color) {
+    if p.takes(.SetBlendConstant, "RenderPass::set_blend_constant") { p.r.push(p.link, .SetBlendConstant([c.r.to_f32(), c.g.to_f32(), c.b.to_f32(), c.a.to_f32()])) }
+}
+
+pub fn RenderPass.set_stencil_reference(mut p: RenderPass, value: u32) {
+    if p.takes(.SetStencilReference, "RenderPass::set_stencil_reference") { p.r.push(p.link, .SetStencilReference(value)) }
+}
+
+pub fn RenderPass.set_viewport(mut p: RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+    if p.takes(.SetViewport, "RenderPass::set_viewport") { p.r.push(p.link, .SetViewport { x, y, w, h, min_depth, max_depth }) }
+}
+
+pub fn RenderPass.set_scissor_rect(mut p: RenderPass, x: u32, y: u32, w: u32, h: u32) {
+    if p.takes(.SetScissorRect, "RenderPass::set_scissor_rect") { p.r.push(p.link, .SetScissor(bgpu_hal.Rect { x, y, w, h })) }
+}
+
+@inline(always)
+pub fn RenderPass.draw(mut p: RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    if p.takes(.Draw { kind: .Draw, family: .Draw }, "RenderPass::draw") { p.r.push(p.link, .Draw { first_vertex, vertices, first_instance, instances }) }
+}
+
+@inline(always)
+pub fn RenderPass.draw_indexed(mut p: RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    if p.takes(.Draw { kind: .Draw, family: .DrawIndexed }, "RenderPass::draw_indexed") { p.r.push(p.link, .DrawIndexed { first_index, indices, base_vertex, first_instance, instances }) }
+}
+
+pub fn RenderPass.draw_mesh_tasks(mut p: RenderPass, x: u32, y: u32, z: u32) {
+    if p.takes(.Draw { kind: .Draw, family: .DrawMeshTasks }, "RenderPass::draw_mesh_tasks") { p.r.push(p.link, .DrawMeshTasks { x, y, z }) }
+}
+
+/// The names that wgpu gives the draws of each family: one, several, and several whose number is in a buffer.
+priv fn DrawCommandFamily.names(f: DrawCommandFamily) -> [str; 3] {
+    match f {
+        .Draw => ["RenderPass::draw_indirect", "RenderPass::multi_draw_indirect", "RenderPass::multi_draw_indirect_count"],
+        .DrawIndexed => ["RenderPass::draw_indexed_indirect", "RenderPass::multi_draw_indexed_indirect", "RenderPass::multi_draw_indexed_indirect_count"],
+        .DrawMeshTasks => ["RenderPass::draw_mesh_tasks_indirect", "RenderPass::multi_draw_mesh_tasks_indirect", "RenderPass::multi_draw_mesh_tasks_indirect_count"],
+    }
+}
+
+/// Takes the numbers of a draw from a buffer. `family` says which kind of draw.
+pub fn RenderPass.draw_indirect(mut p: RenderPass, family: DrawCommandFamily, buffer: BufferId, offset: u64) {
+    if p.takes(.Draw { kind: .DrawIndirect, family }, family.names()[0]) { p.r.draw_indirect(p.link, buffer, offset, 1, family, false) }
+}
+
+/// The same for `count` draws that are one after another in the buffer.
+pub fn RenderPass.multi_draw_indirect(mut p: RenderPass, family: DrawCommandFamily, buffer: BufferId, offset: u64, count: u32) {
+    if p.takes(.Draw { kind: .MultiDrawIndirect, family }, family.names()[1]) { p.r.draw_indirect(p.link, buffer, offset, count, family, true) }
+}
+
+/// The same, but `count_buffer` has the number of draws, of which there are at most `max_count`.
+pub fn RenderPass.multi_draw_indirect_count(mut p: RenderPass, family: DrawCommandFamily, buffer: BufferId, offset: u64, count_buffer: BufferId, count_offset: u64, max_count: u32) {
+    if !p.takes(.Draw { kind: .MultiDrawIndirectCount, family }, family.names()[2]) { return }
+    let a = p.r.tape.more.name(buffer.at, p.link.tag)
+    let b = p.r.tape.more.name(count_buffer.at, p.link.tag)
+    p.r.tape.counted.push(CountedDraws { buffer: a, offset, count_buffer: b, count_offset, max_count, family })
+    p.r.push(p.link, .DrawIndirectCount((p.r.tape.counted.len() - 1).to_u32()))
+}
+
+pub fn RenderPass.push_debug_group(mut p: RenderPass, label: str) { if p.takes(.PushDebugGroup, "RenderPass::push_debug_group") { p.r.push_group(p.link, label) } }
+pub fn RenderPass.pop_debug_group(mut p: RenderPass) { if p.takes(.PopDebugGroup, "RenderPass::pop_debug_group") { p.r.push(p.link, .PopGroup) } }
+pub fn RenderPass.insert_debug_marker(mut p: RenderPass, label: str) { if p.takes(.InsertDebugMarker, "RenderPass::insert_debug_marker") { p.r.add_marker(p.link, label) } }
+
+pub fn RenderPass.write_timestamp(mut p: RenderPass, set: QuerySetId, index: u32) {
+    if !p.takes(.WriteTimestamp, "RenderPass::write_timestamp") { return }
+    let name = p.r.tape.more.name(set.at, p.link.tag)
+    p.r.push(p.link, .WriteTimestamp { set: name, index })
+}
+
+/// Counts the samples that are drawn until [[RenderPass.end_occlusion_query]], for a query of the set of the pass.
+pub fn RenderPass.begin_occlusion_query(mut p: RenderPass, index: u32) { if p.takes(.BeginOcclusionQuery, "RenderPass::begin_occlusion_query") { p.r.push(p.link, .BeginOcclusion(index)) } }
+pub fn RenderPass.end_occlusion_query(mut p: RenderPass) { if p.takes(.EndOcclusionQuery, "RenderPass::end_occlusion_query") { p.r.push(p.link, .EndOcclusion) } }
+
+pub fn RenderPass.begin_pipeline_statistics_query(mut p: RenderPass, set: QuerySetId, index: u32) {
+    if !p.takes(.BeginPipelineStatisticsQuery, "RenderPass::begin_pipeline_statistics_query") { return }
+    let name = p.r.tape.more.name(set.at, p.link.tag)
+    p.r.push(p.link, .BeginStatistics { set: name, index })
+}
+pub fn RenderPass.end_pipeline_statistics_query(mut p: RenderPass) {
+    if p.takes(.EndPipelineStatisticsQuery, "RenderPass::end_pipeline_statistics_query") { p.r.push(p.link, .EndStatistics) }
+}
+
+/// Runs the commands of bundles. After it nothing is set: no pipeline, group, buffer or immediate data.
+pub fn RenderPass.execute_bundles(mut p: RenderPass, bundles: [RenderBundleId]) {
+    if !p.takes(.ExecuteBundle, "RenderPass::execute_bundles") { return }
+    for b in bundles {
+        let name = p.r.tape.more.name(b.at, p.link.tag)
+        p.r.push(p.link, .ExecuteBundle(name))
+    }
+    p.r.tape.has_indirect = true
+    p.r.forget()
+}
+
+/// Ends the pass, and lets its encoder, `e`, go on.
+pub fn RenderPass.end(mut p: RenderPass, mut e: CommandEncoder) {
+    if !p.is_open {
+        p.report(.EncoderState(.Ended), "RenderPass::end")
+        return
+    }
+    if p.encoder != e.number || p.link.tag != e.link.tag {
+        // Another encoder is not waiting for this pass.
+        p.report(.EncoderState(.Unlocked), "RenderPass::end")
+        return
+    }
+    p.is_open = false
+    match e.state {
+        .Locked => e.state = .Recording,
+        .Consumed => {
+            p.report(.EncoderState(.Ended), "RenderPass::end")
+            return
+        }
+        .Recording => {
+            e.invalidate(.State(.Unlocked))
+            p.report(.EncoderState(.Unlocked), "RenderPass::end")
+            return
+        }
+        .Error => (),
+    }
+    let nothing: Option<RenderPassError> = .None
+    let error = std.mem.replace(mut p.error, move nothing)
+    if error is .Some(x) && x.inner is .EncoderState(state) && state is .Locked | .Ended {
+        p.report(.EncoderState(state), "RenderPass::end")
+        return
+    }
+    if !(e.state is .Recording) { return }
+    e.tape.render_passes.push(RenderRun {
+        label: p.label.clone(), clock: p.clock, tape: std.mem.take(mut p.r.tape), depth_stencil: p.depth_stencil, timestamps: p.timestamps, occlusion: p.occlusion, multiview_mask: p.multiview_mask, error: move error,
+    })
+    e.tape.commands.push(.Render((e.tape.render_passes.len() - 1).to_u32()))
+}

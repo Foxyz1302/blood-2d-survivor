@@ -1,0 +1,342 @@
+/// A device: what it is made of, and its buffers, textures and samplers.
+namespace bgpu_hal.dx12
+
+/// Several threads may use it at once. Each table has a lock of its own, held only to look something up or to put it in.
+struct Device {
+    c: Context
+    refs: Refs
+    limits: bgpu_types.Limits
+    /// The queue that presents, and what it signals when it is idle.
+    queue: bgpu_d3d12.ID3D12CommandQueue
+    idle_fence: bgpu_d3d12.ID3D12Fence
+    latency_waitable_object: bgpu_types.Dx12UseFrameLatencyWaitableObject
+    dsvs: std.sync.Shared<std.sync.Mutex<CpuPool>>
+    srv_uavs: std.sync.Shared<std.sync.Mutex<CpuPool>>
+    /// Which descriptors of the heap of views are taken.
+    ranges: std.sync.Shared<std.sync.Mutex<RangeAllocator>>
+    samplers: std.sync.Shared<std.sync.Mutex<SamplerHeap>>
+    group_layouts: std.sync.Shared<std.sync.Mutex<SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>>>
+    /// How each pipeline layout wants its shaders written.
+    pipeline_layouts: std.sync.Shared<std.sync.Mutex<SharedTable<bnaga.hlsl.Options>>>
+    shaders: std.sync.Shared<std.sync.Mutex<SharedTable<ShaderModule>>>
+    shader_cache: std.sync.Shared<std.sync.Mutex<ShaderCache>>
+    compiler: Compiler
+    /// What `AddVectoredExceptionHandler` gave, if the debug layer is on. The last handle to the device takes it back.
+    exception_handler: std.sync.Shared<bgpu_d3d12.Ptr>
+}
+
+fn Adapter.open(a: Adapter, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let desc = bgpu_d3d12.D3D12_COMMAND_QUEUE_DESC { r#type: bgpu_d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, priority: bgpu_d3d12.D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.raw }
+    let queue: bgpu_d3d12.ID3D12CommandQueue = try { a.device.create_command_queue(desc)? } catch { e => fail a.libraries.failed("Queue creation", e) }
+    defer release(queue.raw)
+    a.open_with(a.device, queue, features, limits, memory_hints)?
+}
+
+/// A signature for indirect calls: how each of them is laid out in the buffer.
+fn Libraries.create_command_signature(l: Libraries, device: bgpu_d3d12.ID3D12Device, root: bgpu_d3d12.ID3D12RootSignature, byte_stride: u32, arguments: [bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC]) -> bgpu_d3d12.ID3D12CommandSignature needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let desc = bgpu_d3d12.D3D12_COMMAND_SIGNATURE_DESC { byte_stride, num_argument_descs: arguments.len().to_u32(), p_argument_descs: bgpu_d3d12.At.d3d12_indirect_argument_desc_slice(arguments) }
+    try { device.create_command_signature(desc, root)? } catch { e => fail l.failed("Command signature creation", e) }
+}
+
+/// `DrawIndirectArgs`, `DrawIndexedIndirectArgs` and `DispatchIndirectArgs`, in bytes.
+const DRAW_ARGS: u32 = 16
+const DRAW_INDEXED_ARGS: u32 = 20
+const DISPATCH_ARGS: u32 = 12
+
+priv fn plain(ty: bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE) -> [bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC; 1] { [bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_DESC { r#type: ty }] }
+
+/// Makes the objects all recording uses. If one fails, the ones before it are released.
+priv fn Context.fill(mut c: Context, mut rtvs: CpuPool, max_views: u32) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let l = c.libraries
+    let none = bgpu_d3d12.ID3D12RootSignature {}
+    let pool = if c.private_caps.memory_architecture is .Unified { bgpu_d3d12.D3D12_MEMORY_POOL_L0 } else { bgpu_d3d12.D3D12_MEMORY_POOL_L1 }
+    let properties = bgpu_d3d12.D3D12_HEAP_PROPERTIES { r#type: bgpu_d3d12.D3D12_HEAP_TYPE_CUSTOM, cpu_page_property: bgpu_d3d12.D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, memory_pool_preference: pool }
+    // Without `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` it is all zeros.
+    let zeros = buffer_desc(ZERO_BUFFER_SIZE, bgpu_d3d12.D3D12_RESOURCE_FLAG_NONE)
+    c.zero_buffer = try { c.raw.create_committed_resource(properties, bgpu_d3d12.D3D12_HEAP_FLAG_NONE, zeros, bgpu_d3d12.D3D12_RESOURCE_STATE_COMMON, bgpu_d3d12.Ptr {})? } catch { e => fail l.failed("Zero buffer creation", e) }
+    if has(c.features, bgpu_types.Features.EXPERIMENTAL_MESH_SHADER) {
+        c.draw_mesh = l.create_command_signature(c.raw, none, DISPATCH_ARGS, plain(bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH))?
+    }
+    c.draw = l.create_command_signature(c.raw, none, DRAW_ARGS, plain(bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW))?
+    c.draw_indexed = l.create_command_signature(c.raw, none, DRAW_INDEXED_ARGS, plain(bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED))?
+    c.dispatch = l.create_command_signature(c.raw, none, DISPATCH_ARGS, plain(bgpu_d3d12.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH))?
+    c.views = DescriptorHeap.new(l, c.raw, bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, max_views)?
+    let max_samplers = std.num.min(c.private_caps.max_sampler_descriptor_heap_size, 64 * 1024)
+    c.samplers = DescriptorHeap.new(l, c.raw, bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, max_samplers)?
+    // A view of no resource is bound as in Direct3D 11: what is written to it is lost.
+    c.null_rtv = rtvs.take(l)?
+    let nothing = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC {
+        format: bgpu_d3d12.DXGI_FORMAT_R8G8B8A8_UNORM, view_dimension: bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE2D,
+        anonymous: bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_RTV {} },
+    }
+    c.raw.create_render_target_view(resource(0), bgpu_d3d12.At.d3d12_render_target_view_desc(nothing), c.null_rtv.raw())
+}
+
+/// Opens a device around objects that are there. It counts references of its own to them.
+fn Adapter.open_with(a: Adapter, raw: bgpu_d3d12.ID3D12Device, queue: bgpu_d3d12.ID3D12CommandQueue, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let l = a.libraries
+    let c = Context { libraries: l, raw, adapter: a.raw, features, private_caps: a.private_caps, memory_budget_thresholds: a.memory_budget_thresholds }
+    add_ref(raw.raw)
+    add_ref(a.raw.raw)
+    let rtvs = CpuPool.new(raw, bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+    let made: [bgpu_d3d12.ID3D12Fence; 2] = [bgpu_d3d12.ID3D12Fence {}; 2]
+    let event = bgpu_d3d12.HANDLE {}
+    try {
+        c.fill(mut rtvs, limits.max_non_sampler_bindings)?
+        for i in 0..2 { made[i] = try { raw.create_fence(0, bgpu_d3d12.D3D12_FENCE_FLAG_NONE)? } catch { e => fail l.failed("Idle fence creation", e) } }
+        event = l.create_event()?
+    } catch {
+        e => {
+            release(made[0].raw)
+            release(made[1].raw)
+            rtvs.destroy()
+            c.release()
+            fail e
+        }
+    }
+    let handler = bgpu_d3d12.Ptr {}
+    if a.private_caps.instance_flags & bgpu_types.InstanceFlags.VALIDATION != 0 { handler = l.kernel.add_vectored_exception_handler(0, bgpu_d3d12.Pfn.of(System.exception_handler())) }
+    add_ref(queue.raw)
+    add_ref(queue.raw)
+    let sizes = bgpu_hal.vulkan.AllocationSizes.from_memory_hints(memory_hints)
+    let device = Device {
+        c,
+        refs: Refs { memory: std.sync.Shared.new_mutex(Allocator.new(a.private_caps.heterogeneous_resource_heaps, sizes)), rtvs: std.sync.Shared.new_mutex(move rtvs) },
+        limits: limits.clone(),
+        queue,
+        idle_fence: made[0],
+        latency_waitable_object: a.options.latency_waitable_object,
+        dsvs: std.sync.Shared.new_mutex(CpuPool.new(raw, bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_DSV)),
+        srv_uavs: std.sync.Shared.new_mutex(CpuPool.new(raw, bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+        ranges: std.sync.Shared.new_mutex(RangeAllocator.new(c.views.total)),
+        samplers: std.sync.Shared.new_mutex(SamplerHeap.new()),
+        group_layouts: std.sync.Shared.new_mutex(SharedTable.new<Vec<bgpu_types.BindGroupLayoutEntry>>()),
+        pipeline_layouts: std.sync.Shared.new_mutex(SharedTable.new<bnaga.hlsl.Options>()),
+        shaders: std.sync.Shared.new_mutex(SharedTable.new<ShaderModule>()),
+        shader_cache: std.sync.Shared.new_mutex(ShaderCache.new()),
+        compiler: a.compiler,
+        exception_handler: std.sync.Shared.new(handler),
+    }
+    let q = Queue { libraries: l, raw: queue, idle_fence: made[1], idle_event: event, timestamp_period: timestamp_period(queue), order: std.sync.Mutex.new(QueueOrder {}) }
+    bgpu_hal.OpenDevice.new(bgpu_hal.Device.from_dx12(move device), bgpu_hal.Queue.from_dx12(move q))
+}
+
+fn Device.close(move d: Device) needs { bgpu_hal.Gpu } {
+    let Device { c, refs, queue, idle_fence, dsvs, srv_uavs, ranges, samplers, group_layouts, pipeline_layouts, shaders, shader_cache, exception_handler, .. } = move d
+    std.sync.Shared.release_mutex_with(move dsvs, |move p: CpuPool| { p.destroy() })
+    std.sync.Shared.release_mutex_with(move srv_uavs, |move p: CpuPool| { p.destroy() })
+    std.sync.Shared.release_mutex(move ranges)
+    std.sync.Shared.release_mutex(move samplers)
+    std.sync.Shared.release_mutex(move shader_cache)
+    std.sync.Shared.release_mutex_with(move group_layouts, |move t: SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| { SharedTable.close(move t) })
+    std.sync.Shared.release_mutex_with(move pipeline_layouts, |move t: SharedTable<bnaga.hlsl.Options>| { SharedTable.close(move t) })
+    std.sync.Shared.release_mutex_with(move shaders, |move t: SharedTable<ShaderModule>| { SharedTable.close(move t) })
+    release(idle_fence.raw)
+    release(queue.raw)
+    std.sync.Shared.release_with(move exception_handler, |move h: bgpu_d3d12.Ptr| { if !h.is_null() { let _ = c.libraries.kernel.remove_vectored_exception_handler(h) } })
+    Refs.release(move refs, c)
+}
+
+fn Device.share(d: Device) -> Device needs { bgpu_hal.Gpu } {
+    add_ref(d.queue.raw)
+    add_ref(d.idle_fence.raw)
+    Device {
+        c: d.c, refs: d.refs.share(), limits: d.limits.clone(), queue: d.queue, idle_fence: d.idle_fence, latency_waitable_object: d.latency_waitable_object,
+        dsvs: d.dsvs.share(), srv_uavs: d.srv_uavs.share(), ranges: d.ranges.share(), samplers: d.samplers.share(), group_layouts: d.group_layouts.share(),
+        pipeline_layouts: d.pipeline_layouts.share(), shaders: d.shaders.share(), shader_cache: d.shader_cache.share(), compiler: d.compiler,
+        exception_handler: d.exception_handler.share(),
+    }
+}
+
+/// Blocks until the queue has done, and presented, all it was given. Then a surface may change size or go.
+fn Device.wait_for_present_queue_idle(d: Device) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let reached = d.idle_fence.get_completed_value()
+    // What a fence of a lost device says.
+    if reached == u64.MAX { fail bgpu_hal.DeviceError.Lost }
+    let event = d.c.libraries.create_event()?
+    defer d.c.libraries.close_handle(event)
+    try { d.queue.signal(d.idle_fence, reached + 1)? } catch { e => fail d.c.failed("Signal", e) }
+    try { d.idle_fence.set_event_on_completion(reached + 1, event)? } catch { e => fail d.c.failed("Set event", e) }
+    let _ = d.c.libraries.kernel.wait_for_single_object(event, bgpu_d3d12.INFINITE)
+}
+
+/// Where a buffer's memory must be, for the CPU to reach it as `usage` says.
+fn buffer_location(usage: u16) -> MemoryLocation {
+    if usage & bgpu_types.BufferUses.MAP_WRITE != 0 { return .CpuToGpu }
+    if usage & bgpu_types.BufferUses.MAP_READ != 0 { .GpuToCpu } else { .GpuOnly }
+}
+
+/// Makes a buffer without a word to the log, which recording does not have.
+fn Context.create_raw_buffer(c: Context, r: Refs, size: u64, usage: u16, name: str) -> Placed needs { bgpu_hal.Gpu } fails { Refused } {
+    c.create_resource(r, buffer_desc(size, map_buffer_usage_to_resource_flags(usage)), buffer_location(usage), bgpu_d3d12.D3D12_RESOURCE_STATE_COMMON, name)?
+}
+
+fn Device.create_buffer(d: Device, desc: bgpu_hal.BufferDescriptor) -> (bgpu_hal.Buffer, u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let size = desc.size
+    if desc.usage & bgpu_types.BufferUses.UNIFORM != 0 { size = bgpu_types.align_to(size, bgpu_d3d12.D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT.to_u64()) }
+    let made = try { d.c.create_raw_buffer(d.refs, size, desc.usage, bgpu_hal.vulkan.name_or(desc.label, "Unlabeled buffer"))? } catch { e => fail d.c.refused(e) }
+    d.c.set_name(made.resource.raw, desc.label)?
+    (bgpu_hal.Buffer { raw: made.resource.raw, memory: made.memory }, size)
+}
+
+fn Device.destroy_buffer(d: Device, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } { d.c.free_resource(d.refs, buffer.raw, buffer.memory) }
+
+/// Direct3D counts how many times a buffer is mapped, and all its memory is coherent.
+fn Device.map_buffer(d: Device, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let p = bgpu_d3d12.Ptr {}
+    try { resource(buffer.raw).map(0, bgpu_d3d12.Ptr {}, mut p)? } catch { e => fail d.c.failed("Map buffer", e) }
+    assert !p.is_null()
+    bgpu_hal.BufferMapping { ptr: vk_ptr(p.add(range.start)), is_coherent: true }
+}
+
+fn Device.unmap_buffer(_d: Device, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } { resource(buffer.raw).unmap(0, bgpu_d3d12.Ptr {}) }
+
+/// The plane of a resource with several that a texture of one plane is, or `.None`. It is in `id`, which this back end
+/// has no other use for.
+fn plane_slice_override(t: bgpu_hal.Texture) -> Option<u32> { if t.id == 0 { .None } else { .Some(t.id.to_u32() - 1) } }
+
+fn Device.create_texture(d: Device, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw = bgpu_d3d12.D3D12_RESOURCE_DESC {
+        dimension: map_texture_dimension(desc.dimension),
+        width: desc.size.width.to_u64(),
+        height: desc.size.height,
+        depth_or_array_size: desc.size.depth_or_array_layers.to_u16(),
+        mip_levels: desc.mip_level_count.to_u16(),
+        format: map_texture_format_for_resource(desc.format, desc.usage, desc.view_formats.len() > 0, d.c.private_caps.casting_fully_typed_format_supported),
+        sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: desc.sample_count },
+        layout: bgpu_d3d12.D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags: map_texture_usage_to_resource_flags(desc.usage),
+    }
+    let made = try { d.c.create_resource(d.refs, raw, .GpuOnly, bgpu_d3d12.D3D12_RESOURCE_STATE_COMMON, bgpu_hal.vulkan.name_or(desc.label, "Unlabeled texture"))? } catch { e => fail d.c.refused(e) }
+    d.c.set_name(made.resource.raw, desc.label)?
+    bgpu_hal.Texture { raw: made.resource.raw, memory: made.memory, format: desc.format, copy_size: desc.copy_extent() }
+}
+
+fn Device.destroy_texture(d: Device, texture: bgpu_hal.Texture) needs { bgpu_hal.Gpu } { d.c.free_resource(d.refs, texture.raw, texture.memory) }
+
+/// What recording must know of a texture's shape, which Direct3D remembers.
+@derive(Copy) struct Shape { mip_levels: u32, layers: u32, sample_count: u32 }
+
+@inline fn shape_of(raw: u64) -> Shape needs { bgpu_hal.Gpu } {
+    let d = resource(raw).get_desc()
+    Shape {
+        mip_levels: d.mip_levels.to_u32(), sample_count: d.sample_desc.count,
+        layers: if d.dimension == bgpu_d3d12.D3D12_RESOURCE_DIMENSION_TEXTURE2D { d.depth_or_array_size.to_u32() } else { 1 },
+    }
+}
+
+@inline fn Shape.subresource(s: Shape, mip_level: u32, array_layer: u32, plane: u32) -> u32 { mip_level + (array_layer + plane * s.layers) * s.mip_levels }
+
+fn Device.create_texture_view(d: Device, texture: bgpu_hal.Texture, desc: bgpu_hal.TextureViewDescriptor) -> bgpu_hal.TextureView needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let shape = shape_of(texture.raw)
+    let v = ViewDescriptor.new(texture, shape.sample_count, desc)
+    let x = ViewRecord {
+        texture: texture.raw, raw_format: v.rtv_dsv_format.raw, aspects: v.aspects.to_u32(), mip_slice: desc.range.base_mip_level,
+        subresource_index: shape.subresource(desc.range.base_mip_level, desc.range.base_array_layer, v.plane_slice),
+    }
+    let raw = try {
+        d.make_descriptors(mut x, v, desc)?
+        x.keep()?
+    } catch {
+        e => {
+            d.free_descriptors(x)
+            fail e
+        }
+    }
+    bgpu_hal.TextureView { raw, texture: texture.raw, format: desc.format, raw_format: v.rtv_dsv_format.raw, base_mip_level: desc.range.base_mip_level, dimension: desc.dimension }
+}
+
+/// A descriptor for each way the view will be used.
+priv fn Device.make_descriptors(d: Device, mut x: ViewRecord, v: ViewDescriptor, desc: bgpu_hal.TextureViewDescriptor) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let l = d.c.libraries
+    let target = resource(x.texture)
+    if desc.usage & bgpu_types.TextureUses.RESOURCE != 0 && v.srv_uav_format is .Some {
+        x.srv = std.sync.Shared.with_mutex(d.srv_uavs, |mut p: CpuPool| -> Handle { p.take(l)? })
+        if v.to_srv() is .Some(raw) { d.c.raw.create_shader_resource_view(target, bgpu_d3d12.At.d3d12_shader_resource_view_desc(raw), x.srv.raw()) }
+    }
+    if desc.usage & STORAGE_USES != 0 && v.srv_uav_format is .Some {
+        x.uav = std.sync.Shared.with_mutex(d.srv_uavs, |mut p: CpuPool| -> Handle { p.take(l)? })
+        if v.to_uav() is .Some(raw) { d.c.raw.create_unordered_access_view(target, resource(0), bgpu_d3d12.At.d3d12_unordered_access_view_desc(raw), x.uav.raw()) }
+    }
+    // Views of slices of a volume are made when a pass draws on them.
+    if desc.usage & bgpu_types.TextureUses.COLOR_TARGET != 0 && desc.dimension != bgpu_types.TextureViewDimension.D3 {
+        x.rtv = std.sync.Shared.with_mutex(d.refs.rtvs, |mut p: CpuPool| -> Handle { p.take(l)? })
+        let raw = v.to_rtv()
+        d.c.raw.create_render_target_view(target, bgpu_d3d12.At.d3d12_render_target_view_desc(raw), x.rtv.raw())
+    }
+    let reads_depth = desc.usage & bgpu_types.TextureUses.DEPTH_READ != 0
+    let writes_depth = desc.usage & bgpu_types.TextureUses.DEPTH_WRITE != 0
+    let reads_stencil = desc.usage & bgpu_types.TextureUses.STENCIL_READ != 0
+    let writes_stencil = desc.usage & bgpu_types.TextureUses.STENCIL_WRITE != 0
+    let combined = desc.format.is_combined_depth_stencil_format()
+    if combined && writes_depth && reads_stencil { x.dsv_wr = d.make_dsv(target, v, false, true)? }
+    if combined && reads_depth && writes_stencil { x.dsv_rw = d.make_dsv(target, v, true, false)? }
+    if writes_depth || writes_stencil { x.dsv_ww = d.make_dsv(target, v, false, false)? }
+    if reads_depth || reads_stencil { x.dsv_rr = d.make_dsv(target, v, true, true)? }
+}
+
+priv fn Device.make_dsv(d: Device, target: bgpu_d3d12.ID3D12Resource, v: ViewDescriptor, depth_read_only: bool, stencil_read_only: bool) -> Handle needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let l = d.c.libraries
+    let h = std.sync.Shared.with_mutex(d.dsvs, |mut p: CpuPool| -> Handle { p.take(l)? })
+    let raw = v.to_dsv(depth_read_only, stencil_read_only)
+    d.c.raw.create_depth_stencil_view(target, bgpu_d3d12.At.d3d12_depth_stencil_view_desc(raw), h.raw())
+    h
+}
+
+priv fn Device.free_descriptors(d: Device, x: ViewRecord) {
+    if x.srv.ptr != 0 || x.uav.ptr != 0 {
+        std.sync.Shared.with_mutex(d.srv_uavs, |mut p: CpuPool| {
+            p.give(x.srv)
+            p.give(x.uav)
+        })
+    }
+    if x.rtv.ptr != 0 { std.sync.Shared.with_mutex(d.refs.rtvs, |mut p: CpuPool| { p.give(x.rtv) }) }
+    if x.dsv_rr.ptr != 0 || x.dsv_rw.ptr != 0 || x.dsv_wr.ptr != 0 || x.dsv_ww.ptr != 0 {
+        std.sync.Shared.with_mutex(d.dsvs, |mut p: CpuPool| {
+            p.give(x.dsv_rr)
+            p.give(x.dsv_wr)
+            p.give(x.dsv_rw)
+            p.give(x.dsv_ww)
+        })
+    }
+}
+
+fn Device.destroy_texture_view(d: Device, v: bgpu_hal.TextureView) needs { bgpu_hal.Gpu } {
+    if v.raw == 0 { return }
+    d.free_descriptors(ViewRecord.at(v.raw))
+    forget(v.raw)
+}
+
+fn Device.create_sampler(d: Device, desc: bgpu_hal.SamplerDescriptor) -> bgpu_hal.Sampler needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let reduction = if desc.compare is .Some { bgpu_d3d12.D3D12_FILTER_REDUCTION_TYPE_COMPARISON } else { bgpu_d3d12.D3D12_FILTER_REDUCTION_TYPE_STANDARD }
+    let filter = (map_filter_mode(desc.min_filter) << bgpu_d3d12.D3D12_MIN_FILTER_SHIFT) | (map_filter_mode(desc.mag_filter) << bgpu_d3d12.D3D12_MAG_FILTER_SHIFT)
+        | (map_mipmap_filter_mode(desc.mipmap_filter) << bgpu_d3d12.D3D12_MIP_FILTER_SHIFT) | (reduction.raw.to_u32() << bgpu_d3d12.D3D12_FILTER_REDUCTION_TYPE_SHIFT)
+    if desc.anisotropy_clamp != 1 { filter |= bgpu_d3d12.D3D12_FILTER_ANISOTROPIC.raw.to_u32() }
+    let comparison = match desc.compare {
+        .Some(f) => map_comparison(f),
+        .None => bgpu_d3d12.D3D12_COMPARISON_FUNC_NONE,
+    }
+    let raw = bgpu_d3d12.D3D12_SAMPLER_DESC {
+        filter: bgpu_d3d12.D3D12_FILTER { raw: filter.to_i32() },
+        address_u: map_address_mode(desc.address_modes[0]), address_v: map_address_mode(desc.address_modes[1]), address_w: map_address_mode(desc.address_modes[2]),
+        max_anisotropy: desc.anisotropy_clamp.to_u32(), comparison_func: comparison, border_color: map_border_color(desc.border_color),
+        min_lod: desc.lod_min_clamp, max_lod: desc.lod_max_clamp,
+    }
+    let entry = std.sync.Shared.with_mutex(d.samplers, |mut s: SamplerHeap| -> u32 { s.take(d.c.samplers, d.c.raw, raw)? })
+    bgpu_hal.Sampler { entry }
+}
+
+fn Device.destroy_sampler(d: Device, sampler: bgpu_hal.Sampler) { std.sync.Shared.with_mutex(d.samplers, |mut s: SamplerHeap| { s.give(sampler.entry) }) }
+
+fn Device.generate_allocator_report(d: Device) -> bgpu_types.AllocatorReport { std.sync.Shared.with_mutex(d.refs.memory, |mut a: Allocator| -> bgpu_types.AllocatorReport { a.report() }) }
+
+fn Device.count_memory(d: Device) -> bgpu_hal.MemoryCount { std.sync.Shared.with_mutex(d.refs.memory, |mut a: Allocator| -> bgpu_hal.MemoryCount { a.count() }) }
+
+fn Device.check_if_oom(d: Device) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(threshold) = d.c.memory_budget_thresholds.for_device_loss else { return }
+    let groups: [bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP; 2] = [bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL]
+    for i in 0..(if d.c.private_caps.memory_architecture is .NonUnified { 2u64 } else { 1u64 }) {
+        let info = try { d.c.query_video_memory_info(groups[i])? } catch { e => fail d.c.refused(e) }
+        if info.current_usage >= info.budget / 100 * threshold.to_u64() { fail bgpu_hal.DeviceError.OutOfMemory }
+    }
+}

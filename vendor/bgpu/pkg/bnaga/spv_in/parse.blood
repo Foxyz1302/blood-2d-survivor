@@ -1,0 +1,202 @@
+/// SPIR-V input: https://registry.khronos.org/SPIR-V/
+///
+/// Everything is added to the IR in the order naga adds it, so that both give the same module. A few
+/// of those orders come from naga's hash maps: see `order.blood`.
+namespace bnaga.spv_in
+
+/// Reads a module from its words.
+pub fn parse(words: [u32], options: Options) -> bnaga.Module fails { Error } { parse_owned(words.to_vec(), options)? }
+
+/// Reads a module from its bytes, the lowest of each word first.
+pub fn parse_bytes(bytes: [u8], options: Options) -> bnaga.Module fails { Error } {
+    if bytes.len() % 4 != 0 { fail .IncompleteData }
+    let words = Vec.with_capacity<u32>(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        let k = i * 4
+        words.push(bytes[k].to_u32() | bytes[k + 1].to_u32() << 8 | bytes[k + 2].to_u32() << 16 | bytes[k + 3].to_u32() << 24)
+    }
+    parse_owned(move words, options)?
+}
+
+priv fn parse_owned(move words: Vec<u32>, options: Options) -> bnaga.Module fails { Error } {
+    if words.is_empty() { fail .IncompleteData }
+    if words[0] != MAGIC { fail .InvalidHeader }
+    if words.len() < 5 { fail .IncompleteData }
+    // A module whose ids are dense has fewer of them than words. The bound may be anything.
+    let dense = std.num.min(words[3].to_u64(), words.len())
+    let n = dense + 1
+    let p = Parser {
+        words, at: 5, o: options, dense: dense.to_u32(), items: Vec.filled(n, Item {}), values: Vec.filled(n, Value {}),
+        load_overrides: Vec.filled(n, LoadOverride {}), sampled_images: Vec.filled(n, SampledImage {}), labels: Vec.filled(n, Label {}),
+    }
+    while p.at < p.words.len() {
+        let i = next_inst(mut p)?
+        parse_inst(mut p, i)?
+    }
+    finish(move p)?
+}
+
+priv fn parse_inst(mut p: Parser, i: Inst) fails { Error } {
+    match i.op {
+        OP_CAPABILITY => parse_capability(mut p, i)?
+        OP_EXTENSION => parse_extension(mut p, i)?
+        OP_EXT_INST_IMPORT => parse_ext_inst_import(mut p, i)?
+        OP_MEMORY_MODEL => {
+            enter(mut p, STATE_MEMORY_MODEL, i)?
+            expect(i, 3)?
+            skip(mut p, 2)?
+        }
+        OP_ENTRY_POINT => parse_entry_point(mut p, i)?
+        OP_EXECUTION_MODE => parse_execution_mode(mut p, i)?
+        OP_STRING => {
+            enter(mut p, STATE_SOURCE, i)?
+            let _ = at_least(i, 3)?
+            let id = next(mut p)?
+            let (text, _) = next_string(mut p, i.len - 2)?
+            let k = slot(mut p, id)
+            p.items[k].text = p.texts.len().to_u32()
+            p.texts.push(text)
+        }
+        OP_SOURCE => {
+            enter(mut p, STATE_SOURCE, i)?
+            skip(mut p, i.len - 1)?
+        }
+        OP_SOURCE_EXTENSION => {
+            enter(mut p, STATE_SOURCE, i)?
+            let _ = at_least(i, 2)?
+            let _ = next_string(mut p, i.len - 1)?
+        }
+        OP_NAME => parse_name(mut p, i)?
+        OP_MEMBER_NAME => parse_member_name(mut p, i)?
+        OP_MODULE_PROCESSED => {
+            enter(mut p, STATE_NAME, i)?
+            let _ = at_least(i, 2)?
+            let _ = whole_string(mut p, i.len - 1)?
+        }
+        OP_DECORATE => parse_decorate(mut p, i)?
+        OP_MEMBER_DECORATE => parse_member_decorate(mut p, i)?
+        OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_FUNCTION | OP_TYPE_POINTER
+            | OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY | OP_TYPE_STRUCT | OP_TYPE_IMAGE | OP_TYPE_SAMPLED_IMAGE | OP_TYPE_SAMPLER => {
+            enter(mut p, STATE_TYPE, i)?
+            parse_type(mut p, i)?
+        }
+        OP_CONSTANT | OP_SPEC_CONSTANT | OP_CONSTANT_COMPOSITE | OP_SPEC_CONSTANT_COMPOSITE | OP_CONSTANT_NULL | OP_UNDEF | OP_CONSTANT_TRUE
+            | OP_SPEC_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_SPEC_CONSTANT_FALSE => {
+            enter(mut p, STATE_TYPE, i)?
+            parse_constant(mut p, i)?
+        }
+        OP_VARIABLE => {
+            enter(mut p, STATE_TYPE, i)?
+            parse_global_variable(mut p, i)?
+        }
+        OP_FUNCTION => {
+            enter(mut p, STATE_FUNCTION, i)?
+            expect(i, 5)?
+            parse_function(mut p)?
+        }
+        OP_EXT_INST => skip_ext_inst(mut p, i)?
+        _ => fail unsupported(p, i.op)
+    }
+}
+
+/// Outside of blocks, only what says something about the source may be used of extended instructions.
+priv fn skip_ext_inst(mut p: Parser, i: Inst) fails { Error } {
+    skip(mut p, 2)?
+    let set = next(mut p)?
+    if p.non_semantic != Option<u32>.Some(set) { fail unsupported(p, i.op) }
+    // naga's count wraps around when the instruction is too short.
+    skip(mut p, i.len.wrapping_sub(4) & 0xFFFF)?
+}
+
+priv fn parse_capability(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_CAPABILITY, i)?
+    expect(i, 2)?
+    let c = next(mut p)?
+    for s in SUPPORTED_CAPABILITIES { if s == c { return } }
+    for known in CAPABILITIES {
+        if known == c {
+            if p.o.strict_capabilities { fail .UnsupportedCapability(c) }
+            return
+        }
+    }
+    fail .UnknownCapability(c)
+}
+
+priv fn parse_extension(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_EXTENSION, i)?
+    let _ = at_least(i, 2)?
+    let name = whole_string(mut p, i.len - 1)?
+    for s in SUPPORTED_EXTENSIONS { if s == name { return } }
+    fail .UnsupportedExtension(name)
+}
+
+priv fn parse_ext_inst_import(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_EXTENSION, i)?
+    let _ = at_least(i, 3)?
+    let id = next(mut p)?
+    let name = whole_string(mut p, i.len - 2)?
+    if name == "GLSL.std.450" {
+        p.glsl = .Some(id)
+    } else if name == "NonSemantic.Shader.DebugInfo.100" {
+        p.non_semantic = .Some(id)
+    } else if name == "NonSemantic.DebugPrintf" {
+        p.debug_printf = .Some(id)
+    } else {
+        fail .UnsupportedExtSet(name)
+    }
+}
+
+priv fn parse_entry_point(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_ENTRY_POINT, i)?
+    let _ = at_least(i, 4)?
+    let model = next(mut p)?
+    // A model that is a number SPIR-V does not have is noticed first.
+    let stage: Option<bnaga.ShaderStage> = match model {
+        MODEL_VERTEX => .Some(.Vertex)
+        MODEL_FRAGMENT => .Some(.Fragment)
+        MODEL_GL_COMPUTE => .Some(.Compute)
+        MODEL_TASK_EXT => .Some(.Task)
+        MODEL_MESH_EXT => .Some(.Mesh)
+        _ => .None
+    }
+    if stage.is_none() && !is_execution_model(model) { fail .UnsupportedExecutionModel(model) }
+    let function = next(mut p)?
+    let (name, left) = next_string(mut p, i.len - 3)?
+    let .Some(s) = stage else { fail .UnsupportedExecutionModel(model) }
+    let variables = take_words(mut p, left)
+    let k = slot(mut p, function)
+    p.items[k].entry_point = p.entry_points.len().to_u32()
+    p.entry_points.push(.Some(EntryPoint { stage: s, name, variables }))
+}
+
+priv fn is_execution_model(n: u32) -> bool {
+    for m in EXECUTION_MODELS { if m == n { return true } }
+    false
+}
+
+priv fn parse_execution_mode(mut p: Parser, i: Inst) fails { Error } {
+    enter(mut p, STATE_EXECUTION_MODE, i)?
+    let _ = at_least(i, 3)?
+    let id = next(mut p)?
+    let mode = next(mut p)?
+    let arguments = take_words(mut p, i.len - 3)
+    let k = p.items[at(p, id)].entry_point
+    if k == NONE { fail .InvalidId(id) }
+    let conservative: Option<bnaga.ConservativeDepth> = match mode {
+        MODE_DEPTH_UNCHANGED => .Some(.Unchanged)
+        MODE_DEPTH_GREATER => .Some(.GreaterEqual)
+        MODE_DEPTH_LESS => .Some(.LessEqual)
+        MODE_EARLY_FRAGMENT_TESTS | MODE_DEPTH_REPLACING | MODE_ORIGIN_UPPER_LEFT | MODE_LOCAL_SIZE => .None
+        _ => fail .UnsupportedExecutionMode(mode)
+    }
+    if mode == MODE_LOCAL_SIZE && arguments.len() < 3 { fail malformed("a workgroup size without three numbers") }
+    let slot_ = p.entry_points[k.to_u64()]
+    let .Some(old) = slot_ else { return }
+    let early = old.early_depth_test
+    let size = old.workgroup_size
+    if mode == MODE_EARLY_FRAGMENT_TESTS { early = .Some(.Force) }
+    if conservative is .Some(c) && !(early is .Some(.Force)) { early = .Some(.Allow { conservative: c }) }
+    if mode == MODE_LOCAL_SIZE { size = bnaga.WorkgroupSize { x: arguments[0], y: arguments[1], z: arguments[2] } }
+    let new = EntryPoint { stage: old.stage, name: old.name.clone(), early_depth_test: early, workgroup_size: size, variables: old.variables.clone() }
+    p.entry_points[k.to_u64()] = .Some(new)
+}

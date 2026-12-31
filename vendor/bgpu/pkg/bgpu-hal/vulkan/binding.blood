@@ -1,0 +1,254 @@
+/// Layouts of bindings, and bind groups.
+namespace bgpu_hal.vulkan
+
+fn map_binding_type(ty: bgpu_types.BindingType) -> bgpu_vk.DescriptorType {
+    match ty {
+        .Buffer { ty: kind, has_dynamic_offset, .. } => match kind {
+            .Uniform => if has_dynamic_offset { bgpu_vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC } else { bgpu_vk.DescriptorType.UNIFORM_BUFFER },
+            .Storage { .. } => if has_dynamic_offset { bgpu_vk.DescriptorType.STORAGE_BUFFER_DYNAMIC } else { bgpu_vk.DescriptorType.STORAGE_BUFFER },
+        },
+        .Sampler(_) => bgpu_vk.DescriptorType.SAMPLER,
+        .Texture { .. } => bgpu_vk.DescriptorType.SAMPLED_IMAGE,
+        .StorageTexture { .. } => bgpu_vk.DescriptorType.STORAGE_IMAGE,
+        .AccelerationStructure { .. } => bgpu_vk.DescriptorType.ACCELERATION_STRUCTURE_KHR,
+        // It takes several descriptors, whose types `create_bind_group_layout` knows.
+        .ExternalTexture => bgpu_vk.DescriptorType.SAMPLED_IMAGE,
+    }
+}
+
+priv fn DescriptorCounts.add(mut c: DescriptorCounts, ty: bgpu_types.BindingType, count: u32) {
+    match ty {
+        .Buffer { ty: kind, has_dynamic_offset, .. } => match kind {
+            .Uniform => if has_dynamic_offset { c.uniform_buffer_dynamic += count } else { c.uniform_buffer += count },
+            .Storage { .. } => if has_dynamic_offset { c.storage_buffer_dynamic += count } else { c.storage_buffer += count },
+        },
+        .Sampler(_) => { c.sampler += count }
+        .Texture { .. } => { c.sampled_image += count }
+        .StorageTexture { .. } => { c.storage_image += count }
+        .AccelerationStructure { .. } => { c.acceleration_structure += count }
+        .ExternalTexture => {
+            c.sampled_image += 3
+            c.uniform_buffer += 1
+        }
+    }
+}
+
+fn Device.create_bind_group_layout(d: Device, desc: bgpu_hal.BindGroupLayoutDescriptor) -> bgpu_hal.BindGroupLayout needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    // A binding of the interface may take several of Vulkan's. So they are numbered again from zero, in their order, and
+    // shaders are written for those numbers.
+    let raw_bindings: Vec<bgpu_vk.DescriptorSetLayoutBinding> = Vec.with_capacity(desc.entries.len())
+    let raw_flags: Vec<bgpu_vk.DescriptorBindingFlags> = Vec.with_capacity(desc.entries.len())
+    let bindings: Vec<LayoutBinding> = Vec.with_capacity(desc.entries.len())
+    let next: u32 = 0
+    let has_arrays = false
+    let counts = DescriptorCounts {}
+    for i in 0..desc.entries.len() {
+        let e = desc.entries[i]
+        let flags = bgpu_vk.DescriptorBindingFlags {}
+        if e.count is .Some {
+            has_arrays = true
+            flags = bgpu_vk.DescriptorBindingFlags.UPDATE_AFTER_BIND
+            if desc.flags & bgpu_hal.BindGroupLayoutFlags.PARTIALLY_BOUND != 0 { flags = flags.or(bgpu_vk.DescriptorBindingFlags.PARTIALLY_BOUND) }
+        }
+        let count = e.count ?? 1
+        let stage_flags = map_shader_stage(e.visibility)
+        counts.add(e.ty, count)
+        bindings.push(LayoutBinding { binding: e.binding, ty: e.ty, target: bnaga.spv.BindingTarget {
+            descriptor_set: 0, binding: next, array_size: e.count, external_texture: e.ty is .ExternalTexture,
+        } })
+        if e.ty is .ExternalTexture {
+            // ExternalTexture binding arrays are not supported.
+            assert e.count is .None
+            for _ in 0..3 {
+                raw_bindings.push(bgpu_vk.DescriptorSetLayoutBinding { binding: next, descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: 1, stage_flags })
+                raw_flags.push(flags)
+                next += 1
+            }
+            raw_bindings.push(bgpu_vk.DescriptorSetLayoutBinding { binding: next, descriptor_type: bgpu_vk.DescriptorType.UNIFORM_BUFFER, descriptor_count: 1, stage_flags })
+        } else {
+            raw_bindings.push(bgpu_vk.DescriptorSetLayoutBinding { binding: next, descriptor_type: map_binding_type(e.ty), descriptor_count: count, stage_flags })
+        }
+        raw_flags.push(flags)
+        next += 1
+    }
+    let flags_info = bgpu_vk.DescriptorSetLayoutBindingFlagsCreateInfo {}
+    flags_info.set_binding_flags(raw_flags)
+    let info = bgpu_vk.DescriptorSetLayoutCreateInfo { p_next: bgpu_vk.At.descriptor_set_layout_binding_flags_create_info(flags_info) }
+    info.set_bindings(raw_bindings)
+    if has_arrays { info.flags = bgpu_vk.DescriptorSetLayoutCreateFlags.UPDATE_AFTER_BIND_POOL }
+    let raw = try { d.c.raw.create_descriptor_set_layout(info)? } catch { e => fail oom_error(e) }
+    bgpu_vk.keep(raw_flags)
+    bgpu_vk.keep(raw_bindings)
+    errdefer d.c.raw.destroy_descriptor_set_layout(raw)
+    d.c.set_label(bgpu_vk.ObjectType.DESCRIPTOR_SET_LAYOUT, raw.raw, desc.label)
+    let key = BucketKey { counts, update_after_bind: has_arrays }
+    let entry = std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| -> u32 { a.register(d.c, key, move bindings)? })
+    bgpu_hal.BindGroupLayout { raw: raw.raw, entry }
+}
+
+fn Device.destroy_bind_group_layout(d: Device, layout: bgpu_hal.BindGroupLayout) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| { a.unregister(d.c, layout.entry) })
+    d.c.raw.destroy_descriptor_set_layout(bgpu_vk.DescriptorSetLayout { raw: layout.raw })
+}
+
+fn Device.create_pipeline_layout(d: Device, desc: bgpu_hal.PipelineLayoutDescriptor) -> bgpu_hal.PipelineLayout needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let sets: Vec<bgpu_vk.DescriptorSetLayout> = Vec.with_capacity(desc.bind_group_layouts.len())
+    for i in 0..desc.bind_group_layouts.len() {
+        // Without `VK_EXT_graphics_pipeline_library`, none may be null, so an empty one fills the holes.
+        match desc.bind_group_layouts[i] {
+            .Some(l) => sets.push(bgpu_vk.DescriptorSetLayout { raw: l.raw }),
+            .None => sets.push(d.c.empty_descriptor_set_layout),
+        }
+    }
+    let immediates = bgpu_vk.PushConstantRange { stage_flags: bgpu_vk.ShaderStageFlags.ALL, offset: 0, size: desc.immediate_size }
+    let info = bgpu_vk.PipelineLayoutCreateInfo {}
+    info.set_set_layouts(sets)
+    if desc.immediate_size != 0 {
+        info.push_constant_range_count = 1
+        info.p_push_constant_ranges = bgpu_vk.At.push_constant_range(immediates)
+    }
+    let raw = try { d.c.raw.create_pipeline_layout(info)? } catch { e => fail oom_error(e) }
+    bgpu_vk.keep(sets)
+    d.c.set_label(bgpu_vk.ObjectType.PIPELINE_LAYOUT, raw.raw, desc.label)
+
+    let map: Vec<bnaga.spv.Remapping> = []
+    std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| {
+        for group in 0..desc.bind_group_layouts.len() {
+            let .Some(l) = desc.bind_group_layouts[group] else { continue }
+            let .Some(entry) = a.layouts.items[l.entry.to_u64() - 1] else { continue }
+            for b in entry.bindings {
+                let to = b.target
+                to.descriptor_set = group.to_u32()
+                map.push(bnaga.spv.Remapping { from: bnaga.ResourceBinding { group: group.to_u32(), binding: b.binding }, to })
+            }
+        }
+    })
+    let entry = std.sync.Shared.with_mutex(d.pipeline_layouts, |mut s: bgpu_hal.Slab<Vec<bnaga.spv.Remapping>>| -> u32 { s.insert(move map) })
+    bgpu_hal.PipelineLayout { raw: raw.raw, entry }
+}
+
+fn Device.destroy_pipeline_layout(d: Device, layout: bgpu_hal.PipelineLayout) needs { bgpu_hal.Gpu } {
+    d.c.raw.destroy_pipeline_layout(bgpu_vk.PipelineLayout { raw: layout.raw })
+    std.sync.Shared.with_mutex(d.pipeline_layouts, |mut s: bgpu_hal.Slab<Vec<bnaga.spv.Remapping>>| { let _ = s.remove(layout.entry) })
+}
+
+/// The descriptors of a bind group on their way to Vulkan. Each `Vec` has room for all it will hold from the start, so
+/// that addresses into it stay good.
+struct DescriptorWrites {
+    writes: Vec<bgpu_vk.WriteDescriptorSet>
+    buffers: Vec<bgpu_vk.DescriptorBufferInfo>
+    images: Vec<bgpu_vk.DescriptorImageInfo>
+    structures: Vec<bgpu_vk.AccelerationStructureKHR>
+    structure_infos: Vec<bgpu_vk.WriteDescriptorSetAccelerationStructureKHR>
+    set: bgpu_vk.DescriptorSet
+    next_binding: u32 = 0
+}
+
+priv fn DescriptorWrites.push(mut w: DescriptorWrites, ty: bgpu_vk.DescriptorType, count: u64) -> u64 {
+    w.writes.push(bgpu_vk.WriteDescriptorSet { dst_set: w.set, dst_binding: w.next_binding, descriptor_type: ty, descriptor_count: count.to_u32() })
+    w.next_binding += 1
+    w.writes.len() - 1
+}
+
+/// Points the last write at the images added since there were `from_`.
+priv fn DescriptorWrites.push_images(mut w: DescriptorWrites, ty: bgpu_vk.DescriptorType, from_: u64) needs { bgpu_hal.Gpu } {
+    let at = w.push(ty, w.images.len() - from_)
+    w.writes[at].p_image_info = bgpu_vk.At.descriptor_image_info_slice(w.images[from_..w.images.len()])
+}
+
+priv fn DescriptorWrites.push_buffers(mut w: DescriptorWrites, ty: bgpu_vk.DescriptorType, from_: u64) needs { bgpu_hal.Gpu } {
+    let at = w.push(ty, w.buffers.len() - from_)
+    w.writes[at].p_buffer_info = bgpu_vk.At.descriptor_buffer_info_slice(w.buffers[from_..w.buffers.len()])
+}
+
+@inline priv fn image_info(b: bgpu_hal.TextureBinding) -> bgpu_vk.DescriptorImageInfo {
+    bgpu_vk.DescriptorImageInfo { image_view: bgpu_vk.ImageView { raw: b.view.raw }, image_layout: derive_image_layout(b.usage, b.view.format) }
+}
+
+@inline priv fn buffer_info(b: bgpu_hal.BufferBinding) -> bgpu_vk.DescriptorBufferInfo {
+    bgpu_vk.DescriptorBufferInfo { buffer: bgpu_vk.Buffer { raw: b.buffer.raw }, offset: b.offset, range: b.size }
+}
+
+/// The type of the layout's entry for each entry of the group. Both go by increasing binding.
+priv fn DescriptorAllocator.types_of(a: DescriptorAllocator, entry: u32, entries: [bgpu_hal.BindGroupEntry]) -> Vec<bgpu_types.BindingType> {
+    let out: Vec<bgpu_types.BindingType> = Vec.with_capacity(entries.len())
+    let .Some(l) = a.layouts.items[entry.to_u64() - 1] else { return out }
+    let k: u64 = 0
+    for i in 0..entries.len() {
+        while l.bindings[k].binding != entries[i].binding { k += 1 }
+        out.push(l.bindings[k].ty)
+    }
+    out
+}
+
+fn Device.create_bind_group(d: Device, desc: bgpu_hal.BindGroupDescriptor) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let (set, types) = std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| -> (Set, Vec<bgpu_types.BindingType>) {
+        let set = a.allocate(d.c, bgpu_vk.DescriptorSetLayout { raw: desc.layout.raw }, desc.layout.entry)?
+        (set, a.types_of(desc.layout.entry, desc.entries))
+    })
+    d.c.set_label(bgpu_vk.ObjectType.DESCRIPTOR_SET, set.raw.raw, desc.label)
+
+    let external = desc.external_textures.len()
+    let w = DescriptorWrites {
+        writes: Vec.with_capacity(desc.entries.len() + 3 * external),
+        buffers: Vec.with_capacity(desc.buffers.len() + external),
+        images: Vec.with_capacity(desc.samplers.len() + desc.textures.len() + 3 * external),
+        structures: Vec.with_capacity(desc.acceleration_structures.len()),
+        structure_infos: Vec.with_capacity(desc.acceleration_structures.len()),
+        set: set.raw,
+    }
+    defer bgpu_vk.keep(w)
+    for i in 0..desc.entries.len() {
+        let e = desc.entries[i]
+        let start = e.resource_index.to_u64()
+        let end = start + e.count.to_u64()
+        let ty = map_binding_type(types[i])
+        match types[i] {
+            .Sampler(_) => {
+                let first = w.images.len()
+                for k in start..end { w.images.push(bgpu_vk.DescriptorImageInfo { sampler: bgpu_vk.Sampler { raw: desc.samplers[k].raw } }) }
+                w.push_images(ty, first)
+            }
+            .Texture { .. } | .StorageTexture { .. } => {
+                let first = w.images.len()
+                for k in start..end { w.images.push(image_info(desc.textures[k])) }
+                w.push_images(ty, first)
+            }
+            .Buffer { .. } => {
+                let first = w.buffers.len()
+                for k in start..end { w.buffers.push(buffer_info(desc.buffers[k])) }
+                w.push_buffers(ty, first)
+            }
+            .AccelerationStructure { .. } => {
+                let first = w.structures.len()
+                for k in start..end { w.structures.push(bgpu_vk.AccelerationStructureKHR { raw: desc.acceleration_structures[k].raw }) }
+                let info = bgpu_vk.WriteDescriptorSetAccelerationStructureKHR {
+                    acceleration_structure_count: e.count, p_acceleration_structures: bgpu_vk.At.acceleration_structure_khr_slice(w.structures[first..w.structures.len()]),
+                }
+                w.structure_infos.push(info)
+                let at = w.push(ty, end - start)
+                w.writes[at].p_next = bgpu_vk.At.write_descriptor_set_acceleration_structure_khr(w.structure_infos[w.structure_infos.len() - 1])
+            }
+            .ExternalTexture => {
+                // ExternalTexture binding arrays are not supported.
+                assert e.count == 1
+                let t = desc.external_textures[start]
+                for plane in 0..3 {
+                    let first = w.images.len()
+                    w.images.push(image_info(t.planes[plane]))
+                    w.push_images(bgpu_vk.DescriptorType.SAMPLED_IMAGE, first)
+                }
+                let first = w.buffers.len()
+                w.buffers.push(buffer_info(t.params))
+                w.push_buffers(bgpu_vk.DescriptorType.UNIFORM_BUFFER, first)
+            }
+        }
+    }
+    let none: [bgpu_vk.CopyDescriptorSet; 0] = []
+    d.c.raw.update_descriptor_sets(w.writes, none)
+    bgpu_hal.BindGroup { raw: set.raw.raw, pool: set.pool }
+}
+
+fn Device.destroy_bind_group(d: Device, group: bgpu_hal.BindGroup) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.descriptors, |mut a: DescriptorAllocator| { a.release(d.c, Set { raw: bgpu_vk.DescriptorSet { raw: group.raw }, pool: group.pool }) })
+}

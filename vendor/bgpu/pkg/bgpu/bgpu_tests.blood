@@ -1,0 +1,232 @@
+/// The API on the back end that does nothing, which checks everything as the others do.
+namespace bgpu
+
+/// It stops the program if a call names what is not there, or if something is left at the end.
+fn open_noop(features: bgpu_types.Features = bgpu_types.Features {}, limits: bgpu_types.Limits = bgpu_types.Limits.defaults()) -> (Instance, Device) needs { Gpu, std.Log } fails { Error } {
+    let desc = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP }
+    desc.backend_options.noop.enable = true
+    desc.backend_options.noop.record_calls = true
+    let i = Instance.new(desc)
+    let opened = try { i.request_adapter()? }
+    match move opened {
+        .Ok(a) => {
+            let d = try { a.request_device(required_features: features, required_limits: limits.clone(), experimental_features: .enabled())? }
+            a.close()
+            match move d {
+                .Ok(x) => (move i, move x)
+                .Err(e) => {
+                    i.close()
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            i.close()
+            fail e
+        }
+    }
+}
+
+test "what is mapped can be written and read" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let b = d.create_buffer(size: 16, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
+        assert d.map_status(b) == .Unmapped
+        assert d.map_async(b, .Read) == .Some(0)
+        assert d.map_status(b) == .Pending
+        let _ = d.poll()?
+        assert d.map_status(b) == .Mapped(.Read)
+        assert (d.read_mapped(b, 8)?).len() == 8
+        d.unmap(b)
+        assert d.map_status(b) == .Unmapped
+    } }
+}
+
+test "scopes catch the errors of their kind, and the rest can be kept" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        d.keep_errors()
+        let memory = d.push_error_scope(.OutOfMemory)
+        let validation = d.push_error_scope(.Validation)
+        let _ = d.create_buffer(size: 4, usage: 0)
+        let caught = validation.pop(d)
+        assert caught is .Some
+        if caught is .Some(e) { assert e.kind == .Validation }
+        let _ = d.create_buffer(size: 4, usage: 0)
+        assert memory.pop(d) == .None
+        assert (d.take_errors()).len() == 1
+        assert (d.take_errors()).is_empty()
+    } }
+}
+
+test "a scope lets go of what it keeps" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        d.keep_errors()
+        let s = Scope.new()
+        let b = s.keep(d.create_buffer(size: 4, usage: bgpu_types.BufferUsages.COPY_DST))
+        d.write_buffer(b, 0, [1, 2, 3, 4])
+        assert (d.take_errors()).is_empty()
+        s.close(d)
+        d.write_buffer(b, 0, [1, 2, 3, 4])
+        assert (d.take_errors()).len() == 1
+    } }
+}
+
+test "the belt uses its memory again" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let belt = StagingBelt.new(64)
+        let to = d.create_buffer(size: 256, usage: bgpu_types.BufferUsages.COPY_DST)
+        for _ in 0..3 {
+            let e = d.create_command_encoder()
+            belt.write_buffer(d, mut e, to, 0, bgpu.bytes_of([1u32, 2]))
+            belt.write_buffer(d, mut e, to, 8, bgpu.bytes_of([3u32]))
+            assert belt.active.len() == 1
+            belt.finish(d)
+            let _ = d.submit([e.finish()])
+            belt.recall(d)
+            let _ = d.poll()?
+        }
+        // The second write starts at the next multiple of 8.
+        let (first, _) = belt.allocate(d, 4)
+        let (second, at) = belt.allocate(d, 4)
+        assert first == second && at == 8
+        // Larger than a chunk.
+        let (large, _) = belt.allocate(d, 128)
+        assert large != first && large.size() == 128
+        belt.finish(d)
+    } }
+}
+
+test "textures take the levels of each layer, or the layers of each level" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        // Two layers of 4 x 4, 2 x 2 and 1 x 1.
+        let data = [0u8; 42]
+        for order in [bgpu_types.TextureDataOrder.LayerMajor, bgpu_types.TextureDataOrder.MipMajor] {
+            let t = d.create_texture_with_data(bgpu_types.TextureDescriptor { size: .{ width: 4, height: 4, depth_or_array_layers: 2 }, mip_level_count: 3, format: .R8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING }, data, order)
+            assert t.usage() == bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST
+        }
+    } }
+}
+
+test "a texture is drawn on another" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let from_ = d.create_texture(size: .{ width: 4, height: 4 }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING)
+        let to = d.create_texture(size: .{ width: 9, height: 5 }, format: .Bgra8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+        let blitter = TextureBlitter.new(d, .Bgra8Unorm, .Linear)
+        let e = d.create_command_encoder()
+        blitter.copy_to(d, mut e, d.create_view(from_), d.create_view(to))
+        assert d.submit([e.finish()]) is .Some
+        blitter.drop(d)
+    } }
+}
+
+test "attributes follow each other" {
+    let all = vertex_attributes([(0, .Float32x2), (3, .Unorm8x4), (1, .Float32x4)])
+    assert all[1].offset == 8 && all[1].shader_location == 3
+    assert all[2].offset == 12
+}
+
+test "SPIR-V of either byte order" {
+    assert make_spirv([3, 2, 0x23, 7, 1, 0, 0, 0])? == [0x07230203, 1]
+    assert make_spirv([7, 0x23, 2, 3, 0, 0, 0, 1])? == [0x07230203, 1]
+    assert (try make_spirv([1, 2, 3, 4])) is .Err
+    assert (try make_spirv([1, 2, 3])) is .Err
+    assert (try make_spirv([])) is .Err
+}
+
+fn draw_three<E: RenderEncoder + ?Discard>(mut e: E, pipeline: RenderPipeline) {
+    e.set_pipeline(pipeline)
+    e.draw(0..3, 0..1)
+}
+
+test "the same code draws in a pass and in a bundle" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let module = d.create_shader_module(source: .Wgsl("@vertex fn vs() -> @builtin(position) vec4f { return vec4f(); } @fragment fn fs() -> @location(0) vec4f { return vec4f(); }"))
+        let pipeline = d.create_render_pipeline(vertex: .{ module: module }, fragment: .Some(.{ module: module, targets: [.Some(.{ format: .Rgba8Unorm })] }))
+        let bundle = d.create_render_bundle_encoder(color_formats: [.Some(.Rgba8Unorm)])
+        draw_three(mut bundle, pipeline)
+        let made = bundle.finish()
+        let target = d.create_view(d.create_texture(size: .{ width: 4, height: 4 }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT))
+        let e = d.create_command_encoder()
+        let pass = e.begin_render_pass(color_attachments: [.Some(.{ view: target, ops: .{ load: .Clear(bgpu_types.Color.BLACK) } })])
+        draw_three(mut pass, pipeline)
+        pass.execute_bundles([made])
+        pass.end(mut e)
+        assert d.submit([e.finish()]) is .Some
+    } }
+}
+
+test "a buffer is mapped when what was recorded is submitted" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let usage = bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST
+        let all: Vec<Buffer> = [d.create_buffer(size: 16, usage: usage) for _ in 0..4]
+        let dropped = d.create_buffer(size: 16, usage: usage)
+        let target = d.create_view(d.create_texture(size: .{ width: 4, height: 4 }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT))
+        let e = d.create_command_encoder()
+        for b in all { e.clear_buffer(b) }
+        e.clear_buffer(dropped)
+        e.map_buffer_on_submit(all[0], .Read, 8, .Some(8))
+        e.map_buffer_on_submit(dropped, .Read)
+        let compute = e.begin_compute_pass()
+        compute.map_buffer_on_submit(all[1], .Read)
+        compute.end(mut e)
+        let render = e.begin_render_pass(color_attachments: [.Some(.{ view: target, ops: .{ load: .Clear(bgpu_types.Color.BLACK) } })])
+        render.map_buffer_on_submit(all[2], .Read)
+        render.end(mut e)
+        let c = e.finish()
+        d.map_buffer_on_submit(c, all[3], .Read)
+        d.drop(dropped)
+        for b in all { assert d.map_status(b) == .Unmapped }
+        assert d.submit([c]) is .Some
+        let _ = try d.poll()
+        for b in all { assert d.map_status(b) == .Mapped(.Read) }
+        assert (d.read_mapped(all[0], 8)?).len() == 8
+
+        // One that cannot be mapped is an error of the submission.
+        let scope = d.push_error_scope(.Validation)
+        let e2 = d.create_command_encoder()
+        e2.map_buffer_on_submit(all[0], .Read)
+        let _ = d.submit([e2.finish()])
+        assert scope.pop(d) is .Some
+    } }
+}
+
+test "the belt gets its memory back on its own" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let d = Device.noop()?
+        defer d.close()
+        let belt = StagingBelt.new(64)
+        let to = d.create_buffer(size: 64, usage: bgpu_types.BufferUsages.COPY_DST)
+        for _ in 0..3 {
+            let e = d.create_command_encoder()
+            belt.write_buffer(d, mut e, to, 0, bytes_of([1u32, 2]))
+            belt.finish_and_recall_on_submit(d, mut e)
+            let _ = d.submit([e.finish()])
+            let _ = try d.poll()
+        }
+        assert belt.recalled.len() == 1 && belt.free.is_empty()
+        d.write_buffer_with(to, 0, 8, |mut b: [u8]| { b[0] = 1 })
+    } }
+}

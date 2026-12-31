@@ -1,0 +1,83 @@
+/// What the device, its encoders and its surfaces all use.
+namespace bgpu_hal.dx12
+
+/// The device's objects and what is known about it. Each owner has a copy, so that recording takes no lock.
+@derive(Copy) struct Context {
+    libraries: Libraries = Libraries {}
+    raw: bgpu_d3d12.ID3D12Device = bgpu_d3d12.ID3D12Device {}
+    adapter: bgpu_d3d12.IDXGIAdapter3 = bgpu_d3d12.IDXGIAdapter3 {}
+    features: bgpu_types.Features = bgpu_types.Features {}
+    private_caps: PrivateCapabilities = PrivateCapabilities {}
+    memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds = bgpu_types.MemoryBudgetThresholds {}
+    /// `ZERO_BUFFER_SIZE` zeros.
+    zero_buffer: bgpu_d3d12.ID3D12Resource = bgpu_d3d12.ID3D12Resource {}
+    draw: bgpu_d3d12.ID3D12CommandSignature = bgpu_d3d12.ID3D12CommandSignature {}
+    draw_indexed: bgpu_d3d12.ID3D12CommandSignature = bgpu_d3d12.ID3D12CommandSignature {}
+    draw_mesh: bgpu_d3d12.ID3D12CommandSignature = bgpu_d3d12.ID3D12CommandSignature {}
+    dispatch: bgpu_d3d12.ID3D12CommandSignature = bgpu_d3d12.ID3D12CommandSignature {}
+    views: DescriptorHeap = DescriptorHeap {}
+    samplers: DescriptorHeap = DescriptorHeap {}
+    /// A render target view of nothing, for holes among the color attachments.
+    null_rtv: Handle = Handle {}
+}
+
+/// What the owners share. The last one to give its part back releases the device's objects, so they close in any order.
+struct Refs {
+    memory: std.sync.Shared<std.sync.Mutex<Allocator>>
+    rtvs: std.sync.Shared<std.sync.Mutex<CpuPool>>
+}
+
+fn Refs.share(r: Refs) -> Refs { Refs { memory: r.memory.share(), rtvs: r.rtvs.share() } }
+
+fn Refs.release(move r: Refs, c: Context) needs { bgpu_hal.Gpu } {
+    let Refs { memory, rtvs } = move r
+    std.sync.Shared.release_mutex_with(move rtvs, |move p: CpuPool| { p.destroy() })
+    std.sync.Shared.release_mutex_with(move memory, |move a: Allocator| {
+        a.destroy()
+        c.release()
+    })
+}
+
+/// Gives up the device's reference to each of its objects.
+fn Context.release(c: Context) needs { bgpu_hal.Gpu } {
+    bgpu_hal.dx12.release(c.draw.raw)
+    bgpu_hal.dx12.release(c.draw_indexed.raw)
+    bgpu_hal.dx12.release(c.draw_mesh.raw)
+    bgpu_hal.dx12.release(c.dispatch.raw)
+    bgpu_hal.dx12.release(c.zero_buffer.raw)
+    bgpu_hal.dx12.release(c.views.raw.raw)
+    bgpu_hal.dx12.release(c.samplers.raw.raw)
+    bgpu_hal.dx12.release(c.raw.raw)
+    bgpu_hal.dx12.release(c.adapter.raw)
+}
+
+@cold fn Context.failed(c: Context, what: str, e: bgpu_d3d12.Error) -> bgpu_hal.DeviceError needs { bgpu_hal.Gpu, std.Log } { c.libraries.failed(what, e) }
+
+@inline fn Context.set_name(c: Context, object: u64, label: Option<view str>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if label is .Some { c.libraries.set_name(object, label)? }
+}
+
+/// How much of a kind of memory this process may use, and does.
+fn Context.query_video_memory_info(c: Context, group: bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP) -> bgpu_d3d12.DXGI_QUERY_VIDEO_MEMORY_INFO needs { bgpu_hal.Gpu } fails { Refused } {
+    let info = bgpu_d3d12.DXGI_QUERY_VIDEO_MEMORY_INFO {}
+    try { c.adapter.query_video_memory_info(0, group, mut info)? } catch { e => fail Refused.Call { what: "QueryVideoMemoryInfo", code: e.result } }
+    info
+}
+
+/// Why something could not be made, found out where there may be no log to write it to.
+@derive(Eq) enum Refused {
+    OutOfMemory,
+    /// Direct3D gave no error and no object.
+    Nothing,
+    Allocator(bgpu_hal.vulkan.AllocationError),
+    Call { what: str, code: bgpu_d3d12.HRESULT },
+}
+
+@cold fn Context.refused(c: Context, r: Refused) -> bgpu_hal.DeviceError needs { bgpu_hal.Gpu, std.Log } {
+    match r {
+        .OutOfMemory => .OutOfMemory,
+        .Nothing => .Unexpected,
+        .Allocator(e) => e.to_device(),
+        .Call { what, code } => c.failed(what, bgpu_d3d12.Error { result: code }),
+    }
+}

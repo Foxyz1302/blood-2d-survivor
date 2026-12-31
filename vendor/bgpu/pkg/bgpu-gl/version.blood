@@ -1,0 +1,73 @@
+/// Versions of OpenGL, as drivers write them.
+namespace bgpu_gl
+
+@derive(Eq) pub struct Version {
+    pub major: u32
+    pub minor: u32
+    /// It is OpenGL ES.
+    pub is_embedded: bool = false
+    pub revision: Option<u32> = .None
+    pub vendor_info: str = ""
+}
+
+/// The text does not have a version.
+@derive(Copy, Eq) pub struct NoVersion {}
+
+/// Whether it is at least `major.minor`, of whichever kind it is.
+@inline pub fn Version.at_least(v: Version, major: u32, minor: u32) -> bool { v.major > major || v.major == major && v.minor >= minor }
+
+/// Reads `<major>.<minor>[.<revision>] [<vendor info>]`, after `OpenGL ES ` or the like if there is one. It takes much more
+/// than the specification allows. `WebGL 2` is OpenGL ES 3.0.
+pub fn Version.parse(text: str) -> Version fails { NoVersion } {
+    let bytes: [u8] = text
+    let src = std.text.from_utf8_lossy(bytes)
+    let is_webgl = src.starts_with("WebGL ")
+    let is_es = is_webgl
+    if is_webgl {
+        src = tail(src, last_of(src, "WebGL ") ?? 0)
+    } else if last_of(src, " ES ") is .Some(at) {
+        src = tail(src, at)
+        is_es = true
+    }
+    let is_glsl = false
+    if first_of(src, "GLSL ES ") is .Some(at) {
+        src = tail(src, at + 8)
+        is_glsl = true
+    }
+    let end = first_of(src, " ") ?? src.len()
+    let release = src[0..end].clone()
+    let parts = release.split(".")
+    if parts.len() < 2 { fail NoVersion {} }
+    let major = whole(parts[0]) ?? fail NoVersion {}
+    let minor = minor_of(parts[1]) ?? fail NoVersion {}
+    Version {
+        // WebGL's own number is one less than that of the OpenGL ES it stands for.
+        major: if is_webgl && !is_glsl { major + 1 } else { major },
+        minor,
+        is_embedded: is_es,
+        revision: if is_webgl || parts.len() < 3 { .None } else { whole(parts[2]) },
+        vendor_info: tail(src, std.num.min(end + 1, src.len())),
+    }
+}
+
+priv fn tail(s: str, from_: u64) -> str {
+    let bytes: [u8] = s
+    std.text.from_utf8_lossy(bytes[from_..bytes.len()])
+}
+
+// Where `sign` is, and where the text after the last one starts.
+priv fn first_of(s: str, sign: str) -> Option<u64> { try { .Some(s.find(sign)?) } catch { std.NotFound { .. } => .None } }
+priv fn last_of(s: str, sign: str) -> Option<u64> { try { .Some(s.rfind(sign)? + sign.len()) } catch { std.NotFound { .. } => .None } }
+
+priv fn whole(s: str) -> Option<u32> {
+    let n = std.text.parse_u64(s) ?? return .None
+    if n > 0xFFFF_FFFF { .None } else { .Some(n.to_u32()) }
+}
+
+/// The minor version may come with zeros behind it: `30` is 3.
+priv fn minor_of(s: str) -> Option<u32> {
+    if s.starts_with("0") { return .Some(0) }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 0x30 { end -= 1 }
+    whole(s[0..end])
+}

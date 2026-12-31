@@ -1,0 +1,126 @@
+/// Errors about textures.
+namespace bgpu_core
+
+@derive(Copy) pub enum TextureDimensionError {
+    Zero(TextureErrorDimension),
+    LimitExceeded { dim: TextureErrorDimension, given: u32, limit: u32 },
+    InvalidSampleCount(u32),
+    NotMultipleOfBlockWidth { width: u32, block_width: u32, format: bgpu_types.TextureFormat },
+    NotMultipleOfBlockHeight { height: u32, block_height: u32, format: bgpu_types.TextureFormat },
+    WidthNotMultipleOf { width: u32, multiple: u32, format: bgpu_types.TextureFormat },
+    HeightNotMultipleOf { height: u32, multiple: u32, format: bgpu_types.TextureFormat },
+    MultisampledDepthOrArrayLayer(u32),
+}
+
+pub fn TextureDimensionError.text(e: TextureDimensionError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn TextureDimensionError.report(e: TextureDimensionError, mut r: Report) {
+    match e {
+        .Zero(x) => r.line("Dimension ${bnaga.rust_debug("$x")} is zero"),
+        .LimitExceeded { dim, given, limit } => r.line("Dimension ${bnaga.rust_debug("$dim")} value $given exceeds the limit of $limit"),
+        .InvalidSampleCount(x) => r.line("Sample count $x is invalid"),
+        .NotMultipleOfBlockWidth { width, block_width, format } => r.line("Width $width is not a multiple of ${format_debug(format)}'s block width ($block_width)"),
+        .NotMultipleOfBlockHeight { height, block_height, format } => r.line("Height $height is not a multiple of ${format_debug(format)}'s block height ($block_height)"),
+        .WidthNotMultipleOf { width, multiple, format } => r.line("Width $width is not a multiple of ${format_debug(format)}'s width multiple requirement ($multiple)"),
+        .HeightNotMultipleOf { height, multiple, format } => r.line("Height $height is not a multiple of ${format_debug(format)}'s height multiple requirement ($multiple)"),
+        .MultisampledDepthOrArrayLayer(x) => r.line("Multisampled texture depth or array layers must be 1, got $x"),
+    }
+}
+
+pub fn TextureDimensionError.error_type(_: TextureDimensionError) -> bgpu_types.ErrorType { .Validation }
+
+pub enum CreateTextureError {
+    Device(DeviceError),
+    CreateTextureView(CreateTextureViewError),
+    InvalidUsage(u32),
+    InvalidDimension(TextureDimensionError),
+    InvalidDepthDimension(bgpu_types.TextureDimension, bgpu_types.TextureFormat),
+    InvalidCompressedDimension(bgpu_types.TextureDimension, bgpu_types.TextureFormat),
+    InvalidMipLevelCount { requested: u32, maximum: u32 },
+    InvalidFormatUsages(u32, bgpu_types.TextureFormat, bool),
+    InvalidViewFormat(bgpu_types.TextureFormat, bgpu_types.TextureFormat),
+    InvalidTransientTextureUsage(u32),
+    InvalidTransientTextureViewFormats,
+    InvalidDimensionUsages(u32, bgpu_types.TextureDimension),
+    InvalidMultisampledStorageBinding,
+    InvalidMultisampledFormat(bgpu_types.TextureFormat),
+    InvalidSampleCount(u32, bgpu_types.TextureFormat, Vec<u32>, Vec<u32>),
+    MultisampledNotRenderAttachment,
+    InvalidTransientTextureMipLevelCount(u32),
+    InvalidTransientTextureLayerCount(u32),
+    MissingFeatures(bgpu_types.TextureFormat, MissingFeatures),
+    MissingDownlevelFlags(MissingDownlevelFlags),
+    InvalidTextureBindingViewDimension(TextureBindingViewDimensionError),
+}
+
+pub fn CreateTextureError.text(e: CreateTextureError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreateTextureError.report(e: CreateTextureError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .CreateTextureView(x) => x.report(mut r),
+        .InvalidUsage(x) => r.line("Invalid usage flags ${rust_texture_usages(x)}"),
+        .InvalidDimension(x) => x.report(mut r),
+        .InvalidDepthDimension(x, y) => r.line("Depth texture (${format_debug(y)}) can't be created as ${bnaga.rust_debug("$x")}"),
+        .InvalidCompressedDimension(x, y) => r.line("Compressed texture (${format_debug(y)}) can't be created as ${bnaga.rust_debug("$x")}"),
+        .InvalidMipLevelCount { requested, maximum } => r.line("Texture descriptor mip level count $requested is invalid, maximum allowed is $maximum"),
+        .InvalidFormatUsages(x, y, z) => r.line("Texture usages ${rust_texture_usages(x)} are not allowed on a texture of type ${format_debug(y)}${if z { " due to downlevel restrictions" } else { "" }}"),
+        .InvalidViewFormat(x, y) => r.line("The view format ${format_debug(x)} is not compatible with texture format ${format_debug(y)}, only changing srgb-ness is allowed."),
+        .InvalidTransientTextureUsage(x) => r.line("Transient texture usage must be equal to `TRANSIENT_ATTACHMENT | RENDER_ATTACHMENT`, but got `${rust_texture_usages(x)}`"),
+        .InvalidTransientTextureViewFormats => r.line("Transient texture view formats must be empty"),
+        .InvalidDimensionUsages(x, y) => r.line("Texture usages ${rust_texture_usages(x)} are not allowed on a texture of dimensions ${bnaga.rust_debug("$y")}"),
+        .InvalidMultisampledStorageBinding => r.line("Texture usage STORAGE_BINDING is not allowed for multisampled textures"),
+        .InvalidMultisampledFormat(x) => r.line("Format ${format_debug(x)} does not support multisampling"),
+        .InvalidSampleCount(x, y, z, w) => r.line("Sample count $x is not supported by format ${format_debug(y)} on this device. The WebGPU spec guarantees ${rust_list(z)} samples are supported by this format. With the TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES feature your device supports ${rust_list(w)}."),
+        .MultisampledNotRenderAttachment => r.line("Multisampled textures must have RENDER_ATTACHMENT usage"),
+        .InvalidTransientTextureMipLevelCount(x) => r.line("Transient texture mip level count ($x) must be 1"),
+        .InvalidTransientTextureLayerCount(x) => r.line("Transient texture layer count ($x) must be 1"),
+        .MissingFeatures(x, y) => {
+            r.line("Texture format ${format_debug(x)} can't be used due to missing features")
+            r.enter()
+            y.report(mut r)
+            r.leave()
+        }
+        .MissingDownlevelFlags(x) => x.report(mut r),
+        .InvalidTextureBindingViewDimension(x) => x.report(mut r),
+    }
+}
+
+pub fn CreateTextureError.error_type(e: CreateTextureError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .CreateTextureView(x) => x.error_type(),
+        .InvalidDimension(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+@derive(Copy) pub enum TextureBindingViewDimensionError {
+    InvalidLayerCount { dimension: bgpu_types.TextureViewDimension, required: u32, actual: u32 },
+    InvalidCubeArrayLayerCount(u32),
+}
+
+pub fn TextureBindingViewDimensionError.text(e: TextureBindingViewDimensionError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn TextureBindingViewDimensionError.report(e: TextureBindingViewDimensionError, mut r: Report) {
+    match e {
+        .InvalidLayerCount { dimension, required, actual } => r.line("Texture binding view dimension ${bnaga.rust_debug("$dimension")} requires depth_or_array_layers to be $required, but it is $actual"),
+        .InvalidCubeArrayLayerCount(x) => r.line("Texture binding view dimension CubeArray requires depth_or_array_layers to be a multiple of 6, but it is $x"),
+    }
+}
+
+pub fn TextureBindingViewDimensionError.error_type(_: TextureBindingViewDimensionError) -> bgpu_types.ErrorType { .Validation }
+
+@derive(Copy, Eq, Show) pub enum TextureErrorDimension { X, Y, Z }

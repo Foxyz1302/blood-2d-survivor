@@ -1,0 +1,185 @@
+/// What a context is, and what it can do.
+namespace bgpu_hal.gles
+
+/// The one adapter of a context.
+struct Adapter { common: Common, limits: bgpu_types.Limits }
+
+/// Words in the name of a GPU that shares the memory of its processor.
+priv const INTEGRATED: [str; 23] = [
+    // With a space, not to take in "express".
+    " xpress", "amd renoir", "radeon hd 4200", "radeon hd 4250", "radeon hd 4290", "radeon hd 4270", "radeon hd 4225", "radeon hd 3100", "radeon hd 3200",
+    "radeon hd 3000", "radeon hd 3300", "radeon(tm) r4 graphics", "radeon(tm) r5 graphics", "radeon(tm) r6 graphics", "radeon(tm) r7 graphics", "radeon r7 graphics",
+    "nforce", "tegra", "shield", "igp", "mali", "intel", "v3d",
+]
+priv const SOFTWARE: [str; 3] = ["mesa offscreen", "swiftshader", "llvmpipe"]
+
+priv const VENDORS: [(str, u32); 9] = [
+    ("amd", bgpu_hal.VENDOR_AMD), ("imgtec", bgpu_hal.VENDOR_IMGTEC), ("nvidia", bgpu_hal.VENDOR_NVIDIA), ("arm", bgpu_hal.VENDOR_ARM),
+    ("qualcomm", bgpu_hal.VENDOR_QUALCOMM), ("intel", bgpu_hal.VENDOR_INTEL), ("broadcom", bgpu_hal.VENDOR_BROADCOM), ("mesa", bgpu_hal.VENDOR_MESA),
+    ("apple", bgpu_hal.VENDOR_APPLE),
+]
+
+/// OpenGL only has names, from which the rest is guessed.
+fn guess_info(vendor: str, renderer: str, version: str) -> bgpu_types.AdapterInfo {
+    let maker = std.text.lower(vendor)
+    let name = std.text.lower(renderer)
+    let is_integrated = maker.contains("qualcomm") || maker.contains("intel") || name.contains("apple m")
+    for word in INTEGRATED { if name.contains(word) { is_integrated = true } }
+    let is_software = false
+    for word in SOFTWARE { if name.contains(word) { is_software = true } }
+    // Anything else is probably a card of its own, but nothing says so.
+    let device_type: bgpu_types.DeviceType = if is_integrated { .IntegratedGpu } else if is_software { .Cpu } else { .Other }
+    let info = bgpu_types.AdapterInfo.new(device_type, .Gl)
+    for (word, id) in VENDORS { if info.vendor == 0 && maker.contains(word) { info.vendor = id } }
+    info.name = renderer.clone()
+    info.driver_info = version.clone()
+    info.queue_families = [bgpu_types.QueueFamilyInfo { capabilities: bgpu_types.QueueFlags.ALL_BITS, num_queues: 1 }]
+    info
+}
+
+/// Whether the name has the model of an Intel Skylake GPU, such as `SKL GT2`: three letters of which the last is an `l`.
+fn is_skylake(name: str) -> bool {
+    let word = 0u32
+    let last = 0u8
+    let bytes: [u8] = name
+    for i in 0..bytes.len() + 1 {
+        let c = if i < bytes.len() { bytes[i] } else { ' ' }
+        if c == ' ' || c == '(' || c == ')' {
+            if word == 3 && last == 'l' { return true }
+            word = 0
+        } else {
+            word += 1
+            last = c
+        }
+    }
+    false
+}
+
+/// Asks the current context what it can do. `.None` if it cannot do what WebGPU needs.
+fn expose(context: AdapterContext, gl: bgpu_gl.Context, options: bgpu_types.GlBackendOptions) -> Option<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    let g = gl.calls()
+    // The names behind the general ones, where the driver hides them.
+    let hides = gl.has("WEBGL_debug_renderer_info")
+    let vendor = g.get_string(if hides { UNMASKED_VENDOR_WEBGL } else { bgpu_gl.VENDOR }).to_str()
+    let renderer = g.get_string(if hides { UNMASKED_RENDERER_WEBGL } else { bgpu_gl.RENDERER }).to_str()
+    let version_text = g.get_string(bgpu_gl.VERSION).to_str()
+    let glsl_text = g.get_string(bgpu_gl.SHADING_LANGUAGE_VERSION).to_str()
+    std.Log.debug("Vendor: $vendor")
+    std.Log.debug("Renderer: $renderer")
+    std.Log.debug("Version: $version_text")
+    std.Log.debug("SL version: $glsl_text")
+    let .Some(version) = ContextVersion.parse(version_text) else {
+        std.Log.warn("OpenGL is $version_text, when OpenGL 3.3 or OpenGL ES 3.0 is needed")
+        return .None
+    }
+    let glsl = version.shading_language(glsl_text)?
+    let a = Asked.of(gl, version, renderer)
+    let features = a.features()
+    let caps = a.private_caps(context, options, renderer)
+    if version.has((9, 9), (4, 2)) && gl.has("GL_ARB_shader_draw_parameters") {
+        caps |= PrivateCapabilities.FULLY_FEATURED_INSTANCING
+        // Without that extension shaders cannot tell the first instance of an indirect draw.
+        features.set(bgpu_types.Features.INDIRECT_FIRST_INSTANCE, true)
+    }
+    let workarounds = 0u32
+    let name = std.text.lower(renderer)
+    if context.is_owned() && name.contains("mesa") && name.contains("intel") && is_skylake(name) {
+        std.Log.debug("Clears of sRGB textures will draw a triangle")
+        workarounds |= Workarounds.SRGB_SHADER_CLEAR
+    }
+    let limits = a.limits(caps)
+    let downlevel = bgpu_types.DownlevelCapabilities { flags: a.downlevel_flags(glsl) }
+    if has_texture_compression(features) { downlevel.flags |= bgpu_types.DownlevelFlags.TEXTURE_COMPRESSION }
+    features.set(bgpu_types.Features.CORE_FEATURES_AND_LIMITS, bgpu_hal.supports_core_features_and_limits(limits, downlevel))
+    let common = Common {
+        context, gl: g.to_owned(), caps, workarounds, features, options, version, glsl, max_msaa_samples: g.integer(bgpu_gl.MAX_SAMPLES),
+        max_color_attachments: limits.max_color_attachments, has_srgb_control: has_srgb_control(gl),
+    }
+    .Some(bgpu_hal.ExposedAdapter {
+        adapter: .Gles(Adapter { common: move common, limits: limits.clone() }),
+        info: guess_info(vendor, renderer, version_text),
+        features,
+        capabilities: bgpu_hal.Capabilities {
+            limits: move limits, downlevel,
+            // Shaders are written without checks of their bounds, so there is nothing better to promise of uniform buffers.
+            alignments: bgpu_hal.Alignments {
+                buffer_copy_offset: 4, buffer_copy_pitch: 4, uniform_bounds_check_alignment: 1, raw_tlas_instance_size: 0, ray_tracing_scratch_buffer_alignment: 0,
+                ray_tracing_pipeline_group_data_size: 0, ray_tracing_pipeline_group_data_alignment: 0, ray_tracing_pipeline_data_offset_alignment: 0,
+            },
+        },
+    })
+}
+
+priv const UNMASKED_VENDOR_WEBGL: u32 = 0x9245
+priv const UNMASKED_RENDERER_WEBGL: u32 = 0x9246
+
+/// `TextureFormatCapabilities` bits. They are those of the tables of OpenGL ES 3.0, in section 3.8, and 3.2, in the one on
+/// loads and stores.
+fn Adapter.texture_format_capabilities(a: Adapter, format: bgpu_types.TextureFormat) -> u32 {
+    let c = a.base()
+    // Every version has at least 4, whatever the context says.
+    let samples = bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X2 | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X4
+    if c.max_msaa_samples >= 8 { samples |= bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X8 }
+    if c.max_msaa_samples >= 16 { samples |= bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X16 }
+
+    let base = bgpu_hal.TextureFormatCapabilities.COPY_SRC | bgpu_hal.TextureFormatCapabilities.COPY_DST
+    let unfilterable = base | bgpu_hal.TextureFormatCapabilities.SAMPLED
+    let depth = unfilterable | samples | bgpu_hal.TextureFormatCapabilities.DEPTH_STENCIL_ATTACHMENT
+    let filterable = unfilterable | bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR
+    let target = bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT | samples | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_RESOLVE
+    let renderable = unfilterable | target
+    let blendable = target | bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT_BLEND
+    let usual = filterable | blendable
+    let storage = base | bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE | bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY | bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY
+
+    let half_float = if c.can(PrivateCapabilities.COLOR_BUFFER_HALF_FLOAT) { blendable } else { 0 }
+    let float = if c.can(PrivateCapabilities.COLOR_BUFFER_FLOAT) { blendable } else { 0 }
+    let float_linear = c.if_has(bgpu_types.Features.FLOAT32_FILTERABLE, filterable)
+    let atomic = c.if_has(bgpu_types.Features.TEXTURE_ATOMIC, bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC)
+    let norm16_storage = if c.can(PrivateCapabilities.TEXTURE_FORMAT_NORM16_STORAGE) { storage } else { 0 }
+    let norm16 = if c.can(PrivateCapabilities.TEXTURE_FORMAT_NORM16) { usual } else { 0 }
+    // OpenGL does not promise that signed ones can be drawn on.
+    let snorm16 = if c.can(PrivateCapabilities.TEXTURE_FORMAT_SNORM16_RENDERABLE) { norm16 } else { norm16 & filterable }
+
+    match format {
+        .R8Unorm | .Rg8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgb10a2Unorm => usual,
+        .R8Snorm | .Rg8Snorm | .Rgb9e5Ufloat => filterable,
+        .R8Uint | .R8Sint | .R16Uint | .R16Sint | .Rg8Uint | .Rg8Sint | .Rg16Uint | .Rg16Sint | .Rgb10a2Uint | .Rg32Uint | .Rg32Sint => renderable,
+        .R16Unorm | .Rg16Unorm | .Rgba16Unorm => norm16 | norm16_storage,
+        .R16Snorm | .Rg16Snorm | .Rgba16Snorm => snorm16 | norm16_storage,
+        .R16Float | .Rg16Float => filterable | half_float,
+        .R32Uint | .R32Sint => renderable | storage | atomic,
+        .R32Float | .Rgba32Float => unfilterable | storage | float | float_linear,
+        .Rgba8Unorm => usual | storage,
+        .Rgba8Snorm => filterable | storage,
+        .Rgba8Uint | .Rgba8Sint | .Rgba16Uint | .Rgba16Sint | .Rgba32Uint | .Rgba32Sint => renderable | storage,
+        .Rg11b10Ufloat => filterable | float,
+        .R64Uint => c.if_has(bgpu_types.Features.TEXTURE_INT64_ATOMIC, bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC),
+        .Rg32Float => unfilterable | float | float_linear,
+        .Rgba16Float => filterable | storage | half_float,
+        .Stencil8 | .Depth16Unorm | .Depth32Float | .Depth32FloatStencil8 | .Depth24Plus | .Depth24PlusStencil8 => depth,
+        .NV12 | .P010 => 0,
+        .Astc { channel, .. } => c.if_has(if channel == bgpu_types.AstcChannel.Hdr { bgpu_types.Features.TEXTURE_COMPRESSION_ASTC_HDR } else { bgpu_types.Features.TEXTURE_COMPRESSION_ASTC }, filterable),
+        _ => c.if_has(if format.is_bcn() { bgpu_types.Features.TEXTURE_COMPRESSION_BC } else { bgpu_types.Features.TEXTURE_COMPRESSION_ETC2 }, filterable),
+    }
+}
+
+priv fn Common.if_has(c: Common, feature: bgpu_types.Features, caps: u32) -> u32 { if bgpu_hal.vulkan.has(c.features, feature) { caps } else { 0 } }
+
+/// `.None` if `s` cannot show anything.
+fn Adapter.surface_capabilities(a: Adapter, s: Surface) -> Option<bgpu_hal.SurfaceCapabilities> {
+    if !s.presentable { return .None }
+    let names: Vec<bgpu_types.TextureFormat> = [.Rgba8Unorm, .Bgra8Unorm]
+    if s.supports_srgb() {
+        names.push(.Rgba8UnormSrgb)
+        names.push(.Bgra8UnormSrgb)
+    }
+    if a.common.can(PrivateCapabilities.COLOR_BUFFER_HALF_FLOAT) { names.push(.Rgba16Float) }
+    let modes: Vec<bgpu_types.PresentMode> = [.Fifo]
+    if std.os.target() is std.os.Os.Windows { modes.push(.Immediate) }
+    .Some(bgpu_hal.SurfaceCapabilities {
+        formats: [bgpu_types.SurfaceFormatCapabilities { format, color_spaces: bgpu_types.SurfaceColorSpaces.SRGB } for format in names],
+        min_frame_latency: 2, max_frame_latency: 2, current_extent: .None, usage: bgpu_types.TextureUses.COLOR_TARGET,
+        present_modes: move modes, composite_alpha_modes: [.Opaque],
+    })
+}

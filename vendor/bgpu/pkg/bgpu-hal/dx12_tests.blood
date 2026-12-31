@@ -1,0 +1,182 @@
+/// Tests of the Direct3D 12 back end. Those that need Windows do nothing elsewhere.
+namespace bgpu_hal.dx12
+
+test "ranges of descriptors are taken from the lowest, and join when they are given back" {
+    let r = RangeAllocator.new(100)
+    let .Some(a) = r.take(10) else { return assert false }
+    let .Some(b) = r.take(20) else { return assert false }
+    let .Some(c) = r.take(30) else { return assert false }
+    assert a == 0 && b == 10 && c == 30 && r.take(41) is .None
+    r.give(b, 20)
+    let .Some(d) = r.take(5) else { return assert false }
+    assert d == 10 && r.free.len() == 2
+    r.give(a, 10)
+    r.give(d, 5)
+    assert r.free.len() == 2 && r.free[0].start == 0 && r.free[0].end == 30
+    r.give(c, 30)
+    assert r.free.len() == 1 && r.free[0].end == 100
+    let .Some(all) = r.take(100) else { return assert false }
+    assert all == 0 && r.free.is_empty() && r.take(1) is .None
+}
+
+test "messages of the debug layer are told from others" {
+    assert message_of("D3D11 WARNING: x\n\0") is .None && message_of("") is .None
+    let .Some(m) = message_of("D3D12 WARNING: Clear [ STATE_CREATION WARNING #0: UNKNOWN]\n\0") else { return assert false }
+    assert m == "WARNING: Clear "
+    let .Some(line) = line_of("ERROR: bad barrier") else { return assert false }
+    assert line == "ERROR [D3D12] bad barrier\n"
+    // What says nothing to whoever wrote the program is passed over or left for others.
+    let .Some(info) = line_of("INFO: Create Device") else { return assert false }
+    assert info == "" && line_of("WARNING: [ EXECUTION WARNING #820: X]") is .None && line_of("WARNING: DRAW_EMPTY_SCISSOR_RECTANGLE") is .None
+    let .Some(short) = line_of("ERROR") else { return assert false }
+    assert short == "ERROR [D3D12] \n"
+}
+
+test "a display's gamut is the nearest of the known ones" {
+    assert classify_gamut([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]) is .None
+    assert classify_gamut([[0.64, 0.33], [0.32, 0.60], [0.15, 0.06]]) is .Some(.Srgb)
+    assert classify_gamut([[0.68, 0.32], [0.26, 0.69], [0.15, 0.06]]) is .Some(.DisplayP3)
+    assert classify_gamut([[0.70, 0.29], [0.18, 0.79], [0.13, 0.05]]) is .Some(.Rec2020)
+}
+
+/// Counterclockwise and never opaque: 5 for wgpu is 10 for Direct3D.
+test "an instance is 64 bytes, with its numbers packed" {
+    let out: Vec<u8> = []
+    tlas_instance_to_bytes(bgpu_hal.TlasInstance {
+        transform: [1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom_data: 0x123456, mask: 0xAB, flags: 5, blas_address: 0x1122334455667788,
+        pipeline_intersection_data_offset: 0x654321,
+    }, mut out)
+    assert out.len() == 64
+    let tail: [u8; 16] = [0x56, 0x34, 0x12, 0xAB, 0x21, 0x43, 0x65, 0xA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+    for i in 0..16 { assert out[48 + i] == tail[i] }
+    // 2.0, the move along x.
+    assert out[14] == 0 && out[15] == 0x40
+}
+
+test "names of sources cannot lead out of the folder" {
+    assert sanitize_source_name("a/../b\\c:d e.wgsl") == "./a-..-b-c-d e.wgsl"
+}
+
+/// `.None` where there is no Direct3D 12.
+priv fn test_instance() -> Option<bgpu_hal.Instance> needs { bgpu_hal.Gpu, std.Log } {
+    let options = bgpu_types.BackendOptions {}
+    let desc = bgpu_hal.InstanceDescriptor { name: "test", flags: bgpu_types.InstanceFlags.VALIDATION, memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds {}, backend_options: options }
+    try { .Some(bgpu_hal.Instance.init(.Dx12, desc)?) } catch { bgpu_hal.InstanceError { .. } => .None }
+}
+
+/// Where the table of functions of a command list is.
+priv fn table_of(e: bgpu_hal.CommandEncoder) -> u64 needs { bgpu_hal.Gpu } {
+    let word: [u64; 1] = [0]
+    bgpu_d3d12.Ptr { addr: raw_command_list(e).raw }.download_u64(mut word)
+    word[0]
+}
+
+/// Records passes, copies and barriers, and looks whether the table moved.
+priv fn record_all(mut e: bgpu_hal.CommandEncoder, texture: bgpu_hal.Texture, v: bgpu_hal.TextureView, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let usage = bgpu_types.TextureUses.COLOR_TARGET
+    let size = bgpu_types.Extent3d { width: 16, height: 16, depth_or_array_layers: 1 }
+    for _ in 0..3 {
+        e.begin_encoding(.Some("tables"))?
+        let before = table_of(e)
+        assert before != 0
+        let barriers: [bgpu_hal.TextureBarrier; 1] = [bgpu_hal.TextureBarrier { texture, usage: bgpu_hal.StateTransition { from: 0, to: usage } }]
+        e.transition_textures(barriers)
+        let ops = bgpu_hal.AttachmentOps.LOAD_CLEAR | bgpu_hal.AttachmentOps.STORE
+        let attachments: [Option<bgpu_hal.ColorAttachment>; 1] = [.Some(bgpu_hal.ColorAttachment { target: bgpu_hal.Attachment { view: v, usage }, ops })]
+        e.begin_render_pass(bgpu_hal.RenderPassDescriptor { extent: size, color_attachments: attachments })?
+        assert table_of(e) == before
+        e.set_scissor_rect(bgpu_hal.Rect { x: 0u32, y: 0u32, w: 4u32, h: 4u32 })
+        e.set_stencil_reference(1)
+        assert table_of(e) == before
+        e.end_render_pass()
+        e.begin_compute_pass(bgpu_hal.ComputePassDescriptor { label: .Some("nothing") })
+        assert table_of(e) == before
+        e.end_compute_pass()
+        e.clear_buffer(buffer, bgpu_hal.MemoryRange { start: 0, end: 1024 })
+        assert table_of(e) == before
+        let commands: [bgpu_hal.CommandBuffer; 1] = [e.end_encoding()?]
+        e.reset_all(commands)
+    }
+}
+
+priv fn check_tables(d: bgpu_hal.Device) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let formats: [bgpu_types.TextureFormat; 0] = []
+    let usage = bgpu_types.TextureUses.COLOR_TARGET
+    let size = bgpu_types.Extent3d { width: 16, height: 16, depth_or_array_layers: 1 }
+    let texture = d.create_texture(bgpu_hal.TextureDescriptor { size, format: .Rgba8Unorm, usage, view_formats: formats })?
+    let v = d.create_texture_view(texture, bgpu_hal.TextureViewDescriptor { format: .Rgba8Unorm, usage })?
+    let (buffer, _) = d.create_buffer(bgpu_hal.BufferDescriptor { size: 1024, usage: bgpu_types.BufferUses.COPY_DST })?
+    let e = d.create_command_encoder(.None)?
+    let recorded = try record_all(mut e, texture, v, buffer)
+    bgpu_hal.CommandEncoder.close(move e)
+    d.destroy_buffer(buffer)
+    d.destroy_texture_view(v)
+    d.destroy_texture(texture)
+    (move recorded)?
+}
+
+/// Gives a buffer from one device to the other, and waits on a fence of the program's own.
+priv fn share(first: bgpu_hal.Device, d: bgpu_hal.Device, q: bgpu_hal.Queue) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let (a, _) = first.create_buffer(bgpu_hal.BufferDescriptor { size: 256, usage: bgpu_types.BufferUses.MAP_WRITE })?
+    let b = buffer_from_raw(raw_buffer(a))
+    first.destroy_buffer(a)
+    let words: [u32; 1] = [42]
+    d.map_buffer(b, bgpu_hal.MemoryRange { start: 0, end: 256 })?.write_u32(0, words)
+    d.unmap_buffer(b)
+    d.destroy_buffer(b)
+
+    let fence = d.create_fence()?
+    let other = d.create_fence()?
+    let commands: [bgpu_hal.CommandBuffer; 0] = []
+    let textures: [bgpu_hal.SurfaceTexture; 0] = []
+    add_signal_fence(q, raw_fence(other), 5)
+    add_wait_fence(q, raw_fence(fence), 100)
+    assert remove_wait_fence(q, raw_fence(fence)) && !remove_wait_fence(q, raw_fence(fence))
+    q.submit(commands, textures, fence, 1)?
+    assert d.wait(fence, 1, .None)? && d.wait(other, 5, .None)?
+    assert !d.wait(fence, 2, .Some(std.time.millis(1)))?
+    d.destroy_fence(other)
+    d.destroy_fence(fence)
+}
+
+/// Opens a device, and another on its objects. Whether all went well.
+priv fn check_adapter(x: bgpu_hal.ExposedAdapter) -> bool needs { bgpu_hal.Gpu, std.Log } {
+    let .Ok(opened) = try x.adapter.open(x.features, x.capabilities.limits, .MemoryUsage, 0) else { return false }
+    let (first, first_queue) = bgpu_hal.OpenDevice.into_parts(move opened)
+    let recorded = try check_tables(first)
+    let went_well = recorded is .Ok(_)
+    let again = try device_from_raw(x.adapter, raw_device(first), raw_queue(first_queue), x.features, x.capabilities.limits, .MemoryUsage)
+    match move again {
+        .Ok(o) => {
+            let (d, q) = bgpu_hal.OpenDevice.into_parts(move o)
+            let shared = try share(first, d, q)
+            went_well = went_well && shared is .Ok(_)
+            bgpu_hal.Queue.close(move q)
+            bgpu_hal.Device.close(move d)
+        }
+        .Err(_) => went_well = false
+    }
+    bgpu_hal.Queue.close(move first_queue)
+    bgpu_hal.Device.close(move first)
+    went_well
+}
+
+test "every adapter records, and shares its objects with the program" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        // Every Windows has at least WARP.
+        let is_windows = std.os.target() is std.os.Os.Windows
+        let .Some(i) = test_instance() else { return assert !is_windows }
+        let adapters = i.enumerate_adapters(.None)
+        assert !adapters.is_empty()
+        for x in adapters {
+            assert check_adapter(x)
+        }
+        // Once more, for what the instance keeps of each adapter.
+        let again = i.enumerate_adapters(.None)
+        assert again.len() == adapters.len()
+        let usable: u64 = 0
+        for r in report_adapters(i) { if r.outcome is .Success { feature_level, .. } && feature_level.raw >= bgpu_d3d12.D3D_FEATURE_LEVEL_11_0.raw && r.desc.vendor_id != 0 { usable += 1 } }
+        assert usable == adapters.len()
+        bgpu_hal.Instance.close(move i)
+    } }
+}

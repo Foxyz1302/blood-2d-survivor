@@ -1,0 +1,133 @@
+/// What a format needs, can be used for and is sampled as.
+namespace bgpu_types
+
+pub fn TextureFormat.is_bcn(f: TextureFormat) -> bool { f.required_features() == Features.TEXTURE_COMPRESSION_BC }
+
+pub fn TextureFormat.is_astc(f: TextureFormat) -> bool {
+    let needed = f.required_features()
+    needed == Features.TEXTURE_COMPRESSION_ASTC || needed == Features.TEXTURE_COMPRESSION_ASTC_HDR
+}
+
+/// The features a device needs to create textures of this format.
+pub fn TextureFormat.required_features(f: TextureFormat) -> Features {
+    match f {
+        .R64Uint => Features.TEXTURE_INT64_ATOMIC,
+        .Depth32FloatStencil8 => Features.DEPTH32FLOAT_STENCIL8,
+        .NV12 => Features.TEXTURE_FORMAT_NV12,
+        .P010 => Features.TEXTURE_FORMAT_P010,
+        .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm | .Rgba16Unorm | .Rgba16Snorm => Features.TEXTURE_FORMAT_16BIT_NORM,
+        .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc2RgbaUnorm | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb
+            | .Bc4RUnorm | .Bc4RSnorm | .Bc5RgUnorm | .Bc5RgSnorm | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Bc7RgbaUnorm
+            | .Bc7RgbaUnormSrgb => Features.TEXTURE_COMPRESSION_BC,
+        .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb | .Etc2Rgba8Unorm
+            | .Etc2Rgba8UnormSrgb | .EacR11Unorm | .EacR11Snorm | .EacRg11Unorm | .EacRg11Snorm => Features.TEXTURE_COMPRESSION_ETC2,
+        .Astc { channel, .. } => match channel {
+            .Hdr => Features.TEXTURE_COMPRESSION_ASTC_HDR,
+            .Unorm | .UnormSrgb => Features.TEXTURE_COMPRESSION_ASTC,
+        },
+        _ => Features.empty(),
+    }
+}
+
+@derive(Copy, Eq, Hash) pub struct TextureFormatFeatures {
+    /// `TextureUsages` bits.
+    pub allowed_usages: u32
+    /// `TextureFormatFeatureFlags` bits.
+    pub flags: u32
+}
+
+/// The usages and capabilities every adapter offers for this format, given the features of a device.
+pub fn TextureFormat.guaranteed_format_features(f: TextureFormat, device_features: Features) -> TextureFormatFeatures {
+    let none: u32 = 0
+    let msaa = TextureFormatFeatureFlags.MULTISAMPLE_X4
+    let msaa_resolve = msaa | TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
+    let s_ro_wo = TextureFormatFeatureFlags.STORAGE_READ_ONLY | TextureFormatFeatureFlags.STORAGE_WRITE_ONLY
+    let s_all = s_ro_wo | TextureFormatFeatureFlags.STORAGE_READ_WRITE
+    let basic = TextureUsages.COPY_SRC | TextureUsages.COPY_DST | TextureUsages.TEXTURE_BINDING
+    let attachment = basic | TextureUsages.RENDER_ATTACHMENT | TextureUsages.TRANSIENT_ATTACHMENT
+    let storage = basic | TextureUsages.STORAGE_BINDING
+    let all_flags = attachment | storage | TextureUsages.TEXTURE_BINDING
+    let atomic_64 = storage | TextureUsages.TEXTURE_BINDING
+    if device_features.contains(Features.TEXTURE_ATOMIC) { atomic_64 = atomic_64 | TextureUsages.STORAGE_ATOMIC }
+    let atomic = attachment | atomic_64
+    let renderable = device_features.contains(Features.RG11B10UFLOAT_RENDERABLE)
+    let bgra_storage = device_features.contains(Features.BGRA8UNORM_STORAGE)
+
+    let (flags, allowed_usages): (u32, u32) = match f {
+        .R8Unorm | .R16Float | .Rg8Unorm | .Rg16Float | .Rgba8UnormSrgb | .Bgra8UnormSrgb | .Rgb10a2Unorm => (msaa_resolve, attachment),
+        .R8Uint | .R8Sint | .R16Uint | .R16Sint | .Rg8Uint | .Rg8Sint | .Rg16Uint | .Rg16Sint | .Rgb10a2Uint
+            | .Stencil8 | .Depth16Unorm | .Depth24Plus | .Depth24PlusStencil8 | .Depth32Float
+            | .Depth32FloatStencil8 => (msaa, attachment),
+        .R32Uint | .R32Sint => (s_all, atomic),
+        .R32Float => (msaa | s_all, all_flags),
+        .Rgba8Unorm | .Rgba16Float => (msaa_resolve | s_ro_wo, all_flags),
+        .Rgba8Snorm => (s_ro_wo, storage),
+        .Rgba8Uint | .Rgba8Sint | .Rgba16Uint | .Rgba16Sint => (msaa | s_ro_wo, all_flags),
+        .Bgra8Unorm => (
+            if bgra_storage { msaa_resolve | TextureFormatFeatureFlags.STORAGE_WRITE_ONLY } else { msaa_resolve },
+            if bgra_storage { attachment | TextureUsages.STORAGE_BINDING } else { attachment },
+        ),
+        .Rg11b10Ufloat => (if renderable { msaa_resolve } else { msaa }, if renderable { attachment } else { basic }),
+        .R64Uint => (s_ro_wo, atomic_64),
+        .Rg32Uint | .Rg32Sint | .Rg32Float | .Rgba32Uint | .Rgba32Sint | .Rgba32Float => (s_ro_wo, all_flags),
+        .NV12 => (none, attachment),
+        .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm | .Rgba16Unorm | .Rgba16Snorm => (msaa | s_ro_wo, storage),
+        _ => (none, basic),
+    }
+
+    let is_filterable = f.sample_type(.None, .Some(device_features)) is .Some(.Float { filterable: true })
+    let is_blendable = f.sample_type(.None, .None) is .Some(.Float { filterable: true })
+        || (device_features.contains(Features.FLOAT32_BLENDABLE) && f is .R32Float | .Rg32Float | .Rgba32Float)
+    let result = with_bit(flags, TextureFormatFeatureFlags.FILTERABLE, is_filterable)
+    result = with_bit(result, TextureFormatFeatureFlags.BLENDABLE, is_blendable)
+    result = with_bit(result, TextureFormatFeatureFlags.STORAGE_ATOMIC, allowed_usages & TextureUsages.STORAGE_ATOMIC != 0)
+    TextureFormatFeatures { allowed_usages, flags: result }
+}
+
+priv fn with_bit(v: u32, bit: u32, on: bool) -> u32 { if on { v | bit } else { v & ~bit } }
+
+/// How a shader reads `aspect` of this format. Formats with several aspects need one.
+pub fn TextureFormat.sample_type(f: TextureFormat, aspect: Option<TextureAspect>, device_features: Option<Features>) -> Option<TextureSampleType> {
+    match f {
+        .R32Float | .Rg32Float | .Rgba32Float => {
+            let features = device_features ?? Features.empty()
+            .Some(.Float { filterable: features.contains(Features.FLOAT32_FILTERABLE) })
+        },
+        .R8Uint | .Rg8Uint | .Rgba8Uint | .R16Uint | .Rg16Uint | .Rgba16Uint | .R32Uint | .R64Uint | .Rg32Uint
+            | .Rgba32Uint | .Rgb10a2Uint | .Stencil8 => .Some(.Uint),
+        .R8Sint | .Rg8Sint | .Rgba8Sint | .R16Sint | .Rg16Sint | .Rgba16Sint | .R32Sint | .Rg32Sint | .Rgba32Sint => .Some(.Sint),
+        .Depth16Unorm | .Depth24Plus | .Depth32Float => .Some(.Depth),
+        .Depth24PlusStencil8 | .Depth32FloatStencil8 => match aspect {
+            .Some(.DepthOnly) => .Some(.Depth),
+            .Some(.StencilOnly) => .Some(.Uint),
+            _ => .None,
+        },
+        .NV12 | .P010 => match aspect {
+            .Some(.Plane0) | .Some(.Plane1) => .Some(.Float { filterable: false }),
+            _ => .None,
+        },
+        _ => .Some(.Float { filterable: true }),
+    }
+}
+
+/// Whether a texture with these flags can have `count` samples.
+pub fn TextureFormatFeatureFlags.sample_count_supported(flags: u32, count: u32) -> bool {
+    match count {
+        1 => true,
+        2 => flags & TextureFormatFeatureFlags.MULTISAMPLE_X2 != 0,
+        4 => flags & TextureFormatFeatureFlags.MULTISAMPLE_X4 != 0,
+        8 => flags & TextureFormatFeatureFlags.MULTISAMPLE_X8 != 0,
+        16 => flags & TextureFormatFeatureFlags.MULTISAMPLE_X16 != 0,
+        _ => false,
+    }
+}
+
+pub fn TextureFormatFeatureFlags.supported_sample_counts(flags: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let count: u32 = 1
+    while count <= 16 {
+        if TextureFormatFeatureFlags.sample_count_supported(flags, count) { out.push(count) }
+        count = count * 2
+    }
+    out
+}

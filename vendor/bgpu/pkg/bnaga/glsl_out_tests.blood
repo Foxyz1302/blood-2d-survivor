@@ -1,0 +1,262 @@
+/// GLSL output. That it is what naga writes is checked by `tools/parity.sh`.
+namespace bnaga
+
+/// The module of `src`, valid.
+priv fn ready_for_glsl(src: str) -> Specialized fails { bnaga.wgsl.Error, ValidationError } {
+    let m = lower(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)?
+    let info = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+    Specialized { module: m, info }
+}
+
+/// What the entry point `main` gives, or the text of the error.
+priv fn glsl(s: Specialized, o: bnaga.glsl_out.Options, stage: ShaderStage) -> Result<bnaga.glsl_out.Output, str> {
+    let p = bnaga.glsl_out.PipelineOptions { shader_stage: stage, entry_point: "main" }
+    try { .Ok(bnaga.glsl_out.write(s.module, s.info, o, p, bnaga.back.BoundsChecks {})?) } catch { e => .Err(e.text()) }
+}
+
+priv fn glsl_error(s: Specialized, o: bnaga.glsl_out.Options, stage: ShaderStage) -> str {
+    match glsl(s, o, stage) { .Ok(_) => "accepted", .Err(text) => text }
+}
+
+priv const TEXTURED: str = """
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+@group(1) @binding(0) var<uniform> tint: Tint;
+struct Tint { color: vec4f }
+@fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f { return textureSample(t, s, uv) * tint.color; }
+"""
+
+test "glsl joins textures and samplers and says so" {
+    let binding_map: Vec<bnaga.glsl_out.Remapping> = [bnaga.glsl_out.Remapping { from: ResourceBinding { group: 0, binding: 1 }, to: 5 }]
+    let .Ok(made) = glsl(ready_for_glsl(TEXTURED)?, bnaga.glsl_out.Options { binding_map }, .Fragment) else { return assert false }
+    assert made.text.starts_with("#version 310 es\n\nprecision highp float;\n")
+    assert made.text.contains("layout(binding = 5) uniform highp sampler2D _group_0_binding_1_fs;\n")
+    assert made.text.contains("layout(location = 0) smooth in vec2 _vs2fs_location0;\n")
+    let r = made.reflection
+    assert r.textures == [bnaga.glsl_out.TextureMapping { name: "_group_0_binding_1_fs", texture: GlobalId { ix: 0 }, sampler: .Some(GlobalId { ix: 1 }) }]
+    assert r.uniforms == [bnaga.glsl_out.Uniform { global: GlobalId { ix: 2 }, name: "Tint_block_0Fragment" }]
+    assert r.varyings.is_empty() && r.immediates.is_empty() && r.clip_distance_count == 0
+}
+
+test "old desktop versions report the locations they cannot write" {
+    let src = "@fragment fn main(@location(3) x: f32) -> @location(1) vec4f { return vec4f(x); }"
+    let .Ok(made) = glsl(ready_for_glsl(src)?, bnaga.glsl_out.Options { version: .Desktop(140) }, .Fragment) else { return assert false }
+    assert made.reflection.varyings == [bnaga.glsl_out.Varying { name: "_fs2p_location1", location: 1, index: 0 }]
+    assert made.text.contains("smooth in float _vs2fs_location3;\nout vec4 _fs2p_location1;\n")
+}
+
+test "immediates are listed one uniform at a time" {
+    let src = """
+struct Inner { a: f32, b: vec3f }
+struct Data { x: u32, inner: Inner, m: mat2x2f }
+var<immediate> data: Data;
+@fragment fn main() -> @location(0) vec4f { return vec4f(data.inner.b, data.m[1].x); }
+"""
+    let s = ready_for_glsl(src)?
+    let .Ok(made) = glsl(s, bnaga.glsl_out.Options {}, .Fragment) else { return assert false }
+    let paths: Vec<str> = [i.access_path.clone() for i in made.reflection.immediates]
+    assert paths == ["_immediates_binding_fs.x", "_immediates_binding_fs.inner.a", "_immediates_binding_fs.inner.b", "_immediates_binding_fs.m"]
+    let offsets: Vec<u32> = [i.offset for i in made.reflection.immediates]
+    assert offsets == [0, 16, 32, 48]
+
+    // WGSL has no arrays here, but the IR does: each element is a uniform.
+    let list = s.module.types.insert(.None, .Array { base: s.module.globals[0].ty, size: .Constant(2), stride: 64 }, Span {})
+    s.module.globals[0].ty = list
+    let .Ok(more) = glsl(s, bnaga.glsl_out.Options { writer_flags: 0 }, .Fragment) else { return assert false }
+    assert more.reflection.immediates.len() == 8
+    assert more.reflection.immediates[7].access_path == "_immediates_binding_fs[1].m" && more.reflection.immediates[7].offset == 112
+}
+
+test "glsl errors that validation would have stopped" {
+    let plain = bnaga.glsl_out.Options {}
+    let s = ready_for_glsl("var<immediate> a: u32; @fragment fn main() -> @location(0) vec4f { return vec4f(f32(a)); }")?
+    s.module.globals.push(GlobalVariable { name: .None, space: .Immediate, binding: .None, ty: s.module.globals[0].ty, init: .None, memory: 0 })
+    s.info.entry_points[0].global_uses.push(USE_READ)
+    assert glsl_error(s, plain, .Fragment) == "Multiple immediates aren't supported"
+
+    let o = ready_for_glsl("override n: u32 = 4; var<workgroup> list: array<u32, n>; @compute @workgroup_size(1) fn main() { list[0] = n; }")?
+    let zero = bnaga.glsl_out.Options { zero_initialize_workgroup_memory: false }
+    assert glsl_error(o, zero, .Compute) == "overrides should not be present at this stage"
+    o.module.overrides[0].init = .None
+    assert glsl_error(o, zero, .Compute) == "internal: array size override has not been resolved"
+    o.module.overrides[0].init = .Some(o.module.global_exprs.push(.Literal(.U32(0)), Span {}))
+    assert glsl_error(o, zero, .Compute) == "array element count must be positive (> 0)"
+}
+
+test "glsl says what a version is missing" {
+    let s = ready_for_glsl("@compute @workgroup_size(1) fn main() {}")?
+    let error = glsl_error(s, bnaga.glsl_out.Options { version: .gles(300) }, .Compute)
+    assert error == "GLSL 300 es doesn't support the required feature(s): COMPUTE_SHADER"
+    assert glsl_error(s, bnaga.glsl_out.Options { version: .Desktop(435) }, .Compute) == "The specified version isn't supported"
+    assert glsl_error(s, bnaga.glsl_out.Options {}, .Vertex) == "The requested entry point couldn't be found"
+}
+
+test "GLSL can bound loops and check integer divisors independently" {
+    let s = ready_for_glsl("
+@group(0) @binding(0) var<storage, read_write> v: vec2i;
+@compute @workgroup_size(1) fn main() {
+    loop {
+        v = (v / v.yx) % v;
+        if v.x == 0 { break; }
+    }
+}")?
+    for loops in [false, true] {
+        for division in [false, true] {
+            let p = bnaga.glsl_out.PipelineOptions { shader_stage: .Compute, entry_point: "main", force_loop_bounding: loops, int_div_checks: division }
+            let out = bnaga.glsl_out.write(s.module, s.info, bnaga.glsl_out.Options {}, p, bnaga.back.BoundsChecks {})?
+            assert out.text.contains("uvec2(0xffffffffu)") == loops
+            assert out.text.contains("== (-2147483647 - 1)") == division
+            assert out.text.contains(".y == int(0)") == division
+        }
+    }
+}
+
+priv const CAPTURED_DIVISOR: str = """
+var<workgroup> x: atomic<u32>;
+@compute @workgroup_size(1) fn main() {
+    atomicStore(&x, 2u);
+    loop {
+        let d = atomicLoad(&x);
+        atomicStore(&x, 0u);
+        continuing { break if 8u / d == 4u; }
+    }
+    atomicStore(&x, 2u);
+    loop {
+        let n = atomicAdd(&x, 1u);
+        continue;
+        continuing {
+            atomicStore(&x, 8u % n);
+            break if n == 2u;
+        }
+    }
+}
+"""
+
+test "GLSL keeps naga's default error for a call result used before its declaration" {
+    let s = ready_for_glsl("
+fn check() -> bool { return true; }
+@compute @workgroup_size(1) fn main() {
+    loop {
+        let done = check();
+        continuing { break if done; }
+    }
+}")?
+    let o = bnaga.glsl_out.Options {}
+    assert glsl_error(s, o, .Compute) == "GLSL cannot express a result before the statement it comes from"
+    for mode in 0..3 {
+        let p = bnaga.glsl_out.PipelineOptions {
+            shader_stage: .Compute, entry_point: "main",
+            preserve_loop_values: mode == 0, force_loop_bounding: mode == 1, int_div_checks: mode == 2,
+        }
+        let out = bnaga.glsl_out.write(s.module, s.info, o, p, bnaga.back.BoundsChecks {})?
+        assert out.text.contains("bool _e")
+        assert std.text.split(out.text, " = check();").len() == 2
+    }
+}
+
+test "GLSL continuing uses the atomic value captured before a store and continue" {
+    let s = ready_for_glsl(CAPTURED_DIVISOR)?
+    for checked in [false, true] {
+        let p = bnaga.glsl_out.PipelineOptions { shader_stage: .Compute, entry_point: "main", force_loop_bounding: true, int_div_checks: checked }
+        let out = bnaga.glsl_out.write(s.module, s.info, bnaga.glsl_out.Options {}, p, bnaga.back.BoundsChecks {})?
+        assert out.text.contains("uint d;")
+        assert out.text.contains(" = atomicAdd(x, 1u);\n            continue;")
+        assert out.text.contains("naga_mod(8u, _e") == checked
+        assert std.text.split(out.text, "atomicOr(").len() == 2
+        assert out.text.contains("d = atomicOr(x, 0u);\n            atomicExchange(x, 0u);")
+        assert out.text.contains(if checked { "naga_div(8u, d)" } else { "(8u / d)" })
+    }
+}
+
+priv const SIGNED_DIVISION: str = """
+@vertex fn main() -> @builtin(position) vec4f {
+    var least = -2147483647i - 1i;
+    var neg = -1i;
+    var zero = 0i;
+    return vec4f(f32(least / neg), f32(least % neg), f32(least / zero), f32(least % zero));
+}
+"""
+
+priv const VECTOR_REMAINDER: str = """
+@fragment fn main() -> @location(0) vec4f {
+    var v = vec4i(-2147483647i - 1i, 8, 3, -9);
+    var d = vec4i(-1, 0, 2, 4);
+    var zero = 0u;
+    return vec4f(v % d) + vec4f(f32(8u / zero), f32(8u % zero), 0.0, 0.0);
+}
+"""
+
+test "GLSL ES 300 guards signed overflow and zero per lane for division and remainder" {
+    let options = bnaga.glsl_out.Options { version: .gles(300) }
+    for stage in [ShaderStage.Vertex, ShaderStage.Fragment] {
+        let s = ready_for_glsl(if stage is .Vertex { SIGNED_DIVISION } else { VECTOR_REMAINDER })?
+        let p = bnaga.glsl_out.PipelineOptions { shader_stage: stage, entry_point: "main", int_div_checks: true }
+        let out = bnaga.glsl_out.write(s.module, s.info, options, p, bnaga.back.BoundsChecks {})?
+        assert out.text.starts_with("#version 300 es")
+        assert out.text.contains("return lhs - (lhs / rhs) * rhs;")
+        if stage is .Vertex {
+            assert std.text.split(out.text, "rhs == int(0) || (lhs == (-2147483647 - 1) && rhs == int(-1))").len() == 3
+            assert std.text.split(out.text, "naga_div(").len() == 4
+            assert std.text.split(out.text, "naga_mod(").len() == 4
+        } else {
+            assert out.text.contains("ivec4 naga_mod(ivec4 lhs, ivec4 rhs)")
+            assert out.text.contains("rhs.w == int(0) || (lhs.w == (-2147483647 - 1) && rhs.w == int(-1))")
+            assert std.text.split(out.text, "if (rhs == uint(0)) { rhs = uint(1); }").len() == 3
+        }
+    }
+}
+
+priv fn glsl_block(mut b: Body, statements: [Stmt]) -> Run {
+    let run = Run { start: b.lists.len().to_u32(), len: statements.len().to_u32() }
+    for s in statements {
+        b.lists.push(b.stmts.len().to_u32())
+        b.stmts.push(s)
+        b.spans.push(Span {})
+    }
+    run
+}
+
+priv fn glsl_siblings(mut b: Body, condition: ExprId, load: Stmt) -> Stmt {
+    let accept = glsl_block(mut b, [load])
+    let reject = glsl_block(mut b, [load])
+    .If { condition, accept, reject }
+}
+
+/// Valid IR may introduce the same result handle in disjoint scopes. WGSL lowering
+/// normally gives every load a fresh handle, so construct these statements directly.
+priv fn sibling_loads() -> Module {
+    let m = Module {}
+    let ty = m.types.insert(.None, .Scalar(BOOL), Span {})
+    m.globals.push(GlobalVariable { name: .Some("source"), space: .WorkGroup, binding: .None, ty, init: .None, memory: 0 })
+    let f = Function {}
+    let pointer = f.exprs.push(.GlobalVariable(GlobalId { ix: 0 }), Span {})
+    let result = f.exprs.push(.WorkGroupUniformLoadResult { ty }, Span {})
+    let condition = f.exprs.push(.Literal(.Bool(true)), Span {})
+    let load = Stmt.WorkGroupUniformLoad { pointer, result }
+    let siblings = glsl_siblings(mut f.body, condition, load)
+    let inside = glsl_siblings(mut f.body, condition, load)
+    let inner = glsl_block(mut f.body, [load])
+    let nested = Stmt.Loop { body: inner, continuing: Run {}, break_if: .Some(result) }
+    let outer = glsl_block(mut f.body, [inside, nested, load])
+    let loop_ = Stmt.Loop { body: outer, continuing: Run {}, break_if: .Some(result) }
+    // A final load after the loop needs its own declaration too.
+    f.body.root = glsl_block(mut f.body, [.Store { pointer, value: condition }, siblings, loop_, load])
+    m.entry_points.push(EntryPoint {
+        name: "main", stage: .Compute, early_depth_test: .None, workgroup_size: WorkgroupSize { x: 1, y: 1, z: 1 },
+        workgroup_overrides: .None, function: f, mesh_info: .None, task_payload: .None, incoming_ray_payload: .None,
+    })
+    m
+}
+
+test "GLSL declares reused workgroup loads in sibling blocks and isolates nested loop captures" {
+    let m = sibling_loads()
+    let info = validate(m, ValidationOptions {})?
+    for checked in [false, true] {
+        let p = bnaga.glsl_out.PipelineOptions { shader_stage: .Compute, entry_point: "main", force_loop_bounding: checked, int_div_checks: checked, preserve_loop_values: true }
+        let out = bnaga.glsl_out.write(m, info, bnaga.glsl_out.Options {}, p, bnaga.back.BoundsChecks {})?
+        // Both pairs of siblings and the final load declare locals. Only the two loop bodies assign to a capture.
+        assert std.text.split(out.text, "bool _e1 = source;").len() == 6
+        assert std.text.split(out.text, "bool _e1;").len() == 3
+        assert std.text.split(out.text, "_e1 = source;").len() == 8
+    }
+}

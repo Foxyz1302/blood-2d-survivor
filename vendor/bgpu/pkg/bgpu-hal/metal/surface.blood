@@ -1,0 +1,213 @@
+/// Surfaces: layers of Core Animation's that show textures.
+namespace bgpu_hal.metal
+
+@derive(Copy) struct SurfaceState {
+    format: bgpu_types.TextureFormat = .Bgra8Unorm
+    extent: bgpu_types.Extent3d = bgpu_types.Extent3d {}
+    /// What was acquired and not given back, with a reference, and its texture, which it keeps.
+    drawable: bgpu_metal.CAMetalDrawable = bgpu_metal.CAMetalDrawable {}
+    has_been_visible: bool = false
+}
+
+/// Several threads may use it at once.
+linear struct Surface {
+    objc: bgpu_metal.Objc
+    layer_: bgpu_metal.CAMetalLayer
+    /// Whether the layer was put in the view by us, and goes with the surface.
+    is_ours: bool
+    state: std.sync.Mutex<SurfaceState>
+}
+
+/// `NSViewWidthSizable` and `NSViewHeightSizable` as layers have them: it grows and shrinks with the one it is in.
+priv fn fills() -> bgpu_metal.CAAutoresizingMask { bgpu_metal.CAAutoresizingMask.LayerWidthSizable.or(bgpu_metal.CAAutoresizingMask.LayerHeightSizable) }
+
+/// A layer of Metal's on a view, with a reference, and whether it was put there by us.
+@derive(Copy) struct LayerOnView { layer_: bgpu_metal.CAMetalLayer, is_ours: bool }
+
+fn Instance.create_surface(i: Instance, _display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let .AppKit { ns_view } = window else { fail bgpu_hal.InstanceError { message: "window handle is not a Metal-compatible handle" } }
+    let found = layer_on_view(i.objc, ns_view)?
+    let s = Surface.from_layer(i.objc, found.layer_, found.is_ours)
+    i.objc.release(found.layer_.raw)
+    s
+}
+
+/// The layer of a view, if it is one of Metal's, or a new one that covers the view's. Views belong to the main thread.
+fn layer_on_view(o: bgpu_metal.Objc, ns_view: u64) -> LayerOnView needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let view_ = bgpu_metal.NSView { raw: ns_view }
+    let root = view_.layer_(o)
+    if root.is_null() {
+        view_.set_wants_layer(o, true)
+        root = view_.layer_(o)
+    }
+    if root.is_null() { fail bgpu_hal.InstanceError { message: "the view has no layer" } }
+    if o.is_kind(root.raw, bgpu_metal.CAMetalLayer.class_(o)) {
+        let _ = o.retain(root.raw)
+        return LayerOnView { layer_: bgpu_metal.CAMetalLayer { raw: root.raw }, is_ours: false }
+    }
+    let own = bgpu_metal.CAMetalLayer.new(o)
+    own.set_frame(o, root.bounds(o))
+    own.set_autoresizing_mask(o, fills())
+    let window_ = view_.window(o)
+    own.set_contents_scale(o, if window_.is_null() { root.contents_scale(o) } else { window_.backing_scale_factor(o) })
+    root.add_sublayer(o, bgpu_metal.CALayer { raw: own.raw })
+    LayerOnView { layer_: own, is_ours: true }
+}
+
+/// It counts a reference of its own to the layer.
+fn Surface.from_layer(o: bgpu_metal.Objc, layer_: bgpu_metal.CAMetalLayer, is_ours: bool) -> Surface needs { bgpu_hal.Gpu } {
+    let _ = o.retain(layer_.raw)
+    Surface { objc: o.clone(), layer_, is_ours, state: std.sync.Mutex.new(SurfaceState {}) }
+}
+
+fn Surface.close(move s: Surface) needs { bgpu_hal.Gpu } {
+    let Surface { objc: o, layer_, is_ours, state, .. } = move s
+    o.release(std.sync.Mutex.into_inner(move state).drawable.raw)
+    if is_ours { bgpu_metal.CALayer { raw: layer_.raw }.remove_from_superlayer(o) }
+    o.release(layer_.raw)
+}
+
+fn Surface.capabilities(s: Surface, formats: FormatCaps) -> bgpu_hal.SurfaceCapabilities needs { bgpu_hal.Gpu } {
+    let all: Vec<bgpu_types.TextureFormat> = [.Bgra8Unorm, .Bgra8UnormSrgb, .Rgba16Float]
+    if formats.format_rgb10a2_unorm_all { all.push(.Rgb10a2Unorm) }
+    let bounds = s.layer_.bounds(s.objc)
+    let scale = s.layer_.contents_scale(s.objc)
+    bgpu_hal.SurfaceCapabilities {
+        formats: [bgpu_types.SurfaceFormatCapabilities { format: f, color_spaces: color_spaces_of(f) } for f in all],
+        min_frame_latency: 1, max_frame_latency: 2,
+        current_extent: .Some(bgpu_types.Extent3d { width: (bounds.size.width * scale).to_u32(), height: (bounds.size.height * scale).to_u32(), depth_or_array_layers: 1 }),
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC | bgpu_types.TextureUses.COPY_DST | bgpu_types.TextureUses.STORAGE_READ_ONLY
+            | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE,
+        present_modes: [.Fifo, .Immediate], composite_alpha_modes: [.Opaque, .PreMultiplied],
+    }
+}
+
+/// `SurfaceColorSpaces` bits.
+priv fn color_spaces_of(f: bgpu_types.TextureFormat) -> u32 {
+    let out = bgpu_types.SurfaceColorSpaces.SRGB | bgpu_types.SurfaceColorSpaces.DISPLAY_P3 | bgpu_types.SurfaceColorSpaces.PASS_THROUGH
+    if f is .Rgba16Float { out |= bgpu_types.SurfaceColorSpaces.EXTENDED_SRGB_LINEAR | bgpu_types.SurfaceColorSpaces.EXTENDED_SRGB | bgpu_types.SurfaceColorSpaces.EXTENDED_DISPLAY_P3 }
+    if f is .Rgba16Float | .Rgb10a2Unorm { out |= bgpu_types.SurfaceColorSpaces.BT2100_PQ | bgpu_types.SurfaceColorSpaces.BT2100_HLG }
+    out
+}
+
+/// The name of CoreGraphics' constant, or `.None` to leave colors as they are.
+priv fn color_space_name(c: bgpu_types.SurfaceColorSpace) -> Option<std.ffi.CStr> {
+    match c {
+        .PassThrough => .None,
+        // `bgpu-core` resolves it before.
+        .Auto | .Srgb => .Some(c"kCGColorSpaceSRGB"),
+        .ExtendedSrgbLinear => .Some(c"kCGColorSpaceExtendedLinearSRGB"),
+        .ExtendedSrgb => .Some(c"kCGColorSpaceExtendedSRGB"),
+        .ExtendedDisplayP3 => .Some(c"kCGColorSpaceExtendedDisplayP3"),
+        .DisplayP3 => .Some(c"kCGColorSpaceDisplayP3"),
+        .Bt2100Pq => .Some(c"kCGColorSpaceITUR_2100_PQ"),
+        .Bt2100Hlg => .Some(c"kCGColorSpaceITUR_2100_HLG"),
+    }
+}
+
+fn Surface.configure(s: Surface, device: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu } fails { bgpu_hal.SurfaceError } {
+    let (o, l) = (s.objc.clone(), s.layer_)
+    let color_space: bgpu_metal.Ptr = match color_space_name(config.color_space) {
+        .Some(name) => bgpu_metal.color_space(name),
+        .None => bgpu_metal.Ptr {},
+    }
+    if color_space.is_null() && !(config.color_space is .PassThrough) { fail bgpu_hal.SurfaceError.Other("error resolving symbol in CoreGraphics") }
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| {
+        state.format = config.format
+        state.extent = config.extent
+    })
+    // A texture that is only drawn on can be faster.
+    let only_drawn = config.usage == bgpu_types.TextureUses.COLOR_TARGET
+    for f in config.view_formats { if f != config.format { only_drawn = false } }
+    let is_hdr = config.color_space.is_hdr()
+    l.set_opaque(o, config.composite_alpha_mode is .Opaque)
+    l.set_device(o, device.c.device)
+    l.set_pixel_format(o, device.c.formats.map_format(config.format))
+    l.set_framebuffer_only(o, only_drawn)
+    if l.wants_extended_dynamic_range_content(o) != is_hdr { l.set_wants_extended_dynamic_range_content(o, is_hdr) }
+    l.set_colorspace(o, color_space)
+    o.release(color_space.addr)
+    l.set_maximum_drawable_count(o, config.maximum_frame_latency.to_u64() + 1)
+    l.set_drawable_size(o, bgpu_metal.CGSize { width: config.extent.width.to_f64(), height: config.extent.height.to_f64() })
+    // `nextDrawable` waits for one instead of giving none after a second.
+    l.set_allows_next_drawable_timeout(o, false)
+    l.set_display_sync_enabled(o, config.present_mode is .Fifo)
+}
+
+fn Surface.unconfigure(s: Surface) needs { bgpu_hal.Gpu } { s.discard_texture() }
+
+/// The window the layer is in, or null: that of the first view above it.
+priv fn Surface.window(s: Surface) -> bgpu_metal.NSWindow needs { bgpu_hal.Gpu } {
+    let at = bgpu_metal.CALayer { raw: s.layer_.raw }
+    while !at.is_null() {
+        let view_ = at.delegate(s.objc)
+        if !view_.is_null() { return if s.objc.responds(view_.addr, c"window") { bgpu_metal.NSView { raw: view_.addr }.window(s.objc) } else { bgpu_metal.NSWindow {} } }
+        at = at.superlayer(s.objc)
+    }
+    bgpu_metal.NSWindow {}
+}
+
+fn Surface.acquire_texture(s: Surface) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu } fails { bgpu_hal.SurfaceError } {
+    let o = s.objc.clone()
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let window = s.window()
+    // Nothing gives textures of a window nobody sees back, so waiting for one would take for ever. One that was never seen
+    // may be about to be.
+    if !window.is_null() {
+        let is_visible = window.occlusion_state(o).contains(bgpu_metal.NSWindowOcclusionState.Visible)
+        let was_visible = std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> bool {
+            let before = state.has_been_visible
+            state.has_been_visible = before || is_visible
+            before
+        })
+        if !is_visible && was_visible { fail bgpu_hal.SurfaceError.Occluded }
+    }
+    let drawable = s.layer_.next_drawable(o)
+    if drawable.is_null() { fail bgpu_hal.SurfaceError.Timeout }
+    let _ = o.retain(drawable.raw)
+    let texture = std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> bgpu_hal.Texture {
+        o.release(state.drawable.raw)
+        state.drawable = drawable
+        bgpu_hal.Texture { raw: drawable.texture(o).raw, format: state.format, copy_size: bgpu_hal.CopyExtent { width: state.extent.width, height: state.extent.height, depth: 1 } }
+    })
+    bgpu_hal.AcquiredSurfaceTexture { texture: bgpu_hal.SurfaceTexture { texture }, suboptimal: false }
+}
+
+/// Takes out what was acquired. The caller releases it.
+priv fn Surface.take(s: Surface) -> bgpu_metal.CAMetalDrawable {
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> bgpu_metal.CAMetalDrawable {
+        let drawable = state.drawable
+        state.drawable = bgpu_metal.CAMetalDrawable {}
+        drawable
+    })
+}
+
+fn Surface.discard_texture(s: Surface) needs { bgpu_hal.Gpu } { s.objc.release(s.take().raw) }
+
+fn Surface.present(s: Surface, q: Queue) needs { bgpu_hal.Gpu } {
+    let drawable = s.take()
+    if drawable.is_null() { return }
+    q.present(drawable, s.layer_.presents_with_transaction(s.objc))
+    s.objc.release(drawable.raw)
+}
+
+/// How much brighter than white the display can be. Only the main thread may ask.
+fn Surface.display_hdr_info(s: Surface) -> Option<bgpu_types.DisplayHdrInfo> needs { bgpu_hal.Gpu } {
+    if !bgpu_metal.is_main_thread() { return .None }
+    let o = s.objc.clone()
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let screen = s.window().screen(o)
+    if screen.is_null() { return .None }
+    let current = screen.maximum_extended_dynamic_range_color_component_value(o)
+    let potential = screen.maximum_potential_extended_dynamic_range_color_component_value(o)
+    let reference = screen.maximum_reference_extended_dynamic_range_color_component_value(o)
+    let info = bgpu_types.DisplayHdrInfo {}
+    info.headroom = .Some(bgpu_types.DisplayHeadroom { current: finite(current), potential: finite(potential), reference: if reference > 0.0 { finite(reference) } else { .None } })
+    info.coarse = .Some(bgpu_types.DisplayCoarseRange { high_dynamic_range: if finite(current) is .Some { .Some(current > 1.0) } else { .None } })
+    .Some(info)
+}
+priv fn finite(x: f64) -> Option<f32> { if x.is_finite() { .Some(x.to_f32()) } else { .None } }

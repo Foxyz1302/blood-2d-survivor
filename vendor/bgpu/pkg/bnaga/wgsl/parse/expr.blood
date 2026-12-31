@@ -1,0 +1,260 @@
+/// Expressions: https://www.w3.org/TR/WGSL/#expression-grammar
+namespace bnaga.wgsl
+
+priv const LHS: str = "LHS expression (identifier component_or_swizzle_specifier?, (`lhs_expression`) component_or_swizzle_specifier?, &`lhs_expression`, *`lhs_expression`)"
+
+priv fn push_expr(mut p: Parser, e: Expr, span: bnaga.Span) -> ExprId {
+    p.ast.exprs.push(e)
+    p.ast.expr_spans.push(span)
+    ExprId { ix: (p.ast.exprs.len() - 1).to_u32() }
+}
+
+priv fn expression(mut p: Parser) -> ExprId fails { Error } {
+    enter(mut p)?
+    let e = binary(mut p, 1)?
+    leave(mut p)
+    e
+}
+
+/// `(` expression `)`, with a trailing comma allowed, as attributes write it.
+priv fn attribute_expr(mut p: Parser) -> ExprId fails { Error } {
+    let _ = expect(mut p, '(')?
+    let e = expression(mut p)?
+    let _ = accept(mut p, ',')
+    let _ = expect(mut p, ')')?
+    e
+}
+
+/// A binary operator and how tightly it binds, from 1.
+@derive(Copy)
+priv struct Infix { op: bnaga.BinaryOp, level: u32 }
+
+priv fn infix(t: Token) -> Option<Infix> {
+    match t.kind {
+        .Logical => match t.op {
+            '|' => .Some(Infix { op: .LogicalOr, level: 1 })
+            '&' => .Some(Infix { op: .LogicalAnd, level: 2 })
+            '=' => .Some(Infix { op: .Equal, level: 6 })
+            '!' => .Some(Infix { op: .NotEqual, level: 6 })
+            '<' => .Some(Infix { op: .LessEqual, level: 7 })
+            _ => .Some(Infix { op: .GreaterEqual, level: 7 })
+        }
+        .Operation => match t.op {
+            '|' => .Some(Infix { op: .InclusiveOr, level: 3 })
+            '^' => .Some(Infix { op: .ExclusiveOr, level: 4 })
+            '&' => .Some(Infix { op: .And, level: 5 })
+            '+' => .Some(Infix { op: .Add, level: 9 })
+            '-' => .Some(Infix { op: .Subtract, level: 9 })
+            '*' => .Some(Infix { op: .Multiply, level: 10 })
+            '/' => .Some(Infix { op: .Divide, level: 10 })
+            '%' => .Some(Infix { op: .Modulo, level: 10 })
+            _ => .None
+        }
+        .Paren => match t.op {
+            '<' => .Some(Infix { op: .Less, level: 7 })
+            '>' => .Some(Infix { op: .Greater, level: 7 })
+            _ => .None
+        }
+        .Shift => .Some(Infix { op: if t.op == '<' { .ShiftLeft } else { .ShiftRight }, level: 8 })
+        _ => .None
+    }
+}
+
+/// Operators that bind at least as tightly as `level`. All of them group to the left.
+priv fn binary(mut p: Parser, level: u32) -> ExprId fails { Error } {
+    let start = peek(p).start
+    let left = unary(mut p)?
+    while infix(peek(p)) is .Some(i) {
+        if i.level < level { break }
+        p.pos += 1
+        let right = binary(mut p, i.level + 1)?
+        let span = span_from(p, start)
+        left = push_expr(mut p, .Binary { op: i.op, left, right }, span)
+    }
+    left
+}
+
+priv fn is_prefix(t: Token) -> bool {
+    t.kind is .Operation && (t.op == '-' || t.op == '!' || t.op == '~' || t.op == '*' || t.op == '&')
+}
+
+priv fn unary(mut p: Parser) -> ExprId fails { Error } {
+    let first = p.pos
+    while is_prefix(peek(p)) { p.pos += 1 }
+    let i = p.pos
+    let t = next(mut p)
+    let e = primary(mut p, t)?
+    e = postfix(mut p, t.start, e)?
+    // The operators apply from the inside out, so walk them backwards.
+    while i > first {
+        i -= 1
+        let op = p.toks[i]
+        let node: Expr = match op.op {
+            '-' => .Unary { op: .Negate, expr: e }
+            '!' => .Unary { op: .LogicalNot, expr: e }
+            '~' => .Unary { op: .BitwiseNot, expr: e }
+            '*' => .Deref(e)
+            _ => .AddrOf(e)
+        }
+        let span = span_from(p, op.start)
+        e = push_expr(mut p, node, span)
+    }
+    e
+}
+
+/// What the taken token `t` begins.
+priv fn primary(mut p: Parser, t: Token) -> ExprId fails { Error } {
+    match t.kind {
+        .Paren if t.op == '(' => {
+            let e = expression(mut p)?
+            let _ = expect(mut p, ')')?
+            e
+        }
+        .Number => {
+            check_number(p, t)?
+            push_expr(mut p, .Number(t.aux), t.span())
+        }
+        // The token leaves out the quotes.
+        .String => push_expr(mut p, .Text(t.span()), bnaga.Span { start: t.start - 1, end: t.end + 1 })
+        .Word => word_expr(mut p, t)?
+        _ => fail unexpected(p, t, "expression")
+    }
+}
+
+priv fn check_number(p: Parser, t: Token) fails { Error } {
+    match p.ast.numbers[t.aux.to_u64()].kind {
+        .Invalid => fail naming(p, t.span(), "invalid numeric literal format", "invalid numeric literal format")
+        .NotRepresentable => {
+            let what = "numeric literal not representable by target type"
+            fail naming(p, t.span(), what, what)
+        }
+        .F16 => require(p, .F16, t.span())?
+        .F64 => require(p, .F64, t.span())?
+        .I64 | .U64 => require(p, .Int64, t.span())?
+        _ => {}
+    }
+}
+
+/// A literal, a call, or a name.
+priv fn word_expr(mut p: Parser, t: Token) -> ExprId fails { Error } {
+    if t.aux == KW_TRUE || t.aux == KW_FALSE {
+        return push_expr(mut p, .Bool(t.aux == KW_TRUE), t.span())
+    }
+    if ray_constant(p, t) is .Some(value) {
+        p.ast.numbers.push(Number { kind: .U32, bits: value.to_u64() })
+        let ix = (p.ast.numbers.len() - 1).to_u32()
+        return push_expr(mut p, .Number(ix), t.span())
+    }
+    let name = name_use(mut p, Word { sym: t.aux, span: t.span() })?
+    if at(p, '(') {
+        let args = arguments(mut p)?
+        let span = span_from(p, t.start)
+        return push_expr(mut p, .Call { callee: name, args }, span)
+    }
+    let span = span_from(p, t.start)
+    push_expr(mut p, .Name(name), span)
+}
+
+priv fn ray_constant(p: Parser, t: Token) -> Option<u32> {
+    let text = p.ast.text(t.span())
+    if !text.starts_with("RAY_") { return .None }
+    for c in RAY_CONSTANTS {
+        if c.name == text { return .Some(c.value) }
+    }
+    .None
+}
+
+/// The taken word `w` as a name, with the template arguments after it.
+priv fn name_use(mut p: Parser, w: Word) -> NameId fails { Error } {
+    let local = resolve(mut p, w)
+    let start = peek(p).start
+    let args = template_args(mut p)?
+    let args_span = if args.len > 0 { span_from(p, start) } else { w.span }
+    p.ast.names.push(Name { word: w, local, args, args_span })
+    NameId { ix: (p.ast.names.len() - 1).to_u32() }
+}
+
+/// A type is a name: `f32`, `array<vec4f, 3>`.
+priv fn type_name(mut p: Parser) -> NameId fails { Error } {
+    let w = ident(mut p)?
+    name_use(mut p, w)?
+}
+
+/// A template argument list, or an empty run when there is none.
+priv fn template_args(mut p: Parser) -> bnaga.Run fails { Error } {
+    if !(peek(p).kind is .TemplateStart) { return bnaga.Run {} }
+    p.pos += 1
+    let base = p.scratch.len()
+    p.scratch.push(expression(mut p)?.ix)
+    while accept(mut p, ',') {
+        if peek(p).kind is .TemplateEnd { break }
+        p.scratch.push(expression(mut p)?.ix)
+    }
+    let t = peek(p)
+    if !(t.kind is .TemplateEnd) { fail unexpected(p, t, "template args end") }
+    p.pos += 1
+    commit(mut p, base)
+}
+
+/// `(` arguments `)`.
+priv fn arguments(mut p: Parser) -> bnaga.Run fails { Error } {
+    let _ = expect(mut p, '(')?
+    let base = p.scratch.len()
+    if !accept(mut p, ')') {
+        loop {
+            p.scratch.push(expression(mut p)?.ix)
+            if !accept(mut p, ',') {
+                let _ = expect(mut p, ')')?
+                break
+            }
+            if accept(mut p, ')') { break }
+        }
+    }
+    commit(mut p, base)
+}
+
+/// `.member` and `[index]` after an expression that began at `start`.
+priv fn postfix(mut p: Parser, start: u32, base: ExprId) -> ExprId fails { Error } {
+    let e = base
+    loop {
+        let node: Expr = if accept(mut p, '.') {
+            .Member { base: e, field: new_ident(mut p)? }
+        } else if accept(mut p, '[') {
+            let index = expression(mut p)?
+            let _ = expect(mut p, ']')?
+            .Index { base: e, index }
+        } else {
+            break
+        }
+        let span = span_from(p, start)
+        e = push_expr(mut p, node, span)
+    }
+    e
+}
+
+/// The target of an assignment, which starts at the taken token `t`.
+priv fn lhs_expression(mut p: Parser, t: Token, expected: str) -> ExprId fails { Error } {
+    enter(mut p)?
+    let e = if is_plain(t, '*') || is_plain(t, '&') {
+        let after = next(mut p)
+        let inner = lhs_expression(mut p, after, LHS)?
+        let span = span_from(p, t.start)
+        push_expr(mut p, if t.op == '*' { .Deref(inner) } else { .AddrOf(inner) }, span)
+    } else if is_plain(t, '(') {
+        let after = next(mut p)
+        let inner = lhs_expression(mut p, after, LHS)?
+        let _ = expect(mut p, ')')?
+        postfix(mut p, t.start, inner)?
+    } else if t.kind is .Word {
+        let w = Word { sym: t.aux, span: t.span() }
+        let local = resolve(mut p, w)
+        p.ast.names.push(Name { word: w, local, args: bnaga.Run {}, args_span: w.span })
+        let name = NameId { ix: (p.ast.names.len() - 1).to_u32() }
+        let e = push_expr(mut p, .Name(name), w.span)
+        postfix(mut p, t.start, e)?
+    } else {
+        fail unexpected(p, t, expected)
+    }
+    leave(mut p)
+    e
+}

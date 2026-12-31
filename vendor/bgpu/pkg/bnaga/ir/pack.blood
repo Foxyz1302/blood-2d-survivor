@@ -1,0 +1,188 @@
+/// Modules as bytes, in the layout `tools/naga-oracle` reads: `bind.Pack` for every record, with each
+/// list written where naga nests it instead of where our arenas keep it.
+namespace bnaga
+
+pub fn pack_module(m: Module) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_len(m.types.items.len(), mut out)
+    for t in m.types.items { pack_type(m.types, t.name, t.inner, mut out) }
+    bind.Pack.pack(m.special, mut out.items)
+    put_len(m.constants.len(), mut out)
+    for c in m.constants {
+        bind.Pack.pack(c.name, mut out.items)
+        bind.Pack.pack(c.ty, mut out.items)
+        bind.Pack.pack(c.init, mut out.items)
+    }
+    put_len(m.overrides.len(), mut out)
+    for o in m.overrides {
+        bind.Pack.pack(o.name, mut out.items)
+        bind.Pack.pack(o.id, mut out.items)
+        bind.Pack.pack(o.ty, mut out.items)
+        bind.Pack.pack(o.init, mut out.items)
+    }
+    put_len(m.globals.len(), mut out)
+    for g in m.globals {
+        bind.Pack.pack(g.name, mut out.items)
+        bind.Pack.pack(g.space, mut out.items)
+        bind.Pack.pack(g.binding, mut out.items)
+        bind.Pack.pack(g.ty, mut out.items)
+        bind.Pack.pack(g.init, mut out.items)
+        bind.Pack.pack(g.memory, mut out.items)
+    }
+    pack_exprs(m.global_exprs, mut out)
+    put_len(m.functions.len(), mut out)
+    for f in m.functions { pack_function(f, mut out) }
+    put_len(m.entry_points.len(), mut out)
+    for e in m.entry_points { pack_entry_point(e, mut out) }
+    bind.Pack.pack(m.filters, mut out.items)
+    bind.Pack.pack(m.filter, mut out.items)
+    bind.Pack.pack(m.doc_comments, mut out.items)
+    out
+}
+
+/// What validation found, in the layout of naga's `ModuleInfo`.
+pub fn pack_info(i: ModuleInfo) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(i.type_flags, mut out.items)
+    put_len(i.functions.len(), mut out)
+    for f in i.functions { pack_function_info(f, mut out) }
+    put_len(i.entry_points.len(), mut out)
+    for f in i.entry_points { pack_function_info(f, mut out) }
+    bind.Pack.pack(i.global_types, mut out.items)
+    out
+}
+
+priv fn pack_function_info(f: FunctionInfo, mut out: Vec<u8>) {
+    out.push(f.flags)
+    bind.Pack.pack(f.available_stages, mut out.items)
+    bind.Pack.pack(f.non_uniform, mut out.items)
+    out.push(f.requirements)
+    bind.Pack.pack(f.may_kill, mut out.items)
+    bind.Pack.pack(f.sampling_set, mut out.items)
+    bind.Pack.pack(f.global_uses, mut out.items)
+    put_len(f.exprs.len(), mut out)
+    for k in 0..f.exprs.len() {
+        let e = f.exprs[k]
+        bind.Pack.pack(e.non_uniform, mut out.items)
+        out.push(e.requirements)
+        bind.Pack.pack(e.refs, mut out.items)
+        bind.Pack.pack(e.global, mut out.items)
+        bind.Pack.pack(f.types[k], mut out.items)
+    }
+    bind.Pack.pack(f.sampling, mut out.items)
+    bind.Pack.pack(f.dual_source_blending, mut out.items)
+    bind.Pack.pack(f.filter, mut out.items)
+    bind.Pack.pack(f.inlined_size, mut out.items)
+}
+
+priv fn put_len(n: u64, mut out: Vec<u8>) { bind.Pack.pack(n, mut out.items) }
+
+/// A type by its content, so that equal types give equal bytes.
+priv fn pack_type(t: Types, name: Option<str>, inner: TypeInner, mut out: Vec<u8>) {
+    bind.Pack.pack(name, mut out.items)
+    if inner is .Struct { members, span } {
+        // The variant's index, then its fields with the members inline.
+        out.push(8)
+        put_len(members.len.to_u64(), mut out)
+        for i in 0..members.len { bind.Pack.pack(t.members[(members.start + i).to_u64()], mut out.items) }
+        bind.Pack.pack(span, mut out.items)
+    } else {
+        bind.Pack.pack(inner, mut out.items)
+    }
+}
+
+priv fn pack_exprs(e: Exprs, mut out: Vec<u8>) {
+    put_len(e.items.len(), mut out)
+    for x in e.items {
+        if x is .Compose { ty, components } {
+            out.push(4)
+            bind.Pack.pack(ty, mut out.items)
+            put_len(components.len.to_u64(), mut out)
+            for i in 0..components.len { bind.Pack.pack(e.item(components, i), mut out.items) }
+        } else {
+            bind.Pack.pack(x, mut out.items)
+        }
+    }
+}
+
+priv fn pack_function(f: Function, mut out: Vec<u8>) {
+    bind.Pack.pack(f.name, mut out.items)
+    bind.Pack.pack(f.arguments, mut out.items)
+    bind.Pack.pack(f.result, mut out.items)
+    put_len(f.locals.len(), mut out)
+    for v in f.locals {
+        bind.Pack.pack(v.name, mut out.items)
+        bind.Pack.pack(v.ty, mut out.items)
+        bind.Pack.pack(v.init, mut out.items)
+    }
+    pack_exprs(f.exprs, mut out)
+    bind.Pack.pack(f.named, mut out.items)
+    pack_block(f.body, f.body.root, mut out)
+    bind.Pack.pack(f.filter, mut out.items)
+}
+
+priv fn pack_block(b: Body, run: Run, mut out: Vec<u8>) {
+    put_len(run.len.to_u64(), mut out)
+    for i in run.start..run.start + run.len { pack_stmt(b, b.stmts[b.lists[i.to_u64()].to_u64()], mut out) }
+}
+
+priv fn pack_list(b: Body, run: Run, mut out: Vec<u8>) {
+    put_len(run.len.to_u64(), mut out)
+    for i in run.start..run.start + run.len { bind.Pack.pack(b.lists[i.to_u64()], mut out.items) }
+}
+
+priv fn pack_stmt(b: Body, s: Stmt, mut out: Vec<u8>) {
+    match s {
+        .Block(run) => {
+            out.push(1)
+            pack_block(b, run, mut out)
+        }
+        .If { condition, accept, reject } => {
+            out.push(2)
+            bind.Pack.pack(condition, mut out.items)
+            pack_block(b, accept, mut out)
+            pack_block(b, reject, mut out)
+        }
+        .Switch { selector, cases } => {
+            out.push(3)
+            bind.Pack.pack(selector, mut out.items)
+            put_len(cases.len.to_u64(), mut out)
+            for i in cases.start..cases.start + cases.len {
+                let c = b.cases[i.to_u64()]
+                bind.Pack.pack(c.value, mut out.items)
+                pack_block(b, c.body, mut out)
+                bind.Pack.pack(c.fall_through, mut out.items)
+            }
+        }
+        .Loop { body, continuing, break_if } => {
+            out.push(4)
+            pack_block(b, body, mut out)
+            pack_block(b, continuing, mut out)
+            bind.Pack.pack(break_if, mut out.items)
+        }
+        .Call { function, arguments, result } => {
+            out.push(16)
+            bind.Pack.pack(function, mut out.items)
+            pack_list(b, arguments, mut out)
+            bind.Pack.pack(result, mut out.items)
+        }
+        .DebugPrintf { format, arguments } => {
+            out.push(25)
+            bind.Pack.pack(b.formats[format.to_u64()], mut out.items)
+            pack_list(b, arguments, mut out)
+        }
+        _ => bind.Pack.pack(s, mut out.items)
+    }
+}
+
+priv fn pack_entry_point(e: EntryPoint, mut out: Vec<u8>) {
+    bind.Pack.pack(e.name, mut out.items)
+    bind.Pack.pack(e.stage, mut out.items)
+    bind.Pack.pack(e.early_depth_test, mut out.items)
+    bind.Pack.pack(e.workgroup_size, mut out.items)
+    bind.Pack.pack(e.workgroup_overrides, mut out.items)
+    pack_function(e.function, mut out)
+    bind.Pack.pack(e.mesh_info, mut out.items)
+    bind.Pack.pack(e.task_payload, mut out.items)
+    bind.Pack.pack(e.incoming_ray_payload, mut out.items)
+}

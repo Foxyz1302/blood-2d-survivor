@@ -1,0 +1,341 @@
+/// Recording builds of acceleration structures into the hal.
+///
+/// All the bottom level structures of a call are built at once, and then all the top level ones. Each has a part of the
+/// scratch buffer of its own, but the two kinds share it.
+namespace bgpu_core
+
+/// What the hal is to be told.
+@derive(std.Default) struct BuildScratch {
+    triangles: Vec<bgpu_hal.AccelerationStructureTriangles> = []
+    boxes: Vec<bgpu_hal.AccelerationStructureAABBs> = []
+    /// The bottom level structures, and where in the lists above each has its geometry.
+    blases: Vec<PlannedBlas> = []
+    tlases: Vec<PlannedTlas> = []
+    /// The barriers of the buffers that are read.
+    barriers: Vec<bgpu_hal.BufferBarrier> = []
+    /// The instances of all the top level structures, as the back end reads them.
+    instances: Vec<u8> = []
+}
+
+@derive(Copy) struct PlannedBlas { blas: u32, has_boxes: bool, parts: Span, scratch: u64 }
+/// `start` and `end` are of [[BuildScratch.instances]].
+@derive(Copy) struct PlannedTlas { tlas: u32, count: u32, start: u64, end: u64, scratch: u64 }
+
+/// What a command buffer does with acceleration structures, in order. It is checked when it is submitted: see
+/// [[State.apply_rays]].
+@derive(Copy) enum RayAction {
+    /// These are places in [[Work.built]].
+    Build(u32),
+    /// Shaders may trace rays in it.
+    Bind(u32),
+    /// It is traced in with a ray tracing pipeline, by index.
+    Trace { tlas: u32, pipeline: u32 },
+}
+
+struct PlannedBuild { blases: Vec<u32> = [], tlases: Vec<BuiltTlas> = [] }
+struct BuiltTlas { tlas: u32, content: TlasContent }
+
+fn BuildScratch.clear(mut b: BuildScratch) {
+    b.triangles.clear()
+    b.boxes.clear()
+    b.blases.clear()
+    b.tlases.clear()
+    b.barriers.clear()
+    b.instances.clear()
+}
+
+fn encode_build(mut s: State, mut g: Gear, mut w: Work, m: Tape, t: BuildTape, b: BuildRecord) needs { bgpu_hal.Gpu, std.Log } fails { BuildAccelerationStructureError } {
+    if s.lacks_acceleration_structures() is .Some(x) { fail BuildAccelerationStructureError.MissingFeatures(x) }
+    let to = std.mem.take(mut s.build_scratch)
+    let done = move try { plan_and_build(mut s, mut g, mut w, mut to, m, t, b)? }
+    to.clear()
+    s.build_scratch = move to
+    if move done is .Err(e) { fail e }
+}
+
+/// Notes what native commands build. What a top level structure has is not known.
+fn note_native_build(mut s: State, g: Gear, mut w: Work, m: Tape, t: BuildTape, b: BuildRecord) fails { BuildAccelerationStructureError } {
+    let made = PlannedBuild {}
+    for i in b.blases.first..b.blases.end() {
+        let blas = s.build_here(g, m, .Blas, t.blases[i.to_u64()].blas)?
+        s.keep_blas(mut w, blas)
+        made.blases.push(blas)
+    }
+    for i in b.tlases.first..b.tlases.end() {
+        let tlas = s.build_here(g, m, .Tlas, t.tlases[i.to_u64()].tlas)?
+        if s.tlases.mark(tlas, s.mark) { w.held[0].tlases.push(tlas) }
+        made.tlases.push(BuiltTlas { tlas, content: TlasContent {} })
+    }
+    w.rays.push(.Build(w.built.len().to_u32()))
+    w.built.push(move made)
+}
+
+priv fn plan_and_build(mut s: State, mut g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, t: BuildTape, b: BuildRecord) needs { bgpu_hal.Gpu, std.Log } fails { BuildAccelerationStructureError } {
+    let made = PlannedBuild {}
+    let align = s.facts.alignments.ray_tracing_scratch_buffer_alignment.to_u64()
+    let blas_scratch: u64 = 0
+    for i in b.blases.first..b.blases.end() {
+        let r = t.blases[i.to_u64()]
+        let blas = s.build_here(g, m, .Blas, r.blas)?
+        s.keep_blas(mut w, blas)
+        made.blases.push(blas)
+        let first = if r.has_boxes { to.boxes.len() } else { to.triangles.len() }
+        for n in 0..r.parts.count {
+            let k = (r.parts.first + n).to_u64()
+            if r.has_boxes { plan_boxes(s, g, mut w, mut to, m, blas, n.to_u64(), t.boxes[k])? } else { plan_triangles(s, g, mut w, mut to, m, blas, n.to_u64(), t.triangles[k])? }
+        }
+        to.blases.push(PlannedBlas { blas, has_boxes: r.has_boxes, parts: Span { first: first.to_u32(), count: r.parts.count }, scratch: blas_scratch })
+        blas_scratch = blas_scratch.saturating_add(bgpu_types.align_to(s.blases.items[blas.to_u64()].build_sizes.build_scratch_size, align))
+    }
+    let tlas_scratch: u64 = 0
+    for i in b.tlases.first..b.tlases.end() {
+        let r = t.tlases[i.to_u64()]
+        let tlas = s.build_here(g, m, .Tlas, r.tlas)?
+        if s.tlases.mark(tlas, s.mark) { w.held[0].tlases.push(tlas) }
+        let start = to.instances.len()
+        let content = plan_instances(mut s, g, mut w, mut to, m, t, tlas, r.instances)?
+        made.tlases.push(BuiltTlas { tlas, content: move content })
+        let limit = s.tlases.items[tlas.to_u64()].max_instances
+        if r.instances.count > limit { fail BuildAccelerationStructureError.TlasInstanceCountExceeded { tlas: s.tlas_ident(tlas), given: r.instances.count, limit } }
+        to.tlases.push(PlannedTlas { tlas, count: r.instances.count, start, end: to.instances.len(), scratch: tlas_scratch })
+        tlas_scratch = tlas_scratch.saturating_add(bgpu_types.align_to(s.tlases.items[tlas.to_u64()].build_sizes.build_scratch_size, align))
+    }
+    let size = std.num.max(blas_scratch, tlas_scratch)
+    if size > 0 {
+        if size == u64.MAX { fail BuildAccelerationStructureError.Device(.OutOfMemory) }
+        let desc = bgpu_hal.BufferDescriptor { label: s.label("(wgpu) scratch buffer"), size, usage: bgpu_types.BufferUses.ACCELERATION_STRUCTURE_SCRATCH, memory_flags: bgpu_hal.MemoryFlags.TRANSIENT }
+        let (scratch, _) = try { g.hal.create_buffer(desc)? } catch { e => fail BuildAccelerationStructureError.Device(DeviceError.from_hal(e)) }
+        w.temps.push(Temp.Staging(scratch))
+        for p in to.blases { if s.blases.items[p.blas.to_u64()].compaction is .Compacted { fail BuildAccelerationStructureError.CompactedBlas(s.blas_ident(p.blas)) } }
+        record_blases(s, mut g, w, to, scratch)
+        if !to.tlases.is_empty() { record_tlases(mut s, mut g, mut w, to, scratch)? }
+        w.rays.push(.Build(w.built.len().to_u32()))
+        w.built.push(move made)
+    }
+}
+
+priv fn State.build_here(s: State, g: Gear, m: Tape, kind: ResourceKind, n: Name) -> u32 fails { BuildAccelerationStructureError } {
+    try { s.here(g, m, kind, n)? } catch { e => fail BuildAccelerationStructureError.Device(move e) }
+}
+
+fn State.keep_blas(mut s: State, mut w: Work, i: u32) { if s.blases.mark(i, s.mark) { w.held[0].blases.push(i) } }
+
+/// Has a build read part of a buffer, which must have it.
+priv fn read_for_build(s: State, g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, n: Name) -> u32 fails { BuildAccelerationStructureError } {
+    let i = s.build_here(g, m, .Buffer, n)?
+    let barrier = w.buffers.set_single(i, bgpu_types.BufferUses.BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT)
+    if s.buffers.is_destroyed(i) { fail BuildAccelerationStructureError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    try { s.check_buffer_usage(i, bgpu_types.BufferUsages.BLAS_INPUT)? } catch { e => fail BuildAccelerationStructureError.MissingBufferUsage(move e) }
+    if barrier is .Some(x) { to.barriers.push(s.hal_buffer_barrier(x)) }
+    i
+}
+
+/// Requires that the buffer has these bytes, and that they are not garbage when it is built.
+priv fn need_bytes(s: State, mut w: Work, i: u32, offset: u64, size: u64) fails { BuildAccelerationStructureError } {
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    if buffer_size < offset || buffer_size - offset < size { fail BuildAccelerationStructureError.InsufficientBufferSize { buffer: s.buffer_ident(i), offset, region_size: size, buffer_size } }
+    // Clears take whole words, and indices can start in the middle of one.
+    w.note_init(s, i, offset & ~(bgpu_types.COPY_BUFFER_ALIGNMENT - 1), offset + size, .NeedsInitializedMemory)
+}
+
+/// `count` times `stride`, if the hal can take that.
+priv fn State.small_offset(s: State, buffer: u32, count: u64, stride: u64) -> u32 fails { BuildAccelerationStructureError } {
+    let offset = count.saturating_mul(stride)
+    if stride > u32.MAX.to_u64() || offset > u32.MAX.to_u64() { fail BuildAccelerationStructureError.OffsetLimitedTo4GB { buffer: s.buffer_ident(buffer), offset, count, stride } }
+    offset.to_u32()
+}
+
+/// The `n`th geometry of the structure, against what it was made for.
+priv fn plan_triangles(s: State, g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, blas: u32, n: u64, x: TriangleRecord) fails { BuildAccelerationStructureError } {
+    let who = s.blas_ident(blas)
+    let .Triangles { descriptors } = s.blases.items[blas.to_u64()].sizes else { fail BuildAccelerationStructureError.BlasGeometryKindMismatch(move who) }
+    if n >= descriptors.len() { fail BuildAccelerationStructureError.IncompatibleBlasBuildSizes(move who) }
+    let made = descriptors[n]
+    let size = x.size
+    if made.flags != size.flags { fail BuildAccelerationStructureError.IncompatibleBlasFlags { blas: move who, creation: made.flags, build: size.flags } }
+    if made.vertex_count < size.vertex_count { fail BuildAccelerationStructureError.IncompatibleBlasVertexCount { blas: move who, creation: made.vertex_count, build: size.vertex_count } }
+    if made.vertex_format != size.vertex_format { fail BuildAccelerationStructureError.DifferentBlasVertexFormats { blas: move who, creation: made.vertex_format, build: size.vertex_format } }
+    let least = made.vertex_format.min_acceleration_structure_vertex_stride()
+    if least > x.stride { fail BuildAccelerationStructureError.VertexStrideTooSmall { blas: move who, least, given: x.stride } }
+    let alignment = made.vertex_format.acceleration_structure_stride_alignment()
+    if x.stride % alignment != 0 { fail BuildAccelerationStructureError.VertexStrideUnaligned { blas: move who, alignment, given: x.stride } }
+    if made.index_count.is_some() != size.index_count.is_some() { fail BuildAccelerationStructureError.BlasIndexCountProvidedMismatch(move who) }
+    if made.index_count is .Some(creation) && size.index_count is .Some(build) && creation < build { fail BuildAccelerationStructureError.IncompatibleBlasIndexCount { blas: move who, creation, build } }
+    if made.index_format != size.index_format { fail BuildAccelerationStructureError.DifferentBlasIndexFormats { blas: move who, creation: made.index_format, build: size.index_format } }
+    if made.index_count.is_some() && x.indices.is_none() { fail BuildAccelerationStructureError.MissingIndexBuffer(move who) }
+
+    let vertices = read_for_build(s, g, mut w, mut to, m, x.vertices)?
+    let bytes = size.vertex_count.to_u64().saturating_mul(x.stride)
+    let start = x.first_vertex.to_u64().saturating_mul(x.stride)
+    need_bytes(s, mut w, vertices, start, bytes)?
+
+    let indices: Option<bgpu_hal.AccelerationStructureTriangleIndices> = .None
+    if x.indices is .Some(name) { indices = .Some(plan_indices(s, g, mut w, mut to, m, x, name)?) }
+    let transform: Option<bgpu_hal.AccelerationStructureTriangleTransform> = .None
+    let uses_transform = s.blases.items[blas.to_u64()].flags & bgpu_types.AccelerationStructureFlags.USE_TRANSFORM != 0
+    if x.transform is .Some(name) {
+        if !uses_transform { fail BuildAccelerationStructureError.UseTransformMissing(move who) }
+        transform = .Some(plan_transform(s, g, mut w, mut to, m, x, name)?)
+    } else if uses_transform { fail BuildAccelerationStructureError.TransformMissing(move who) }
+    to.triangles.push(bgpu_hal.AccelerationStructureTriangles {
+        vertex_buffer: .Some(s.buffers.items[vertices.to_u64()].raw), vertex_format: size.vertex_format, first_vertex: x.first_vertex, vertex_count: size.vertex_count, vertex_stride: x.stride, indices, transform, flags: size.flags,
+    })
+}
+
+/// The buffer of a name that lacks what goes with it.
+priv fn State.lacks_data(s: State, g: Gear, m: Tape, n: Name) -> BuildAccelerationStructureError {
+    match move try { s.build_here(g, m, .Buffer, n)? } { .Ok(i) => .MissingAssociatedData(s.buffer_ident(i)), .Err(e) => move e }
+}
+
+priv fn plan_indices(s: State, g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, x: TriangleRecord, name: Name) -> bgpu_hal.AccelerationStructureTriangleIndices fails { BuildAccelerationStructureError } {
+    let .Some(first) = x.first_index else { fail s.lacks_data(g, m, name) }
+    let .Some(count) = x.size.index_count else { fail s.lacks_data(g, m, name) }
+    // The structure was made with a format for its count.
+    let .Some(format) = x.size.index_format else { fail s.lacks_data(g, m, name) }
+    let i = read_for_build(s, g, mut w, mut to, m, name)?
+    let stride: u64 = if format is .Uint16 { 2 } else { 4 }
+    let offset = s.small_offset(i, first.to_u64(), stride)?
+    let bytes = s.small_offset(i, count.to_u64(), stride)?
+    if count % 3 != 0 { fail BuildAccelerationStructureError.InvalidIndexCount { buffer: s.buffer_ident(i), count } }
+    need_bytes(s, mut w, i, offset.to_u64(), bytes.to_u64())?
+    bgpu_hal.AccelerationStructureTriangleIndices { format, buffer: .Some(s.buffers.items[i.to_u64()].raw), offset, count }
+}
+
+/// The bytes of twelve numbers.
+priv const TRANSFORM_SIZE: u64 = 48
+
+priv fn plan_transform(s: State, g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, x: TriangleRecord, name: Name) -> bgpu_hal.AccelerationStructureTriangleTransform fails { BuildAccelerationStructureError } {
+    let .Some(at) = x.transform_offset else { fail s.lacks_data(g, m, name) }
+    let i = read_for_build(s, g, mut w, mut to, m, name)?
+    let offset = s.small_offset(i, at, 1)?
+    if at % bgpu_types.TRANSFORM_BUFFER_ALIGNMENT != 0 { fail BuildAccelerationStructureError.UnalignedTransformBufferOffset(s.buffer_ident(i)) }
+    need_bytes(s, mut w, i, at, TRANSFORM_SIZE)?
+    bgpu_hal.AccelerationStructureTriangleTransform { buffer: s.buffers.items[i.to_u64()].raw, offset }
+}
+
+priv fn plan_boxes(s: State, g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, blas: u32, n: u64, x: BoxRecord) fails { BuildAccelerationStructureError } {
+    let who = s.blas_ident(blas)
+    let .AABBs { descriptors } = s.blases.items[blas.to_u64()].sizes else { fail BuildAccelerationStructureError.BlasGeometryKindMismatch(move who) }
+    if n >= descriptors.len() { fail BuildAccelerationStructureError.IncompatibleBlasBuildSizes(move who) }
+    let made = descriptors[n]
+    if made.flags != x.size.flags { fail BuildAccelerationStructureError.IncompatibleBlasFlags { blas: move who, creation: made.flags, build: x.size.flags } }
+    if made.primitive_count < x.size.primitive_count { fail BuildAccelerationStructureError.IncompatibleBlasAabbPrimitiveCount { blas: move who, creation: made.primitive_count, build: x.size.primitive_count } }
+    if x.offset % 8 != 0 { fail BuildAccelerationStructureError.UnalignedAabbPrimitiveOffset(move who) }
+    if x.stride < bgpu_types.AABB_GEOMETRY_MIN_STRIDE || x.stride % 8 != 0 { fail BuildAccelerationStructureError.InvalidAabbStride { blas: move who, stride: x.stride } }
+    let i = read_for_build(s, g, mut w, mut to, m, x.boxes)?
+    let bytes = s.small_offset(i, x.size.primitive_count.to_u64(), x.stride)?
+    need_bytes(s, mut w, i, x.offset.to_u64(), bytes.to_u64())?
+    to.boxes.push(bgpu_hal.AccelerationStructureAABBs { buffer: .Some(s.buffers.items[i.to_u64()].raw), offset: x.offset, count: x.size.primitive_count, stride: x.stride, flags: x.size.flags })
+}
+
+/// Checks the instances of a top level structure and writes them down for the back end. Answers what it will have.
+priv fn plan_instances(mut s: State, g: Gear, mut w: Work, mut to: BuildScratch, m: Tape, t: BuildTape, tlas: u32, instances: Span) -> TlasContent fails { BuildAccelerationStructureError } {
+    let out = TlasContent {}
+    s.tlas_mark += 1
+    let returns_vertices = s.tlases.items[tlas.to_u64()].flags & bgpu_types.AccelerationStructureFlags.ALLOW_RAY_HIT_VERTEX_RETURN != 0
+    let known: Set<u64> = Set.new()
+    let last = u64.MAX
+    to.instances.reserve(instances.count.to_u64() * s.facts.alignments.raw_tlas_instance_size.to_u64())
+    for k in instances.first..instances.end() {
+        let x = t.instances[k.to_u64()]
+        if x.custom_data >= 1 << 24 { fail BuildAccelerationStructureError.TlasInvalidCustomData { tlas: s.tlas_ident(tlas), instance: x.at.to_u64() } }
+        out.hits.highest = .Some(std.num.max(out.hits.highest ?? 0, x.index))
+        let both = bgpu_types.AccelerationStructureInstanceFlags.FORCE_NO_OPAQUE | bgpu_types.AccelerationStructureInstanceFlags.FORCE_OPAQUE
+        if x.flags & both == both { fail BuildAccelerationStructureError.TlasInstanceFlagsInvalid(x.flags) }
+        let blas = s.build_here(g, m, .Blas, x.blas)?
+        let at = blas.to_u64()
+        let facts = s.blas_facts[at]
+        let is_new = facts.seen_in != s.tlas_mark
+        if is_new { s.blas_facts[at].seen_in = s.tlas_mark }
+        if is_new { s.keep_blas(mut w, blas) }
+        if x.index >= 1 << 24 { fail BuildAccelerationStructureError.TlasInvalidIntersectionIndex { tlas: s.tlas_ident(tlas), instance: x.at.to_u64(), index: x.index } }
+        if x.index != 0 {
+            if s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) is .Some(f) { fail BuildAccelerationStructureError.MissingFeatures(f) }
+        }
+        let instance = bgpu_hal.TlasInstance { transform: x.transform, custom_data: x.custom_data, mask: x.mask, flags: x.flags, blas_address: facts.address, pipeline_intersection_data_offset: x.index }
+        g.hal.tlas_instance_to_bytes(instance, mut to.instances)
+        if returns_vertices && facts.flags & bgpu_types.AccelerationStructureFlags.ALLOW_RAY_HIT_VERTEX_RETURN == 0 {
+            fail BuildAccelerationStructureError.TlasDependentMissingVertexReturn { tlas: s.tlas_ident(tlas), blas: s.blas_ident(blas) }
+        }
+        // Most instances are like the one before.
+        let key = x.index.to_u64() * 2 + if facts.has_boxes { 1u64 } else { 0u64 }
+        if key != last && known.insert(key) { out.hits.kinds.push((x.index, if facts.has_boxes { .AABB } else { .Triangle })) }
+        last = key
+        if is_new { out.blases.push(blas) }
+    }
+    out
+}
+
+priv fn structures_barrier(from_: u8, to: u8) -> bgpu_hal.AccelerationStructureBarrier { bgpu_hal.AccelerationStructureBarrier { usage: bgpu_hal.StateTransition { from: from_, to } } }
+
+/// Builds the bottom level structures, if any, and waits for what comes next to be able to read them.
+priv fn record_blases(s: State, mut g: Gear, w: Work, to: BuildScratch, scratch: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    let e = w.encoder.to_u64()
+    let (input, output, shader) = (bgpu_hal.AccelerationStructureUses.BUILD_INPUT, bgpu_hal.AccelerationStructureUses.BUILD_OUTPUT, bgpu_hal.AccelerationStructureUses.SHADER_INPUT)
+    g.encoders[e].transition_buffers(to.barriers)
+    let has_blases = !to.blases.is_empty()
+    let has_tlases = !to.tlases.is_empty()
+    if has_blases {
+        let all: Vec<bgpu_hal.BuildAccelerationStructureDescriptor> = Vec.with_capacity(to.blases.len())
+        for p in to.blases {
+            let (from_, end) = (p.parts.first.to_u64(), p.parts.end().to_u64())
+            let entries: bgpu_hal.AccelerationStructureEntries = if p.has_boxes { .AABBs(to.boxes[from_..end]) } else { .Triangles(to.triangles[from_..end]) }
+            all.push(bgpu_hal.BuildAccelerationStructureDescriptor {
+                entries, mode: .Build, flags: s.blases.items[p.blas.to_u64()].flags, destination_acceleration_structure: s.blases.items[p.blas.to_u64()].raw, scratch_buffer: scratch, scratch_buffer_offset: p.scratch,
+            })
+        }
+        g.encoders[e].place_acceleration_structure_barrier(structures_barrier(input, output))
+        g.encoders[e].build_acceleration_structures(all)
+        let used = bgpu_types.BufferUses.ACCELERATION_STRUCTURE_SCRATCH
+        if has_tlases { g.encoders[e].transition_buffers([barrier_of(scratch, used, used)]) }
+    }
+    let before: u8 = 0
+    let after: u8 = 0
+    for p in to.blases {
+        let .Some(buffer) = s.blases.items[p.blas.to_u64()].size_buffer else { continue }
+        let query = bgpu_types.BufferUses.ACCELERATION_STRUCTURE_QUERY
+        g.encoders[e].transition_buffers([barrier_of(buffer, query, query)])
+        g.encoders[e].read_acceleration_structure_compact_size(s.blases.items[p.blas.to_u64()].raw, buffer)
+        after = after | bgpu_hal.AccelerationStructureUses.COPY_SRC
+    }
+    if has_blases {
+        before = before | output
+        after = after | input
+    }
+    if has_tlases {
+        before = before | shader
+        after = after | output
+    }
+    g.encoders[e].place_acceleration_structure_barrier(structures_barrier(before, after))
+}
+
+/// Copies the instances to the buffer of each top level structure, and builds them.
+priv fn record_tlases(mut s: State, mut g: Gear, mut w: Work, to: BuildScratch, scratch: bgpu_hal.Buffer) needs { bgpu_hal.Gpu, std.Log } fails { BuildAccelerationStructureError } {
+    let e = w.encoder.to_u64()
+    let (written, read) = (bgpu_types.BufferUses.COPY_DST, bgpu_types.BufferUses.TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT)
+    let barriers: Vec<bgpu_hal.BufferBarrier> = []
+    if !to.instances.is_empty() {
+        let staging = try { new_staging(mut s, g, to.instances.len())? } catch { x => fail BuildAccelerationStructureError.Device(move x) }
+        w.temps.push(Temp.Staging(staging.raw))
+        staging.mapping.write(0, to.instances)
+        staging.flush(g)
+        g.encoders[e].transition_buffers([barrier_of(staging.raw, bgpu_types.BufferUses.MAP_WRITE, bgpu_types.BufferUses.COPY_SRC)])
+        for p in to.tlases {
+            if p.end == p.start { continue }
+            let buffer = s.tlases.items[p.tlas.to_u64()].instance_buffer
+            g.encoders[e].transition_buffers([barrier_of(buffer, read, written)])
+            g.encoders[e].copy_buffer_to_buffer(staging.raw, buffer, [bgpu_hal.BufferCopy { src_offset: p.start, size: p.end - p.start }])
+            barriers.push(barrier_of(buffer, written, read))
+        }
+    }
+    let all: Vec<bgpu_hal.BuildAccelerationStructureDescriptor> = Vec.with_capacity(to.tlases.len())
+    for p in to.tlases {
+        let entries = bgpu_hal.AccelerationStructureEntries.Instances(bgpu_hal.AccelerationStructureInstances { buffer: .Some(s.tlases.items[p.tlas.to_u64()].instance_buffer), count: p.count })
+        all.push(bgpu_hal.BuildAccelerationStructureDescriptor {
+            entries, mode: .Build, flags: s.tlases.items[p.tlas.to_u64()].flags, destination_acceleration_structure: s.tlases.items[p.tlas.to_u64()].raw, scratch_buffer: scratch, scratch_buffer_offset: p.scratch,
+        })
+    }
+    g.encoders[e].transition_buffers(barriers)
+    g.encoders[e].build_acceleration_structures(all)
+    g.encoders[e].place_acceleration_structure_barrier(structures_barrier(bgpu_hal.AccelerationStructureUses.BUILD_OUTPUT, bgpu_hal.AccelerationStructureUses.SHADER_INPUT))
+}

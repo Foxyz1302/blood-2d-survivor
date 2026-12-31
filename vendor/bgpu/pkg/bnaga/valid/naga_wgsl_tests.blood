@@ -1,0 +1,144 @@
+/// The tests of naga's `tests/naga/validation.rs` that start from WGSL and look at more than the
+/// text of an error, which `naga-oracle diag` compares.
+namespace bnaga
+
+priv fn naga_refusal_of(src: str, capabilities: u64, move matrices: Option<Vec<CooperativeConfiguration>>) -> str fails { bnaga.wgsl.Error } {
+    let m = parse_str(src)?
+    try {
+        let _ = validate(m, ValidationOptions { capabilities, cooperative_matrices: move matrices })?
+        ""
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+/// How the entry point of the module uses its first global variable.
+priv fn naga_use_of(body: str, ty: str) -> u8 fails { bnaga.wgsl.Error, ValidationError } {
+    let m = parse_str("@group(0) @binding(0) var<storage, read_write> global: $ty; @compute @workgroup_size(64) fn main() { $body }")?
+    let info = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+    info.entry_points[0].global_uses[0]
+}
+
+test "global_use_scalar_array_index_and_phony" {
+    assert naga_use_of("let used = &global;", "u32")? == USE_QUERY
+    assert naga_use_of("let used = &global;", "array<f32>")? == USE_QUERY
+    assert naga_use_of("let used = &global[0];", "array<f32>")? == USE_QUERY
+    assert naga_use_of("_ = &global;", "u32")? == USE_QUERY
+}
+
+test "global_use_unreachable" {
+    assert naga_use_of("var used: u32; return; used = global;", "u32")? == USE_READ
+}
+
+priv fn naga_specialized(m: Module, name: str, value: Option<f64>) -> str {
+    let constants: Vec<PipelineConstant> = []
+    if value is .Some(v) { constants.push(PipelineConstant { key: "ov", value: v }) }
+    let entry = EntryPointName { stage: .Compute, name: name.clone() }
+    try {
+        let _ = specialize(m, .Some(entry), constants)?
+        ""
+    } catch { e => e.text() }
+}
+
+/// `used` needs the override `ov` and `unused` does not: only translating `used` without a value
+/// for it fails.
+priv fn naga_override_case(code: str, unused_body: str) -> bool fails { bnaga.wgsl.Error } {
+    let m = parse_str("override ov: u32;\n$code @compute @workgroup_size(64) fn unused() { $unused_body }")?
+    naga_specialized(m, "unused", .None) == "" && naga_specialized(m, "unused", .Some(1.0)) == ""
+        && naga_specialized(m, "used", .None) == "Missing value for pipeline-overridable constant with identifier string: 'ov'"
+        && naga_specialized(m, "used", .Some(1.0)) == ""
+}
+
+test "override_in_workgroup_size" {
+    assert naga_override_case("@compute @workgroup_size(ov) fn used() {}", "")?
+    assert naga_override_case("override ov2: u32 = ov + 5; @compute @workgroup_size(ov2) fn used() {}", "")?
+}
+
+test "override_in_function_and_entrypoint" {
+    assert naga_override_case("fn foo() -> u32 { return ov; } @compute @workgroup_size(64) fn used() { foo(); }", "")?
+}
+
+test "override_in_array_size_and_global_init" {
+    assert naga_override_case("var<workgroup> arr: array<u32, ov>; @compute @workgroup_size(64) fn used() { _ = arr[5]; }", "")?
+    assert naga_override_case("var<private> foo: u32 = ov; @compute @workgroup_size(64) fn used() { _ = foo; }", "")?
+    assert naga_override_case("var<workgroup> arr1: array<u32, ov>; var<workgroup> arr2: array<u32, 4>; @compute @workgroup_size(64) fn used() { _ = arr1[5]; }", "_ = arr2[3];")?
+}
+
+test "memory_decorations_need_their_capability_and_the_storage_space" {
+    for (word, capability) in [("coherent", CAP_MEMORY_DECORATION_COHERENT), ("volatile", CAP_MEMORY_DECORATION_VOLATILE)] {
+        let src = "struct S { x: u32 } @group(0) @binding(0) @$word var<storage, read_write> buf: S;"
+        assert naga_refusal_of(src, 0, .None)?.contains("`@$word` requires the MEMORY_DECORATION_")
+        assert naga_refusal_of(src, capability, .None)? == ""
+    }
+    let both = CAP_MEMORY_DECORATION_COHERENT | CAP_MEMORY_DECORATION_VOLATILE
+    assert naga_refusal_of("@coherent var<workgroup> wg: array<u32, 4>;", both, .None)?.contains("are only valid for variables in the `storage` address space")
+}
+
+test "bad_texture_dimensions_level" {
+    for (level, good) in [("true", false), ("1.0", false), ("1", true), ("1i", true)] {
+        let src = "@group(0) @binding(0) var t: texture_1d<f32>; fn f() -> u32 { return textureDimensions(t, $level); }"
+        let said = naga_refusal_of(src, CAP_ALL, .None)?
+        if good { assert said == "" } else { assert said.contains("is not an integer scalar") }
+    }
+}
+
+test "incompatible_interpolation_and_sampling_types" {
+    for interpolation in ["flat", "linear", "perspective"] {
+        for sampling in ["", ", either", ", first", ", sample", ", center", ", centroid"] {
+            let good = sampling == "" || if interpolation == "flat" { sampling == ", first" || sampling == ", either" } else { sampling == ", center" || sampling == ", centroid" || sampling == ", sample" }
+            let ty = if interpolation == "flat" { "u32" } else { "f32" }
+            let src = "struct V { @location(0) @interpolate($interpolation$sampling) m: $ty, } @fragment fn main(input: V) {}"
+            let said = naga_refusal_of(src, CAP_ALL, .None)?
+            if good { assert said == "" } else { assert said.contains("Cannot combine ") && said.contains(" sample type") }
+        }
+    }
+}
+
+priv fn naga_matrices(shapes: [(u32, u32, u32)], ab: Scalar, c: Scalar) -> Option<Vec<CooperativeConfiguration>> {
+    let out: Vec<CooperativeConfiguration> = []
+    for (m, n, k) in shapes { out.push(CooperativeConfiguration { m, n, k, ab_scalar: ab, c_scalar: c }) }
+    .Some(move out)
+}
+
+priv fn naga_with_matrices(body: str, move matrices: Option<Vec<CooperativeConfiguration>>) -> str fails { bnaga.wgsl.Error } {
+    let src = "enable f16; enable wgpu_cooperative_matrix; @compute @workgroup_size(32) fn main() { $body }"
+    naga_refusal_of(src, CAP_COOPERATIVE_MATRIX | CAP_SHADER_FLOAT16, move matrices)?
+}
+
+priv fn naga_multiply_add(a: str, b: str, c: str) -> str { "var a: $a; var b: $b; var c: $c; c = coopMultiplyAdd(a, b, c);" }
+
+test "cooperative_matrix_configurations_come_from_the_caller" {
+    let rectangular: [(u32, u32, u32); 1] = [(8, 16, 16)]
+    let unsupported = "cooperative matrix"
+    assert naga_with_matrices("var a: coop_mat16x8<f32, A>;", .None)? == ""
+    assert naga_with_matrices("var a: coop_mat8x8<f32, A>;", .Some([]))?.contains(unsupported)
+    for ty in ["coop_mat16x8<f16, A>", "coop_mat16x16<f16, B>", "coop_mat16x8<f32, C>"] {
+        assert naga_with_matrices("var a: $ty;", naga_matrices(rectangular, F16, F32))? == ""
+    }
+    for ty in ["coop_mat8x16<f16, A>", "coop_mat16x16<f16, A>", "coop_mat16x8<f32, A>", "coop_mat16x8<f16, C>"] {
+        assert naga_with_matrices("var a: $ty;", naga_matrices(rectangular, F16, F32))?.contains(unsupported)
+    }
+    let multiply = naga_multiply_add("coop_mat16x8<f16, A>", "coop_mat16x16<f16, B>", "coop_mat16x8<f32, C>")
+    assert naga_with_matrices(multiply, naga_matrices(rectangular, F16, F32))? == ""
+    let others: [(u32, u32, u32); 3] = [(8, 8, 16), (16, 16, 16), (8, 16, 8)]
+    assert naga_with_matrices(multiply, naga_matrices(others, F16, F32))?.contains("not one supported configuration")
+    let load = "var data: array<f32, 256>; let a = coopLoad<coop_mat16x8<f16, A>>(&data[0]);"
+    assert naga_with_matrices(load, naga_matrices(rectangular, F16, F32))? != ""
+    let square: [(u32, u32, u32); 1] = [(8, 8, 8)]
+    let same = naga_multiply_add("coop_mat8x8<f16, A>", "coop_mat8x8<f16, B>", "coop_mat8x8<f16, C>")
+    assert naga_with_matrices(same, naga_matrices(square, F16, F16))? == ""
+}
+
+test "inlined_size" {
+    // Each `levelN` calls `levelN-1` twice, so the inlined size of `level63` is more than 2^64.
+    let source = "fn level0(p: ptr<function, f32>) { *p += 1.0; }\n"
+    for i in 1..64 {
+        let prev = i - 1
+        source = "${source}fn level$i(p: ptr<function, f32>) { level$prev(p); level$prev(p); }\n"
+    }
+    source = "${source}@compute @workgroup_size(1) fn small() { var x = 0.0; level4(&x); }\n"
+    source = "${source}@compute @workgroup_size(1) fn big() { var x = 0.0; level63(&x); }\n"
+    let m = parse_str(source)?
+    let info = validate(m, ValidationOptions {})?
+    assert m.entry_points[0].name == "small"
+    assert info.entry_points[0].inlined_size <= MAX_INLINED_FUNCTION_SIZE
+    assert info.entry_points[1].inlined_size > MAX_INLINED_FUNCTION_SIZE
+}

@@ -1,0 +1,72 @@
+/// For programs that use Vulkan, Direct3D 12 or OpenGL themselves beside this: bringing in what they made, and getting at what
+/// is behind the things of this package. The functions that go between a native object and what is here called the hal's are
+/// in `bgpu_hal.vulkan`, `bgpu_hal.dx12` and `bgpu_hal.gles`.
+///
+/// Nothing of it is checked, which is why it all needs `std.Unsafe`. What is brought in must be what it is said to be. What is
+/// given stays the package's: it must not be destroyed, and has to be left as it was found.
+namespace bgpu
+
+/// An instance of one API that was made by other means.
+pub fn Instance.from_hal(move raw: bgpu_hal.Instance) -> Instance needs { std.Unsafe } { Instance { core: bgpu_core.Instance.from_hal(move raw) } }
+
+/// An adapter that the hal found, taken as it is.
+pub fn Instance.create_adapter_from_hal(i: Instance, move raw: bgpu_hal.ExposedAdapter) -> Adapter needs { std.Unsafe } { Adapter { core: i.core.create_adapter_from_hal(move raw) } }
+
+/// Makes a device of one that was opened on this adapter with the features and limits of `desc`.
+pub fn Adapter.create_device_from_hal(a: Adapter, move raw: bgpu_hal.OpenDevice, desc: bgpu_types.DeviceDescriptor) -> Device needs { Gpu, std.Log, std.Unsafe } fails { Error } {
+    Device { core: try { a.core.create_device_from_hal(move raw, desc)? } catch { e => fail Error { kind: .Unavailable, message: e.text() } } }
+}
+
+/// A surface that the hal made: of a visual, a surface handle or a swap chain panel (`bgpu_hal.dx12`), a layer of Metal's
+/// (`bgpu_hal.metal`), or a screen without a window system (`bgpu_hal.vulkan`).
+pub fn Instance.create_surface_from_hal(i: Instance, move raw: bgpu_hal.Surface) -> Surface needs { std.Unsafe } { Surface { core: i.core.create_surface_from_hal(move raw) } }
+
+/// Runs `f` with what is behind an instance. It must not use the instance itself.
+pub fn Instance.with_hal<R>(i: Instance, f: |mut bgpu_core.InstanceState| -> R from { f }) -> R needs { std.Unsafe } { i.core.with_hal(f) }
+pub fn Adapter.as_hal(a: Adapter) -> view bgpu_hal.Adapter from { a } needs { std.Unsafe } { a.core.as_hal() }
+/// Runs `f` with what is behind a device: the hal's device and queue are in its `gear`. It must not use the device itself.
+pub fn Device.with_hal<R>(d: Device, f: |mut bgpu_core.Locked| -> R from { f }) -> R needs { std.Unsafe } { d.core.with_hal(f) }
+/// Runs `f` with what is behind a surface. It must not use the surface itself.
+pub fn Surface.with_hal<R>(s: Surface, f: |mut bgpu_core.SurfaceState| -> R from { f }) -> R needs { std.Unsafe } { s.core.with_hal(f) }
+
+/// What is behind a buffer, or `.None` if it has nothing: it was made with an error, was destroyed or let go of. So for the
+/// others.
+pub fn Device.buffer_as_hal(d: Device, buffer: Buffer) -> Option<bgpu_hal.Buffer> needs { std.Unsafe } { d.core.buffer_as_hal(buffer.id) }
+pub fn Device.texture_as_hal(d: Device, texture: Texture) -> Option<bgpu_hal.Texture> needs { std.Unsafe } { d.core.texture_as_hal(texture.id) }
+pub fn Device.view_as_hal(d: Device, v: TextureView) -> Option<bgpu_hal.TextureView> needs { std.Unsafe } { d.core.view_as_hal(v.id) }
+pub fn Device.blas_as_hal(d: Device, blas: Blas) -> Option<bgpu_hal.AccelerationStructure> needs { std.Unsafe } { d.core.blas_as_hal(blas.id) }
+pub fn Device.tlas_as_hal(d: Device, tlas: Tlas) -> Option<bgpu_hal.AccelerationStructure> needs { std.Unsafe } { d.core.tlas_as_hal(tlas.id) }
+
+/// Lets native commands be written to an encoder, until [[CommandEncoder.finish]]: the answer is its place in the
+/// `gear.encoders` of [[Device.with_hal]], or `.None` if it cannot record. It takes no other commands then: to mix them
+/// stops the program.
+pub fn CommandEncoder.open_hal(mut e: CommandEncoder) -> Option<u64> needs { Gpu, std.Log, std.Unsafe } { e.core.open_hal() }
+
+/// Says that native commands of this encoder build these structures, the bottom level ones before the top level ones that have
+/// them. What a top level one has must be kept until it is not used any more.
+pub fn CommandEncoder.mark_acceleration_structures_built(mut e: CommandEncoder, blases: [Blas], tlases: [Tlas]) needs { std.Log, std.Unsafe } {
+    let bottom: Vec<bgpu_core.BlasId> = [b.id for b in blases]
+    let top: Vec<bgpu_core.TlasId> = [t.id for t in tlases]
+    e.core.mark_acceleration_structures_built(bottom, top)
+}
+
+/// Makes a buffer of one that the hal has, of `desc.size` bytes, a multiple of 4 and not 0, all of them written.
+pub fn Device.create_buffer_from_hal(d: Device, raw: bgpu_hal.Buffer, desc: bgpu_types.BufferDescriptor) -> Buffer needs { Gpu, std.Log, std.Unsafe } {
+    let id = d.core.create_buffer_from_hal(raw, desc)
+    d.check()
+    Buffer { id, size: desc.size, usage: desc.usage }
+}
+
+/// Makes a texture of one that the hal has, which is in the state `initial_state` (`TextureUses` bits). Unless it
+/// `is_written`, it has to be written before it is read.
+pub fn Device.create_texture_from_hal(d: Device, raw: bgpu_hal.Texture, desc: bgpu_types.TextureDescriptor, initial_state: u32, is_written: bool) -> Texture needs { Gpu, std.Unsafe } {
+    let id = d.core.create_texture_from_hal(raw, desc, initial_state, is_written)
+    d.check()
+    texture_handle(id, desc)
+}
+
+/// Takes all of a texture as written, which it must be, so that it is never filled with zeros.
+pub fn Device.mark_externally_initialized(d: Device, texture: Texture) needs { Gpu, std.Unsafe } {
+    d.core.mark_texture_externally_initialized(texture.id)
+    d.check()
+}

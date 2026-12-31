@@ -1,0 +1,160 @@
+/// Fences. OpenGL has a new object for each point to wait for, so a fence is a list of them with the value of each.
+namespace bgpu_hal.gles
+
+@derive(Copy) priv struct Pending { sync: bgpu_gl.Sync, value: u64 }
+
+struct FenceState {
+    last_completed: u64 = 0
+    /// In the order of their values.
+    pending: Vec<Pending> = []
+}
+
+/// Takes the fence out of the table, for it to be changed and put back while the table is locked. Only who has the context may
+/// touch the objects in it.
+priv fn take_fence(mut t: bgpu_hal.Slab<FenceState>, fence: bgpu_hal.Fence) -> FenceState {
+    let nothing: Option<FenceState> = .None
+    if fence.entry == 0 || fence.entry.to_u64() > t.items.len() { return FenceState {} }
+    std.mem.replace(mut t.items[fence.entry.to_u64() - 1], move nothing) ?? FenceState {}
+}
+priv fn put_fence(mut t: bgpu_hal.Slab<FenceState>, fence: bgpu_hal.Fence, move s: FenceState) { t.items[fence.entry.to_u64() - 1] = .Some(move s) }
+
+fn Device.create_fence(d: Device) -> bgpu_hal.Fence {
+    bgpu_hal.Fence { entry: std.sync.Shared.with_mutex(d.fences, |mut t: bgpu_hal.Slab<FenceState>| -> u32 { t.insert(FenceState {}) }) }
+}
+
+fn Device.destroy_fence(d: Device, fence: bgpu_hal.Fence) needs { bgpu_hal.Gpu } {
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    let old = std.sync.Shared.with_mutex(d.fences, |mut t: bgpu_hal.Slab<FenceState>| -> Option<FenceState> { t.remove(fence.entry) })
+    if old is .Some(s) { for p in s.pending { c.gl.delete_sync(p.sync) } }
+}
+
+/// Sets the fence to `value` when all that was submitted so far is done.
+fn signal_fence(all: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>>, c: Common, fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    if c.options.fence_behavior is .AutoFinish {
+        // The caller of this option waits in its own way.
+        std.sync.Shared.with_mutex(all, |mut t: bgpu_hal.Slab<FenceState>| {
+            let s = take_fence(mut t, fence)
+            s.last_completed = value
+            put_fence(mut t, fence, move s)
+        })
+        return
+    }
+    let sync = c.gl.fence_sync(bgpu_gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+    if sync.raw == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    std.sync.Shared.with_mutex(all, |mut t: bgpu_hal.Slab<FenceState>| {
+        let s = take_fence(mut t, fence)
+        s.pending.push(Pending { sync, value })
+        put_fence(mut t, fence, move s)
+    })
+}
+
+priv fn Common.is_signaled(c: Common, sync: bgpu_gl.Sync) -> bool needs { bgpu_hal.Gpu } {
+    let status: [i32; 1] = [0]
+    let length: [i32; 1] = [0]
+    c.gl.get_synciv(sync, bgpu_gl.SYNC_STATUS, 1, mut length, mut status)
+    status[0] == bgpu_gl.SIGNALED.to_i32()
+}
+
+/// The value the GPU has reached. The context is current.
+priv fn FenceState.latest(mut s: FenceState, c: Common) -> u64 needs { bgpu_hal.Gpu } {
+    if c.options.fence_behavior is .AutoFinish { return s.last_completed }
+    for p in s.pending {
+        if p.value <= s.last_completed { continue }
+        // They are reached in order.
+        if !c.is_signaled(p.sync) { break }
+        s.last_completed = p.value
+    }
+    s.last_completed
+}
+
+/// The first object that says that `value` was reached.
+priv fn FenceState.first_of(s: FenceState, value: u64) -> Option<Pending> {
+    for p in s.pending { if p.value >= value { return .Some(p) } }
+    .None
+}
+
+/// Deletes the objects of values that were reached.
+fn maintain_fence(all: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>>, c: Common, fence: bgpu_hal.Fence) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(all, |mut t: bgpu_hal.Slab<FenceState>| {
+        let s = take_fence(mut t, fence)
+        let latest = s.latest(c)
+        for p in s.pending { if p.value <= latest { c.gl.delete_sync(p.sync) } }
+        s.pending.retain(|p: Pending| -> bool { p.value > latest })
+        put_fence(mut t, fence, move s)
+    })
+}
+
+fn Device.get_fence_value(d: Device, fence: bgpu_hal.Fence) -> u64 needs { bgpu_hal.Gpu } {
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    std.sync.Shared.with_mutex(d.fences, |mut t: bgpu_hal.Slab<FenceState>| -> u64 {
+        let s = take_fence(mut t, fence)
+        let latest = s.latest(c)
+        put_fence(mut t, fence, move s)
+        latest
+    })
+}
+
+/// The most that every version takes, in nanoseconds.
+priv const LONGEST_WAIT: i64 = 0x7FFF_FFFF
+
+fn Device.wait(d: Device, fence: bgpu_hal.Fence, value: u64, timeout: Option<std.time.Duration>) -> bool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let reached = std.sync.Shared.with_mutex(d.fences, |mut t: bgpu_hal.Slab<FenceState>| -> u64 {
+        let s = take_fence(mut t, fence)
+        let last = s.last_completed
+        put_fence(mut t, fence, move s)
+        last
+    })
+    if reached >= value { return true }
+    let c = d.base()
+    if c.options.fence_behavior is .AutoFinish { return false }
+    let left: Option<i64> = if timeout is .Some(t) { .Some(std.num.max(t.ns, 0)) } else { .None }
+    loop {
+        let now = if left is .Some(n) { std.num.min(n, LONGEST_WAIT) } else { LONGEST_WAIT }
+        // Others get the context between one wait and the next.
+        match d.wait_once(fence, value, now)? {
+            .Reached => return true,
+            .Never => return false,
+            .NotYet => (),
+        }
+        if left is .Some(n) {
+            if n <= now { return false }
+            left = .Some(n - now)
+        }
+    }
+}
+
+/// What one wait came to. `Never` if nothing that was submitted will reach the value.
+@derive(Copy) priv enum Waited { Reached, NotYet, Never }
+
+priv fn Device.wait_once(d: Device, fence: bgpu_hal.Fence, value: u64, ns: i64) -> Waited needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    let found = std.sync.Shared.with_mutex(d.fences, |mut t: bgpu_hal.Slab<FenceState>| -> Option<Pending> {
+        let s = take_fence(mut t, fence)
+        let p: Option<Pending> = if s.last_completed >= value { .Some(Pending { sync: bgpu_gl.Sync {}, value: s.last_completed }) } else { s.first_of(value) }
+        put_fence(mut t, fence, move s)
+        p
+    })
+    let .Some(p) = found else {
+        std.Log.warn("Tried to wait for $value but that value has not been signalled yet")
+        return .Never
+    }
+    if p.sync.raw == 0 { return .Reached }
+    let status = c.gl.client_wait_sync(p.sync, bgpu_gl.SYNC_FLUSH_COMMANDS_BIT, ns.to_u64())
+    if status == bgpu_gl.TIMEOUT_EXPIRED { return .NotYet }
+    if status != bgpu_gl.ALREADY_SIGNALED && status != bgpu_gl.CONDITION_SATISFIED {
+        std.Log.error("Waiting for a fence failed: 0x${hex(status)}")
+        fail bgpu_hal.DeviceError.Lost
+    }
+    std.sync.Shared.with_mutex(d.fences, |mut t: bgpu_hal.Slab<FenceState>| {
+        let s = take_fence(mut t, fence)
+        s.last_completed = std.num.max(s.last_completed, p.value)
+        put_fence(mut t, fence, move s)
+    })
+    .Reached
+}

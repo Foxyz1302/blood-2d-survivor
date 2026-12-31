@@ -1,0 +1,120 @@
+/// Physical devices: how one is asked for and what it says about itself.
+namespace bgpu_types
+
+@derive(Copy, Eq, Hash) pub struct QueueFamilyInfo {
+    /// `QueueFlags` bits.
+    pub capabilities: u32
+    pub num_queues: u32
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum FeatureLevel { Core, Compatibility }
+pub fn FeatureLevel.default() -> FeatureLevel { .Core }
+
+@derive(Copy) pub struct RequestAdapterOptions<S> {
+    pub power_preference: PowerPreference = .None
+    pub force_fallback_adapter: bool = false
+    pub compatible_surface: Option<S> = .None
+    pub apply_limit_buckets: bool = false
+}
+
+pub fn RequestAdapterOptions.default<S>() -> RequestAdapterOptions<S> { RequestAdapterOptions {} }
+
+@derive(Copy, Eq, Hash, Show) pub enum PowerPreference { None, LowPower, HighPerformance }
+pub fn PowerPreference.default() -> PowerPreference { PowerPreference.None }
+
+pub fn PowerPreference.from_env() -> Option<PowerPreference> needs { std.sys.Env } {
+    let v = env_lower("WGPU_POWER_PREF")?
+    if v == "low" { return .Some(.LowPower) }
+    if v == "high" { return .Some(.HighPerformance) }
+    if v == "none" { return .Some(PowerPreference.None) }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum DeviceType { Other, IntegratedGpu, DiscreteGpu, VirtualGpu, Cpu }
+
+/// The values of the bucket an adapter was put in, before they were lowered to it.
+@derive(Eq) pub struct AdapterLimitBucketInfo {
+    pub name: str
+    pub raw_limits: Limits
+    pub raw_features: Features
+    pub raw_subgroup_min_size: u32
+    pub raw_subgroup_max_size: u32
+}
+
+pub struct AdapterInfo {
+    pub name: str = ""
+    pub vendor: u32 = 0
+    pub device: u32 = 0
+    pub device_type: DeviceType
+    pub device_pci_bus_id: str = ""
+    pub driver: str = ""
+    pub driver_info: str = ""
+    pub backend: Backend
+    pub subgroup_min_size: u32 = 4
+    pub subgroup_max_size: u32 = 128
+    pub transient_saves_memory: Option<bool> = .None
+    pub queue_families: Vec<QueueFamilyInfo> = []
+    pub limit_bucket: Option<AdapterLimitBucketInfo> = .None
+}
+
+pub fn AdapterInfo.new(device_type: DeviceType, backend: Backend) -> AdapterInfo { AdapterInfo { device_type, backend } }
+
+@derive(Copy, Eq, Hash, Show) pub enum CooperativeScalarType { F32, F16, I32, U32 }
+
+@derive(Copy, Eq, Hash) pub struct CooperativeMatrixProperties {
+    pub m_size: u32
+    pub n_size: u32
+    pub k_size: u32
+    pub ab_type: CooperativeScalarType
+    pub cr_type: CooperativeScalarType
+    pub saturating_accumulation: bool
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum RayTracingInvocationReorderMode { None, Reorder }
+pub fn RayTracingInvocationReorderMode.default() -> RayTracingInvocationReorderMode { RayTracingInvocationReorderMode.None }
+
+/// The `Backends` fields say why each backend gave no adapter.
+@derive(Copy, Eq) pub enum RequestAdapterError {
+    NotFound {
+        active_backends: u32,
+        requested_backends: u32,
+        supported_backends: u32,
+        no_fallback_backends: u32,
+        no_adapter_backends: u32,
+        incompatible_surface_backends: u32,
+    },
+    EnvNotSet,
+}
+
+pub fn RequestAdapterError.text(e: RequestAdapterError) -> str {
+    match e {
+        .NotFound { active_backends, requested_backends, supported_backends, no_fallback_backends, no_adapter_backends, incompatible_surface_backends } => {
+            let out = std.text.Builder.from_str("No suitable graphics adapter found; ")
+            for i in 0..Backend.ALL.len() {
+                let backend = Backend.ALL[i]
+                let bit = Backends.from_backend(backend)
+                let explanation = if requested_backends & bit == 0 {
+                    "not requested"
+                } else if supported_backends & bit == 0 {
+                    "support not compiled in"
+                } else if no_adapter_backends & bit != 0 {
+                    "found no adapters"
+                } else if incompatible_surface_backends & bit != 0 {
+                    "not compatible with provided surface"
+                } else if no_fallback_backends & bit != 0 {
+                    "had no fallback adapters"
+                } else if active_backends & bit == 0 {
+                    if backend == Backend.Noop { "not explicitly enabled" } else { "drivers/libraries could not be loaded" }
+                } else {
+                    "[unknown reason]"
+                }
+                if i > 0 { out.push_str(", ") }
+                out.push_str(backend.to_str())
+                out.push_str(" ")
+                out.push_str(explanation)
+            }
+            out.finish()
+        }
+        .EnvNotSet => "WGPU_ADAPTER_NAME not set",
+    }
+}

@@ -1,0 +1,169 @@
+/// Entry points. SPIR-V passes their inputs and outputs in variables, so each becomes a function that
+/// fills in the inputs, calls the shader's, and returns the outputs.
+namespace bnaga.spv_in
+
+/// Emits everything added to `f` since `from`.
+priv fn emit(mut f: bnaga.Function, from: u32, span: bnaga.Span) {
+    let end = f.exprs.items.len().to_u32()
+    if from != end { push_to(mut f, .Emit { start: from, end }, span) }
+}
+
+priv fn push_to(mut f: bnaga.Function, s: bnaga.Stmt, span: bnaga.Span) {
+    f.body.stmts.push(s)
+    f.body.spans.push(span)
+}
+
+priv fn count(f: bnaga.Function) -> u32 { f.exprs.items.len().to_u32() }
+
+/// Drops the builtins of the output struct `ty` that no function uses, as in `gl_PerVertex`.
+priv fn drop_unused_built_ins(mut p: Parser, ty: bnaga.TypeId) fails { Error } {
+    let .Struct { members, span } = p.m.types.inner(ty) else { return }
+    let drop: Vec<bool> = []
+    let any = false
+    for i in 0..members.len {
+        let unused = false
+        if p.m.types.member(members, i).binding is .Some(.BuiltIn(b)) {
+            unused = true
+            for known in p.accessed_built_ins { if known == b { unused = false } }
+        }
+        drop.push(unused)
+        any = any || unused
+    }
+    if !any { return }
+    let start = p.m.types.members.len().to_u32()
+    for i in 0..members.len {
+        let old = p.m.types.member(members, i)
+        let binding = if drop[i.to_u64()] { Option<bnaga.Binding>.None } else { old.binding }
+        let new = bnaga.StructMember { name: old.name.clone(), ty: old.ty, binding, offset: old.offset }
+        p.m.types.members.push(new)
+    }
+    let name = p.m.types.items[ty.ix.to_u64()].name.clone()
+    if !p.m.types.replace(ty, move name, .Struct { members: bnaga.Run { start, len: members.len }, span }) {
+        fail malformed("two output structs only differ in unused builtins")
+    }
+}
+
+/// The outputs, as members of the struct to return, and the pointer to each.
+priv struct Outputs {
+    members: Vec<bnaga.StructMember> = []
+    pointers: Vec<bnaga.ExprId> = []
+    size: u32 = 0
+    align: u32 = 1
+}
+
+priv fn add_output(mut o: Outputs, move name: Option<str>, ty: bnaga.TypeId, binding: Option<bnaga.Binding>, l: bnaga.Layout, pointer: bnaga.ExprId) {
+    let offset = bnaga.round_up(l.align, o.size)
+    o.members.push(bnaga.StructMember { name, ty, binding, offset })
+    o.pointers.push(pointer)
+    o.align = std.num.max(o.align, l.align)
+    o.size = offset.wrapping_add(l.size)
+}
+
+priv fn variable_of(p: Parser, id: u32) -> u64 fails { Error } {
+    let k = p.items[at(p, id)].variable
+    if k == NONE { fail .InvalidId(id) }
+    k.to_u64()
+}
+
+priv fn add_entry_point(mut p: Parser, move e: EntryPoint, function_id: u32) fails { Error } {
+    let f = bnaga.Function { name: .Some("${e.name}_wrap") }
+    for id in e.variables {
+        let k = variable_of(p, id)?
+        let g = p.variables[k].handle
+        let .Input(given) = p.variables[k].role else { continue }
+        let argument = given.clone()
+        let span = p.m.globals[g.ix.to_u64()].span
+        let value = f.exprs.push(.FunctionArgument(f.arguments.len().to_u32()), span)
+        if argument.ty != p.m.globals[g.ix.to_u64()].ty {
+            let from = count(f)
+            value = f.exprs.push(.As { expr: value, target: bnaga.I32 }, span)
+            emit(mut f, from, span)
+        }
+        let pointer = f.exprs.push(.GlobalVariable(g), span)
+        push_to(mut f, .Store { pointer, value }, span)
+        if e.stage is .Fragment && argument.binding is .Some(b) {
+            argument.binding = .Some(b.with_default_interpolation(p.m.types.inner(argument.ty)))
+        }
+        f.arguments.push(argument)
+    }
+    // Ids from the top down stand for entry points in the call graph.
+    let own = ~p.m.entry_points.len().to_u32()
+    let function = add_call(mut p, own, function_id)
+    push_to(mut f, .Call { function, arguments: bnaga.Run {}, result: .None }, bnaga.Span {})
+
+    update_layouts(mut p)?
+    let o = Outputs {}
+    for id in e.variables {
+        let k = variable_of(p, id)?
+        let g = p.variables[k].handle
+        let .Output(given) = p.variables[k].role else { continue }
+        let r = given
+        let span = p.m.globals[g.ix.to_u64()].span
+        let pointer = f.exprs.push(.GlobalVariable(g), span)
+        drop_unused_built_ins(mut p, r.ty)?
+        let inner = p.m.types.inner(r.ty)
+        let interpolates = e.stage is .Vertex
+        let .Struct { members, .. } = inner else {
+            let binding = r.binding
+            if interpolates && binding is .Some(b) { binding = .Some(b.with_default_interpolation(inner)) }
+            add_output(mut o, .None, r.ty, binding, layout(p, r.ty), pointer)
+            continue
+        }
+        for i in 0..members.len {
+            let m = p.m.types.member(members, i)
+            let .Some(b) = m.binding else { continue }
+            let binding = if interpolates { b.with_default_interpolation(p.m.types.inner(m.ty)) } else { b }
+            let part = f.exprs.push(.AccessIndex { base: pointer, index: i }, span)
+            add_output(mut o, m.name.clone(), m.ty, .Some(binding), layout(p, m.ty), part)
+        }
+    }
+    if p.o.adjust_coordinate_space {
+        for i in 0..o.members.len() {
+            if !(o.members[i].binding is .Some(.BuiltIn(.Position { .. }))) { continue }
+            let from = count(f)
+            let span = f.exprs.span(o.pointers[i])
+            let y = f.exprs.push(.AccessIndex { base: o.pointers[i], index: 1 }, span)
+            let loaded = f.exprs.push(.Load { pointer: y }, span)
+            let negated = f.exprs.push(.Unary { op: .Negate, expr: loaded }, span)
+            emit(mut f, from, span)
+            push_to(mut f, .Store { pointer: y, value: negated }, span)
+        }
+    }
+    return_outputs(mut p, mut f, move o)
+    let root: Vec<u32> = [i.to_u32() for i in 0..f.body.stmts.len()]
+    f.body.lists.append_copy(root)
+    f.body.root = bnaga.Run { start: 0, len: root.len().to_u32() }
+    let EntryPoint { stage, name, early_depth_test, workgroup_size, .. } = e
+    p.m.entry_points.push(bnaga.EntryPoint {
+        name, stage, early_depth_test, workgroup_size, workgroup_overrides: .None, function: f, mesh_info: .None, task_payload: .None,
+        incoming_ray_payload: .None,
+    })
+}
+
+/// Loads the outputs and returns them, in a struct if there are several.
+priv fn return_outputs(mut p: Parser, mut f: bnaga.Function, move o: Outputs) {
+    let Outputs { members, pointers, size, align } = o
+    if members.is_empty() { return }
+    let from = count(f)
+    let values: Vec<bnaga.ExprId> = []
+    for pointer in pointers {
+        let span = f.exprs.span(pointer)
+        values.push(f.exprs.push(.Load { pointer }, span))
+    }
+    let span = f.exprs.span(values[0])
+    if members.len() == 1 {
+        emit(mut f, from, span)
+        push_to(mut f, .Return { value: .Some(values[0]) }, span)
+        f.result = .Some(bnaga.FunctionResult { ty: members[0].ty, binding: members[0].binding })
+        return
+    }
+    let start = p.m.types.members.len().to_u32()
+    let len = members.len().to_u32()
+    for m in move members { p.m.types.members.push(m) }
+    let ty = p.m.types.insert(.None, .Struct { members: bnaga.Run { start, len }, span: bnaga.round_up(align, size) }, span)
+    let components = f.exprs.list(values)
+    let x = f.exprs.push(.Compose { ty, components }, span)
+    emit(mut f, from, span)
+    push_to(mut f, .Return { value: .Some(x) }, span)
+    f.result = .Some(bnaga.FunctionResult { ty, binding: .None })
+}

@@ -1,0 +1,238 @@
+/// IR types. Each distinct type is stored once, so two types are equal when their ids are.
+namespace bnaga
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum VectorSize { Bi, Tri, Quad }
+
+pub fn VectorSize.count(s: VectorSize) -> u32 {
+    match s { .Bi => 2, .Tri => 3, .Quad => 4 }
+}
+
+pub fn VectorSize.from_count(n: u32) -> VectorSize {
+    match n { 2 => .Bi, 3 => .Tri, _ => .Quad }
+}
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum CooperativeSize { Eight, Sixteen }
+
+pub fn CooperativeSize.count(s: CooperativeSize) -> u32 { if s is .Eight { 8 } else { 16 } }
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum CooperativeRole { A, B, C }
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum ScalarKind { Sint, Uint, Float, Bool, AbstractInt, AbstractFloat }
+
+/// A number type; `width` is in bytes.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub struct Scalar {
+    pub kind: ScalarKind
+    pub width: u8
+}
+
+pub const I16: Scalar = Scalar { kind: .Sint, width: 2 }
+pub const U16: Scalar = Scalar { kind: .Uint, width: 2 }
+pub const I32: Scalar = Scalar { kind: .Sint, width: 4 }
+pub const U32: Scalar = Scalar { kind: .Uint, width: 4 }
+pub const I64: Scalar = Scalar { kind: .Sint, width: 8 }
+pub const U64: Scalar = Scalar { kind: .Uint, width: 8 }
+pub const F16: Scalar = Scalar { kind: .Float, width: 2 }
+pub const F32: Scalar = Scalar { kind: .Float, width: 4 }
+pub const F64: Scalar = Scalar { kind: .Float, width: 8 }
+pub const BOOL: Scalar = Scalar { kind: .Bool, width: 1 }
+pub const ABSTRACT_INT: Scalar = Scalar { kind: .AbstractInt, width: 8 }
+pub const ABSTRACT_FLOAT: Scalar = Scalar { kind: .AbstractFloat, width: 8 }
+
+pub fn Scalar.is_abstract(s: Scalar) -> bool { s.kind is .AbstractInt | .AbstractFloat }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ArraySize {
+    Constant(u32)
+    /// Set by an override once the pipeline is created.
+    Pending(OverrideId)
+    Dynamic
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ImageDimension { D1, D2, D3, Cube }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum StorageFormat {
+    R8Unorm
+    R8Snorm
+    R8Uint
+    R8Sint
+    R16Uint
+    R16Sint
+    R16Float
+    Rg8Unorm
+    Rg8Snorm
+    Rg8Uint
+    Rg8Sint
+    R32Uint
+    R32Sint
+    R32Float
+    Rg16Uint
+    Rg16Sint
+    Rg16Float
+    Rgba8Unorm
+    Rgba8Snorm
+    Rgba8Uint
+    Rgba8Sint
+    Bgra8Unorm
+    Rgb10a2Uint
+    Rgb10a2Unorm
+    Rg11b10Ufloat
+    R64Uint
+    Rg32Uint
+    Rg32Sint
+    Rg32Float
+    Rgba16Uint
+    Rgba16Sint
+    Rgba16Float
+    Rgba32Uint
+    Rgba32Sint
+    Rgba32Float
+    R16Unorm
+    R16Snorm
+    Rg16Unorm
+    Rg16Snorm
+    Rgba16Unorm
+    Rgba16Snorm
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ImageClass {
+    Sampled { kind: ScalarKind, multi: bool }
+    Depth { multi: bool }
+    External
+    Storage { format: StorageFormat, access: u32 }
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct StructMember {
+    pub name: Option<str>
+    pub ty: TypeId
+    pub binding: Option<Binding>
+    pub offset: u32
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum TypeInner {
+    Scalar(Scalar)
+    Vector { size: VectorSize, scalar: Scalar }
+    Matrix { columns: VectorSize, rows: VectorSize, scalar: Scalar }
+    CooperativeMatrix { columns: CooperativeSize, rows: CooperativeSize, scalar: Scalar, role: CooperativeRole }
+    Atomic(Scalar)
+    Pointer { base: TypeId, space: AddressSpace }
+    /// A pointer to a scalar or vector that needs no type of its own.
+    ValuePointer { size: Option<VectorSize>, scalar: Scalar, space: AddressSpace }
+    Array { base: TypeId, size: ArraySize, stride: u32 }
+    /// `members` lie in [[Types]]`.members`; `span` is the size in bytes.
+    Struct { members: Run, span: u32 }
+    Image { dim: ImageDimension, arrayed: bool, class: ImageClass }
+    Sampler { comparison: bool }
+    AccelerationStructure { vertex_return: bool }
+    RayQuery { vertex_return: bool }
+    HitObject
+    BindingArray { base: TypeId, size: ArraySize }
+}
+
+@derive(Eq, Show)
+pub struct Type {
+    pub name: Option<str>
+    pub inner: TypeInner
+}
+
+/// Every type of a module, each once.
+pub struct Types {
+    pub items: Vec<Type> = []
+    pub spans: Vec<Span> = []
+    pub members: Vec<StructMember> = []
+    /// Each type packed, end to end: equal types pack to equal bytes.
+    priv keys: Vec<u8> = []
+    priv key_ends: Vec<u64> = []
+    /// Open addressing from a key's hash: a type index plus one, or 0.
+    priv slots: Vec<u32> = []
+}
+
+@inline
+pub fn Types.inner(t: Types, id: TypeId) -> TypeInner { t.items[id.ix.to_u64()].inner }
+
+pub fn Types.member(t: Types, members: Run, i: u32) -> view StructMember { t.members[(members.start + i).to_u64()] }
+
+priv fn Types.key(t: Types, i: u64) -> [u8] from { t } {
+    let start: u64 = if i == 0 { 0 } else { t.key_ends[i - 1] }
+    t.keys.view_of()[start..t.key_ends[i]]
+}
+
+/// The id of this type, which is added if it is new. A new struct's members must be the last ones
+/// in `members`; they are dropped again when the struct turns out to exist.
+pub fn Types.insert(mut t: Types, move name: Option<str>, inner: TypeInner, span: Span) -> TypeId {
+    let start = t.keys.len()
+    pack_type(t, name, inner, mut t.keys)
+    if (t.items.len() + 1) * 2 > t.slots.len() { t.rehash(std.num.max(t.slots.len() * 2, 64)) }
+    let at = t.place(start)
+    if t.slots[at] != 0 {
+        t.keys.truncate(start)
+        if inner is .Struct { members, .. } { t.members.truncate(members.start.to_u64()) }
+        return TypeId { ix: t.slots[at] - 1 }
+    }
+    t.items.push(Type { name, inner })
+    t.spans.push(span)
+    t.key_ends.push(t.keys.len())
+    t.slots[at] = t.items.len().to_u32()
+    TypeId { ix: (t.items.len() - 1).to_u32() }
+}
+
+/// Makes the hash table anew with `size` slots, a power of two.
+priv fn Types.rehash(mut t: Types, size: u64) {
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    for i in 0..t.items.len() {
+        let hash: u64 = 0xCBF2_9CE4_8422_2325
+        for c in t.key(i) { hash = (hash ^ c.to_u64()).wrapping_mul(0x100_0000_01B3) }
+        let at = (hash ^ (hash >> 32)) & (size - 1)
+        while slots[at] != 0 { at = (at + 1) & (size - 1) }
+        slots[at] = i.to_u32() + 1
+    }
+    t.slots = slots
+}
+
+/// Where `t.keys[start..]`, the key of a type, is in `slots`, or where it would go.
+priv fn Types.place(t: Types, start: u64) -> u64 {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for i in start..t.keys.len() { hash = (hash ^ t.keys[i].to_u64()).wrapping_mul(0x100_0000_01B3) }
+    let mask = t.slots.len() - 1
+    let at = (hash ^ (hash >> 32)) & mask
+    while t.slots[at] != 0 && !t.key((t.slots[at] - 1).to_u64()).eq(t.keys.view_of()[start..]) { at = (at + 1) & mask }
+    at
+}
+
+/// The type `inner` without a name, if the module has it already.
+pub fn Types.find(mut t: Types, inner: TypeInner) -> Option<TypeId> {
+    if t.items.is_empty() { return .None }
+    let start = t.keys.len()
+    pack_type(t, .None, inner, mut t.keys)
+    let old = t.slots[t.place(start)]
+    t.keys.truncate(start)
+    if old == 0 { .None } else { .Some(TypeId { ix: old - 1 }) }
+}
+
+/// Puts another type in the place of `id`. False if the module has that type already, and then
+/// nothing changes. A struct's members must be the last ones in `members`, as for [[Types.insert]].
+pub fn Types.replace(mut t: Types, id: TypeId, move name: Option<str>, inner: TypeInner) -> bool {
+    let before = t.items.len().to_u32()
+    let new = t.insert(move name, inner, Span {})
+    if new.ix != before { return false }
+    let Type { name: moved_name, inner: moved_inner } = try { t.items.pop()? } catch { std.NotFound { .. } => return false }
+    t.spans.truncate(t.items.len())
+    t.items[id.ix.to_u64()] = Type { name: moved_name, inner: moved_inner }
+    t.keys.clear()
+    t.key_ends.clear()
+    for i in 0..t.items.len() {
+        pack_type(t, t.items[i].name, t.items[i].inner, mut t.keys)
+        t.key_ends.push(t.keys.len())
+    }
+    t.rehash(t.slots.len())
+    true
+}

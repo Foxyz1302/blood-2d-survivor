@@ -1,0 +1,277 @@
+/// Surfaces: the part of a window that Vulkan draws on.
+namespace bgpu_hal.vulkan
+
+/// Several threads may use it at once. `swapchain` and `dxgi` hold one once it is configured, and none before.
+linear struct Surface {
+    /// Null if it presents through DXGI.
+    raw: bgpu_vk.SurfaceKHR
+    functor: bgpu_vk.KhrSurfaceInstance
+    instance: InstanceShared
+    swapchain: std.sync.Mutex<Vec<Swapchain>>
+    /// Where DXGI shows it.
+    target: Option<bgpu_hal.dxgi.Target>
+    dxgi: std.sync.Mutex<DxgiState>
+    /// `.None` where Windows does not know the window.
+    hdr: std.sync.Mutex<Option<bgpu_hal.dxgi.HdrSource>>
+    /// Structs for the next swapchain, or null.
+    next_chain: std.sync.Mutex<bgpu_vk.Ptr>
+}
+
+linear struct DxgiState { swapchain: Vec<DxgiSwapchain>, composition: Option<bgpu_hal.dxgi.Composition> = .None }
+
+fn Surface.close(move s: Surface) needs { bgpu_hal.Gpu } {
+    let Surface { raw, functor, swapchain, dxgi, hdr, next_chain, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move next_chain)
+    let left = std.sync.Mutex.into_inner(move swapchain)
+    left.drain_with(|move x: Swapchain| { Swapchain.close(move x) })
+    let DxgiState { swapchain: other, composition } = std.sync.Mutex.into_inner(move dxgi)
+    provide { std.Log.Null } { release_dxgi(move other) }
+    if composition is .Some(c) { c.release() }
+    if std.sync.Mutex.into_inner(move hdr) is .Some(h) { h.release() }
+    if raw.raw != 0 { functor.destroy_surface(raw) }
+}
+
+/// Waits for what still uses the swapchain, and closes it.
+priv fn release_dxgi(move all: Vec<DxgiSwapchain>) needs { bgpu_hal.Gpu, std.Log } {
+    if all.len() > 0 { all[0].release_resources() }
+    all.drain_with(|move x: DxgiSwapchain| { DxgiSwapchain.close(move x) })
+}
+
+@cold priv fn missing(extension: str) -> bgpu_hal.InstanceError { bgpu_hal.InstanceError { message: "Vulkan driver does not support $extension" } }
+@cold fn surface_failed(what: str, e: bgpu_vk.Error) -> bgpu_hal.InstanceError {
+    let name = e.result.name()
+    bgpu_hal.InstanceError { message: "$what failed: $name" }
+}
+
+/// Fails unless the instance has the extension for this kind of window.
+fn Instance.require(i: Instance, extension: str) fails { bgpu_hal.InstanceError } { if !i.extensions.contains(extension) { fail missing(extension) } }
+
+fn Instance.create_surface(i: Instance, display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let target: Option<bgpu_hal.dxgi.Target> = .None
+    let hdr: Option<bgpu_hal.dxgi.HdrSource> = .None
+    if window is .Win32 { hwnd, .. } {
+        hdr = .Some(bgpu_hal.dxgi.HdrSource { hwnd })
+        if i.shared.swapchain_kind is .DxgiFromHwnd { target = .Some(.Window(hwnd)) }
+        if i.shared.swapchain_kind is .DxgiFromVisual { target = .Some(.Visual(hwnd)) }
+    }
+    let raw = if target is .Some { bgpu_vk.SurfaceKHR {} } else { i.create_raw_surface(display, window)? }
+    i.surface_from_raw(raw, target, move hdr)
+}
+
+fn Instance.surface_from_raw(i: Instance, raw: bgpu_vk.SurfaceKHR, target: Option<bgpu_hal.dxgi.Target>, move hdr: Option<bgpu_hal.dxgi.HdrSource>) -> Surface needs { bgpu_hal.Gpu } {
+    let none: Vec<Swapchain> = Vec.new_linear()
+    Surface {
+        raw, functor: bgpu_vk.KhrSurfaceInstance.load_partial(i.shared.raw), instance: i.shared.clone(), swapchain: std.sync.Mutex.new(move none),
+        target, dxgi: std.sync.Mutex.new(DxgiState { swapchain: Vec.new_linear() }), hdr: std.sync.Mutex.new(move hdr),
+        next_chain: std.sync.Mutex.new(bgpu_vk.Ptr {}),
+    }
+}
+
+priv fn Instance.create_raw_surface(i: Instance, display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> bgpu_vk.SurfaceKHR needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let vk = i.shared.raw
+    match window {
+        .Win32 { hwnd, hinstance } => {
+            if hinstance == 0 { fail bgpu_hal.InstanceError { message: "Vulkan requires raw-window-handle's Win32::hinstance to be set" } }
+            i.require(bgpu_vk.KHR_WIN32_SURFACE_NAME)?
+            let info = bgpu_vk.Win32SurfaceCreateInfoKHR { hinstance, hwnd }
+            return try { bgpu_vk.KhrWin32SurfaceInstance.load_partial(vk).create_win32_surface(info)? } catch { e => fail surface_failed("Unable to create Win32 surface", e) }
+        }
+        .Xlib { window: id } => if display is .Xlib { display: dpy, .. } {
+            i.require(bgpu_vk.KHR_XLIB_SURFACE_NAME)?
+            let info = bgpu_vk.XlibSurfaceCreateInfoKHR { dpy: bgpu_vk.Ptr { addr: dpy }, window: id }
+            return try { bgpu_vk.KhrXlibSurfaceInstance.load_partial(vk).create_xlib_surface(info)? } catch { e => fail surface_failed("XlibSurface::create_xlib_surface()", e) }
+        }
+        .Xcb { window: id } => if display is .Xcb { connection, .. } {
+            i.require(bgpu_vk.KHR_XCB_SURFACE_NAME)?
+            let info = bgpu_vk.XcbSurfaceCreateInfoKHR { connection: bgpu_vk.Ptr { addr: connection }, window: id }
+            return try { bgpu_vk.KhrXcbSurfaceInstance.load_partial(vk).create_xcb_surface(info)? } catch { e => fail surface_failed("XcbSurface::create_xcb_surface()", e) }
+        }
+        .Wayland { surface } => if display is .Wayland { display: wl } {
+            i.require(bgpu_vk.KHR_WAYLAND_SURFACE_NAME)?
+            let info = bgpu_vk.WaylandSurfaceCreateInfoKHR { display: bgpu_vk.Ptr { addr: wl }, surface: bgpu_vk.Ptr { addr: surface } }
+            return try { bgpu_vk.KhrWaylandSurfaceInstance.load_partial(vk).create_wayland_surface(info)? } catch { e => fail surface_failed("WaylandSurface", e) }
+        }
+        .AndroidNdk { a_native_window } => {
+            i.require(bgpu_vk.KHR_ANDROID_SURFACE_NAME)?
+            let info = bgpu_vk.AndroidSurfaceCreateInfoKHR { window: bgpu_vk.Ptr { addr: a_native_window } }
+            return try { bgpu_vk.KhrAndroidSurfaceInstance.load_partial(vk).create_android_surface(info)? } catch { e => fail surface_failed("AndroidSurface", e) }
+        }
+        .OhosNdk { native_window } => {
+            i.require(bgpu_vk.OHOS_SURFACE_NAME)?
+            let table = try { bgpu_vk.OhosSurfaceInstance.load(vk)? } catch { _ => fail missing(bgpu_vk.OHOS_SURFACE_NAME) }
+            let info = bgpu_vk.SurfaceCreateInfoOHOS { window: bgpu_vk.Ptr { addr: native_window } }
+            return try { table.create_surface(info)? } catch { e => fail surface_failed("OhosSurface", e) }
+        }
+        .Drm { plane } => if std.os.target() is std.os.Os.Linux { if display is .Drm { fd } { return i.create_surface_from_drm_plane(fd, plane)? } }
+        .AppKit { ns_view } => if i.extensions.contains(bgpu_vk.EXT_METAL_SURFACE_NAME) {
+            let o = try { bgpu_metal.Objc.load()? } catch { bgpu_metal.LoadError { .. } => fail bgpu_hal.InstanceError { message: "Metal is not on this system" } }
+            let found = bgpu_hal.metal.layer_on_view(o, ns_view)?
+            // The surface has a reference of its own.
+            defer o.release(found.layer_.raw)
+            let info = bgpu_vk.MetalSurfaceCreateInfoEXT { p_layer: bgpu_vk.Ptr { addr: found.layer_.raw } }
+            return try { bgpu_vk.ExtMetalSurfaceInstance.load_partial(vk).create_metal_surface(info)? } catch { e => fail surface_failed("MetalSurface::create_metal_surface()", e) }
+        }
+        .UiKit { .. } | .Web { .. } => ()
+    }
+    fail bgpu_hal.InstanceError { message: "window handle is not a Vulkan-compatible handle" }
+}
+
+priv fn Surface.supports(s: Surface, a: Adapter) -> bool needs { bgpu_hal.Gpu } fails { bgpu_vk.Error } {
+    s.functor.get_physical_device_surface_support(a.raw, 0, s.raw)? != 0
+}
+
+/// What the adapter can do with the surface, or `.None` if it cannot present to it.
+fn Adapter.surface_capabilities(a: Adapter, s: Surface) -> Option<bgpu_hal.SurfaceCapabilities> needs { bgpu_hal.Gpu, std.Log } {
+    if !a.private_caps.can_present { return .None }
+    if s.target is .Some(target) {
+        let .Some(r) = s.instance.dxgi else { return .None }
+        let caps = bgpu_hal.dxgi.surface_capabilities(target, r.supports_allow_tearing)
+        let usable: Vec<bgpu_types.SurfaceFormatCapabilities> = []
+        for f in caps.formats { if a.supports_back_buffer_import(f.format, caps.usage) { usable.push(f) } }
+        if usable.is_empty() { return .None }
+        caps.formats = move usable
+        return .Some(move caps)
+    }
+    try {
+        if !s.supports(a)? { return .None }
+        let caps = s.functor.get_physical_device_surface_capabilities(a.raw, s.raw)?
+        let modes = s.functor.get_physical_device_surface_present_modes(a.raw, s.raw)?
+        let raw_formats = s.functor.get_physical_device_surface_formats(a.raw, s.raw)?
+        let most = if caps.max_image_count == 0 { u32.MAX } else { caps.max_image_count }
+        // The size is all ones if the swapchain decides it.
+        let current_extent: Option<bgpu_types.Extent3d> = if caps.current_extent.width != u32.MAX && caps.current_extent.height != u32.MAX {
+            .Some(bgpu_types.Extent3d { width: caps.current_extent.width, height: caps.current_extent.height, depth_or_array_layers: 1 })
+        } else {
+            .None
+        }
+        let present_modes: Vec<bgpu_types.PresentMode> = []
+        for m in modes { if map_vk_present_mode(m) is .Some(mode) { present_modes.push(mode) } }
+        .Some(bgpu_hal.SurfaceCapabilities {
+            formats: group_formats(raw_formats),
+            min_frame_latency: caps.min_image_count - 1,
+            max_frame_latency: most - 1,
+            current_extent,
+            usage: map_vk_image_usage(caps.supported_usage_flags),
+            present_modes: move present_modes,
+            composite_alpha_modes: map_vk_composite_alpha(caps.supported_composite_alpha),
+        })
+    } catch {
+        e => {
+            let name = e.result.name()
+            std.Log.error("surface_capabilities: $name")
+            .None
+        }
+    }
+}
+
+/// One entry for each format, in the driver's order, with all its color spaces.
+priv fn group_formats(raw: Vec<bgpu_vk.SurfaceFormatKHR>) -> Vec<bgpu_types.SurfaceFormatCapabilities> {
+    let out: Vec<bgpu_types.SurfaceFormatCapabilities> = []
+    for i in 0..raw.len() {
+        let .Some(format) = map_vk_surface_format(raw[i].format) else { continue }
+        let .Some(space) = map_vk_color_space(raw[i].color_space) else { continue }
+        let color_spaces = space.to_color_spaces() ?? 0
+        let found = false
+        for k in 0..out.len() {
+            if out[k].format == format {
+                out[k].color_spaces = out[k].color_spaces | color_spaces
+                found = true
+            }
+        }
+        if !found { out.push(bgpu_types.SurfaceFormatCapabilities { format, color_spaces }) }
+    }
+    out
+}
+
+fn Adapter.surface_display_hdr_info(_a: Adapter, s: Surface) -> Option<bgpu_types.DisplayHdrInfo> needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Mutex.with(s.hdr, |mut source: Option<bgpu_hal.dxgi.HdrSource>| -> Option<bgpu_types.DisplayHdrInfo> {
+        let .Some(h) = source else { return .None }
+        let changed = h.clone()
+        let info = changed.display_hdr_info()
+        source = .Some(move changed)
+        info
+    })
+}
+
+/// DXGI allows one swapchain for a window, so the old one goes first.
+priv fn Surface.configure_dxgi(s: Surface, r: bgpu_hal.dxgi.Runtime, target: bgpu_hal.dxgi.Target, device: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    std.sync.Mutex.with(s.dxgi, |mut x: DxgiState| {
+        release_dxgi(std.mem.replace(mut x.swapchain, Vec.new_linear()))
+        if target is .Visual(hwnd) && x.composition is .None { x.composition = .Some(bgpu_hal.dxgi.Composition.new(hwnd)?) }
+        x.swapchain.push_linear(DxgiSwapchain.create(device, r, target, x.composition, config)?)
+    })
+}
+
+fn Surface.configure(s: Surface, device: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    if s.target is .Some(target) {
+        let .Some(r) = s.instance.dxgi else { fail bgpu_hal.SurfaceError.Lost }
+        s.configure_dxgi(r, target, device, config)?
+        return
+    }
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| {
+        // The old one helps to make the new one, and goes when that is done or has failed.
+        let old = std.mem.replace(mut all, Vec.new_linear())
+        defer old.drain_with(|move x: Swapchain| { Swapchain.close(move x) })
+        if old.len() > 0 { old[0].release_resources() }
+        let previous = if old.len() > 0 { old[0].raw } else { bgpu_vk.SwapchainKHR {} }
+        let chain = std.sync.Mutex.with(s.next_chain, |mut next: bgpu_vk.Ptr| -> bgpu_vk.Ptr { std.mem.replace(mut next, bgpu_vk.Ptr {}) })
+        all.push_linear(Swapchain.create(s, device, config, previous, chain)?)
+    })
+}
+
+fn Surface.unconfigure(s: Surface, _device: Device) needs { bgpu_hal.Gpu } {
+    provide { std.Log.Null } { std.sync.Mutex.with(s.dxgi, |mut x: DxgiState| { release_dxgi(std.mem.replace(mut x.swapchain, Vec.new_linear())) }) }
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| {
+        let old = std.mem.replace(mut all, Vec.new_linear())
+        if old.len() > 0 { old[0].release_resources() }
+        old.drain_with(|move x: Swapchain| { Swapchain.close(move x) })
+    })
+}
+
+fn Surface.acquire_texture(s: Surface, timeout: Option<std.time.Duration>, fence: bgpu_hal.Fence) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let nanoseconds: u64 = match timeout {
+        .Some(t) => nanoseconds_of(t),
+        .None => u64.MAX,
+    }
+    if s.target is .Some { return std.sync.Mutex.with(s.dxgi, |mut x: DxgiState| -> bgpu_hal.AcquiredSurfaceTexture { x.swapchain[0].acquire(nanoseconds)? }) }
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| -> bgpu_hal.AcquiredSurfaceTexture { all[0].acquire(nanoseconds, fence)? })
+}
+
+/// Vulkan has no way to give an image back without presenting it, so nothing happens, as in the original.
+fn Surface.discard_texture(_s: Surface, _texture: bgpu_hal.SurfaceTexture) {}
+
+fn Queue.present(q: Queue, s: Surface, texture: bgpu_hal.SurfaceTexture, damage_rects: [bgpu_types.Rect]) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    if s.target is .Some {
+        std.sync.Mutex.with(s.dxgi, |mut x: DxgiState| { x.swapchain[0].present(texture)? })
+        return
+    }
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| { all[0].present(q, texture, damage_rects)? })
+}
+
+/// `.None` if it is not configured, or presents through DXGI.
+fn Surface.raw_swapchain(s: Surface) -> Option<bgpu_vk.SwapchainKHR> {
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| -> Option<bgpu_vk.SwapchainKHR> { if all.len() > 0 { .Some(all[0].raw) } else { .None } })
+}
+
+priv fn Surface.require_swapchain(s: Surface) needs { std.Log } {
+    if s.target is .Some { usage_error("Surface should have a native Vulkan swapchain") }
+    if s.raw_swapchain() is .None { usage_error("Surface should have been configured") }
+}
+
+fn Surface.set_next_time(s: Surface, time: bgpu_vk.PresentTimeGOOGLE) needs { std.Log } {
+    s.require_swapchain()
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| {
+        if !all[0].has_display_timing { usage_error("Tried to set display timing properties without the VK_GOOGLE_display_timing extension enabled.") }
+        all[0].next_time = .Some(time)
+    })
+}
+
+fn Surface.set_next_present_chain(s: Surface, chain: bgpu_vk.Ptr) needs { std.Log } {
+    s.require_swapchain()
+    std.sync.Mutex.with(s.swapchain, |mut all: Vec<Swapchain>| { all[0].next_chain = chain })
+}
+
+fn Surface.set_next_create_chain(s: Surface, chain: bgpu_vk.Ptr) needs { std.Log } {
+    if s.target is .Some { usage_error("Surface should be a native Vulkan surface") }
+    std.sync.Mutex.with(s.next_chain, |mut next: bgpu_vk.Ptr| { next = chain })
+}

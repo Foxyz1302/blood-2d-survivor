@@ -1,0 +1,158 @@
+/// Acceleration structures, for ray queries. Metal has no ray tracing pipelines like those of the interface.
+namespace bgpu_hal.metal
+
+priv fn raw_buffer_of(b: Option<bgpu_hal.Buffer>) -> bgpu_metal.MTLBuffer { bgpu_metal.MTLBuffer { raw: if b is .Some(x) { x.raw } else { 0 } } }
+
+/// A descriptor of what a structure is built from, with a reference. A pool must be open.
+priv fn Context.describe_structure(c: Context, entries: bgpu_hal.AccelerationStructureEntries, flags: u8) -> bgpu_metal.MTLAccelerationStructureDescriptor needs { bgpu_hal.Gpu } {
+    let o = c.objc.clone()
+    let usage = bgpu_metal.MTLAccelerationStructureUsage {}
+    if flags & bgpu_types.AccelerationStructureFlags.ALLOW_UPDATE != 0 { usage = usage.or(bgpu_metal.MTLAccelerationStructureUsage.Refit) }
+    if flags & bgpu_types.AccelerationStructureFlags.PREFER_FAST_BUILD != 0 { usage = usage.or(bgpu_metal.MTLAccelerationStructureUsage.PreferFastBuild) }
+    if entries is .Instances(i) {
+        let x = bgpu_metal.MTLInstanceAccelerationStructureDescriptor.new(o)
+        x.set_instance_descriptor_type(o, bgpu_metal.MTLAccelerationStructureInstanceDescriptorType.Indirect)
+        x.set_instance_count(o, i.count.to_u64())
+        x.set_instance_descriptor_buffer(o, raw_buffer_of(i.buffer))
+        x.set_instance_descriptor_buffer_offset(o, i.offset.to_u64())
+        x.set_usage(o, usage)
+        return bgpu_metal.MTLAccelerationStructureDescriptor { raw: x.raw }
+    }
+    let geometries: Vec<u64> = []
+    match entries {
+        .Triangles(all) => for i in 0..all.len() { geometries.push(c.describe_triangles(all[i])) },
+        .AABBs(all) => for i in 0..all.len() { geometries.push(c.describe_boxes(all[i])) },
+        .Instances(_) => (),
+    }
+    let x = bgpu_metal.MTLPrimitiveAccelerationStructureDescriptor.new(o)
+    x.set_geometry_descriptors(o, bgpu_metal.NSArray.array_with_objects_count(o, geometries, geometries.len()))
+    x.set_usage(o, usage)
+    for g in geometries { o.release(g) }
+    bgpu_metal.MTLAccelerationStructureDescriptor { raw: x.raw }
+}
+
+priv fn Context.describe_triangles(c: Context, t: bgpu_hal.AccelerationStructureTriangles) -> u64 needs { bgpu_hal.Gpu } {
+    let o = c.objc.clone()
+    let x = bgpu_metal.MTLAccelerationStructureTriangleGeometryDescriptor.new(o)
+    match t.indices {
+        .Some(i) => {
+            x.set_index_buffer(o, raw_buffer_of(i.buffer))
+            x.set_index_buffer_offset(o, i.offset.to_u64())
+            x.set_index_type(o, map_index_format(i.format).1)
+            x.set_triangle_count(o, (i.count / 3).to_u64())
+        }
+        .None => x.set_triangle_count(o, (t.vertex_count / 3).to_u64()),
+    }
+    x.set_vertex_buffer(o, raw_buffer_of(t.vertex_buffer))
+    x.set_vertex_buffer_offset(o, t.first_vertex.to_u64() * t.vertex_stride)
+    x.set_vertex_stride(o, t.vertex_stride)
+    // Both enums have the same numbers.
+    x.set_vertex_format(o, bgpu_metal.MTLAttributeFormat { raw: map_vertex_format(t.vertex_format).raw })
+    if t.transform is .Some(m) {
+        x.set_transformation_matrix_buffer(o, bgpu_metal.MTLBuffer { raw: m.buffer.raw })
+        x.set_transformation_matrix_buffer_offset(o, m.offset.to_u64())
+    }
+    x.set_opaque(o, t.flags & bgpu_types.AccelerationStructureGeometryFlags.OPAQUE != 0)
+    x.set_allow_duplicate_intersection_function_invocation(o, t.flags & bgpu_types.AccelerationStructureGeometryFlags.NO_DUPLICATE_ANY_HIT_INVOCATION == 0)
+    x.raw
+}
+
+priv fn Context.describe_boxes(c: Context, b: bgpu_hal.AccelerationStructureAABBs) -> u64 needs { bgpu_hal.Gpu } {
+    let o = c.objc.clone()
+    let x = bgpu_metal.MTLAccelerationStructureBoundingBoxGeometryDescriptor.new(o)
+    x.set_bounding_box_buffer(o, raw_buffer_of(b.buffer))
+    x.set_bounding_box_count(o, b.count.to_u64())
+    x.set_bounding_box_stride(o, b.stride)
+    x.set_bounding_box_buffer_offset(o, b.offset.to_u64())
+    x.set_opaque(o, b.flags & bgpu_types.AccelerationStructureGeometryFlags.OPAQUE != 0)
+    x.set_allow_duplicate_intersection_function_invocation(o, b.flags & bgpu_types.AccelerationStructureGeometryFlags.NO_DUPLICATE_ANY_HIT_INVOCATION == 0)
+    x.raw
+}
+
+fn Device.get_acceleration_structure_build_sizes(d: Device, desc: bgpu_hal.GetAccelerationStructureBuildSizesDescriptor) -> bgpu_hal.AccelerationStructureBuildSizes needs { bgpu_hal.Gpu } {
+    let o = d.c.objc.clone()
+    let pool = o.open_pool()
+    let x = d.c.describe_structure(desc.entries, desc.flags)
+    let s = d.c.device.acceleration_structure_sizes_with_descriptor(o, x)
+    o.release(x.raw)
+    o.close_pool(move pool)
+    bgpu_hal.AccelerationStructureBuildSizes { acceleration_structure_size: s.acceleration_structure_size, update_scratch_size: s.refit_scratch_buffer_size, build_scratch_size: s.build_scratch_buffer_size }
+}
+
+fn Device.create_acceleration_structure(d: Device, desc: bgpu_hal.AccelerationStructureDescriptor) -> bgpu_hal.AccelerationStructure needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let o = d.c.objc.clone()
+    let raw = d.c.device.new_acceleration_structure_with_size(o, desc.size)
+    if raw.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    d.c.with_label(desc.label, |s: bgpu_metal.NSString| { raw.set_label(o, s) })
+    bgpu_hal.AccelerationStructure { raw: raw.raw }
+}
+
+fn Device.destroy_acceleration_structure(d: Device, s: bgpu_hal.AccelerationStructure) needs { bgpu_hal.Gpu } { d.c.objc.release(s.raw) }
+
+fn Device.get_acceleration_structure_device_address(d: Device, s: bgpu_hal.AccelerationStructure) -> u64 needs { bgpu_hal.Gpu } { bgpu_metal.MTLAccelerationStructure { raw: s.raw }.gpu_resource_id(d.c.objc).impl_ }
+
+/// An `MTLIndirectAccelerationStructureInstanceDescriptor`: the matrix by columns, and then six words.
+fn tlas_instance_to_bytes(i: bgpu_hal.TlasInstance, mut out: Vec<u8>) {
+    for column in 0..4 { for row in 0..3 { push_word(mut out, i.transform[row * 4 + column].to_bits()) } }
+    let options: u64 = 0
+    if i.flags & bgpu_types.AccelerationStructureInstanceFlags.FRONT_FACE_CCW != 0 { options |= bgpu_metal.MTLAccelerationStructureInstanceOptions.TriangleFrontFacingWindingCounterClockwise.raw.to_u64() }
+    if i.flags & bgpu_types.AccelerationStructureInstanceFlags.FORCE_OPAQUE != 0 { options |= bgpu_metal.MTLAccelerationStructureInstanceOptions.Opaque.raw.to_u64() }
+    if i.flags & bgpu_types.AccelerationStructureInstanceFlags.FORCE_NO_OPAQUE != 0 { options |= bgpu_metal.MTLAccelerationStructureInstanceOptions.NonOpaque.raw.to_u64() }
+    push_word(mut out, options.to_u32())
+    push_word(mut out, i.mask.to_u32())
+    push_word(mut out, i.pipeline_intersection_data_offset)
+    push_word(mut out, i.custom_data)
+    push_word(mut out, (i.blas_address & 0xFFFF_FFFF).to_u32())
+    push_word(mut out, (i.blas_address >> 32).to_u32())
+}
+priv fn push_word(mut out: Vec<u8>, x: u32) { for i in 0..4u32 { out.push((x >> (i * 8) & 0xFF).to_u8()) } }
+
+fn CommandEncoder.build_acceleration_structures(mut e: CommandEncoder, descriptors: [bgpu_hal.BuildAccelerationStructureDescriptor]) needs { bgpu_hal.Gpu } {
+    let o = e.c.objc.clone()
+    let _ = e.enter_structures()
+    let pool = o.open_pool()
+    for i in 0..descriptors.len() {
+        let b = descriptors[i]
+        let x = e.c.describe_structure(b.entries, b.flags)
+        let to = bgpu_metal.MTLAccelerationStructure { raw: b.destination_acceleration_structure.raw }
+        let scratch = bgpu_metal.MTLBuffer { raw: b.scratch_buffer.raw }
+        if b.mode is .Update && b.source_acceleration_structure is .Some(from_) {
+            e.structures.refit(o, bgpu_metal.MTLAccelerationStructure { raw: from_.raw }, x, to, scratch, b.scratch_buffer_offset)
+        } else {
+            e.structures.build(o, to, x, scratch, b.scratch_buffer_offset)
+        }
+        o.release(x.raw)
+    }
+    o.close_pool(move pool)
+}
+
+fn CommandEncoder.copy_acceleration_structure(mut e: CommandEncoder, src: bgpu_hal.AccelerationStructure, dst: bgpu_hal.AccelerationStructure, copy_: bgpu_types.AccelerationStructureCopy) needs { bgpu_hal.Gpu } {
+    let _ = e.enter_structures()
+    let (from_, to) = (bgpu_metal.MTLAccelerationStructure { raw: src.raw }, bgpu_metal.MTLAccelerationStructure { raw: dst.raw })
+    match copy_ {
+        .Clone => e.structures.copy_structure(e.c.objc, from_, to),
+        .Compact => e.structures.copy_and_compact(e.c.objc, from_, to),
+    }
+}
+
+fn CommandEncoder.read_acceleration_structure_compact_size(mut e: CommandEncoder, s: bgpu_hal.AccelerationStructure, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    let _ = e.enter_structures()
+    e.structures.write_compacted_size(e.c.objc, bgpu_metal.MTLAccelerationStructure { raw: s.raw }, bgpu_metal.MTLBuffer { raw: buffer.raw }, 0)
+}
+
+/// Structures in structures are found by address, so Metal has to be told to keep them where the GPU sees them.
+fn Device.set_acceleration_structure_dependencies(d: Device, command_buffers: [bgpu_hal.CommandBuffer], dependencies: [bgpu_hal.AccelerationStructure]) needs { bgpu_hal.Gpu, std.Log } {
+    if command_buffers.is_empty() || dependencies.is_empty() { return }
+    let o = d.c.objc.clone()
+    let how = bgpu_metal.MTLResidencySetDescriptor.new(o)
+    let error = bgpu_metal.NSError {}
+    let pool = o.open_pool()
+    let set = d.c.device.new_residency_set_with_descriptor_error(o, how, mut error)
+    if set.is_null() { std.Log.error("Failed to create a residency set: ${error.text(o)}") }
+    for i in 0..dependencies.len() { set.add_allocation(o, bgpu_metal.MTLAllocation { raw: dependencies[i].raw }) }
+    set.commit(o)
+    for i in 0..command_buffers.len() { bgpu_metal.MTLCommandBuffer { raw: command_buffers[i].raw }.use_residency_set(o, set) }
+    o.release(set.raw)
+    o.release(how.raw)
+    o.close_pool(move pool)
+}

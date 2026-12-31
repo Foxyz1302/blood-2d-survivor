@@ -1,0 +1,231 @@
+/// What can be proved about the bindings without a GPU, or even a Vulkan library.
+namespace bgpu_vk
+
+/// A `vkGetInstanceProcAddr` that has nothing.
+@c_fn("bgpu_vk_test_no_function")
+pub fn test_no_function(_instance: u64, _name: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> { .None }
+
+/// A `vkEnumeratePhysicalDevices` whose list grows from two to three between the first two calls.
+@c_fn("bgpu_vk_test_devices")
+pub fn test_devices(state_or_null: Option<std.ffi.MutPtr<u64>>, count_or_null: Option<std.ffi.MutPtr<u32>>, out_or_null: Option<std.ffi.MutPtr<u64>>) -> i32 {
+    let (.Some(state), .Some(count)) = (state_or_null, count_or_null) else { return -3 }
+    provide { std.Unsafe } {
+        let calls = state.read() + 1
+        state.write(calls)
+        let have: u32 = if calls == 1 { 2 } else { 3 }
+        let .Some(out) = out_or_null else {
+            count.write(have)
+            return 0
+        }
+        let room = count.read()
+        let n = if room < have { room } else { have }
+        for i in 0..n { out.write_at(i.to_u64(), 100 + i.to_u64()) }
+        count.write(n)
+        if n < have { 5 } else { 0 }
+    }
+}
+
+/// A `vkCreateBuffer` that answers the size and usage it was given, so that every argument is seen to arrive.
+@c_fn("bgpu_vk_test_create_buffer")
+pub fn test_create_buffer(device: u64, info: Option<std.ffi.Ptr<u64>>, allocator: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) -> i32 {
+    let (.Some(words), .Some(buffer)) = (info, out) else { return -3 }
+    if device != 5 || allocator is .Some { return -3 }
+    // `size` is at byte 24, `usage` at 32.
+    provide { std.Unsafe } { buffer.write(words.read_at(3) * 1000 + (words.read_at(4) & 0xffff_ffff)) }
+    0
+}
+
+priv extern service TestFunctions {
+    @c_symbol("bgpu_vk_test_no_function") fn no_function() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>>>
+    @c_symbol("bgpu_vk_test_create_buffer") fn create_buffer() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.MutPtr<u64>>) -> i32>
+    @c_symbol("bgpu_vk_test_devices") fn devices() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u64>>, Option<std.ffi.MutPtr<u32>>, Option<std.ffi.MutPtr<u64>>) -> i32>
+}
+
+priv fn load_failure(path: str) -> Option<LoadError> needs { Vk, Library } {
+    try {
+        Entry.load_from(path)?.close()
+        Option<LoadError>.None
+    } catch {
+        LoadError.MissingLibrary => Option.Some(LoadError.MissingLibrary),
+        LoadError.MissingFunction { name } => Option.Some(LoadError.MissingFunction { name }),
+    }
+}
+
+test "a missing library and a library that is not Vulkan are errors" {
+    provide { std.Unsafe } { provide { Driver } {
+        assert load_failure("no-such-vulkan-library.dll") == .Some(LoadError.MissingLibrary)
+        let other = match std.os.target() {
+            .Windows => "kernel32.dll",
+            .MacOs => "/usr/lib/libSystem.B.dylib",
+            _ => "libc.so.6",
+        }
+        assert load_failure(other) == .Some(LoadError.MissingFunction { name: "vkGetInstanceProcAddr" })
+    } }
+}
+
+test "a missing function is an error when a table loads and when it is called" {
+    provide { std.Unsafe } { provide { Driver, TestFunctions } {
+        let entry = Entry { get_instance_proc_addr: TestFunctions.no_function().raw() }
+        let loaded = try { let _ = Instance.load(entry, InstanceHandle { raw: 1 }, API_VERSION_1_0)?; "" } catch {
+            LoadError.MissingFunction { name } => name,
+            LoadError.MissingLibrary => "library",
+        }
+        assert loaded == "vkDestroyInstance"
+        assert entry.instance_version()? == API_VERSION_1_0
+        let called = try { let _ = Device {}.create_fence(FenceCreateInfo {})?; VkResult.SUCCESS } catch { Error { result } => result }
+        assert called == VkResult.ERROR_EXTENSION_NOT_PRESENT
+    } }
+}
+
+test "a list that grows between the two calls is asked for again" {
+    provide { std.Unsafe } { provide { Driver, TestFunctions } {
+        link_at()
+        let calls = [0u64]
+        let instance = Instance { handle: InstanceHandle { raw: At.u64_slice(calls).addr }, enumerate_physical_devices_fp: TestFunctions.devices().raw() }
+        let devices = instance.enumerate_physical_devices()?
+        assert devices.len() == 3 && devices[0].raw == 100 && devices[2].raw == 102
+        let made = std.ffi.Ptr.from_raw<u64>(instance.handle.raw).read()
+        assert made == 4
+    } }
+}
+
+/// Writes to the struct behind a chain's second link, as a driver would.
+@inline(never)
+priv fn fill_vulkan12(chain: Ptr) needs { std.Unsafe } {
+    let found = find_in_chain(chain, StructureType.PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+    let p = std.ffi.MutPtr.from_raw<PhysicalDeviceVulkan12Features>(found.addr)
+    let v = p.read()
+    v.timeline_semaphore = 1
+    p.write(v)
+}
+
+@inline(never)
+priv fn chain_of_locals() -> u32 needs { At, std.Unsafe } {
+    let maintenance = PhysicalDeviceMaintenance4Features {}
+    let vulkan12 = PhysicalDeviceVulkan12Features { p_next: At.physical_device_maintenance4_features(mut maintenance) }
+    let features = PhysicalDeviceFeatures2 { p_next: At.physical_device_vulkan12_features(mut vulkan12) }
+    let before = vulkan12.timeline_semaphore
+    fill_vulkan12(At.physical_device_features2(mut features))
+    vulkan12.timeline_semaphore * 10 + before
+}
+
+test "a chain of locals is read and written where the locals are" {
+    provide { std.Unsafe } { provide { Driver } {
+        link_at()
+        assert chain_of_locals() == 10
+    } }
+}
+
+test "splicing keeps both chains, and finding stops at the end" {
+    provide { std.Unsafe } { provide { Driver } {
+        link_at()
+        let last = PhysicalDeviceMaintenance4Features {}
+        let second = PhysicalDeviceVulkan13Features {}
+        let first = PhysicalDeviceVulkan12Features { p_next: At.physical_device_vulkan13_features(mut second) }
+        let existing = At.physical_device_maintenance4_features(mut last)
+        let head = At.physical_device_vulkan12_features(mut first)
+        assert splice_chain(head, existing) == head
+        assert second.p_next == existing
+        assert find_in_chain(head, StructureType.PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES) == existing
+        assert find_in_chain(head, StructureType.APPLICATION_INFO).is_null()
+    } }
+}
+
+test "slices set the count and the address" {
+    provide { std.Unsafe } { provide { Driver } {
+        link_at()
+        let families = [3u32, 5, 8]
+        let info = BufferCreateInfo {}
+        info.set_queue_family_indices(families)
+        assert info.queue_family_index_count == 3
+        assert std.ffi.Ptr.from_raw<u32>(info.p_queue_family_indices.addr).read_at(2) == 8
+    } }
+}
+
+test "a list of C strings holds each one with its zero" {
+    provide { std.Unsafe } { provide { Driver } {
+        link_at()
+        let names = CStrings.new()
+        for name in [KHR_SWAPCHAIN_NAME, KHR_ACCELERATION_STRUCTURE_NAME, ""] { names.push(name) }
+        let list = std.ffi.Ptr.from_raw<CStrPtr>(names.list().addr)
+        assert names.len() == 3
+        assert list.read_at(0).to_str() == "VK_KHR_swapchain"
+        assert list.read_at(1).to_str() == "VK_KHR_acceleration_structure"
+        assert list.read_at(2).to_str() == "" && CStrPtr {}.to_str() == ""
+        assert names.at(1).to_str() == KHR_ACCELERATION_STRUCTURE_NAME
+    } }
+}
+
+test "fixed text ends at its first zero" {
+    let name: [u8; 8] = [0; 8]
+    name[0] = 'g'
+    name[1] = 'p'
+    name[2] = 'u'
+    assert text(name) == "gpu" && text_is(name, "gpu") && !text_is(name, "gp") && !text_is(name, "gpu8")
+    let full: [u8; 2] = ['o', 'k']
+    assert text(full) == "ok" && !text_is(full, "ok")
+}
+
+test "versions pack and unpack as Vulkan's macros do" {
+    assert api_version(0, 1, 3, 0) == API_VERSION_1_3 && api_version(0, 1, 0, 0) == API_VERSION_1_0
+    let v = api_version(1, 2, 3, 281)
+    assert api_version_variant(v) == 1 && api_version_major(v) == 2 && api_version_minor(v) == 3 && api_version_patch(v) == 281
+    assert packed24_8(0x1122_3344, 0xff) == 0xff22_3344
+}
+
+test "flags combine and results have names" {
+    let both = BufferUsageFlags.STORAGE_BUFFER.or(BufferUsageFlags.TRANSFER_SRC)
+    assert both.contains(BufferUsageFlags.TRANSFER_SRC) && !both.contains(BufferUsageFlags.VERTEX_BUFFER)
+    assert both.without(BufferUsageFlags.TRANSFER_SRC) == BufferUsageFlags.STORAGE_BUFFER
+    assert VkResult.ERROR_DEVICE_LOST.name() == "ERROR_DEVICE_LOST" && VkResult { raw: 77 }.name() == "?"
+    assert std.mem.size_of<PhysicalDeviceRayTracingInvocationReorderPropertiesEXT>() == 24 && std.mem.size_of<SurfaceCreateInfoOHOS>() == 32
+}
+
+/// Reads the array behind `info` after taking memory of the same size, which gets what was freed last.
+@inline(never)
+priv fn first_family(info: BufferCreateInfo) -> u32 needs { std.Unsafe } {
+    let other = Vec.filled(info.queue_family_index_count.to_u64(), 99u32)
+    std.ffi.Ptr.from_raw<u32>(info.p_queue_family_indices.addr).read() + other[0] - 99
+}
+
+@inline(never)
+priv fn kept_with_defer(first: u32) -> u32 needs { At, std.Unsafe } {
+    let families = Vec.filled(4, first)
+    defer keep(families)
+    let info = BufferCreateInfo {}
+    info.set_queue_family_indices(families)
+    first_family(info)
+}
+
+@inline(never)
+priv fn kept_after(first: u32) -> u32 needs { At, std.Unsafe } {
+    let families = Vec.filled(4, first)
+    let info = BufferCreateInfo {}
+    info.set_queue_family_indices(families)
+    let found = first_family(info)
+    keep(families)
+    found
+}
+
+test "keep holds the memory of a Vec whose address Vulkan has" {
+    provide { std.Unsafe } { provide { Driver } {
+        link_at()
+        assert kept_with_defer(7) == 7
+        assert kept_after(8) == 8
+    } }
+}
+
+test "a call allocates nothing and hands back what C wrote" {
+    provide { std.Unsafe } { provide { Driver, TestFunctions } {
+        link_at()
+        let device = Device { handle: DeviceHandle { raw: 5 }, create_buffer_fp: TestFunctions.create_buffer().raw() }
+        let families = [1u32, 2]
+        let before = std.perf.heap_allocs()
+        for size in 1..=100 {
+            let info = BufferCreateInfo { size, usage: BufferUsageFlags.STORAGE_BUFFER }
+            info.set_queue_family_indices(families)
+            assert device.create_buffer(info)?.raw == size * 1000 + 32
+        }
+        assert std.perf.heap_allocs() == before
+    } }
+}

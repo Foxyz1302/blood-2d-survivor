@@ -1,0 +1,109 @@
+/// Surfaces: drawing in windows.
+namespace bgpu
+
+/// A window, or another thing that can show textures. Close it before the window.
+pub linear struct Surface { priv core: bgpu_core.Surface }
+
+/// Makes a surface of a window, which must stay open for as long as the surface is. `bgpu_window` gives such a handle, and
+/// any window library has what it takes to make one.
+pub fn Instance.create_surface(i: Instance, target: bgpu_core.WindowHandle) -> Surface needs { Gpu, std.Log } fails { Error } {
+    let core = try { i.core.create_surface(target)? } catch { e => fail Error { kind: .Unavailable, message: e.text() } }
+    Surface { core: move core }
+}
+
+/// Waits for the device it is configured for.
+pub fn Surface.close(move s: Surface) needs { Gpu, std.Log } {
+    let Surface { core } = move s
+    bgpu_core.Surface.close(move core)
+}
+
+/// For the parts of bgpu below.
+pub fn Surface.as_core(s: Surface) -> view bgpu_core.Surface from { s } { s.core }
+
+/// What an adapter can show there. The format it likes best comes first. If it can show nothing, there are no formats.
+pub fn Surface.get_capabilities(s: Surface, a: Adapter) -> bgpu_types.SurfaceCapabilities needs { Gpu, std.Log } {
+    try { s.core.get_capabilities(a.core)? } catch {
+        bgpu_core.GetSurfaceSupportError.NotSupportedByBackend(_) | bgpu_core.GetSurfaceSupportError.FailedToRetrieveSurfaceCapabilitiesForAdapter => bgpu_types.SurfaceCapabilities.default()
+    }
+}
+/// What the system says now of the display that the surface is on.
+pub fn Surface.display_hdr_info(s: Surface, a: Adapter) -> bgpu_types.DisplayHdrInfo needs { Gpu, std.Log } { s.core.display_hdr_info(a.core) }
+
+/// A configuration that will do, or `.None` if the adapter can show nothing there.
+pub fn Surface.get_default_config(s: Surface, a: Adapter, width: u32, height: u32) -> Option<bgpu_types.SurfaceConfiguration> needs { Gpu, std.Log } {
+    let caps = s.get_capabilities(a)
+    if caps.formats.is_empty() || caps.present_modes.is_empty() { return .None }
+    .Some(bgpu_types.SurfaceConfiguration { format: caps.formats[0], width, height, present_mode: caps.present_modes[0] })
+}
+
+/// Makes the surface ready for a device. To be done at first, and whenever the window changes size.
+pub fn Surface.configure(s: Surface, d: Device, config: bgpu_types.SurfaceConfiguration) needs { Gpu, std.Log } {
+    s.core.configure(d.core, config)
+    d.check()
+}
+/// The last configuration, or `.None` if there was none.
+pub fn Surface.get_configuration(s: Surface) -> Option<bgpu_types.SurfaceConfiguration> { s.core.get_configuration() }
+
+/// A texture that will be shown. It has to end with [[SurfaceTexture.present]] or [[SurfaceTexture.discard]].
+pub linear struct SurfaceTexture { priv texture: Texture, priv is_suboptimal: bool }
+
+/// To draw on. It is good until the frame ends.
+pub fn SurfaceTexture.texture(t: SurfaceTexture) -> Texture { t.texture }
+/// It can be shown, but the surface should be configured again.
+pub fn SurfaceTexture.is_suboptimal(t: SurfaceTexture) -> bool { t.is_suboptimal }
+
+/// Why there is no texture for the next frame.
+@derive(Copy, Eq, Show) pub enum NoFrame {
+    /// Try again.
+    Timeout,
+    /// The window cannot be seen. Try again later.
+    Occluded,
+    /// The window changed. Configure the surface again.
+    Outdated,
+    /// Make a new surface.
+    Lost,
+    /// Something was wrong, and an error scope has it.
+    Validation,
+}
+
+/// Gives the texture for the next frame. Waits up to a second for it.
+pub fn Surface.get_current_texture(s: Surface, d: Device) -> SurfaceTexture needs { Gpu, std.Log } fails { NoFrame } {
+    let out = try { s.core.get_current_texture()? } catch { e => {
+        stop("wgpu error: ${e.text()}")
+        fail NoFrame.Validation
+    } }
+    d.check()
+    let .Some(id) = out.texture else {
+        match out.status { .Timeout => fail NoFrame.Timeout, .Occluded => fail NoFrame.Occluded, .Outdated => fail NoFrame.Outdated, .Validation => fail NoFrame.Validation, .Lost | .Good | .Suboptimal => fail NoFrame.Lost }
+    }
+    let .Some(c) = s.core.get_configuration() else { fail NoFrame.Lost }
+    let size = bgpu_types.Extent3d { width: c.width, height: c.height, depth_or_array_layers: 1 }
+    SurfaceTexture { texture: Texture { id, size, mip_level_count: 1, sample_count: 1, dimension: .D2, format: c.format, usage: c.usage, binding_dimension: .None }, is_suboptimal: out.status is .Suboptimal }
+}
+
+/// What becomes of the views of a frame when it ends: they go with it, or each stays until it is dropped itself.
+@derive(Copy) pub enum ViewsOfFrame { Drop, Keep }
+
+/// Shows the texture. It is gone after this, with every view of it, unless `views` keeps those. `damage` says which parts
+/// are not as in the last frame, and by default that is not known.
+pub fn SurfaceTexture.present(move t: SurfaceTexture, s: Surface, d: Device, damage: [bgpu_types.Rect] = NO_DAMAGE, views: ViewsOfFrame = .Drop) needs { Gpu, std.Log } {
+    let _ = t.present_with_status(s, d, damage, views)
+}
+
+/// Like [[SurfaceTexture.present]], but tells whether the frame was shown.
+pub fn SurfaceTexture.present_with_status(move t: SurfaceTexture, s: Surface, d: Device, damage: [bgpu_types.Rect] = NO_DAMAGE, views: ViewsOfFrame = .Drop) -> bgpu_types.SurfaceStatus needs { Gpu, std.Log } {
+    let SurfaceTexture { texture, .. } = move t
+    match views { .Drop => d.core.drop_texture_and_views(texture.id), .Keep => d.core.drop_texture(texture.id) }
+    let status = s.core.present(d.core, damage)
+    d.check()
+    status
+}
+const NO_DAMAGE: [bgpu_types.Rect; 0] = []
+
+/// Gives the texture back without showing it.
+pub fn SurfaceTexture.discard(move t: SurfaceTexture, s: Surface, d: Device, views: ViewsOfFrame = .Drop) needs { Gpu, std.Log } {
+    let SurfaceTexture { texture, .. } = move t
+    match views { .Drop => d.core.drop_texture_and_views(texture.id), .Keep => d.core.drop_texture(texture.id) }
+    s.core.discard()
+    d.check()
+}

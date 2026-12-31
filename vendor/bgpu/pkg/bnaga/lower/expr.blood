@@ -1,0 +1,271 @@
+/// Expressions.
+namespace bnaga
+
+/// The value of `e`, with a concrete type.
+priv fn expression(mut l: Lower, e: bnaga.wgsl.ExprId) -> ExprId fails { bnaga.wgsl.Error } {
+    let id = abstract_expression(mut l, e)?
+    concretize(mut l, id)?
+}
+
+/// The value of `e`, whose type may still be abstract.
+priv fn abstract_expression(mut l: Lower, e: bnaga.wgsl.ExprId) -> ExprId fails { bnaga.wgsl.Error } {
+    let place = reference(mut l, e)?
+    load(mut l, place)?
+}
+
+/// The value of `e` with its scalars converted to `scalar`.
+priv fn expression_of(mut l: Lower, e: bnaga.wgsl.ExprId, scalar: Scalar) -> ExprId fails { bnaga.wgsl.Error } {
+    let id = abstract_expression(mut l, e)?
+    convert_scalars(mut l, id, scalar, Span {})?
+}
+
+/// The load rule: using a reference reads what it refers to.
+priv fn load(mut l: Lower, p: Place) -> ExprId fails { bnaga.wgsl.Error } {
+    if !p.reference { return p.expr }
+    let span = expr_span(l.b, p.expr)
+    if inner(mut l, p.expr)? is .Pointer { base, .. } && holds_atomic(l.b.m.types, base) {
+        fail refusal(span, "direct access to atomic variable is not allowed", "atomic variables cannot be accessed directly; use atomic built-in functions")
+    }
+    add(mut l, .Load(p.expr), span)?
+}
+
+priv fn holds_atomic(t: Types, ty: TypeId) -> bool {
+    match t.inner(ty) {
+        .Atomic(_) => true
+        .Array { base, .. } => holds_atomic(t, base)
+        .Struct { members, .. } => for i in 0..members.len {
+            if holds_atomic(t, t.member(members, i).ty) { return true }
+        } else { false }
+        _ => false
+    }
+}
+
+priv fn literal_of(n: bnaga.wgsl.Number) -> Literal {
+    match n.kind {
+        .AbstractInt => .AbstractInt(n.bits.to_i64())
+        .AbstractFloat => .AbstractFloat(std.f64.from_bits(n.bits))
+        .I32 => .I32(n.bits.to_i32())
+        .U32 => .U32(n.bits.to_u32())
+        .I64 => .I64(n.bits.to_i64())
+        .U64 => .U64(n.bits)
+        .F16 => .F16(n.bits.to_u16())
+        .F32 => .F32(std.f32.from_bits(n.bits.to_u32()))
+        .F64 => .F64(std.f64.from_bits(n.bits))
+        .Invalid | .NotRepresentable => .Bool(false)
+    }
+}
+
+/// `e` as a value or, if it names memory, a reference to it.
+priv fn reference(mut l: Lower, e: bnaga.wgsl.ExprId) -> Place fails { bnaga.wgsl.Error } {
+    let span = ast_span(l, e)
+    match l.a.exprs[e.ix.to_u64()] {
+        .Bool(b) => Place { expr: add_apart(mut l, .Literal(.Bool(b)), span)? }
+        .Number(i) => {
+            let v = literal_of(l.a.numbers[i.to_u64()])
+            Place { expr: add_apart(mut l, .Literal(v), span)? }
+        }
+        .Text(_) => fail refusal(span, "String literals are only supported in debugPrintf", "invalid string literal")
+        .Name(id) => name_reference(mut l, l.a.names[id.ix.to_u64()], span)?
+        .Unary { op, expr } => {
+            let x = abstract_expression(mut l, expr)?
+            check_unary(mut l, op, x, span)?
+            Place { expr: add(mut l, .Unary { op, expr: x }, span)? }
+        }
+        .AddrOf(x) => {
+            let p = reference(mut l, x)?
+            if !p.reference { fail refusal(span, "the operand of the `&` operator must be a reference", "expression is not a reference") }
+            running(l, span)?
+            // A vector's components have no address.
+            let base: Option<ExprId> = match expr_at(l.b, p.expr) {
+                .Access { base, .. } => .Some(base)
+                .AccessIndex { base, .. } => .Some(base)
+                _ => .None
+            }
+            if base is .Some(b) && inner(mut l, b)?.pointee() is .Some(r) && l.b.m.types.resolve(r) is .Vector { .. } {
+                fail refusal(expr_span(l.b, p.expr), "cannot take the address of a vector component", "invalid operand for address-of")
+            }
+            Place { expr: p.expr }
+        }
+        .Deref(x) => {
+            let id = expression(mut l, x)?
+            if pointer_space(inner(mut l, id)?).is_none() {
+                fail refusal(span, "the operand of the `*` operator must be a pointer", "expression is not a pointer")
+            }
+            Place { expr: id, reference: true }
+        }
+        .Binary { op, left, right } => lower_binary(mut l, op, left, right, span)?
+        .Call { callee, args } => {
+            let .Some(id) = call(mut l, callee, args, span, false)? else {
+                fail noted(span, "function does not return any value", "", "perhaps you meant to call the function in a separate statement?")
+            }
+            Place { expr: id }
+        }
+        .Index { base, index } => {
+            let p = reference(mut l, base)?
+            let i = expression(mut l, index)?
+            p = through_pointer(mut l, p)?
+            let x: Expr = if const_value(l, i) is .Ok(n) { .AccessIndex { base: p.expr, index: n } } else {
+                let b = concretize(mut l, p.expr)?
+                .Access { base: b, index: i }
+            }
+            Place { expr: add(mut l, x, span)?, reference: p.reference }
+        }
+        .Member { base, field } => lower_member(mut l, base, field, span)?
+    }
+}
+
+/// A pointer used where a reference is expected stands for what it points at.
+priv fn through_pointer(mut l: Lower, p: Place) -> Place fails { bnaga.wgsl.Error } {
+    if !p.reference && pointer_space(inner(mut l, p.expr)?).is_some() { return Place { expr: p.expr, reference: true } }
+    p
+}
+
+priv fn name_reference(mut l: Lower, n: bnaga.wgsl.Name, span: Span) -> Place fails { bnaga.wgsl.Error } {
+    if n.args.len > 0 { fail refusal(span, "unexpected template", "expected identifier") }
+    if n.local is .Some(id) {
+        if in_function(l.b) && l.locals[id.ix.to_u64()] is .Some(v) && (l.b.mode is .Runtime || v.constant) { return v.place }
+        fail refusal(span, "this operation is not supported in a const context", "operation not supported here")
+    }
+    match l.decls[n.word.sym.to_u64()] {
+        .Var(g) => {
+            let opaque = l.b.m.globals[g.ix.to_u64()].space is .Handle
+            Place { expr: add_apart(mut l, .GlobalVariable(g), span)?, reference: !opaque }
+        }
+        .Const(c) => Place { expr: add_apart(mut l, .Constant(c), span)? }
+        .Override(o) => Place { expr: add_apart(mut l, .Override(o), span)? }
+        .Nothing => fail unknown_name(l, span, word_text(l, n.word))
+        _ => fail wrong_token(l, span, "variable access")
+    }
+}
+
+priv fn check_unary(mut l: Lower, op: UnaryOp, x: ExprId, span: Span) fails { bnaga.wgsl.Error } {
+    let r = resolution(mut l, x)?
+    let ok = if sized(l.b.m.types.resolve(r)) is .Some(s) {
+        match op {
+            .LogicalNot => s.scalar.kind is .Bool
+            .Negate => s.scalar.kind is .AbstractInt | .AbstractFloat | .Sint | .Float
+            .BitwiseNot => s.scalar.kind is .Sint | .Uint | .AbstractInt
+        }
+    } else { false }
+    if ok { return }
+    let sign = match op {
+        .Negate => "-"
+        .LogicalNot => "!"
+        .BitwiseNot => "~"
+    }
+    fail refusal(span, "unary operator `$sign` is not defined for operand type `${resolution_name(l.b.m, r)}`", "invalid operand type for this operator")
+}
+
+priv fn lower_binary(mut l: Lower, op: BinaryOp, left: bnaga.wgsl.ExprId, right: bnaga.wgsl.ExprId, span: Span) -> Place fails { bnaga.wgsl.Error } {
+    let a = abstract_expression(mut l, left)?
+    if op is .LogicalAnd | .LogicalOr {
+        if inner(mut l, a)? == TypeInner.Scalar(BOOL) { return lower_logical(mut l, op, a, right, span)? }
+        let b = abstract_expression(mut l, right)?
+        let _ = resolution(mut l, b)?
+        return Place { expr: add(mut l, .Binary { op, left: a, right: b }, span)? }
+    }
+    let b = abstract_expression(mut l, right)?
+    let (x, y) = splat_operands(mut l, op, a, b)?
+    if op is .ShiftLeft | .ShiftRight {
+        y = convert_scalars(mut l, y, U32, span)?
+        if !(known(l.b, y) is .Const) { x = concretize(mut l, x)? }
+    } else if consensus(mut l, .None, [x, y])? is .Ok(s) {
+        x = force_scalars(mut l, x, s)?
+        y = force_scalars(mut l, y, s)?
+    }
+    Place { expr: add(mut l, .Binary { op, left: x, right: y }, span)? }
+}
+
+/// Repeats a scalar operand to match a vector one, for the operators that allow it.
+priv fn splat_operands(mut l: Lower, op: BinaryOp, a: ExprId, b: ExprId) -> (ExprId, ExprId) fails { bnaga.wgsl.Error } {
+    if !(op is .Add | .Subtract | .Divide | .Modulo) { return (a, b) }
+    let x = inner(mut l, a)?
+    let y = inner(mut l, b)?
+    if x is .Vector { size, .. } && y is .Scalar(_) {
+        let span = expr_span(l.b, b)
+        return (a, add(mut l, .Splat { size, value: b }, span)?)
+    }
+    if x is .Scalar(_) && y is .Vector { size, .. } {
+        let span = expr_span(l.b, a)
+        return (add(mut l, .Splat { size, value: a }, span)?, b)
+    }
+    (a, b)
+}
+
+/// `&&` and `||` evaluate their right side only when the left does not settle it. IR has no such
+/// expression, so the result goes through a variable that an `if` sets.
+priv fn lower_logical(mut l: Lower, op: BinaryOp, a: ExprId, right: bnaga.wgsl.ExprId, span: Span) -> Place fails { bnaga.wgsl.Error } {
+    let and = op is .LogicalAnd
+    if !(l.b.mode is .Runtime) {
+        let settled = !(l.b.mode is .Override) && known(l.b, a) is .Const && scalar_value(l.b, a) is .Some(.Bool(v)) && v != and
+        if settled { return Place { expr: add(mut l, expr_at(l.b, a), span)? } }
+        let b = abstract_expression(mut l, right)?
+        let _ = resolution(mut l, b)?
+        return Place { expr: add(mut l, .Binary { op, left: a, right: b }, span)? }
+    }
+    let condition = if and { a } else { add(mut l, .Unary { op: .LogicalNot, expr: a }, span)? }
+    let otherwise = add(mut l, .Literal(.Bool(!and)), span)?
+    let ty = intern_type(mut l.b, .Scalar(BOOL), Span {})
+    let v = push_local(mut l, .None, ty, .None, span)
+    let pointer = add(mut l, .LocalVariable(v), span)?
+    finish_emit(mut l.b)
+    start_emit(mut l.b)
+    let base = l.b.scratch.len()
+    let b = abstract_expression(mut l, right)?
+    let _ = resolution(mut l, b)?
+    finish_emit(mut l.b)
+    start_emit(mut l.b)
+    push_stmt(mut l.b, .Store { pointer, value: b }, span)
+    let accept = close_block(mut l.b, base)
+    push_stmt(mut l.b, .Store { pointer, value: otherwise }, span)
+    let reject = close_block(mut l.b, base)
+    push_stmt(mut l.b, .If { condition, accept, reject }, span)
+    Place { expr: add(mut l, .LocalVariable(v), span)?, reference: true }
+}
+
+priv fn lower_member(mut l: Lower, base: bnaga.wgsl.ExprId, field: bnaga.wgsl.Word, span: Span) -> Place fails { bnaga.wgsl.Error } {
+    let p = reference(mut l, base)?
+    p = through_pointer(mut l, p)?
+    let i = inner(mut l, p.expr)?
+    if p.reference && i.pointee() is .Some(r) { i = l.b.m.types.resolve(r) }
+    let name = word_text(l, field)
+    if i is .Struct { members, .. } {
+        for k in 0..members.len {
+            if l.b.m.types.member(members, k).name == Option<str>.Some(name.clone()) {
+                return Place { expr: add(mut l, .AccessIndex { base: p.expr, index: k }, span)?, reference: p.reference }
+            }
+        }
+        fail bad_accessor(l, field)
+    }
+    let .Vector { size, .. } = i else { fail bad_accessor(l, field) }
+    let letters: [Component; 4] = [.X, .X, .X, .X]
+    let n: u64 = 0
+    let xyzw = true
+    let rgba = true
+    for c in name.chars() {
+        let at = match c {
+            'x' | 'y' | 'z' | 'w' => {
+                rgba = false
+                if c == 'w' { 3 } else { c - 'x' }
+            }
+            'r' | 'g' | 'b' | 'a' => {
+                xyzw = false
+                match c { 'r' => 0u32, 'g' => 1, 'b' => 2, _ => 3 }
+            }
+            _ => fail bad_accessor(l, field)
+        }
+        if at >= size.count() || n == 4 { fail bad_accessor(l, field) }
+        letters[n] = match at { 0 => .X, 1 => .Y, 2 => .Z, _ => .W }
+        n += 1
+    }
+    if n == 0 || !(xyzw || rgba) { fail bad_accessor(l, field) }
+    if n == 1 { return Place { expr: add(mut l, .AccessIndex { base: p.expr, index: letters[0].index() }, span)?, reference: p.reference } }
+    let pattern = Pattern { x: letters[0], y: letters[1], z: letters[2], w: letters[3] }
+    let vector = load(mut l, p)?
+    Place { expr: add(mut l, .Swizzle { size: VectorSize.from_count(n.to_u32()), vector, pattern }, span)? }
+}
+
+@cold
+priv fn bad_accessor(l: Lower, field: bnaga.wgsl.Word) -> bnaga.wgsl.Error {
+    quoting(l, field.span, "invalid field accessor ", "", "invalid accessor")
+}

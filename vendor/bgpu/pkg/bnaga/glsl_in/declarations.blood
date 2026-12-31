@@ -1,0 +1,282 @@
+/// Declarations, naga's `parser/declarations.rs`.
+namespace bnaga.glsl_in
+
+/// The type of element `i` of `ty`, for a brace initializer.
+priv fn element_or_member_type(mut p: Front, ty: bnaga.TypeId, i: u64) -> bnaga.TypeId {
+    match type_inner(p, ty) {
+        .Vector { scalar, .. } => insert_type(mut p, .None, .Scalar(scalar), bnaga.Span {})
+        .Matrix { rows, scalar, .. } => insert_type(mut p, .None, .Vector { size: rows, scalar }, bnaga.Span {})
+        .Array { base, .. } => base
+        .Struct { members, .. } => if i < members.len.to_u64() { p.s.b.m.types.member(members, i.to_u32()).ty } else { ty }
+        _ => ty
+    }
+}
+
+priv fn compose_expr(mut p: Front, ty: bnaga.TypeId, components: Vec<bnaga.ExprId>) -> bnaga.Expr {
+    let run = if p.frame.is_const { p.s.b.m.global_exprs.list(components) } else { p.s.b.f.exprs.list(components) }
+    .Compose { ty, components: run }
+}
+
+priv fn add_compose(mut p: Front, ty: bnaga.TypeId, components: Vec<bnaga.ExprId>, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    let x = compose_expr(mut p, ty, components)
+    add_expression(mut p, x, meta)?
+}
+
+priv fn parse_initializer(mut p: Front, ty: bnaga.TypeId) -> (bnaga.ExprId, bnaga.Span) fails { Error } {
+    if bump_if(mut p, .LeftBrace) is .Some(open) {
+        enter_level(mut p)?
+        let meta = open.meta
+        let components: Vec<bnaga.ExprId> = []
+        loop {
+            let new_ty = element_or_member_type(mut p, ty, components.len())
+            let (part, _) = parse_initializer(mut p, new_ty)?
+            components.push(part)
+            let token = bump(mut p)?
+            if token.value is .Comma {
+                if bump_if(mut p, .RightBrace) is .Some(end) {
+                    meta = subsume(meta, end.meta)
+                    break
+                }
+            } else if token.value is .RightBrace {
+                meta = subsume(meta, token.meta)
+                break
+            } else {
+                let wanted: [Expected; 2] = [.Token(.Comma), .Token(.RightBrace)]
+                fail mismatch(p, token, wanted)
+            }
+        }
+        leave_level(mut p)
+        return (add_compose(mut p, ty, components, meta)?, meta)
+    }
+    let expr = parse_assignment(mut p)?
+    let (init, init_meta) = lower_expect(mut p, expr, .Rhs)?
+    if scalar_of(type_inner(p, ty)) is .Some(scalar) { init = implicit_conversion(mut p, init, init_meta, scalar)? }
+    (init, init_meta)
+}
+
+/// Copies a constant expression of the function to module scope.
+priv fn lift_up_const_expression(mut p: Front, expr: bnaga.ExprId, depth: u32) -> bnaga.ExprId fails { Error } {
+    let i = expr.ix.to_u64()
+    if i >= p.s.b.f.exprs.items.len() || depth > MAX_TREE_DEPTH { fail internal("Expression out of range", bnaga.Span {}) }
+    let meta = p.s.b.f.exprs.spans[i]
+    let x = p.s.b.f.exprs.items[i]
+    match x {
+        .Literal(_) | .Constant(_) | .ZeroValue(_) => p.s.add_global_const(x, meta)
+        .Compose { ty, components } => {
+            let parts: Vec<bnaga.ExprId> = []
+            for k in 0..components.len {
+                let part = p.s.b.f.exprs.item(components, k)
+                parts.push(lift_up_const_expression(mut p, part, depth + 1)?)
+                if p.s.b.m.global_exprs.items.len() > MAX_GLOBAL_EXPRS { fail internal("Constant is too large", meta) }
+            }
+            let run = p.s.b.m.global_exprs.list(parts)
+            p.s.add_global_const(.Compose { ty, components: run }, meta)
+        }
+        .Splat { size, value } => {
+            let inner = lift_up_const_expression(mut p, value, depth + 1)?
+            p.s.add_global_const(.Splat { size, value: inner }, meta)
+        }
+        _ => fail semantic_str("Expression is not const-expression", meta)
+    }
+}
+
+/// How many module expressions copying may make: copies of copies could grow without bound.
+priv const MAX_GLOBAL_EXPRS: u64 = 1000000
+
+/// What the declarations of one list share.
+@derive(Copy)
+priv struct DeclarationList {
+    external: bool
+    is_inside_loop: bool
+}
+
+priv fn parse_init_declarator_list(mut p: Front, mut q: Qualifiers, start: bnaga.TypeId, list: DeclarationList)
+    fails { Error } {
+    let ty = start
+    if peek(mut p) is .Some(t) && t.value is .Comma { let _ = next_token(mut p) }
+    loop {
+        let token = bump(mut p)?
+        let name_id: u32 = 0
+        if token.value is .Semicolon {
+            break
+        } else if token.value is .Identifier(id) {
+            name_id = id
+        } else {
+            let wanted: [Expected; 2] = [.Identifier, .Token(.Semicolon)]
+            fail mismatch(p, token, wanted)
+        }
+        let name = name_of(p, name_id)
+        let meta = token.meta
+        parse_array_specifier(mut p, mut meta, mut ty)?
+        let is_global_const = q.storage is .Const && list.external
+        let init: Option<bnaga.ExprId> = .None
+        if bump_if(mut p, .Assign).is_some() {
+            let previous = p.frame.is_const
+            set_const(mut p, is_global_const)
+            let (expr, init_meta) = parse_initializer(mut p, ty)?
+            if scalar_of(type_inner(p, ty)) is .Some(scalar) { expr = implicit_conversion(mut p, expr, init_meta, scalar)? }
+            set_const(mut p, previous)
+            meta = subsume(meta, init_meta)
+            init = .Some(expr)
+        }
+        let decl_init: Option<bnaga.ExprId> = .None
+        let late: Option<bnaga.ExprId> = .None
+        if is_global_const {
+            decl_init = init
+        } else if list.external {
+            if init is .Some(e) {
+                try { decl_init = .Some(lift_up_const_expression(mut p, e, 0)?) } catch { e => decl_init = not_constant(move e) }
+            }
+        } else if init is .Some(e) {
+            if list.is_inside_loop || !p.s.is_const(e) { late = init } else { decl_init = init }
+        }
+        let decl = VarDeclaration { ty, name: .Some(name), init: decl_init, meta }
+        let pointer: bnaga.ExprId = bnaga.ExprId { ix: 0 }
+        if list.external {
+            let declared = add_global_var(mut p, mut q, decl)?
+            let x: bnaga.Expr = match declared {
+                .Global(h) => .GlobalVariable(h)
+                .Constant(h) => .Constant(h)
+                .Override(h) => .Override(h)
+            }
+            pointer = add_expression(mut p, x, meta)?
+        } else {
+            pointer = add_local_var(mut p, mut q, decl)?
+        }
+        if late is .Some(value) {
+            emit_restart(mut p)
+            push_stmt(mut p, .Store { pointer, value }, meta)
+        }
+        let after = bump(mut p)?
+        if after.value is .Semicolon { break }
+        if !(after.value is .Comma) {
+            let wanted: [Expected; 2] = [.Token(.Comma), .Token(.Semicolon)]
+            fail mismatch(p, after, wanted)
+        }
+    }
+}
+
+priv fn parse_external_declaration(mut p: Front) fails { Error } {
+    if parse_declaration(mut p, true, false)?.is_some() { return }
+    let token = bump(mut p)?
+    if token.value is .Semicolon && p.meta.version == 460 { return }
+    if p.meta.version == 460 {
+        let wanted: [Expected; 2] = [.Token(.Semicolon), .Eof]
+        fail mismatch(p, token, wanted)
+    }
+    let wanted: [Expected; 1] = [.Eof]
+    fail mismatch(p, token, wanted)
+}
+
+/// A declaration's span, or nothing when what comes next is no declaration.
+priv fn parse_declaration(mut p: Front, external: bool, is_inside_loop: bool) -> Option<bnaga.Span> fails { Error } {
+    if !(peek_type_qualifier(mut p) || peek_type_name(mut p)) { return parse_precision(mut p)? }
+    let q = parse_type_qualifiers(mut p)?
+    let list = DeclarationList { external, is_inside_loop }
+    if peek_type_name(mut p) {
+        let (ty, meta) = parse_type_specifier(mut p)?
+        let token = bump(mut p)?
+        if token.value is .Identifier(id) && expect_peek(mut p)?.value is .LeftParen {
+            let _ = bump(mut p)?
+            return .Some(parse_function(mut p, name_of(p, id), ty, meta, external)?)
+        }
+        if ty is .Some(ty) {
+            backtrack(mut p, token)?
+            parse_init_declarator_list(mut p, mut q, ty, list)?
+        } else {
+            push_error(mut p, semantic_str("Declaration cannot have void type", meta))
+        }
+        return .Some(meta)
+    }
+    let token = bump(mut p)?
+    if token.value is .Identifier(id) {
+        if bump_if(mut p, .LeftBrace).is_some() {
+            return .Some(parse_block_declaration(mut p, mut q, name_of(p, id), token.meta)?)
+        }
+        if q.invariant.is_some() {
+            q.invariant = .None
+            make_variable_invariant(mut p, name_of(p, id), token.meta)?
+            unused_errors(mut p, q)
+            let _ = expect(mut p, .Semicolon)?
+            return .Some(q.span)
+        }
+        fail not_implemented("variable qualifier", token.meta)
+    }
+    if token.value is .Semicolon {
+        if uint_qualifier(mut p, mut q, "local_size_x") is .Some(v) { p.meta.workgroup_size_x = v }
+        if uint_qualifier(mut p, mut q, "local_size_y") is .Some(v) { p.meta.workgroup_size_y = v }
+        if uint_qualifier(mut p, mut q, "local_size_z") is .Some(v) { p.meta.workgroup_size_z = v }
+        if none_qualifier(mut p, mut q, "early_fragment_tests") { p.meta.early_fragment_tests = true }
+        unused_errors(mut p, q)
+        return .Some(q.span)
+    }
+    let wanted: [Expected; 2] = [.Identifier, .Token(.Semicolon)]
+    fail mismatch(p, token, wanted)
+}
+
+priv fn parse_precision(mut p: Front) -> Option<bnaga.Span> fails { Error } {
+    let .Some(t) = peek(mut p) else { return .None }
+    if !(t.value is .Precision) { return .None }
+    let _ = bump(mut p)?
+    let token = bump(mut p)?
+    if !(token.value is .PrecisionQualifier(_)) {
+        let wanted: [Expected; 3] = [
+            .Token(.PrecisionQualifier(.High)), .Token(.PrecisionQualifier(.Medium)), .Token(.PrecisionQualifier(.Low)),
+        ]
+        fail mismatch(p, token, wanted)
+    }
+    let (ty, meta) = parse_type_non_void(mut p)?
+    let numeric = if type_inner(p, ty) is .Scalar(s) { s.kind is .Float | .Sint } else { false }
+    if !numeric { push_error(mut p, semantic_str("Precision statement can only work on floats and ints", meta)) }
+    let _ = expect(mut p, .Semicolon)?
+    .Some(meta)
+}
+
+priv fn parse_block_declaration(mut p: Front, mut q: Qualifiers, ty_name: str, start: bnaga.Span) -> bnaga.Span fails { Error } {
+    let meta = start
+    let layout: StructLayout = .Std140
+    let found: Option<LayoutEntry> = take_qualifier(mut q, .Layout)
+    if found is .Some(entry) && entry.value is .Layout(l) {
+        layout = l
+    } else if q.storage is .Space(.Storage { .. }) || q.storage is .Input | .Output {
+        layout = .Std430
+    }
+    let (members, span) = parse_struct_members(mut p, layout)?
+    let _ = expect(mut p, .RightBrace)?
+    let count = members.len()
+    let names: Vec<(u32, str, bnaga.TypeId)> = []
+    for i in 0..count {
+        let m = members[i]
+        if m.name is .Some(n) { names.push((i.to_u32(), n.clone(), m.ty)) }
+    }
+    let ty = insert_struct(mut p, .Some(ty_name.clone()), move members, span, bnaga.Span {})
+    let token = bump(mut p)?
+    let name: Option<str> = .None
+    if token.value is .Identifier(id) {
+        parse_array_specifier(mut p, mut meta, mut ty)?
+        let _ = expect(mut p, .Semicolon)?
+        name = .Some(name_of(p, id))
+    } else if !(token.value is .Semicolon) {
+        let wanted: [Expected; 2] = [.Identifier, .Token(.Semicolon)]
+        fail mismatch(p, token, wanted)
+    }
+    let declared = add_global_var(mut p, mut q, VarDeclaration { ty, name, init: .None, meta })?
+    for i in 0..names.len() {
+        let index = names[i].0
+        let member_name = names[i].1.clone()
+        let member_ty = names[i].2
+        let kind: GlobalKind = match declared {
+            .Global(global) => .BlockSelect { global, index }
+            .Constant(id) => .Constant { id, ty: member_ty }
+            .Override(id) => .Override { id, ty: member_ty }
+        }
+        let lookup = GlobalLookup { kind, entry_arg: .None, mutable: true }
+        add_global(mut p, member_name, lookup)?
+        p.globals.push(GlobalName { name: member_name.clone(), lookup })
+    }
+    meta
+}
+
+/// naga keeps an initializer of an external declaration only if it is a constant.
+priv fn not_constant(move e: Error) -> Option<bnaga.ExprId> { .None }

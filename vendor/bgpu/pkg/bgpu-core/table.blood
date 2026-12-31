@@ -1,0 +1,102 @@
+/// The tables resources live in, one for each kind.
+namespace bgpu_core
+
+/// What every resource has beside its own data.
+///
+/// - `users` counts the holds its creators have: `drop_*` gives one up. Only a bind group layout can have several,
+///   because equal ones are one.
+/// - `holds` counts what else needs it: bind groups, views, pipelines, command buffers, submissions.
+///
+/// It goes when both are zero and no encoder that was open when the last user let go is still recording: such an encoder
+/// may have written the id down before.
+@derive(Copy) struct Slot {
+    epoch: u32 = 1
+    users: u32 = 0
+    holds: u32 = 0
+    /// Made without errors.
+    valid: bool = false
+    /// `destroy_*` took the hal's resource.
+    destroyed: bool = false
+    /// A buffer that is mapped, or will be: it cannot be in a submission.
+    is_busy: bool = false
+    /// On the list of those that wait for an encoder.
+    parked: bool = false
+    /// The time of the drop that left it without users.
+    dropped_at: u64 = u64.MAX
+    /// The last submission that used it.
+    last_use: u64 = 0
+    /// The last command buffer that was found to need it, by [[State.mark]].
+    mark: u64 = 0
+}
+
+/// Slots apart from the data, since checking an id only takes the slot. Places are used again, the last one freed first,
+/// which is also how wgpu numbers what it tracks.
+struct Table<T> { slots: Vec<Slot> = [], items: Vec<T> = [], free: Vec<u32> = [] }
+
+/// Puts `item` in, with one user, and says where. Inlined, the item is made where it goes.
+@inline(always)
+fn Table.insert<T: std.Storable>(mut t: Table<T>, move item: T, valid: bool) -> u32 {
+    if t.free.try_pop() is .Some(i) {
+        t.items[i.to_u64()] = move item
+        t.slots[i.to_u64()].users = 1
+        t.slots[i.to_u64()].valid = valid
+        return i
+    }
+    let i = t.items.len().to_u32()
+    t.items.push(move item)
+    t.slots.push(Slot { users: 1, valid })
+    i
+}
+
+/// Takes the resource out, leaves `blank` in its place and forgets every id of it.
+fn Table.remove<T: std.Storable>(mut t: Table<T>, i: u32, move blank: T) -> T {
+    let epoch = t.slots[i.to_u64()].epoch.wrapping_add(1)
+    t.slots[i.to_u64()] = Slot { epoch: if epoch == 0 { 1 } else { epoch } }
+    t.free.push(i)
+    std.mem.replace(mut t.items[i.to_u64()], move blank)
+}
+
+/// Where `at` is, if it is a resource of `device` that had users at `now`.
+@inline
+fn Table.find<T>(t: Table<T>, at: Ref, device: u32, now: u64) -> Option<u32> {
+    let i = at.index.to_u64()
+    if at.device != device || i >= t.slots.len() { return .None }
+    let slot = t.slots[i]
+    if slot.epoch == at.epoch && slot.dropped_at > now { .Some(at.index) } else { .None }
+}
+
+/// The name of what is at `i`.
+fn Table.ref_to<T>(t: Table<T>, i: u32, device: u32) -> Ref { Ref { index: i, epoch: t.slots[i.to_u64()].epoch, device } }
+
+/// Gives up a hold, and says whether nothing needs what is at `i` any more.
+@inline
+fn Table.let_go<T>(mut t: Table<T>, i: u32) -> bool {
+    t.slots[i.to_u64()].holds -= 1
+    t.slots[i.to_u64()].is_loose()
+}
+
+/// Gives up what a creator had at `now`, and says whether nothing needs what is at `i` any more.
+@inline
+fn Table.let_user_go<T>(mut t: Table<T>, i: u32, now: u64) -> bool {
+    let k = i.to_u64()
+    t.slots[k].users -= 1
+    if t.slots[k].users == 0 { t.slots[k].dropped_at = now }
+    t.slots[k].is_loose()
+}
+
+@inline fn Table.hold<T>(mut t: Table<T>, i: u32) { t.slots[i.to_u64()].holds += 1 }
+@inline fn Table.is_usable<T>(t: Table<T>, i: u32) -> bool { t.slots[i.to_u64()].valid && !t.slots[i.to_u64()].destroyed }
+fn Table.is_valid<T>(t: Table<T>, i: u32) -> bool { t.slots[i.to_u64()].valid }
+fn Table.is_destroyed<T>(t: Table<T>, i: u32) -> bool { t.slots[i.to_u64()].destroyed }
+
+/// Whether nothing needs what is at `i` any more.
+fn Slot.is_loose(s: Slot) -> bool { s.users == 0 && s.holds == 0 && !s.parked }
+
+/// A name for what is at `i` that does not keep it.
+fn Table.weak<T>(t: Table<T>, i: u32) -> WeakRef { WeakRef { index: i, epoch: t.slots[i.to_u64()].epoch } }
+fn Table.is_there<T>(t: Table<T>, w: WeakRef) -> bool { t.slots[w.index.to_u64()].epoch == w.epoch }
+
+/// How many places have ever been used at once.
+fn Table.size<T>(t: Table<T>) -> u32 { t.slots.len().to_u32() }
+/// How many there are, good or not.
+fn Table.count<T>(t: Table<T>) -> u64 { t.slots.len() - t.free.len() }

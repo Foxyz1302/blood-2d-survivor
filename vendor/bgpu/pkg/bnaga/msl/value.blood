@@ -1,0 +1,147 @@
+/// Literals and what is built from constants.
+namespace bnaga.msl
+
+/// `v`, which never gets an exponent. With `point`, whole numbers end in `.0`.
+priv fn put_float(mut out: str, v: f32, point: bool) {
+    bnaga.back.push_f32(mut out, v)
+    if point && v.fract() == 0.0 { out.push(".0") }
+}
+
+priv fn put_literal(mut out: str, l: bnaga.Literal) fails { Error } {
+    match l {
+        .F64(_) => fail .CapabilityNotSupported(bnaga.CAP_FLOAT64)
+        .F16(bits) => {
+            let v = std.f16.from_bits(bits).to_f32()
+            if !put_special(mut out, v) {
+                put_float(mut out, v, true)
+                out.push("h")
+            }
+        }
+        .F32(v) => if !put_special(mut out, v) { put_float(mut out, v, true) }
+        .U16(v) => out.push("static_cast<ushort>($v)")
+        .I16(v) => out.push("static_cast<short>($v)")
+        .U32(v) => {
+            number(mut out, v)
+            out.push("u")
+        }
+        // The least integer cannot be written: the minus sign is an operator.
+        .I32(v) => if v == -2147483648 { out.push("(-2147483647 - 1)") } else { std.text.push_i64(mut out, v.to_i64()) }
+        .U64(v) => out.push("${v}uL")
+        .I64(v) => if v == -9223372036854775808 { out.push("(-9223372036854775807L - 1L)") } else { out.push("${v}L") }
+        .Bool(v) => out.push(if v { "true" } else { "false" })
+        .AbstractInt(_) | .AbstractFloat(_) => fail not_valid("Unsupported abstract literal")
+    }
+}
+
+/// Infinities and NaN are macros. Answers whether `v` was one.
+priv fn put_special(mut out: str, v: f32) -> bool {
+    if v.is_finite() { return false }
+    out.push(if v.is_nan() { "NAN" } else if v < 0.0 { "-INFINITY" } else { "INFINITY" })
+    true
+}
+
+/// A module-scope expression.
+priv fn put_const(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    if c.m.global_exprs.get(e) is .Constant(k) { return put_const(mut w, c, c.m.constants[k.ix.to_u64()].init)? }
+    put_value(mut w, c, e, true)?
+}
+
+/// An expression that may be constant, of module scope if `global` and of the function otherwise.
+@inline(never)
+priv fn put_value(mut w: Writer, c: Ctx, e: bnaga.ExprId, global: bool) fails { Error } {
+    match if global { c.m.global_exprs.get(e) } else { c.f.exprs.get(e) } {
+        .Literal(l) => put_literal(mut w.out, l)?
+        .Constant(k) => {
+            let i = k.ix.to_u64()
+            if c.m.constants[i].name.is_some() { w.out.push(w.names.constants[i]) } else { put_const(mut w, c, c.m.constants[i].init)? }
+        }
+        .ZeroValue(ty) => {
+            put_type(mut w.out, w.names, c.m, ty)?
+            w.out.push(" {}")
+        }
+        .Compose { ty, components } => {
+            put_type(mut w.out, w.names, c.m, ty)?
+            match c.m.types.inner(ty) {
+                .Scalar(_) | .Vector { .. } | .Matrix { .. } => {
+                    w.out.push("(")
+                    put_values(mut w, c, components, global)?
+                    w.out.push(")")
+                }
+                .Array { .. } => {
+                    w.out.push(" {{")
+                    put_values(mut w, c, components, global)?
+                    w.out.push("}}")
+                }
+                .Struct { members, .. } => put_members(mut w, c, ty, members, components, global)?
+                _ => fail .UnsupportedCompose(ty)
+            }
+        }
+        .Splat { size, value } => {
+            let r = if global { c.info.global_types[value.ix.to_u64()] } else { c.i.types[value.ix.to_u64()] }
+            let i = c.m.types.resolve(r)
+            let .Scalar(s) = i else { fail .GenericValidation("Expected splat value type must be a scalar, got ${c.m.type_debug(i)}") }
+            put_vector(mut w.out, size, s)?
+            w.out.push("(")
+            put_part(mut w, c, value, global)?
+            w.out.push(")")
+        }
+        _ => fail .Override
+    }
+}
+
+priv fn put_part(mut w: Writer, c: Ctx, e: bnaga.ExprId, global: bool) fails { Error } {
+    if global { put_const(mut w, c, e)? } else { put_expr(mut w, c, e, true)? }
+}
+
+priv fn put_values(mut w: Writer, c: Ctx, components: bnaga.Run, global: bool) fails { Error } {
+    for i in 0..components.len {
+        if i > 0 { w.out.push(", ") }
+        put_part(mut w, c, if global { c.m.global_exprs.item(components, i) } else { c.f.exprs.item(components, i) }, global)?
+    }
+}
+
+/// The bytes of padding before member `i` of a struct, or after the last one.
+priv fn pad_at(w: Writer, ty: bnaga.TypeId, members: bnaga.Run, i: u32) -> u32 {
+    if i < members.len { w.pads[(members.start + i).to_u64()] } else if i == members.len { w.tail_pads[ty.ix.to_u64()] } else { 0 }
+}
+
+/// The members of a struct, padding included.
+priv fn put_members(mut w: Writer, c: Ctx, ty: bnaga.TypeId, members: bnaga.Run, components: bnaga.Run, global: bool) fails { Error } {
+    w.out.push(" {")
+    for i in 0..components.len {
+        if i > 0 { w.out.push(", ") }
+        let pad = pad_at(w, ty, members, i)
+        if pad > 0 {
+            put_zeros(mut w.out, pad)
+            w.out.push(", ")
+        }
+        put_part(mut w, c, if global { c.m.global_exprs.item(components, i) } else { c.f.exprs.item(components, i) }, global)?
+    }
+    let pad = pad_at(w, ty, members, components.len)
+    if pad > 0 {
+        w.out.push(", ")
+        put_zeros(mut w.out, pad)
+    }
+    w.out.push("}")
+}
+
+priv fn put_zeros(mut out: str, n: u32) {
+    out.push("{")
+    for i in 0..n { out.push(if i == 0 { "0" } else { ", 0" }) }
+    out.push("}")
+}
+
+test "floats are written without exponents" {
+    let cases: [(f32, str); 9] = [
+        (0.0, "0.0"), (-0.0, "-0.0"), (1.5, "1.5"), (16777216.0, "16777216.0"), (1.0e20, "100000000000000000000.0"),
+        (1.0e-10, "0.0000000001"), (-1.25e-7, "-0.000000125"), (3.4028235e38, "340282350000000000000000000000000000000.0"), (0.1, "0.1"),
+    ]
+    for k in cases {
+        let s = ""
+        put_float(mut s, k.0, true)
+        assert s == k.1
+    }
+    let s = ""
+    put_float(mut s, 10.0, false)
+    assert s == "10"
+}

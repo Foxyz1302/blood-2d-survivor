@@ -1,0 +1,161 @@
+/// The HLSL back end, ported from naga's: https://learn.microsoft.com/windows/win32/direct3dhlsl
+///
+/// Everything goes to one buffer, in this order: structs, helpers for constants, constants, variables,
+/// the structs of entry points, functions, and entry points. A function's helpers go right before it.
+namespace bnaga.hlsl
+
+/// Whether a value only exists in mesh and task shaders.
+priv fn is_mesh_binding(b: Option<bnaga.Binding>) -> bool {
+    match b {
+        .Some(.Location { per_primitive, .. }) => per_primitive
+        .Some(.BuiltIn(k)) => k is .MeshTaskSize | .CullPrimitive | .PointIndex | .LineIndices | .TriangleIndices | .VertexCount | .Vertices
+            | .PrimitiveCount | .Primitives
+        .None => false
+    }
+}
+
+priv fn uses_mesh_shaders(m: bnaga.Module) -> bool {
+    for t in m.types.items {
+        let .Struct { members, .. } = t.inner else { continue }
+        for i in 0..members.len { if is_mesh_binding(m.types.member(members, i).binding) { return true } }
+    }
+    for e in m.entry_points {
+        if e.stage is .Mesh | .Task || e.function.result is .Some(r) && is_mesh_binding(r.binding) { return true }
+        for a in e.function.arguments { if is_mesh_binding(a.binding) { return true } }
+    }
+    for v in m.globals { if v.space is .TaskPayload { return true } }
+    false
+}
+
+/// Writes `m`, which must have no overrides, as HLSL. `info` is what validating it found out.
+/// `fragment` is the shader that consumes the outputs of vertex shaders.
+pub fn write(
+    m: bnaga.Module, info: bnaga.ModuleInfo, o: Options, pipeline: PipelineOptions, fragment: Option<FragmentEntryPoint>,
+) -> Output fails { Error } {
+    let namer = bnaga.back.Namer.new(.Hlsl, PREFIXES.to_vec())
+    let names = namer.name_module(m)
+    if uses_mesh_shaders(m) && o.shader_model < ShaderModel.V6_5 { fail .ShaderModelTooLow { reason: "mesh shaders", needed: .V6_5 } }
+    let from: u64 = 0
+    let to = m.entry_points.len()
+    if pipeline.entry_point is .Some(p) {
+        while from < to && !(m.entry_points[from].stage == p.stage && m.entry_points[from].name == p.name) { from += 1 }
+        if from == to { fail .EntryPointNotFound { stage: p.stage, name: p.name.clone() } }
+        to = from + 1
+    }
+    let w = Writer { out: std.text.with_capacity(16 * 1024), namer, payloads: Vec.filled(m.functions.len(), .None) }
+    let places = resolve_places(m, o)
+    let shared = Shared {}
+    let nothing = Shared {}
+    // Module scope is a function without a name.
+    let no_function = bnaga.Function {}
+    let no_info = bnaga.FunctionInfo { flags: 0, global_uses: [] }
+    let scope = Ctx {
+        m, o, pipeline, names, places, shared: nothing, has_split: has_split_matrices(m), owner: .Entry(0), f: no_function, info: no_info,
+    }
+    put_special_buffers(mut w, o)
+    put_split_matrices(mut w, scope)?
+    for i in 0..m.types.items.len() {
+        let .Struct { members, span } = m.types.items[i].inner else { continue }
+        // Only storage buffers have these, and they are not declared with a type.
+        if m.types.is_dynamically_sized(m.types.inner(m.types.member(members, members.len - 1).ty)) { continue }
+        let id = bnaga.TypeId { ix: i.to_u32() }
+        // The first entry point that returns the struct says how to number its members.
+        let target = false
+        for e in m.entry_points {
+            if !(e.function.result is .Some(r) && r.ty == id) { continue }
+            target = e.stage is .Fragment
+            break
+        }
+        w.early_depth_test = shared_early_depth_test(m, from, to, id)
+        put_struct(mut w, scope, id, members, span, target)?
+        w.early_depth_test = .None
+        put(mut w, "\n")
+    }
+    put_special_functions(mut w, scope)?
+    for x in m.global_exprs.items {
+        if x is .Compose { .. } { put_expression_helper(mut w, scope, x)? }
+    }
+    put_zero_helpers(mut w, scope, m.global_exprs)?
+    let any = false
+    for i in 0..m.constants.len() {
+        if m.constants[i].name.is_none() { continue }
+        put_constant(mut w, scope, bnaga.ConstId { ix: i.to_u32() })?
+        any = true
+    }
+    if any { put(mut w, "\n") }
+    for i in 0..m.globals.len() { put_global(mut w, mut shared, scope, bnaga.GlobalId { ix: i.to_u32() })? }
+    put_immediate_constructors(mut w, scope)?
+    if !m.globals.is_empty() { put(mut w, "\n") }
+    for i in 0..m.entry_points.len() {
+        if i < from || i >= to {
+            shared.interfaces.push(Interface {})
+            continue
+        }
+        let made = put_interface(mut w, scope, m.entry_points[i], names.entry_points[i].name, fragment)?
+        shared.interfaces.push(made)
+    }
+    for i in 0..m.functions.len() {
+        let owner: bnaga.back.Owner = .Function(bnaga.FnId { ix: i.to_u32() })
+        let c = Ctx { owner, f: m.functions[i], info: info.functions[i], shared, ..scope }
+        if missing_binding(c, c.info).is_some() { continue }
+        put_helpers(mut w, c)?
+        put_function(mut w, c, names.functions[i].name, "")?
+        put(mut w, "\n")
+    }
+    let entry_points: Vec<Result<str, EntryPointError>> = []
+    for i in from..to {
+        let e = m.entry_points[i]
+        let c = Ctx { owner: .Entry(i.to_u32()), f: e.function, info: info.entry_points[i], shared, ..scope }
+        if missing_binding(c, c.info) is .Some(b) {
+            entry_points.push(.Err(.MissingBinding(b)))
+            continue
+        }
+        put_helpers(mut w, c)?
+        put_function(mut w, c, names.entry_points[i].name, attributes(e)?)?
+        if i + 1 < m.entry_points.len() { put(mut w, "\n") }
+        entry_points.push(.Ok(names.entry_points[i].name.clone()))
+    }
+    Output { text: w.out, entry_points }
+}
+
+/// Writes the buffers of constants that the caller sets, which have no variable in the module.
+priv fn put_special_buffers(mut w: Writer, o: Options) {
+    if o.special_constants_binding is .Some(target) {
+        put(mut w, "struct NagaConstants {\n    int first_vertex;\n    int first_instance;\n    uint other;\n};\n")
+        put(mut w, "ConstantBuffer<NagaConstants> _NagaConstants")
+        put_tight_register(mut w, "b", target)
+        put(mut w, ";\n\n")
+    }
+    let groups: Vec<u32> = []
+    for x in o.dynamic_storage_buffer_offsets_targets { if !groups.contains(x.group) { groups.push(x.group) } }
+    groups.sort()
+    for group in groups {
+        let target = OffsetsBindTarget {}
+        for x in o.dynamic_storage_buffer_offsets_targets { if x.group == group { target = x.target } }
+        let n = "$group"
+        fill(mut w, "struct __dynamic_buffer_offsetsTy@ {\n", [n])
+        for i in 0..target.size {
+            let n = "$i"
+            fill(mut w, "    uint _@;\n", [n])
+        }
+        let at = "${target.register}"
+        let space = "${target.space}"
+        fill(mut w, "};\nConstantBuffer<__dynamic_buffer_offsetsTy@> __dynamic_buffer_offsets@: register(b#, space`);\n\n", [n, at, space])
+    }
+}
+
+/// What goes before an entry point.
+priv fn attributes(e: bnaga.EntryPoint) -> str fails { Error } {
+    let out = ""
+    let size = e.workgroup_size
+    if e.stage.compute_like() { out = "[numthreads(${size.x}, ${size.y}, ${size.z})]\n" }
+    if e.stage is .Fragment && e.early_depth_test is .Some(.Force) { out.push("[earlydepthstencil]\n") }
+    if e.mesh_info is .Some(k) {
+        match k.topology {
+            .Points => fail unsupported("A mesh of points")
+            .Lines => out.push("[outputtopology(\"line\")]\n")
+            .Triangles => out.push("[outputtopology(\"triangle\")]\n")
+        }
+    }
+    out
+}

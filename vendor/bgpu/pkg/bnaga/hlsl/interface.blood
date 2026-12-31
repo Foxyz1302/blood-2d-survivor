@@ -1,0 +1,363 @@
+/// What goes in and out of entry points: semantics, and the structs that carry them.
+namespace bnaga.hlsl
+
+/// A member of a struct made for an entry point.
+priv struct InterfaceMember {
+    name: str
+    ty: bnaga.TypeId
+    binding: Option<bnaga.Binding>
+    /// Where it comes from: which member of the original struct, or how many came before it.
+    index: u32
+}
+
+/// A struct made for an entry point, and the argument that has it.
+priv struct InterfaceStruct {
+    argument: str
+    ty: str
+    members: Vec<InterfaceMember> = []
+    /// The member with the index of the invocation in its workgroup.
+    local_index: Option<str> = .None
+}
+
+/// The structs of an entry point.
+priv struct Interface {
+    input: Option<InterfaceStruct> = .None
+    output: Option<InterfaceStruct> = .None
+    vertices: Option<InterfaceStruct> = .None
+    primitives: Option<InterfaceStruct> = .None
+    indices: Option<InterfaceStruct> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Io { Input, Output, MeshVertices, MeshPrimitives }
+
+// ---------------------------------------------------------------- semantics
+
+/// The semantic of a value the pipeline supplies. Nothing for those that mesh shaders handle.
+priv fn semantic(b: bnaga.BuiltIn) -> Option<str> fails { Error } {
+    let text = match b {
+        .Position { .. } => "SV_Position"
+        .ClipDistances => "SV_ClipDistance"
+        .CullDistance => "SV_CullDistance"
+        .InstanceIndex => "SV_InstanceID"
+        .VertexIndex => "SV_VertexID"
+        .FragDepth => "SV_Depth"
+        .FrontFacing => "SV_IsFrontFace"
+        .PrimitiveIndex => "SV_PrimitiveID"
+        .Barycentric { .. } => "SV_Barycentrics"
+        .SampleIndex => "SV_SampleIndex"
+        .SampleMask => "SV_Coverage"
+        .GlobalInvocationId => "SV_DispatchThreadID"
+        .LocalInvocationId => "SV_GroupThreadID"
+        .LocalInvocationIndex => "SV_GroupIndex"
+        .WorkGroupId => "SV_GroupID"
+        // There is none for this: the special constants have it.
+        .NumWorkGroups => "SV_GroupID"
+        .ViewIndex => "SV_ViewID"
+        .CullPrimitive => "SV_CullPrimitive"
+        .MeshTaskSize | .VertexCount | .PrimitiveCount | .Vertices | .Primitives | .PointIndex | .LineIndices | .TriangleIndices =>
+            return .None
+        .BaseInstance | .BaseVertex | .WorkGroupSize => fail .Unimplemented("builtin ${bnaga.rust_debug("$b")}")
+        .PointSize | .PointCoord | .DrawIndex => fail .Custom("Unsupported builtin ${bnaga.rust_debug("$b")}")
+        _ => fail unsupported("Builtin ${bnaga.rust_debug("$b")}")
+    }
+    .Some(text)
+}
+
+/// Whether a function gives the value instead of a semantic.
+priv fn is_subgroup(b: Option<bnaga.Binding>) -> bool {
+    b is .Some(.BuiltIn(.SubgroupSize)) || b is .Some(.BuiltIn(.SubgroupInvocationId)) || b is .Some(.BuiltIn(.NumSubgroups))
+        || b is .Some(.BuiltIn(.SubgroupId))
+}
+
+/// How the depth a fragment shader writes relates to the rasterized one, when HLSL can be told.
+priv fn conservative_depth(w: Writer, c: Ctx) -> Option<bnaga.ConservativeDepth> {
+    if c.pipeline.multisampled { return .None }
+    if w.early_depth_test is .Some(.Allow { conservative: k }) && !(k is .Unchanged) { .Some(k) } else { .None }
+}
+
+/// Writes what goes before the type of a value with binding `b`.
+priv fn put_modifier(mut w: Writer, c: Ctx, b: bnaga.Binding) {
+    match b {
+        .BuiltIn(.Position { invariant }) => {
+            if invariant { put(mut w, "precise ") }
+            // Semantics that promise something about depth only work with this interpolation.
+            if conservative_depth(w, c).is_some() { put(mut w, "noperspective centroid ") }
+        }
+        .BuiltIn(.Barycentric { perspective: false }) => put(mut w, "noperspective ")
+        .BuiltIn(_) => {}
+        .Location { interpolation, sampling, .. } => {
+            match interpolation {
+                .Some(.Linear) => put(mut w, "noperspective ")
+                .Some(.Flat) | .Some(.PerVertex) => put(mut w, "nointerpolation ")
+                _ => {}
+            }
+            match sampling {
+                .Some(.Centroid) => put(mut w, "centroid ")
+                .Some(.Sample) => put(mut w, "sample ")
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Writes what goes after the name of a value with binding `b`. `target` is for outputs of fragment
+/// shaders.
+priv fn put_semantic(mut w: Writer, c: Ctx, b: Option<bnaga.Binding>, target: bool) fails { Error } {
+    if is_subgroup(b) { return }
+    match b {
+        .None => {}
+        .Some(.BuiltIn(k)) => {
+            if k is .ViewIndex && c.o.shader_model < ShaderModel.V6_1 {
+                fail .ShaderModelTooLow { reason: "used @builtin(view_index) or SV_ViewID", needed: .V6_1 }
+            }
+            let .Some(text) = semantic(k)? else { return }
+            put(mut w, " : ")
+            let depth = conservative_depth(w, c)
+            if k is .FragDepth && depth is .Some(d) {
+                put(mut w, if d is .GreaterEqual { "SV_DepthGreaterEqual" } else { "SV_DepthLessEqual" })
+            } else {
+                put(mut w, text)
+            }
+        }
+        .Some(.Location { location, blend_src, per_primitive, .. }) => {
+            if blend_src is .Some(1) { put(mut w, " : SV_Target1") } else {
+                put(mut w, if target { " : SV_Target" } else { " : LOC" })
+                number(mut w, location)
+            }
+            if per_primitive { put(mut w, " : primitive") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- structs
+
+priv fn binding_rank(b: Option<bnaga.Binding>) -> u32 { match b { .Some(.Location { .. }) => 0, .Some(.BuiltIn(_)) => 1, .None => 2 } }
+
+/// Locations go first and then builtins, so that both sides of a pipeline agree on their registers.
+priv fn interface_order(a: InterfaceMember, b: InterfaceMember) -> std.Ordering {
+    if a.binding is .Some(.Location { location: x, .. }) && b.binding is .Some(.Location { location: y, .. }) { return x.cmp(y) }
+    if a.binding is .Some(.BuiltIn(x)) && b.binding is .Some(.BuiltIn(y)) { return x.cmp(y) }
+    binding_rank(a.binding).cmp(binding_rank(b.binding))
+}
+
+priv fn put_interface_struct(
+    mut w: Writer, c: Ctx, label: str, argument: Option<str>, move members: Vec<InterfaceMember>, stage: bnaga.ShaderStage, io: Io,
+) -> InterfaceStruct fails { Error } {
+    let ty = w.namer.call(label)
+    members.sort_by { a, b => interface_order(a, b) }
+    fill(mut w, "struct @ {\n", [ty])
+    let local_index: Option<str> = .None
+    let needs_index = false
+    for x in members {
+        if x.binding is .Some(.BuiltIn(.SubgroupId)) { needs_index = true }
+        if x.binding is .Some(.BuiltIn(.LocalInvocationIndex)) { local_index = .Some(x.name.clone()) }
+        if is_subgroup(x.binding) { continue }
+        indent(mut w, 1)
+        if x.binding is .Some(b) { put_modifier(mut w, c, b) }
+        put_type(mut w, c, x.ty)?
+        put(mut w, " ")
+        put(mut w, x.name)
+        put_semantic(mut w, c, x.binding, stage is .Fragment && io is .Output)?
+        put(mut w, ";\n")
+    }
+    if needs_index && local_index.is_none() {
+        let name = w.namer.call("local_invocation_index")
+        fill(mut w, "    uint @ : SV_GroupIndex;\n", [name])
+        local_index = .Some(name)
+    }
+    put(mut w, "};\n\n")
+    if io is .Input { members.sort_by { a, b => a.index.cmp(b.index) } }
+    let called = if argument is .Some(a) { w.namer.call(a) } else { w.namer.call(std.text.ascii_lower_str(ty)) }
+    InterfaceStruct { argument: called, ty, members, local_index }
+}
+
+priv fn stage_name(s: bnaga.ShaderStage) -> str {
+    match s {
+        .Vertex => "Vertex"
+        .Task => "Task"
+        .Mesh => "Mesh"
+        .Fragment => "Fragment"
+        .Compute => "Compute"
+        .RayGeneration => "RayGeneration"
+        .Miss => "Miss"
+        .AnyHit => "AnyHit"
+        .ClosestHit => "ClosestHit"
+    }
+}
+
+priv fn put_input_struct(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, name: str) -> InterfaceStruct fails { Error } {
+    let members: Vec<InterfaceMember> = []
+    for a in e.function.arguments {
+        if c.m.types.inner(a.ty) is .Struct { members: run, .. } {
+            for i in 0..run.len {
+                let x = c.m.types.member(run, i)
+                let called = w.namer.call_or(x.name, "member")
+                members.push(InterfaceMember { name: called, ty: x.ty, binding: x.binding, index: members.len().to_u32() })
+            }
+        } else {
+            let called = w.namer.call_or(a.name, "member")
+            members.push(InterfaceMember { name: called, ty: a.ty, binding: a.binding, index: members.len().to_u32() })
+        }
+    }
+    put_interface_struct(mut w, c, "${stage_name(e.stage)}Input_$name", .None, members, e.stage, .Input)?
+}
+
+/// The locations a fragment shader reads.
+priv fn consumed_locations(p: FragmentEntryPoint) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in p.module.entry_points[p.index].function.arguments {
+        if p.module.types.inner(a.ty) is .Struct { members, .. } {
+            for i in 0..members.len {
+                if p.module.types.member(members, i).binding is .Some(.Location { location, .. }) { out.push(location) }
+            }
+        } else if a.binding is .Some(.Location { location, .. }) { out.push(location) }
+    }
+    out
+}
+
+priv fn put_output_struct(
+    mut w: Writer, c: Ctx, e: bnaga.EntryPoint, ty: bnaga.TypeId, name: str, consumer: Option<FragmentEntryPoint>,
+) -> InterfaceStruct fails { Error } {
+    let run = if c.m.types.inner(ty) is .Struct { members, .. } { members } else { bnaga.Run {} }
+    let consumed: Option<Vec<u32>> = if consumer is .Some(p) && e.stage is .Vertex { .Some(consumed_locations(p)) } else { .None }
+    let members: Vec<InterfaceMember> = []
+    for i in 0..run.len {
+        let x = c.m.types.member(run, i)
+        if consumed is .Some(list) && x.binding is .Some(.Location { location, .. }) && !list.contains(location) { continue }
+        if discards_depth(e) && is_depth(x.binding) { continue }
+        let called = w.namer.call_or(x.name, "member")
+        members.push(InterfaceMember { name: called, ty: x.ty, binding: x.binding, index: i })
+    }
+    put_interface_struct(mut w, c, "${stage_name(e.stage)}Output_$name", .None, members, e.stage, .Output)?
+}
+
+priv fn is_offset(b: Option<bnaga.Binding>) -> bool { b is .Some(.BuiltIn(.VertexIndex)) || b is .Some(.BuiltIn(.InstanceIndex)) }
+
+/// Whether an entry point has an argument that HLSL counts from zero in every draw.
+priv fn needs_offset(c: Ctx, e: bnaga.EntryPoint) -> bool {
+    if c.o.special_constants_binding.is_none() || !(e.stage is .Vertex) { return false }
+    for a in e.function.arguments {
+        if c.m.types.inner(a.ty) is .Struct { members, .. } {
+            for i in 0..members.len { if is_offset(c.m.types.member(members, i).binding) { return true } }
+        } else if is_offset(a.binding) { return true }
+    }
+    false
+}
+
+/// Writes the structs `e` needs.
+priv fn put_interface(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, name: str, consumer: Option<FragmentEntryPoint>) -> Interface fails { Error } {
+    let out = Interface {}
+    let subgroups = false
+    for a in e.function.arguments { if is_subgroup(a.binding) { subgroups = true } }
+    if !e.function.arguments.is_empty() && (e.stage is .Fragment || subgroups || needs_offset(c, e)) {
+        w.early_depth_test = e.early_depth_test
+        out.input = .Some(put_input_struct(mut w, c, e, name)?)
+        w.early_depth_test = .None
+    }
+    if e.function.result is .Some(r) && r.binding.is_none() {
+        if e.stage is .Vertex || discards_depth(e) && !only_writes_discarded_depth(c, e) {
+            out.output = .Some(put_output_struct(mut w, c, e, r.ty, name, consumer)?)
+        }
+    }
+    if e.mesh_info is .Some(k) {
+        out.vertices = .Some(put_mesh_struct(mut w, c, name, false, k.vertex_output_type)?)
+        out.primitives = .Some(put_mesh_struct(mut w, c, name, true, k.primitive_output_type)?)
+        out.indices = .Some(mesh_indices(mut w, k.topology)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- depth that is thrown away
+
+priv fn is_depth(b: Option<bnaga.Binding>) -> bool { b is .Some(.BuiltIn(.FragDepth)) }
+
+/// Whether the depth `e` writes is promised to be the rasterized one, which HLSL has no way to say.
+priv fn discards_depth(e: bnaga.EntryPoint) -> bool { e.stage is .Fragment && e.early_depth_test is .Some(.Allow { conservative: .Unchanged }) }
+
+/// Whether nothing is left of what `e` returns without that depth.
+priv fn only_writes_discarded_depth(c: Ctx, e: bnaga.EntryPoint) -> bool {
+    if !discards_depth(e) { return false }
+    let .Some(r) = e.function.result else { return false }
+    if r.binding.is_none() && c.m.types.inner(r.ty) is .Struct { members, .. } {
+        for i in 0..members.len { if !is_depth(c.m.types.member(members, i).binding) { return false } }
+        return true
+    }
+    is_depth(r.binding)
+}
+
+/// What the entry points `from..to` that return `ty` say about depth, if they agree.
+priv fn shared_early_depth_test(m: bnaga.Module, from: u64, to: u64, ty: bnaga.TypeId) -> Option<bnaga.EarlyDepthTest> {
+    let seen = false
+    let first: Option<bnaga.EarlyDepthTest> = .None
+    for i in from..to {
+        let e = m.entry_points[i]
+        if !(e.stage is .Fragment && e.function.result is .Some(r) && r.ty == ty) { continue }
+        if seen && e.early_depth_test != first { return .None }
+        first = e.early_depth_test
+        seen = true
+    }
+    first
+}
+
+// ---------------------------------------------------------------- arguments
+
+/// Writes the value of an argument, or of a member of one, from the input struct.
+priv fn put_input(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, input: InterfaceStruct, x: InterfaceMember) fails { Error } {
+    let special = c.o.special_constants_binding.is_some() && e.stage is .Vertex
+    let argument = input.argument
+    match x.binding {
+        .Some(.BuiltIn(.SubgroupSize)) => put(mut w, "WaveGetLaneCount()")
+        .Some(.BuiltIn(.SubgroupInvocationId)) => put(mut w, "WaveGetLaneIndex()")
+        .Some(.BuiltIn(.NumSubgroups)) => {
+            let n = invocations(e.workgroup_size)
+            let total = "$n"
+            fill(mut w, "(@u + WaveGetLaneCount() - 1u) / WaveGetLaneCount()", [total])
+        }
+        .Some(.BuiltIn(.SubgroupId)) => {
+            let .Some(index) = input.local_index else { fail unsupported("The index of a subgroup") }
+            fill(mut w, "@.# / WaveGetLaneCount()", [argument, index])
+        }
+        .Some(.BuiltIn(.VertexIndex)) if special => fill(mut w, "(_NagaConstants.first_vertex + @.#)", [argument, x.name])
+        .Some(.BuiltIn(.InstanceIndex)) if special => fill(mut w, "(_NagaConstants.first_instance + @.#)", [argument, x.name])
+        .Some(.BuiltIn(.Position { .. })) if e.stage is .Fragment => fill(mut w, "float4(@.#.xyz, 1.0 / @.#.w)", [argument, x.name])
+        .Some(.Location { interpolation: .Some(.PerVertex), .. }) => {
+            if c.o.shader_model < ShaderModel.V6_1 { fail .ShaderModelTooLow { reason: "per_vertex fragment inputs", needed: .V6_1 } }
+            fill(mut w, "{ GetAttributeAtVertex(@.#, 0), GetAttributeAtVertex(@.#, 1), GetAttributeAtVertex(@.#, 2) }", [argument, x.name])
+        }
+        _ => fill(mut w, "@.#", [argument, x.name])
+    }
+}
+
+/// How many invocations a workgroup has, however many times that does not fit.
+@overflow(wrap)
+priv fn invocations(s: bnaga.WorkgroupSize) -> u32 { s.x * s.y * s.z }
+
+/// Declares the arguments the shader expects, from the input struct.
+priv fn put_arguments(mut w: Writer, c: Ctx, index: u64) fails { Error } {
+    let .Some(input) = c.shared.interfaces[index].input else { return }
+    let e = c.m.entry_points[index]
+    let next: u64 = 0
+    for i in 0..c.f.arguments.len() {
+        let a = c.f.arguments[i]
+        indent(mut w, 1)
+        put_type(mut w, c, a.ty)?
+        put(mut w, " ")
+        put(mut w, c.names.entry_points[index].arguments[i])
+        put_lengths(mut w, c, a.ty)?
+        put(mut w, " = ")
+        if c.m.types.inner(a.ty) is .Struct { members, .. } {
+            put(mut w, "{ ")
+            for k in 0..members.len {
+                if k > 0 { put(mut w, ", ") }
+                put_input(mut w, c, e, input, input.members[next])?
+                next += 1
+            }
+            put(mut w, " }")
+        } else {
+            put_input(mut w, c, e, input, input.members[next])?
+            next += 1
+        }
+        put(mut w, ";\n")
+    }
+}

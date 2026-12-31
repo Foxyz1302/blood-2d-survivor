@@ -1,0 +1,155 @@
+/// Shader modules, and the code pipelines are made from. A module waits for a pipeline to say which entry point it needs.
+namespace bgpu_hal.dx12
+
+enum ShaderSource {
+    Naga(bgpu_hal.NagaShader),
+    Dxil(Vec<u8>),
+    Hlsl(str),
+}
+
+struct ShaderModule { source: ShaderSource, name: str, checks: bgpu_types.ShaderRuntimeChecks }
+
+/// Everything that changes what a compiler writes.
+@derive(Eq, Hash) struct ShaderKey { source: str, entry_point: str, stage: u8, model: u8 }
+
+struct CompiledShader { last_used: u64, code: Vec<u8> }
+
+/// The shaders compiled last: compiling one again is slow, and pipelines often share them.
+struct ShaderCache { compiled: u64 = 0, entries: Map<ShaderKey, CompiledShader> }
+
+fn ShaderCache.new() -> ShaderCache {
+    let entries: Map<ShaderKey, CompiledShader> = Map.new()
+    ShaderCache { entries: move entries }
+}
+
+priv fn ShaderCache.find(mut c: ShaderCache, key: ShaderKey) -> Option<Vec<u8>> {
+    let now = c.compiled
+    let .Some(found) = c.entries.get_view(key) else { return .None }
+    let code = found.code.clone()
+    let _ = c.entries.insert(key.clone(), CompiledShader { last_used: now, code: code.clone() })
+    .Some(move code)
+}
+
+priv fn ShaderCache.add(mut c: ShaderCache, move key: ShaderKey, code: Vec<u8>) {
+    c.compiled += 1
+    let _ = c.entries.insert(move key, CompiledShader { last_used: c.compiled, code: code.clone() })
+    if c.entries.len() <= 200 { return }
+    // Those used since the last 100 were compiled stay.
+    let oldest = c.compiled - 100
+    let kept: Map<ShaderKey, CompiledShader> = Map.new()
+    let all = std.mem.replace(mut c.entries, move kept)
+    for (k, v) in move all.into_entries() { if v.last_used >= oldest { let _ = c.entries.insert(k, v) } }
+}
+
+fn Device.create_shader_module(d: Device, desc: bgpu_hal.ShaderModuleDescriptor, move shader: bgpu_hal.ShaderInput) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    let source: ShaderSource = match move shader {
+        .Naga(s) => .Naga(move s),
+        .Dxil(code) => .Dxil(code.to_vec()),
+        .Hlsl(text) => .Hlsl(text.to_owned()),
+        _ => {
+            bgpu_hal.vulkan.usage_error("Direct3D takes shaders from naga, as DXIL or as HLSL")
+            fail bgpu_hal.ShaderError.Device(.Unexpected)
+        }
+    }
+    let m = ShaderModule { source: move source, name: bgpu_hal.vulkan.name_or(desc.label, ""), checks: desc.runtime_checks }
+    let entry = std.sync.Shared.with_mutex(d.shaders, |mut t: SharedTable<ShaderModule>| -> u32 { t.insert(move m) })
+    bgpu_hal.ShaderModule { entry }
+}
+
+fn Device.destroy_shader_module(d: Device, module: bgpu_hal.ShaderModule) { std.sync.Shared.with_mutex(d.shaders, |mut t: SharedTable<ShaderModule>| { t.remove(module.entry) }) }
+
+/// The layout's options, changed by what this stage asks for.
+priv fn options_for(layout: bnaga.hlsl.Options, stage: bgpu_hal.ProgrammableStage, checks: bgpu_types.ShaderRuntimeChecks) -> bnaga.hlsl.Options {
+    let o = layout.clone()
+    o.zero_initialize_workgroup_memory = stage.zero_initialize_workgroup_memory
+    o.restrict_indexing = checks.bounds_checks
+    o.force_loop_bounding = checks.force_loop_bounding
+    if !checks.task_shader_dispatch_tracking { o.task_dispatch_limits = .None }
+    o.mesh_shader_primitive_indices_clamp = checks.mesh_shader_primitive_indices_clamp
+    o.ray_query_initialization_tracking = checks.ray_query_initialization_tracking
+    o
+}
+
+/// One stage to compile. `fragment` is the shader that reads its outputs, which decides which of them are written.
+@derive(Copy) struct StageJob { stage: bgpu_hal.ProgrammableStage, kind: bnaga.ShaderStage, fragment: Option<bgpu_hal.ProgrammableStage>, multisampled: bool }
+
+fn Device.shader(d: Device, module: bgpu_hal.ShaderModule) -> std.sync.Shared<ShaderModule> {
+    std.sync.Shared.with_mutex(d.shaders, |mut t: SharedTable<ShaderModule>| -> std.sync.Shared<ShaderModule> { t.get(module.entry) })
+}
+
+/// The HLSL of one entry point, and what it is called there.
+priv fn write_hlsl(s: bgpu_hal.NagaShader, o: bnaga.hlsl.Options, j: StageJob, fragment: Option<bnaga.hlsl.FragmentEntryPoint>) -> (str, str) fails { bgpu_hal.PipelineError } {
+    let stages = bgpu_hal.map_naga_stage(j.kind)
+    let entry = bnaga.EntryPointName { stage: j.kind, name: j.stage.entry_point.to_owned() }
+    let special = try { bnaga.specialize(s.module, .Some(entry.clone()), j.stage.constants)? } catch {
+        e => fail bgpu_hal.PipelineError.PipelineConstants { stages, why: "HLSL: ${e.text()}" }
+    }
+    let how = bnaga.hlsl.PipelineOptions { entry_point: .Some(move entry), multisampled: j.multisampled }
+    let written = try {
+        match special {
+            .Some(x) => bnaga.hlsl.write(x.module, x.info, o, how, fragment)?,
+            .None => bnaga.hlsl.write(s.module, s.info, o, how, fragment)?,
+        }
+    } catch { e => fail bgpu_hal.PipelineError.Linkage { stages, why: "HLSL: ${e.text()}" } }
+    assert written.entry_points.len() == 1
+    match written.entry_points[0] {
+        .Ok(name) => (written.text.clone(), name.clone()),
+        .Err(e) => fail bgpu_hal.PipelineError.Linkage { stages, why: e.text() },
+    }
+}
+
+/// Finds the fragment stage's entry point, if its module came from naga, and writes the HLSL with it.
+priv fn Device.write_for(d: Device, s: bgpu_hal.NagaShader, o: bnaga.hlsl.Options, j: StageJob) -> (str, str) fails { bgpu_hal.PipelineError } {
+    let .Some(f) = j.fragment else { return write_hlsl(s, o, j, .None)? }
+    let shared = d.shader(f.module)
+    let result = std.sync.Shared.with(shared, |m: ShaderModule| -> Result<(str, str), bgpu_hal.PipelineError> {
+        try {
+            match m.source {
+                .Naga(n) => {
+                    let found = bnaga.hlsl.FragmentEntryPoint.find(n.module, f.entry_point)
+                    if found is .None { fail bgpu_hal.PipelineError.EntryPoint(.Fragment) }
+                    write_hlsl(s, o, j, found)?
+                }
+                _ => write_hlsl(s, o, j, .None)?,
+            }
+        }
+    })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+/// The code of one stage, for a pipeline with `layout`.
+fn Device.load_shader(d: Device, layout: bnaga.hlsl.Options, j: StageJob) -> Vec<u8> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let shared = d.shader(j.stage.module)
+    let result = std.sync.Shared.with(shared, |m: ShaderModule| -> Result<Vec<u8>, bgpu_hal.PipelineError> { try d.compile_module(m, layout, j) })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+priv fn Device.compile_module(d: Device, m: ShaderModule, layout: bnaga.hlsl.Options, j: StageJob) -> Vec<u8> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let (source, entry_point) = match m.source {
+        .Dxil(code) => return code.clone(),
+        .Hlsl(text) => (text.clone(), j.stage.entry_point.to_owned()),
+        .Naga(s) => d.write_for(s, options_for(layout, j.stage, m.checks), j)?,
+    }
+    let stages = bgpu_hal.map_naga_stage(j.kind)
+    let model = layout.shader_model
+    let profile = "${bnaga.hlsl.stage_profile(j.kind)}_${model.text()}"
+    std.Log.debug("Naga generated shader for $entry_point as $profile:\n$source")
+    let key = ShaderKey { source: move source, entry_point: move entry_point, stage: stage_number(j.kind), model: model_number(model) }
+    if std.sync.Shared.with_mutex(d.shader_cache, |mut c: ShaderCache| -> Option<Vec<u8>> { c.find(key) }) is .Some(code) { return code.clone() }
+    let has_16_bits = has(d.c.features, bgpu_types.Features.SHADER_F16) || has(d.c.features, bgpu_types.Features.SHADER_I16)
+    let code = try { d.compiler.compile(d.c.libraries, d.c.private_caps, has_16_bits, Job { source: key.source, name: m.name, entry_point: key.entry_point, profile })? } catch {
+        bgpu_hal.ShaderError.Compilation(why) => fail bgpu_hal.PipelineError.Linkage { stages, why }
+        bgpu_hal.ShaderError.Device(e) => fail bgpu_hal.PipelineError.Device(e)
+    }
+    std.sync.Shared.with_mutex(d.shader_cache, |mut c: ShaderCache| { c.add(move key, code) })
+    code
+}
+
+priv fn stage_number(s: bnaga.ShaderStage) -> u8 { bgpu_hal.map_naga_stage(s).trailing_zeros().to_u8() }
+priv fn model_number(m: bnaga.hlsl.ShaderModel) -> u8 {
+    let models: [bnaga.hlsl.ShaderModel; 12] = [.V5_0, .V5_1, .V6_0, .V6_1, .V6_2, .V6_3, .V6_4, .V6_5, .V6_6, .V6_7, .V6_8, .V6_9]
+    for i in 0..models.len() { if models[i] == m { return i.to_u8() } }
+    0
+}

@@ -1,0 +1,50 @@
+/// What naga's own tests leave out: the macros of [[Options]], and input that must not trap or hang.
+namespace bnaga.glsl_in
+
+priv fn with_defines(src: str, move defines: Vec<(str, str)>) -> bool {
+    try { let _ = parse(src, Options { stage: .Fragment, defines })? } catch { e => return instead(e, false) }
+    true
+}
+
+priv fn repeated(piece: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+test "macros given in the options" {
+    let src = "#version 450\nlayout(location=0) out vec4 color;\nvoid main() { color = vec4(VALUE); }"
+    assert with_defines(src, [("VALUE", "1.0")])
+    assert !with_defines(src, [])
+    // naga panics on a definition it cannot lex; here it is an error.
+    assert !with_defines("#version 450\nvoid main() {}", [("BAD", "\"")])
+}
+
+test "deep nesting is an error, not an overflow of the stack" {
+    let open = repeated("(", 100000)
+    assert errors_of("#version 450\nvoid main() { float a = $open").ends_with(" Internal error: Nesting is too deep\n")
+    let blocks = repeated("{", 100000)
+    assert errors_of("#version 450\nvoid main() { $blocks").ends_with(" Internal error: Nesting is too deep\n")
+    let sum = repeated("1.0+", 100000)
+    assert errors_of("#version 450\nvoid main() { float a = ${sum}1.0; }").ends_with(" Internal error: Expression is too deep\n")
+}
+
+test "a type used twice at every level is laid out once" {
+    let src = "#version 450\nstruct S0 { float a; };\n"
+    for i in 1..64u64 { src.push("struct S$i { S${i - 1} a; S${i - 1} b; };\n") }
+    src.push("void main() {}")
+    assert errors_of(src).ends_with(" Type is too large\n")
+}
+
+test "macros that expand without end are stopped" {
+    let src = "#version 450\n#define A0 1\n"
+    for i in 1..40u64 { src.push("#define A$i A${i - 1} A${i - 1} A${i - 1} A${i - 1}\n") }
+    src.push("void main() { A39 }")
+    assert !accepted(src)
+}
+
+test "sizes that do not fit are errors" {
+    assert !accepted("#version 450\nlayout(location=0) in float a[100000000];\nvoid main() {}")
+    assert !accepted("#version 450\nlayout(set=0, binding=0) buffer B { mat4 a[4000000000u]; mat4 b[4000000000u]; };\nvoid main() {}")
+    assert !accepted("#version 450\n#if (-9223372036854775807 - 1) / -1\n#endif\nvoid main() {}")
+}

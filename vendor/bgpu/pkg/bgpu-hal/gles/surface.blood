@@ -1,0 +1,348 @@
+/// Surfaces: windows that a context can be made current on. What is drawn goes to a renderbuffer of the back end's, since the
+/// window's own is upside down and may have another format, and presenting copies it there.
+namespace bgpu_hal.gles
+
+@derive(Copy) struct Swapchain {
+    /// Of EGL, and the window Wayland's library made around the surface. Null in WGL.
+    raw: bgpu_gl.EglSurface = bgpu_gl.EglSurface {}
+    wl_window: bgpu_gl.Ptr = bgpu_gl.Ptr {}
+    framebuffer: u32 = 0
+    renderbuffer: u32 = 0
+    /// What the caller said, for the window may say something else.
+    extent: bgpu_types.Extent3d
+    format: bgpu_types.TextureFormat
+}
+
+/// Several threads may use it at once.
+linear struct Surface {
+    context: AdapterContext
+    platform: EglPlatform
+    window: bgpu_types.RawWindowHandle
+    presentable: bool
+    swapchain: std.sync.Mutex<Option<Swapchain>>
+}
+
+fn Surface.new(context: AdapterContext, platform: EglPlatform, window: bgpu_types.RawWindowHandle, presentable: bool) -> Surface {
+    let nothing: Option<Swapchain> = .None
+    Surface { context, platform, window, presentable, swapchain: std.sync.Mutex.new(nothing) }
+}
+
+fn Surface.close(move s: Surface) {
+    let Surface { swapchain, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move swapchain)
+}
+
+fn Surface.supports_srgb(s: Surface) -> bool {
+    match s.context.kind {
+        .Wgl => s.context.wgl.srgb_capable,
+        .Egl => s.platform.srgb_kind != SrgbKind.None,
+        .External => false,
+    }
+}
+
+/// Whether presenting must turn off the conversion to sRGB, and back on.
+priv fn Surface.converts(s: Surface, c: Common) -> bool { s.supports_srgb() && c.has_srgb_control }
+
+priv fn Surface.current(s: Surface) -> Option<Swapchain> { std.sync.Mutex.with(s.swapchain, |mut x: Option<Swapchain>| -> Option<Swapchain> { x }) }
+priv fn Surface.take(s: Surface) -> Option<Swapchain> {
+    std.sync.Mutex.with(s.swapchain, |mut x: Option<Swapchain>| -> Option<Swapchain> {
+        let old = x
+        x = .None
+        old
+    })
+}
+priv fn Surface.keep(s: Surface, made: Swapchain) { std.sync.Mutex.with(s.swapchain, |mut x: Option<Swapchain>| { x = .Some(made) }) }
+
+@cold priv fn failed(what: str) -> bgpu_hal.SurfaceError needs { std.Log } {
+    std.Log.error(what)
+    .Other(what.clone())
+}
+
+// ---------------------------------------------------------------- what both have
+
+/// Makes the renderbuffer to draw on, with a framebuffer to copy it from. The context is current.
+priv fn Common.create_targets(c: Common, config: bgpu_hal.SurfaceConfiguration) -> (u32, u32) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let g = c.calls()
+    let renderbuffer = g.new_renderbuffer()
+    if renderbuffer == 0 {
+        std.Log.error("Internal swapchain renderbuffer creation failed")
+        fail bgpu_hal.SurfaceError.Device(.OutOfMemory)
+    }
+    g.bind_renderbuffer(bgpu_gl.RENDERBUFFER, renderbuffer)
+    g.renderbuffer_storage(bgpu_gl.RENDERBUFFER, describe_texture_format(config.format).internal, config.extent.width.to_i32(), config.extent.height.to_i32())
+    let framebuffer = g.new_framebuffer()
+    if framebuffer == 0 {
+        g.bind_renderbuffer(bgpu_gl.RENDERBUFFER, 0)
+        g.delete_renderbuffer(renderbuffer)
+        std.Log.error("Internal swapchain framebuffer creation failed")
+        fail bgpu_hal.SurfaceError.Device(.OutOfMemory)
+    }
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, framebuffer)
+    g.framebuffer_renderbuffer(bgpu_gl.READ_FRAMEBUFFER, bgpu_gl.COLOR_ATTACHMENT0, bgpu_gl.RENDERBUFFER, renderbuffer)
+    g.bind_renderbuffer(bgpu_gl.RENDERBUFFER, 0)
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, 0)
+    (renderbuffer, framebuffer)
+}
+
+priv fn Common.delete_targets(c: Common, x: Swapchain) needs { bgpu_hal.Gpu } {
+    c.gl.delete_renderbuffer(x.renderbuffer)
+    c.gl.delete_framebuffer(x.framebuffer)
+}
+
+/// Copies what was drawn to the window, the other way up: shaders draw upside down. The context is current on the window.
+priv fn Common.copy_to_window(c: Common, x: Swapchain, converts: bool) needs { bgpu_hal.Gpu } {
+    let g = c.calls()
+    g.bind_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 0)
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, x.framebuffer)
+    // The copy must not convert: both sides have the same bytes.
+    if converts { g.disable(bgpu_gl.FRAMEBUFFER_SRGB) }
+    let (w, h) = (x.extent.width.to_i32(), x.extent.height.to_i32())
+    g.blit_framebuffer(0, h, w, 0, 0, 0, w, h, bgpu_gl.COLOR_BUFFER_BIT, bgpu_gl.NEAREST)
+    if converts { g.enable(bgpu_gl.FRAMEBUFFER_SRGB) }
+    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, 0)
+}
+
+fn Surface.configure(s: Surface, d: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    match s.context.kind {
+        .Wgl => s.configure_wgl(d, config)?,
+        .Egl => s.configure_egl(d, config)?,
+        .External => fail failed("the context is not the back end's"),
+    }
+}
+
+/// Deletes the renderbuffer, and gives what is left of the swapchain.
+priv fn Surface.release_targets(s: Surface, d: Device) -> Option<Swapchain> needs { bgpu_hal.Gpu } {
+    let old = s.take()
+    if old is .Some(x) {
+        d.common.context.lock()
+        defer d.common.context.unlock()
+        d.common.delete_targets(x)
+    }
+    old
+}
+
+fn Surface.unconfigure(s: Surface, d: Device) needs { bgpu_hal.Gpu } {
+    let .Some(x) = s.release_targets(d) else { return }
+    if s.context.kind == ContextKind.Egl { s.destroy_window(x) }
+}
+
+fn Surface.acquire_texture(s: Surface) -> bgpu_hal.AcquiredSurfaceTexture fails { bgpu_hal.SurfaceError } {
+    let .Some(x) = s.current() else { fail bgpu_hal.SurfaceError.Other("Surface has no swap-chain configured") }
+    let texture = bgpu_hal.Texture {
+        raw: TextureBits { name: x.renderbuffer, kind: KIND_RENDERBUFFER, mip_levels: 1 }.pack(), id: 1, format: x.format,
+        copy_size: bgpu_hal.CopyExtent { width: x.extent.width, height: x.extent.height, depth: 1 },
+    }
+    bgpu_hal.AcquiredSurfaceTexture { texture: bgpu_hal.SurfaceTexture { texture }, suboptimal: false }
+}
+
+fn Surface.present(s: Surface, c: Common, damage_rects: [bgpu_types.Rect]) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let .Some(x) = s.current() else { fail failed("Surface has no swap-chain configured") }
+    match s.context.kind {
+        .Wgl => s.present_wgl(c, x)?,
+        .Egl => s.present_egl(c, x, damage_rects)?,
+        .External => (),
+    }
+}
+
+// ---------------------------------------------------------------- WGL
+
+priv fn Surface.hwnd(s: Surface) -> bgpu_gl.HWND {
+    match s.window {
+        .Win32 { hwnd, .. } => bgpu_gl.HWND { raw: hwnd },
+        _ => bgpu_gl.HWND {},
+    }
+}
+
+/// Takes the context and makes it current on the window.
+priv fn Surface.lock_window(s: Surface, dc: bgpu_gl.HDC) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    s.context.lock_only()
+    if !s.context.wgl.set_current(dc) {
+        let code = s.context.windows.get_last_error()
+        s.context.unlock_only()
+        std.Log.error("wglMakeCurrent: Windows error $code")
+        fail failed("unable to make the OpenGL context current for surface")
+    }
+}
+
+priv fn Surface.configure_wgl(s: Surface, d: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    s.unconfigure(d)
+    let w = s.context.windows
+    let dc = w.get_dc(s.hwnd())
+    if dc.raw == 0 { fail failed("unable to get the device context from window") }
+    defer { let _ = w.release_dc(s.hwnd(), dc) }
+    let step = setup_pixel_format(w, dc)
+    if step != 0 {
+        std.Log.error("${step_name(step)}: Windows error ${w.get_last_error()}")
+        fail failed("unable to setup surface pixel format")
+    }
+    s.lock_window(dc)?
+    defer s.context.unlock()
+    let wgl = s.context.wgl
+    if wgl.extra.swap_interval_ext_fp == 0 || !wgl.extensions(dc).contains("WGL_EXT_swap_control") { fail failed("WGL_EXT_swap_control is unsupported") }
+    let interval = match config.present_mode {
+        .Immediate => 0,
+        .Fifo => 1,
+        _ => fail failed("unsupported present mode"),
+    }
+    if wgl.extra.swap_interval_ext(interval) == 0 { fail failed("unable to set swap interval") }
+    let (renderbuffer, framebuffer) = d.common.create_targets(config)?
+    s.keep(Swapchain { renderbuffer, framebuffer, extent: config.extent, format: config.format })
+}
+
+priv fn Surface.present_wgl(s: Surface, c: Common, x: Swapchain) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let w = s.context.windows
+    let dc = w.get_dc(s.hwnd())
+    if dc.raw == 0 { fail failed("unable to get the device context from window") }
+    defer { let _ = w.release_dc(s.hwnd(), dc) }
+    s.lock_window(dc)?
+    defer s.context.unlock()
+    c.prepare_window()
+    c.copy_to_window(x, s.converts(c))
+    if w.swap_buffers(dc) == 0 {
+        std.Log.error("SwapBuffers: Windows error ${w.get_last_error()}")
+        fail failed("unable to swap buffers")
+    }
+}
+
+/// Undoes what the last commands left that would keep the copy from reaching all of the window.
+priv fn Common.prepare_window(c: Common) needs { bgpu_hal.Gpu } {
+    c.gl.disable(bgpu_gl.SCISSOR_TEST)
+    c.gl.color_mask(1, 1, 1, 1)
+}
+
+// ---------------------------------------------------------------- EGL
+
+@cold priv fn Surface.lost(s: Surface, what: str) -> bgpu_hal.SurfaceError needs { bgpu_hal.Gpu, std.Log } {
+    std.Log.error("$what: ${egl_error_name(s.context.egl.calls.get_error())}")
+    .Lost
+}
+
+priv fn Surface.present_egl(s: Surface, c: Common, x: Swapchain, damage_rects: [bgpu_types.Rect]) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let e = s.context.egl
+    s.context.lock_only()
+    defer s.context.unlock_only()
+    if !e.set_current(x.raw) { fail s.lost("make_current(surface) failed") }
+    let ok = {
+        c.prepare_window()
+        c.gl.bind_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 0)
+        let back: [u32; 1] = [bgpu_gl.BACK]
+        c.gl.draw_buffers(1, back)
+        c.copy_to_window(x, s.converts(c))
+        if s.platform.swap_with_damage != 0 && damage_rects.len() > 0 {
+            // EGL counts from the bottom.
+            let rects: Vec<i32> = []
+            for i in 0..damage_rects.len() {
+                let r = damage_rects[i]
+                rects.push(r.x.to_i32())
+                rects.push((x.extent.height - r.y - r.h).to_i32())
+                rects.push(r.w.to_i32())
+                rects.push(r.h.to_i32())
+            }
+            System.egl_swap_with_damage(s.platform.swap_with_damage, e.display, x.raw, rects, damage_rects.len().to_i32()) != 0
+        } else {
+            e.calls.swap_buffers(e.display, x.raw) != 0
+        }
+    }
+    let why = if ok { bgpu_hal.SurfaceError.Lost } else { s.lost("swap_buffers failed") }
+    if !e.unset_current() { fail s.lost("make_current(null) failed") }
+    if !ok { fail why }
+}
+
+priv fn Surface.destroy_window(s: Surface, x: Swapchain) needs { bgpu_hal.Gpu } {
+    let e = s.context.egl
+    if x.raw.raw != 0 && e.calls.destroy_surface(e.display, x.raw) == 0 { bgpu_vk.print_error("ERROR Error in destroy_surface: ${egl_error_name(e.calls.get_error())}\n") }
+    if !x.wl_window.is_null() { System.wl_window_destroy(s.platform.wayland.destroy, x.wl_window) }
+}
+
+/// The layer of a view of AppKit, which is where ANGLE draws.
+priv fn layer_of(view_: u64) -> u64 needs { bgpu_hal.Gpu } {
+    if !(std.os.target() is std.os.Os.MacOs) { return view_ }
+    let .Some(objc) = bgpu_gl.DynamicLibrary.open("/usr/lib/libobjc.A.dylib") else { return 0 }
+    let name = System.objc_selector(objc.symbol(c"sel_registerName"), bgpu_gl.CStrPtr.of(c"layer"))
+    System.objc_send(objc.symbol(c"objc_msgSend"), view_, name)
+}
+
+/// Makes the surface of EGL for the window.
+priv fn Surface.create_window(s: Surface, config: bgpu_hal.SurfaceConfiguration) -> Swapchain needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let e = s.context.egl
+    let p = s.platform
+    let x = Swapchain { extent: config.extent, format: config.format }
+    // The platforms of X11 want the address of the window's number. The others want the window.
+    let number: [u64; 1] = [0]
+    let by_address = false
+    let native = bgpu_gl.Ptr {}
+    match s.window {
+        .Xlib { window } => {
+            by_address = p.kind == WindowKind.X11
+            number[0] = window
+            native.addr = window
+        }
+        .Xcb { window } => {
+            by_address = p.kind == WindowKind.X11
+            number[0] = window.to_u64()
+            native.addr = window.to_u64()
+        }
+        .Wayland { surface } => if p.kind == WindowKind.Wayland && p.wayland.create != 0 {
+            x.wl_window = System.wl_window_create(p.wayland.create, bgpu_gl.Ptr { addr: surface }, config.extent.width.to_i32(), config.extent.height.to_i32())
+            native = x.wl_window
+        },
+        .Win32 { hwnd, .. } => if p.kind == WindowKind.Unknown { native.addr = hwnd },
+        .AppKit { ns_view } => if p.kind == WindowKind.Unknown { native.addr = layer_of(ns_view) },
+        .AndroidNdk { a_native_window } => if p.kind == WindowKind.Unknown { native.addr = a_native_window },
+        .OhosNdk { native_window } => if p.kind == WindowKind.Unknown { native.addr = native_window },
+        _ => (),
+    }
+    if native.is_null() || ((s.window is .Xlib { .. } | .Xcb { .. }) && p.kind == WindowKind.Wayland) { fail failed("incompatible window kind") }
+    if by_address { native = bgpu_gl.At.words_mut(mut number) }
+
+    // The back end keeps the picture itself, so the window needs only one buffer, where it can have just one.
+    let needs_back = !(std.os.target() is std.os.Os.Linux) || p.kind == WindowKind.AngleX11
+    let attributes: Vec<i32> = [bgpu_gl.EGL_RENDER_BUFFER, if needs_back { bgpu_gl.EGL_BACK_BUFFER } else { bgpu_gl.EGL_SINGLE_BUFFER }]
+    if config.format.has_srgb_suffix() {
+        match p.srgb_kind {
+            .None => (),
+            .Core => {
+                attributes.push(bgpu_gl.EGL_GL_COLORSPACE)
+                attributes.push(bgpu_gl.EGL_GL_COLORSPACE_SRGB)
+            }
+            .Khr => {
+                attributes.push(EGL_GL_COLORSPACE_KHR)
+                attributes.push(EGL_GL_COLORSPACE_SRGB_KHR)
+            }
+        }
+    }
+    attributes.push(bgpu_gl.EGL_NONE)
+    x.raw = if p.is_1_5 && p.kind != WindowKind.Unknown {
+        let wide: Vec<u64> = [a.to_u64() for a in attributes]
+        e.calls.create_platform_window_surface(e.display, p.config, native, wide)
+    } else {
+        e.calls.create_window_surface(e.display, p.config, native, attributes)
+    }
+    let _ = number[0].black_box()
+    if x.raw.raw == 0 {
+        let why = s.lost("Error in create_window_surface")
+        s.destroy_window(x)
+        fail why
+    }
+    x
+}
+
+priv fn Surface.configure_egl(s: Surface, d: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    // A window keeps its surface, which only changes size.
+    let x = match s.release_targets(d) {
+        .Some(old) => {
+            if !old.wl_window.is_null() { System.wl_window_resize(s.platform.wayland.resize, old.wl_window, config.extent.width.to_i32(), config.extent.height.to_i32(), 0, 0) }
+            old
+        }
+        .None => s.create_window(config)?,
+    }
+    d.common.context.lock()
+    defer d.common.context.unlock()
+    let (renderbuffer, framebuffer) = try { d.common.create_targets(config)? } catch {
+        why => {
+            s.destroy_window(x)
+            fail why
+        }
+    }
+    s.keep(Swapchain { renderbuffer, framebuffer, extent: config.extent, format: config.format, ..x })
+}

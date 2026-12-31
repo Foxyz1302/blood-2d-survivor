@@ -1,0 +1,72 @@
+/// Fences and queries.
+namespace bgpu_hal.dx12
+
+fn Device.create_fence(d: Device) -> bgpu_hal.Fence needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw: bgpu_d3d12.ID3D12Fence = try { d.c.raw.create_fence(0, bgpu_d3d12.D3D12_FENCE_FLAG_SHARED)? } catch { e => fail d.c.failed("Fence creation", e) }
+    bgpu_hal.Fence { raw: raw.raw }
+}
+
+fn Device.destroy_fence(_d: Device, fence: bgpu_hal.Fence) needs { bgpu_hal.Gpu } { release(fence.raw) }
+
+fn Device.get_fence_value(_d: Device, fence: bgpu_hal.Fence) -> u64 needs { bgpu_hal.Gpu } { bgpu_d3d12.ID3D12Fence { raw: fence.raw }.get_completed_value() }
+
+/// Ticks of the system's clock, and how many there are in a second.
+priv fn Libraries.now(l: Libraries) -> (u64, u64) needs { bgpu_hal.Gpu } {
+    let ticks: i64 = 0
+    let frequency: i64 = 1
+    let _ = l.kernel.query_performance_counter(mut ticks)
+    let _ = l.kernel.query_performance_frequency(mut frequency)
+    (ticks.to_u64(), std.num.max(frequency, 1).to_u64())
+}
+
+fn Device.wait(d: Device, fence: bgpu_hal.Fence, value: u64, timeout: Option<std.time.Duration>) -> bool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw = bgpu_d3d12.ID3D12Fence { raw: fence.raw }
+    if raw.get_completed_value() >= value { return true }
+    let l = d.c.libraries
+    let event = l.create_event()?
+    defer l.close_handle(event)
+    try { raw.set_event_on_completion(value, event)? } catch { e => fail d.c.failed("Set event", e) }
+    let (start, frequency) = l.now()
+    // An earlier value may set the event too, so its waking up does not mean that this one was reached.
+    loop {
+        let left: u32 = match timeout {
+            .None => bgpu_d3d12.INFINITE,
+            .Some(t) => {
+                let elapsed = (l.now().0 - start) * 1000 / frequency
+                let whole = std.num.max(t.ns, 0).to_u64() / 1_000_000
+                if elapsed > whole { return false }
+                std.num.min(whole - elapsed, 0xFFFF_FFFE).to_u32()
+            }
+        }
+        let status = l.kernel.wait_for_single_object(event, left)
+        if status == bgpu_d3d12.WAIT_TIMEOUT { return raw.get_completed_value() >= value }
+        if status != bgpu_d3d12.WAIT_OBJECT_0 {
+            std.Log.error(if status == bgpu_d3d12.WAIT_FAILED || status == bgpu_d3d12.WAIT_ABANDONED { "Wait failed!" } else { "Unexpected wait status: ${status.raw}" })
+            fail bgpu_hal.DeviceError.Lost
+        }
+        if raw.get_completed_value() >= value { return true }
+    }
+}
+
+/// The kind of query, for commands, is in the bits of a set's address that are always zero.
+@inline fn query_heap(set: bgpu_hal.QuerySet) -> bgpu_d3d12.ID3D12QueryHeap { bgpu_d3d12.ID3D12QueryHeap { raw: set.raw & ~7u64 } }
+@inline fn query_type(set: bgpu_hal.QuerySet) -> bgpu_d3d12.D3D12_QUERY_TYPE { bgpu_d3d12.D3D12_QUERY_TYPE { raw: (set.raw & 7).to_i32() } }
+
+fn Device.create_query_set(d: Device, desc: bgpu_types.QuerySetDescriptor) -> bgpu_hal.QuerySet needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let (heap, kind) = match desc.ty {
+        .Occlusion => (bgpu_d3d12.D3D12_QUERY_HEAP_TYPE_OCCLUSION, bgpu_d3d12.D3D12_QUERY_TYPE_BINARY_OCCLUSION),
+        .PipelineStatistics(_) => (bgpu_d3d12.D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, bgpu_d3d12.D3D12_QUERY_TYPE_PIPELINE_STATISTICS),
+        .Timestamp => (bgpu_d3d12.D3D12_QUERY_HEAP_TYPE_TIMESTAMP, bgpu_d3d12.D3D12_QUERY_TYPE_TIMESTAMP),
+    }
+    if d.c.memory_budget_thresholds.for_resource_creation is .Some(threshold) {
+        let info = try { d.c.query_video_memory_info(bgpu_d3d12.DXGI_MEMORY_SEGMENT_GROUP_LOCAL)? } catch { e => fail d.c.refused(e) }
+        // Nothing says how large a query is. On an AMD W6800 occlusion and statistics take 256 bytes, and timestamps 8.
+        if info.current_usage + desc.count.to_u64() * 256 >= info.budget / 100 * threshold.to_u64() { fail bgpu_hal.DeviceError.OutOfMemory }
+    }
+    let raw: bgpu_d3d12.ID3D12QueryHeap = try { d.c.raw.create_query_heap(bgpu_d3d12.D3D12_QUERY_HEAP_DESC { r#type: heap, count: desc.count })? } catch { e => fail d.c.failed("Query heap creation", e) }
+    assert raw.raw & 7 == 0
+    if desc.label != "" { d.c.set_name(raw.raw, .Some(desc.label))? }
+    bgpu_hal.QuerySet { raw: raw.raw | kind.raw.to_u64() }
+}
+
+fn Device.destroy_query_set(_d: Device, set: bgpu_hal.QuerySet) needs { bgpu_hal.Gpu } { release(query_heap(set).raw) }

@@ -1,0 +1,214 @@
+/// WGSL numeric literals: https://www.w3.org/TR/WGSL/#numeric-literals
+namespace bnaga.wgsl
+
+/// A scanned literal and the offset just past it.
+@derive(Copy)
+priv struct Scanned { num: Number, end: u64 }
+
+priv const BAD: Number = Number { kind: .Invalid, bits: 0 }
+priv const TOO_BIG: Number = Number { kind: .NotRepresentable, bits: 0 }
+
+priv fn byte_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+priv fn is_dec(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The value of a hex digit, or 16.
+priv fn hex_value(c: u8) -> u8 {
+    if is_dec(c) { return c - '0' }
+    let low = c | 32
+    if low >= 'a' && low <= 'f' { low - 'a' + 10 } else { 16 }
+}
+
+priv fn skip_dec(b: [u8], from: u64) -> u64 {
+    let i = from
+    while is_dec(byte_at(b, i)) { i += 1 }
+    i
+}
+
+priv fn skip_hex(b: [u8], from: u64) -> u64 {
+    let i = from
+    while hex_value(byte_at(b, i)) < 16 { i += 1 }
+    i
+}
+
+/// Past an optional sign.
+priv fn skip_sign(b: [u8], i: u64) -> u64 {
+    let c = byte_at(b, i)
+    if c == '+' || c == '-' { i + 1 } else { i }
+}
+
+/// A literal's type suffix, and how many bytes spell it.
+@derive(Copy)
+priv struct Suffix { kind: NumberKind, len: u64 }
+
+priv fn int_suffix(b: [u8], i: u64) -> Suffix {
+    match byte_at(b, i) {
+        'i' => Suffix { kind: .I32, len: 1 }
+        'u' => Suffix { kind: .U32, len: 1 }
+        'l' => match byte_at(b, i + 1) {
+            'i' => Suffix { kind: .I64, len: 2 }
+            'u' => Suffix { kind: .U64, len: 2 }
+            _ => Suffix { kind: .AbstractInt, len: 0 }
+        }
+        _ => Suffix { kind: .AbstractInt, len: 0 }
+    }
+}
+
+priv fn float_suffix(b: [u8], i: u64) -> Suffix {
+    match byte_at(b, i) {
+        'h' => Suffix { kind: .F16, len: 1 }
+        'f' => Suffix { kind: .F32, len: 1 }
+        'l' if byte_at(b, i + 1) == 'f' => Suffix { kind: .F64, len: 2 }
+        _ => Suffix { kind: .AbstractFloat, len: 0 }
+    }
+}
+
+/// Scans the literal at `at`, which holds a digit, or a `.` with a digit after it.
+priv fn scan_number(b: [u8], at: u64) -> Scanned {
+    if b[at] == '0' && (byte_at(b, at + 1) | 32) == 'x' { scan_hex(b, at + 2) } else { scan_dec(b, at) }
+}
+
+priv fn scan_dec(b: [u8], at: u64) -> Scanned {
+    let int_end = skip_dec(b, at)
+    let i = int_end
+    let dotted = byte_at(b, i) == '.'
+    if dotted { i = skip_dec(b, i + 1) }
+    let exp = (byte_at(b, i) | 32) == 'e'
+    if exp {
+        let digits = skip_sign(b, i + 1)
+        i = skip_dec(b, digits)
+        if i == digits { return Scanned { num: BAD, end: i } }
+    }
+    if dotted || exp {
+        let s = float_suffix(b, i)
+        return Scanned { num: dec_float(b[at..i], s.kind), end: i + s.len }
+    }
+    if i - at > 1 && b[at] == '0' { return Scanned { num: BAD, end: i } }
+    let f = float_suffix(b, i)
+    if f.len > 0 { return Scanned { num: dec_float(b[at..i], f.kind), end: i + f.len } }
+    let s = int_suffix(b, i)
+    Scanned { num: integer(b[at..i], 10, s.kind), end: i + s.len }
+}
+
+/// Scans what follows `0x`.
+priv fn scan_hex(b: [u8], at: u64) -> Scanned {
+    let int_end = skip_hex(b, at)
+    let i = int_end
+    let dotted = byte_at(b, i) == '.'
+    if dotted { i = skip_hex(b, i + 1) }
+    let frac: u64 = if dotted { i - int_end - 1 } else { 0 }
+    if int_end - at + frac == 0 { return Scanned { num: BAD, end: i } }
+    let digits = b[at..i]
+    if (byte_at(b, i) | 32) == 'p' {
+        let from = skip_sign(b, i + 1)
+        let end = skip_dec(b, from)
+        if end == from { return Scanned { num: BAD, end } }
+        let s = float_suffix(b, end)
+        let exp = exponent(b[from..end], b[i + 1] == '-')
+        return Scanned { num: hex_float(digits, frac, exp, s.kind), end: end + s.len }
+    }
+    // `f` is a hex digit, so a suffix needs an exponent before it.
+    if dotted { return Scanned { num: hex_float(digits, frac, 0, .AbstractFloat), end: i } }
+    let s = int_suffix(b, i)
+    Scanned { num: integer(digits, 16, s.kind), end: i + s.len }
+}
+
+priv fn integer(digits: [u8], radix: u64, kind: NumberKind) -> Number {
+    let max: u64 = match kind {
+        .I32 => 0x7FFF_FFFF
+        .U32 => 0xFFFF_FFFF
+        .U64 => std.u64.MAX
+        _ => 0x7FFF_FFFF_FFFF_FFFF
+    }
+    let v: u64 = 0
+    for c in digits {
+        let d = hex_value(c).to_u64()
+        if v > (max - d) / radix { return TOO_BIG }
+        v = v * radix + d
+    }
+    Number { kind, bits: v }
+}
+
+/// A decimal float, rounded to nearest. Overflow is an error in WGSL; underflow is not.
+priv fn dec_float(text: [u8], kind: NumberKind) -> Number {
+    if kind is .F32 | .F16 {
+        let v = std.num.parse_f32_bytes(text) ?? std.f32.from_bits(std.f32.INF)
+        if kind is .F32 {
+            return if v.is_finite() { Number { kind, bits: v.to_bits().to_u64() } } else { TOO_BIG }
+        }
+        let half = v.to_f16()
+        return if half.to_f32().is_finite() { Number { kind, bits: half.to_bits().to_u64() } } else { TOO_BIG }
+    }
+    let v = std.num.parse_f64_bytes(text) ?? std.f64.from_bits(std.f64.INF)
+    if v.is_finite() { Number { kind, bits: v.to_bits() } } else { TOO_BIG }
+}
+
+/// Far past any exponent a float can use, and far from overflowing the sums below.
+priv const EXP_LIMIT: i64 = 1_000_000_000_000
+
+priv fn exponent(digits: [u8], negative: bool) -> i64 {
+    let v: i64 = 0
+    for c in digits {
+        if v < EXP_LIMIT { v = v * 10 + (c - '0').to_i64() }
+    }
+    if negative { 0 - v } else { v }
+}
+
+/// How a binary float is laid out.
+@derive(Copy)
+priv struct FloatFormat { mant_bits: i64, exp_bits: i64, bias: i64 }
+
+/// `digits` (a `.` may be among them, with `frac` digits after it) times two to `exp`. WGSL makes
+/// a hex float that would round an error.
+priv fn hex_float(digits: [u8], frac: u64, exp: i64, kind: NumberKind) -> Number {
+    // naga refuses these too: https://github.com/gfx-rs/wgpu/issues/7046
+    if kind is .F16 { return TOO_BIG }
+    let mant: u64 = 0
+    // Zeros wait here until a later digit needs them, so trailing ones never overflow `mant`.
+    let zeros: u64 = 0
+    for c in digits {
+        if c == '.' { continue }
+        let d = hex_value(c).to_u64()
+        if d == 0 {
+            zeros += 1
+            continue
+        }
+        if mant != 0 {
+            let shift = (zeros + 1) * 4
+            if shift >= 64 || (mant >> (64 - shift)) != 0 { return TOO_BIG }
+            mant <<= shift
+        }
+        mant |= d
+        zeros = 0
+    }
+    if mant == 0 { return Number { kind, bits: 0 } }
+    let e = exp - frac.to_i64() * 4 + zeros.to_i64() * 4
+    let fmt = if kind is .F32 {
+        FloatFormat { mant_bits: 23, exp_bits: 8, bias: 127 }
+    } else {
+        FloatFormat { mant_bits: 52, exp_bits: 11, bias: 1023 }
+    }
+    pack_float(mant, e, fmt, kind)
+}
+
+/// `mant * 2^e` in `fmt`, exactly or not at all.
+priv fn pack_float(mant: u64, e: i64, fmt: FloatFormat, kind: NumberKind) -> Number {
+    let top = 63 - mant.leading_zeros().to_i64()
+    let norm = e + top
+    if norm > fmt.bias { return TOO_BIG }
+    let min_norm = 1 - fmt.bias
+    let subnormal = norm < min_norm
+    // How far `mant` moves left to line up with the stored field.
+    let left = if subnormal { e - (min_norm - fmt.mant_bits) } else { fmt.mant_bits - top }
+    let field = mant
+    if left >= 0 {
+        field <<= left.to_u64()
+    } else {
+        let right = (0 - left).to_u64()
+        if right >= 64 || (mant & ((1u64 << right) - 1)) != 0 { return TOO_BIG }
+        field >>= right
+    }
+    if subnormal { return Number { kind, bits: field } }
+    let implicit = 1u64 << fmt.mant_bits.to_u64()
+    Number { kind, bits: ((norm + fmt.bias).to_u64() << fmt.mant_bits.to_u64()) | (field - implicit) }
+}

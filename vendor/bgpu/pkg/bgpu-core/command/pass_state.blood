@@ -1,0 +1,215 @@
+/// What compute and render passes keep while they are recorded into the hal: bind groups, immediate data, and how the
+/// resources are used within the usage scope.
+namespace bgpu_core
+
+/// Its memory is used again: [[State.spare_passes]].
+struct PassState {
+    binder: Binder = Binder.new()
+    /// The uses that have to go together: all those of a render pass, or those of a dispatch.
+    buffers: BufferScope = BufferScope.new()
+    textures: TextureScope = TextureScope.new()
+    immediates: Vec<u32> = []
+    /// The hal does not know them all.
+    immediates_dirty: bool = false
+    immediates_set: ImmediateSlots = ImmediateSlots {}
+    /// Surfaces that have to be cleared before the pass, because an earlier one threw them away.
+    discarded: Vec<SurfaceDiscard> = []
+    /// The states within a compute pass, whose dispatches have barriers between them.
+    inner_buffers: BufferTracker
+    inner_textures: TextureTracker
+}
+
+fn State.new_pass(mut s: State) -> PassState {
+    let p = s.spare_passes.try_pop() ?? PassState { inner_buffers: BufferTracker.new(s.facts.ordered_buffer_uses), inner_textures: TextureTracker.new(s.facts.ordered_texture_uses) }
+    let buffers = s.buffers.size()
+    let textures = s.textures.size()
+    p.buffers.reserve(buffers)
+    p.textures.reserve(textures)
+    p.inner_buffers.reserve(buffers)
+    p.inner_textures.reserve(textures)
+    p
+}
+
+fn State.recycle_pass(mut s: State, move p: PassState) {
+    p.binder.reset()
+    p.buffers.clear()
+    p.textures.clear()
+    p.immediates.clear()
+    p.immediates_dirty = false
+    p.immediates_set = ImmediateSlots {}
+    p.discarded.clear()
+    p.inner_buffers.clear()
+    p.inner_textures.clear()
+    s.spare_passes.push(move p)
+}
+
+fn State.keep_group_for(mut s: State, mut w: Work, group: u32) { if s.groups.mark(group, s.mark) { w.held[0].groups.push(group) } }
+
+/// Sets a bind group, whose dynamic offsets must be right.
+fn PassState.set_group(mut p: PassState, mut s: State, mut w: Work, index: u32, group: u32, offsets: [u32]) fails { BindError } {
+    s.check_dynamic_offsets(index, group, offsets)?
+    s.keep_group_for(mut w, group)
+    let x = s.groups.items[group.to_u64()]
+    p.binder.assign_group(index, group, x.layout ?? 0, offsets, x.late_sizes)
+}
+
+fn PassState.clear_group(mut p: PassState, index: u32, offsets: u32) fails { BindError } {
+    if offsets != 0 { fail BindError.DynamicOffsetCountNotZero { group: index, actual: offsets.to_u64() } }
+    p.binder.clear_group(index)
+}
+
+fn State.check_group_index(s: State, index: u32) fails { BindGroupIndexOutOfRange } {
+    let max = std.num.min(s.facts.limits.max_bind_groups, bgpu_hal.MAX_BIND_GROUPS.to_u32())
+    if index >= max { fail BindGroupIndexOutOfRange { index, max } }
+}
+
+fn State.check_dynamic_offsets(s: State, index: u32, group: u32, offsets: [u32]) fails { BindError } {
+    let x = s.groups.items[group.to_u64()]
+    if x.dynamic.len() != offsets.len() { fail BindError.MismatchedDynamicOffsetCount { bind_group: s.group_ident(group), group: index, actual: offsets.len(), expected: x.dynamic.len() } }
+    for idx in 0..offsets.len() {
+        let d = x.dynamic[idx]
+        let offset = offsets[idx]
+        let alignment = if d.is_uniform { s.facts.limits.min_uniform_buffer_offset_alignment } else { s.facts.limits.min_storage_buffer_offset_alignment }
+        if offset % alignment != 0 {
+            let limit_name = if d.is_uniform { "min_uniform_buffer_offset_alignment" } else { "min_storage_buffer_offset_alignment" }
+            fail BindError.UnalignedDynamicBinding { bind_group: s.group_ident(group), idx, group: index, binding: d.binding, offset, alignment, limit_name }
+        }
+        if offset.to_u64() > d.max_offset {
+            fail BindError.DynamicBindingOutOfBounds {
+                bind_group: s.group_ident(group), idx, group: index, binding: d.binding, offset, buffer_size: d.buffer_size,
+                binding_range: bgpu_hal.MemoryRange { start: d.offset, end: d.end }, maximum_dynamic_offset: d.max_offset,
+            }
+        }
+    }
+}
+
+/// `offset` is in bytes. That it is aligned was checked when it was recorded.
+fn PassState.set_immediates(mut p: PassState, limit: u32, offset: u32, words: [u32]) fails { ImmediateUploadError } {
+    let size_bytes = words.len() * 4
+    if offset.to_u64() + size_bytes > limit.to_u64() { fail ImmediateUploadError.EndOffsetBeyondLimit { start_offset: offset, size_bytes, limit } }
+    let first = (offset / 4).to_u64()
+    while p.immediates.len() < first + words.len() { p.immediates.push(0) }
+    for i in 0..words.len() { p.immediates[first + i] = words[i] }
+    p.immediates_set = p.immediates_set.union(ImmediateSlots.from_range(offset, size_bytes.to_u32()) ?? ImmediateSlots {})
+    p.immediates_dirty = true
+}
+
+/// Tells the hal of the immediate data that the layout has room for, if some is new.
+fn PassState.flush_immediates(mut p: PassState, s: State, mut g: Gear, w: Work, layout: u32) needs { bgpu_hal.Gpu } {
+    if !p.immediates_dirty { return }
+    p.immediates_dirty = false
+    let l = s.pipeline_layouts.items[layout.to_u64()]
+    let n = std.num.min(p.immediates.len(), (l.bound.immediate_size / 4).to_u64())
+    if n > 0 { g.encoders[w.encoder.to_u64()].set_immediates(l.raw, 0, p.immediates.view_of()[0..n]) }
+}
+
+/// Follows the pipeline to its layout.
+fn PassState.change_layout(mut p: PassState, s: State, layout: u32) {
+    if p.binder.change_pipeline_layout(layout, s.pipeline_layouts.items[layout.to_u64()].bound) { p.immediates_dirty = true }
+}
+
+/// Requires that the pipeline has the groups it needs.
+fn PassState.check_groups(p: PassState, s: State, late_sizes: Vec<Vec<u64>>, pipeline: ResourceIdent) fails { BinderError } {
+    try { p.binder.check_compatibility(late_sizes)? } catch { e => fail s.binder_error(p, e, pipeline) }
+}
+
+@cold
+fn State.binder_error(s: State, p: PassState, e: BindProblem, pipeline: ResourceIdent) -> BinderError {
+    match e {
+        .MissingBindGroup { index } => .MissingBindGroup { index, pipeline: pipeline.clone() },
+        .BindingSizeTooSmall { index, nth, shader_size, bound_size } => {
+            let l = s.groups.items[(p.binder.group(index) ?? 0).to_u64()].layout ?? 0
+            .BindingSizeTooSmall { group: index, binding: s.layouts.items[l.to_u64()].entries.late_sized_bindings()[nth.to_u64()], shader_size, bound_size }
+        }
+        .IncompatibleBindGroup { index, expected, assigned } => {
+            let a = s.layouts.items[expected.to_u64()].exclusive
+            let b = s.layouts.items[assigned.to_u64()].exclusive
+            let why: Vec<str> = if a != b { [exclusive_pipelines_text(s.exclusive_text(a), s.exclusive_text(b))] } else { layout_differences(s.layouts.items[expected.to_u64()].entries, s.layouts.items[assigned.to_u64()].entries) }
+            .IncompatibleBindGroup {
+                expected_bgl: s.layout_ident(expected), assigned_bgl: s.layout_ident(assigned), assigned_bg: s.group_ident(p.binder.group(index) ?? 0), index, pipeline: pipeline.clone(), why,
+            }
+        }
+    }
+}
+
+/// Requires that nothing in a group was destroyed.
+fn State.check_group_whole(s: State, group: u32) fails { DestroyedResource } {
+    let x = s.groups.items[group.to_u64()]
+    for b in x.buffers { if s.buffers.is_destroyed(b.index) { fail DestroyedResource { res: s.buffer_ident(b.index) } } }
+    for t in x.textures { if s.textures.is_destroyed(t.index) { fail DestroyedResource { res: s.texture_ident(t.index) } } }
+}
+
+/// Tells the hal of the groups that it does not know, and notes what they read.
+fn PassState.flush_groups(mut p: PassState, s: State, mut g: Gear, mut w: Work, layout: u32) needs { bgpu_hal.Gpu } fails { DestroyedResource } {
+    for i in p.binder.take_rebind_start()..bgpu_hal.MAX_BIND_GROUPS.to_u32() {
+        let .Some(group) = p.binder.valid_group(i) else { continue }
+        let x = s.groups.items[group.to_u64()]
+        for a in x.buffer_inits { if s.buffers.items[a.index.to_u64()].init.check_action(a) is .Some(less) { w.buffer_inits.push(less) } }
+        for a in x.texture_inits {
+            let t = s.textures.items[a.index.to_u64()]
+            w.memory.register(mut p.discarded, t.init, a, t.desc.dimension is .D3, .None)
+        }
+        for t in x.tlases { w.rays.push(.Bind(t)) }
+        s.check_group_whole(group)?
+        g.encoders[w.encoder.to_u64()].set_bind_group(s.pipeline_layouts.items[layout.to_u64()].raw, i, x.raw, p.binder.dynamic_offsets(i))
+    }
+}
+
+/// Why a dispatch or a trace cannot use what is bound.
+enum UseFailure { Usage(ResourceUsage), Destroyed(DestroyedResource) }
+
+/// Brings everything the pipeline uses into its state for a dispatch or a trace, and tells the hal of new groups. `indirect`
+/// is the buffer with the arguments, which only gets a barrier if it `is_read`.
+fn flush_uses(s: State, mut g: Gear, mut w: Work, mut p: PassState, layout: u32, indirect: Option<u32>, is_read: bool) needs { bgpu_hal.Gpu } fails { UseFailure } {
+    let groups = s.pipeline_layouts.items[layout.to_u64()].group_count
+    try {
+        for i in 0..groups {
+            let .Some(group) = p.binder.active_group(i) else { continue }
+            let x = s.groups.items[group.to_u64()]
+            p.buffers.merge_uses(x.buffers)?
+            p.textures.merge_uses(x.textures)?
+        }
+        if indirect is .Some(b) { p.buffers.merge_single(b, bgpu_types.BufferUses.INDIRECT)? }
+    } catch { e => fail UseFailure.Usage(s.usage_error(e)) }
+    for i in 0..groups {
+        let .Some(group) = p.binder.active_group(i) else { continue }
+        let x = s.groups.items[group.to_u64()]
+        p.inner_buffers.set_and_remove_from_scope(mut p.buffers, x.buffers)
+        p.inner_textures.set_and_remove_from_scope(mut p.textures, x.textures)
+    }
+    if indirect is .Some(b) {
+        if is_read { p.inner_buffers.set_and_remove_from_scope(mut p.buffers, [BufferUse { index: b, state: bgpu_types.BufferUses.INDIRECT }]) } else { p.buffers.remove_usage(b, bgpu_types.BufferUses.INDIRECT) }
+    }
+    try { p.flush_groups(s, mut g, mut w, layout)? } catch { e => fail UseFailure.Destroyed(move e) }
+    p.flush_inner_barriers(s, mut g, mut w)
+}
+
+/// Clears change the trackers themselves, so record them before merging the uses of the pass.
+fn Work.finish_pass(mut w: Work, mut s: State, mut g: Gear, p: PassState) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    w.close(mut s, mut g)?
+    if p.discarded.is_empty() { return }
+    w.open_new(mut s, mut g, "(wgpu internal) Pre Pass")?
+    try { clear_discarded(mut s, mut g, mut w, p.discarded)? } catch { e => fail (if e is .Device(x) { x.clone() } else { DeviceError.Lost }) }
+}
+
+/// After merging the pass, continue the clears or start a command buffer only if there is work.
+fn Work.open_before_pass(mut w: Work, mut s: State, mut g: Gear, extra: bool) -> bool needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    if w.is_open { return true }
+    if !extra && w.buffers.barriers.is_empty() && w.textures.barriers.is_empty() { return false }
+    w.open_new(mut s, mut g, "(wgpu internal) Pre Pass")?
+    true
+}
+
+fn record_before_pass(mut s: State, mut g: Gear, mut w: Work, p: PassState) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    w.finish_pass(mut s, mut g, p)?
+    w.buffers.set_from_tracker(p.inner_buffers)
+    w.textures.set_from_tracker(p.inner_textures)
+    if !w.open_before_pass(mut s, mut g, false)? { return }
+    w.flush_barriers(s, mut g)
+    w.close_at(mut s, mut g, w.list.len() - 1)?
+}
+
+/// Records the barriers that go before what comes next in a compute pass.
+fn PassState.flush_inner_barriers(mut p: PassState, s: State, mut g: Gear, mut w: Work) needs { bgpu_hal.Gpu } {
+    record_barriers(s, mut g, w.encoder.to_u64(), mut p.inner_buffers.barriers, mut p.inner_textures.barriers, mut w.buffer_barriers, mut w.texture_barriers)
+}

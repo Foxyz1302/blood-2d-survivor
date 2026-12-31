@@ -1,0 +1,33 @@
+/// wgpu-core's tests of the header of pipeline caches.
+namespace bgpu_core
+
+priv fn cache_adapter(vendor: u32) -> bgpu_types.AdapterInfo { bgpu_types.AdapterInfo { vendor, device: 0xFEFE, ..bgpu_types.AdapterInfo.new(.Other, .Vulkan) } }
+
+priv const CACHE_KEY: [u8; 16] = [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17]
+
+/// The error for the header of nine bytes after `change`.
+priv fn changed(at: u64, to: u8) -> str {
+    let .Some(data) = with_cache_header([1, 2, 3, 4, 5, 6, 7, 8, 9], cache_adapter(0x00FE_EDFF), CACHE_KEY) else { return "none" }
+    data[at] = to
+    try { check_cache_data(data, cache_adapter(0x00FE_EDFF), CACHE_KEY)?; "ok" } catch { e => e.text() }
+}
+
+test "the header of a pipeline cache" {
+    let .Some(data) = with_cache_header([], cache_adapter(0x00FE_EDFF), CACHE_KEY) else { return assert false }
+    assert data == [
+        87u8, 71, 80, 85, 80, 76, 67, 72, 0, 0, 0, 1, 0, 0, 0, 8, 1, 255, 255, 255, 0, 254, 237, 255, 0, 0, 254, 254, 255, 255, 255, 255,
+        17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ]
+    assert with_cache_header([], bgpu_types.AdapterInfo.new(.Other, .Noop), CACHE_KEY).is_none()
+}
+
+test "a pipeline cache that is not as it was" {
+    let truncated = PipelineCacheValidationError.Truncated.text()
+    let outdated = PipelineCacheValidationError.Outdated.text()
+    let corrupted = PipelineCacheValidationError.Corrupted.text()
+    assert changed(0, 87) == "ok" && changed(0, 88) == corrupted && changed(11, 2) == outdated && changed(15, 4) == outdated
+    let mismatch = PipelineCacheValidationError.DeviceMismatch.text()
+    assert changed(16, 2) == mismatch && changed(21, 0) == mismatch && changed(40, 18) == outdated
+    assert changed(55, 100) == truncated && changed(55, 8) == PipelineCacheValidationError.Extended.text() && changed(63, 0) == corrupted
+    assert (try { check_cache_data([1, 2], cache_adapter(1), CACHE_KEY)?; "ok" } catch { e => e.text() }) == truncated
+}

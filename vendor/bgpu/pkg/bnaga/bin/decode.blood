@@ -1,0 +1,111 @@
+/// Reads what [[Encoder]] writes. Nothing in the bytes is trusted.
+namespace bnaga.bin
+
+/// Why bytes are not a module.
+@derive(Eq, Show)
+pub struct Error {
+    pub why: str
+    /// How many bytes had been read.
+    pub at: u64
+}
+
+/// Blocks within blocks beyond this are refused, rather than read until the stack ends.
+const MAX_DEPTH: u32 = 512
+
+struct Decoder {
+    data: Vec<u8>
+    at: u64 = 0
+    depth: u32 = 0
+}
+
+fn Decoder.wrong(d: Decoder, why: str) -> Error { Error { why: why.clone(), at: d.at } }
+
+fn Decoder.byte(mut d: Decoder) -> u8 fails { Error } {
+    if d.at >= d.data.len() { fail d.wrong("the bytes end in the middle of the module") }
+    d.at += 1
+    d.data[d.at - 1]
+}
+
+fn Decoder.fixed(mut d: Decoder, bytes: u32) -> u64 fails { Error } {
+    let n = 0u64
+    for i in 0..bytes { n |= d.byte()?.to_u64() << (8 * i) }
+    n
+}
+
+fn Decoder.number(mut d: Decoder) -> u64 fails { Error } {
+    let first = d.byte()?
+    match first {
+        251 => d.fixed(2)?
+        252 => d.fixed(4)?
+        253 => d.fixed(8)?
+        254 | 255 => fail d.wrong("a number too long")
+        _ => first.to_u64()
+    }
+}
+
+fn Decoder.signed(mut d: Decoder) -> i64 fails { Error } {
+    let n = d.number()?
+    let half = (n >> 1).to_i64()
+    if n & 1 == 0 { half } else { -half - 1 }
+}
+
+/// A number that must be at most `max`.
+fn Decoder.bounded(mut d: Decoder, max: u64) -> u64 fails { Error } {
+    let n = d.number()?
+    if n > max { fail d.wrong("a number too large for what it stands for") }
+    n
+}
+
+fn Decoder.word(mut d: Decoder) -> u32 fails { Error } { d.bounded(0xFFFF_FFFF)?.to_u32() }
+
+/// naga's handles stop short of the largest `u32`.
+fn Decoder.handle(mut d: Decoder) -> u32 fails { Error } { d.bounded(0xFFFF_FFFE)?.to_u32() }
+
+/// How many items follow. Each takes a byte at least, so no more than there are bytes left.
+fn Decoder.count(mut d: Decoder) -> u64 fails { Error } {
+    let n = d.number()?
+    if n > d.data.len() - d.at { fail d.wrong("a list longer than the bytes that are left") }
+    n
+}
+
+fn Decoder.boolean(mut d: Decoder) -> bool fails { Error } {
+    match d.byte()? {
+        0 => false
+        1 => true
+        _ => fail d.wrong("neither true nor false")
+    }
+}
+
+fn Decoder.float32(mut d: Decoder) -> f32 fails { Error } { f32.from_bits(d.fixed(4)?.to_u32()) }
+
+fn Decoder.float64(mut d: Decoder) -> f64 fails { Error } { f64.from_bits(d.fixed(8)?) }
+
+fn Decoder.text(mut d: Decoder) -> str fails { Error } {
+    let n = d.count()?
+    let bytes = Vec.with_capacity<u8>(n)
+    for _ in 0..n { bytes.push(d.byte()?) }
+    try { std.bytes.to_str(bytes)?.clone() } catch { std.Malformed { .. } => fail d.wrong("a text that is not UTF-8") }
+}
+
+fn Decoder.variant<T: Copy>(mut d: Decoder, table: [T]) -> T fails { Error } {
+    let n = d.number()?
+    if n >= table.len() { fail d.wrong("a variant that there is not") }
+    table[n]
+}
+
+fn Decoder.optional_number(mut d: Decoder) -> Option<u32> fails { Error } {
+    if d.boolean()? { .Some(d.word()?) } else { .None }
+}
+
+fn Decoder.optional_handle(mut d: Decoder) -> Option<u32> fails { Error } {
+    if d.boolean()? { .Some(d.handle()?) } else { .None }
+}
+
+fn Decoder.optional_text(mut d: Decoder) -> Option<str> fails { Error } {
+    if d.boolean()? { .Some(d.text()?) } else { .None }
+}
+
+fn Decoder.enter(mut d: Decoder) fails { Error } {
+    if d.depth == MAX_DEPTH { fail d.wrong("blocks nested too deeply") }
+    d.depth += 1
+}

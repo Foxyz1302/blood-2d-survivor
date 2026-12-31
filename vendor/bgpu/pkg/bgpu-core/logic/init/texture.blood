@@ -1,0 +1,113 @@
+/// Which layers of the mip levels of a texture were ever written. A layer counts as written only if all of it is.
+namespace bgpu_core
+
+/// Mip levels and array layers. The depth slices of a 3D texture are all in layer 0.
+@derive(Copy, Eq) pub struct TextureInitRange { pub mips: bgpu_hal.IndexRange, pub layers: bgpu_hal.IndexRange }
+
+@derive(Copy, Eq) pub struct TextureInitAction { pub index: u32, pub range: TextureInitRange, pub kind: MemoryInitKind }
+
+/// What the view of a texture reads.
+pub fn TextureInitRange.from_view(dimension: bgpu_types.TextureDimension, selector: bgpu_types.TextureSelector) -> TextureInitRange {
+    let layers = if dimension is .D3 { bgpu_hal.IndexRange { start: 0, end: 1 } } else { bgpu_hal.IndexRange { start: selector.layers.start, end: selector.layers.end } }
+    TextureInitRange { mips: bgpu_hal.IndexRange { start: selector.mips.start, end: selector.mips.end }, layers }
+}
+
+/// Whether a copy to a texture leaves part of a layer as it was, so that it has to be initialized first.
+pub fn copy_is_partial(size: bgpu_types.Extent3d, mip: u32, aspect: bgpu_types.TextureAspect, desc: bgpu_types.TextureDescriptor) -> bool {
+    let whole = desc.size.mip_level_size(mip, desc.dimension)
+    size.width != whole.width || size.height != whole.height || (desc.dimension is .D3 && size.depth_or_array_layers != whole.depth_or_array_layers) || !(aspect is .All)
+}
+
+/// A bit for each layer of each mip level, set while it is not written. Up to 64 take no memory elsewhere.
+pub struct TextureInitTracker {
+    priv mips: u32
+    priv layers: u32
+    /// Mip level after mip level, if there are no more than 64.
+    priv few: u64 = 0
+    /// Whole words for each mip level, if there are more.
+    priv many: Vec<u64> = []
+}
+
+/// Nothing is written yet.
+pub fn TextureInitTracker.new(mips: u32, layers: u32) -> TextureInitTracker {
+    let t = TextureInitTracker { mips, layers }
+    if mips.to_u64() * layers.to_u64() <= 64 {
+        t.few = low_bits(mips * layers)
+        return t
+    }
+    for _ in 0..mips { for w in 0..(layers + 63) / 64 { t.many.push(low_bits(std.num.min(layers - w * 64, 64))) } }
+    t
+}
+
+@inline priv fn low_bits(n: u32) -> u64 { if n >= 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << n) - 1 } }
+
+/// The layers of a mip level from 64 times `w`.
+@inline priv fn TextureInitTracker.word(t: TextureInitTracker, mip: u32, w: u32) -> u64 {
+    if t.many.is_empty() { return (t.few >> (mip * t.layers)) & low_bits(t.layers) }
+    t.many[mip.to_u64() * ((t.layers + 63) / 64).to_u64() + w.to_u64()]
+}
+
+/// The first layer from `from` up to `end` whose bit is `bit`, or `end`.
+priv fn TextureInitTracker.next(t: TextureInitTracker, mip: u32, from: u32, end: u32, bit: bool) -> u32 {
+    let at = from
+    while at < end {
+        let v = t.word(mip, at / 64)
+        let left = (if bit { v } else { ~v }) >> (at % 64)
+        if left != 0 { return std.num.min(at + left.trailing_zeros().to_u32(), end) }
+        at = (at / 64 + 1) * 64
+    }
+    end
+}
+
+/// The part of `range` with all the layers that are not written, if there are any. It may be larger than need be.
+pub fn TextureInitTracker.check(t: TextureInitTracker, range: TextureInitRange) -> Option<TextureInitRange> {
+    let mips = bgpu_hal.IndexRange { start: 0xFFFF_FFFF, end: 0 }
+    let layers = mips
+    let end = std.num.min(range.layers.end, t.layers)
+    if t.many.is_empty() && t.few == 0 { return .None }
+    for mip in range.mips.start..std.num.max(std.num.min(range.mips.end, t.mips), range.mips.start) {
+        let start = t.next(mip, range.layers.start, end, true)
+        if start >= end { continue }
+        let stop = t.next(mip, start, end, false)
+        if t.next(mip, stop, end, true) < end { stop = range.layers.end }
+        mips = bgpu_hal.IndexRange { start: std.num.min(mips.start, mip), end: mip + 1 }
+        layers = bgpu_hal.IndexRange { start: std.num.min(layers.start, start), end: std.num.max(layers.end, stop) }
+    }
+    if mips.end == 0 { .None } else { .Some(TextureInitRange { mips, layers }) }
+}
+
+/// `action` if it changes anything or needs a clear, for less of the texture if that is enough.
+pub fn TextureInitTracker.check_action(t: TextureInitTracker, action: TextureInitAction) -> Option<TextureInitAction> {
+    if t.check(action.range) is .Some(range) { .Some(TextureInitAction { range, ..action }) } else { .None }
+}
+
+/// Takes some layers of a mip level as written, and adds to `out` those that were not.
+pub fn TextureInitTracker.drain(mut t: TextureInitTracker, mut out: Vec<bgpu_hal.IndexRange>, mip: u32, layers: bgpu_hal.IndexRange) {
+    let end = std.num.min(layers.end, t.layers)
+    let at = layers.start
+    while at < end {
+        let start = t.next(mip, at, end, true)
+        if start >= end { return }
+        at = t.next(mip, start, end, false)
+        out.push(bgpu_hal.IndexRange { start, end: at })
+        t.mark(mip, start, at)
+    }
+}
+
+priv fn TextureInitTracker.mark(mut t: TextureInitTracker, mip: u32, start: u32, end: u32) {
+    if t.many.is_empty() {
+        t.few &= ~(low_bits(end - start) << (mip * t.layers + start))
+        return
+    }
+    let at = start
+    while at < end {
+        let n = std.num.min(end - at, 64 - at % 64)
+        t.many[mip.to_u64() * ((t.layers + 63) / 64).to_u64() + (at / 64).to_u64()] &= ~(low_bits(n) << (at % 64))
+        at += n
+    }
+}
+
+/// Takes a layer of a mip level as not written.
+pub fn TextureInitTracker.discard(mut t: TextureInitTracker, mip: u32, layer: u32) {
+    if t.many.is_empty() { t.few |= 1u64 << (mip * t.layers + layer) } else { t.many[mip.to_u64() * ((t.layers + 63) / 64).to_u64() + (layer / 64).to_u64()] |= 1u64 << (layer % 64) }
+}

@@ -1,0 +1,227 @@
+/// The queue of a device: submissions in order, and the fences they set.
+namespace bgpu_hal.metal
+
+/// Several threads may submit at once.
+linear struct Queue { c: Context, raw: bgpu_metal.MTLCommandQueue, line: std.sync.Shared<std.sync.Mutex<Line>> }
+
+/// An event that several devices and processes may share, with a value. It has a reference.
+@derive(Copy) struct EventValue { event: u64, value: u64 }
+
+/// A submission that sets a fence: the last of its command buffers, with a reference.
+@derive(Copy) struct Pending { value: u64, buffer: u64 }
+
+/// A fence is an event of Metal's. The GPU does not set it if a command buffer fails, so what is still to come is kept
+/// too, and one that failed counts as done.
+struct FenceState { event: bgpu_metal.MTLSharedEvent, reached: u64 = 0, pending: Vec<Pending> = [] }
+
+/// What the owners of a queue share, behind one lock.
+struct Line {
+    fences: bgpu_hal.Slab<FenceState> = bgpu_hal.Slab.new<FenceState>()
+    /// Command buffers that exist and were not submitted.
+    waiting: u64 = 0
+    /// What the next submission waits for and signals besides its own fence.
+    waits: Vec<EventValue> = []
+    signals: Vec<EventValue> = []
+    /// An event that every command buffer waits for at its start, or 0: see [[enable_strict_event_sync]]. The next submission
+    /// sets it to `relay_value`.
+    relay: u64 = 0
+    relay_value: u64 = 1
+    icb: Icb = Icb {}
+    /// Indirect command buffers to use again.
+    icbs: Vec<IcbAllocation> = []
+}
+
+/// Changes a fence, which must exist.
+priv fn Line.with_fence<T>(mut l: Line, entry: u32, change: |mut FenceState| -> T) -> T {
+    let at = entry.to_u64() - 1
+    let taken = std.mem.replace(mut l.fences.items[at], .None)
+    let .Some(f) = taken else {
+        assert false
+        return l.with_fence(entry, change)
+    }
+    let state = f
+    let result = change(mut state)
+    l.fences.items[at] = .Some(move state)
+    result
+}
+
+/// Gives up what is left. The last owner calls it.
+fn release_line(move line: std.sync.Shared<std.sync.Mutex<Line>>, o: bgpu_metal.Objc) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.release_mutex_with(move line, |move l: Line| {
+        for x in l.waits { o.release(x.event) }
+        for x in l.signals { o.release(x.event) }
+        o.release(l.relay)
+        l.icb.release(o)
+        for a in l.icbs { a.release(o) }
+        for f in l.fences.items { if f is .Some(state) { state.release(o) } }
+    })
+}
+
+priv fn FenceState.release(f: FenceState, o: bgpu_metal.Objc) needs { bgpu_hal.Gpu } {
+    for p in f.pending { o.release(p.buffer) }
+    o.release(f.event.raw)
+}
+
+/// Looks how far the GPU has got.
+priv fn FenceState.update(mut f: FenceState, o: bgpu_metal.Objc) -> u64 needs { bgpu_hal.Gpu } {
+    f.reached = std.num.max(f.reached, f.event.signaled_value(o))
+    let i: u64 = 0
+    while i < f.pending.len() {
+        let p = f.pending[i]
+        let status = bgpu_metal.MTLCommandBuffer { raw: p.buffer }.status(o)
+        // `Completed` or `Error`.
+        if status.raw >= bgpu_metal.MTLCommandBufferStatus.Completed.raw {
+            f.reached = std.num.max(f.reached, p.value)
+            o.release(p.buffer)
+            bgpu_hal.take_at(mut f.pending, i)
+        } else {
+            i += 1
+        }
+    }
+    f.reached
+}
+
+fn Queue.close(move q: Queue) needs { bgpu_hal.Gpu } {
+    let Queue { c, raw, line } = move q
+    release_line(move line, c.objc)
+    c.objc.release(raw.raw)
+    c.release()
+}
+
+fn Queue.submit(q: Queue, command_buffers: [bgpu_hal.CommandBuffer], fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let o = q.c.objc.clone()
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    std.sync.Shared.with_mutex(q.line, |mut l: Line| {
+        l.drop_idle_icbs(q.c)
+        if !l.waits.is_empty() || l.relay != 0 {
+            let first = q.raw.command_buffer_with_unretained_references(o)
+            if first.is_null() { fail bgpu_hal.DeviceError.Lost }
+            while l.waits.try_pop() is .Some(x) {
+                first.encode_wait_for_event_value(o, bgpu_metal.MTLEvent { raw: x.event }, x.value)
+                o.release(x.event)
+            }
+            if l.relay != 0 {
+                first.encode_signal_event_value(o, bgpu_metal.MTLEvent { raw: l.relay }, l.relay_value)
+                l.relay_value += 1
+            }
+            first.commit(o)
+        }
+        let n = command_buffers.len()
+        let last = if n == 0 { q.raw.command_buffer_with_unretained_references(o) } else { bgpu_metal.MTLCommandBuffer { raw: command_buffers[n - 1].raw } }
+        if last.is_null() { fail bgpu_hal.DeviceError.Lost }
+        last.encode_signal_event_value(o, bgpu_metal.MTLEvent { raw: fence.raw }, value)
+        l.with_fence(fence.entry, |mut f: FenceState| -> () {
+            let _ = f.update(o)
+            f.pending.push(Pending { value, buffer: o.retain(last.raw) })
+        })
+        while l.signals.try_pop() is .Some(x) {
+            last.encode_signal_event_value(o, bgpu_metal.MTLEvent { raw: x.event }, x.value)
+            o.release(x.event)
+        }
+        for i in 0..n { bgpu_metal.MTLCommandBuffer { raw: command_buffers[i].raw }.commit(o) }
+        if n == 0 { last.commit(o) }
+        l.waiting -= std.num.min(l.waiting, n)
+    })
+}
+
+/// Shows what a surface gave.
+fn Queue.present(q: Queue, drawable: bgpu_metal.CAMetalDrawable, with_transaction: bool) needs { bgpu_hal.Gpu } {
+    let o = q.c.objc.clone()
+    let pool = o.open_pool()
+    let buffer = q.raw.command_buffer(o)
+    let name = bgpu_metal.NSString.of(o, "(bgpu internal) Present")
+    buffer.set_label(o, name)
+    o.release(name.raw)
+    if !with_transaction { buffer.present_drawable(o, bgpu_metal.MTLDrawable { raw: drawable.raw }) }
+    buffer.commit(o)
+    if with_transaction {
+        // It must be shown with what else the program changes of the window.
+        buffer.wait_until_scheduled(o)
+        drawable.present(o)
+    }
+    o.close_pool(move pool)
+}
+
+fn Queue.wait_for_idle(q: Queue) needs { bgpu_hal.Gpu } {
+    let o = q.c.objc.clone()
+    let pool = o.open_pool()
+    let buffer = q.raw.command_buffer(o)
+    buffer.commit(o)
+    buffer.wait_until_completed(o)
+    o.close_pool(move pool)
+}
+
+/// Apple's GPUs count nanoseconds, and Intel's ticks of 12 MHz.
+fn Queue.timestamp_period(q: Queue) -> f32 { if q.c.caps.is_intel { 83.333 } else { 1.0 } }
+
+fn Queue.enable_relay(q: Queue) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    std.sync.Shared.with_mutex(q.line, |mut l: Line| {
+        if l.relay != 0 { return }
+        let event = q.c.device.new_shared_event(q.c.objc)
+        if event.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+        l.relay = event.raw
+    })
+}
+
+/// The next submission waits until `event`, an `MTLSharedEvent`, reaches `value`.
+fn Queue.add_wait(q: Queue, event: u64, value: u64) needs { bgpu_hal.Gpu } {
+    let _ = q.c.objc.retain(event)
+    std.sync.Shared.with_mutex(q.line, |mut l: Line| { l.waits.push(EventValue { event, value }) })
+}
+
+/// The next submission sets `event` to `value` when it is done.
+fn Queue.add_signal(q: Queue, event: u64, value: u64) needs { bgpu_hal.Gpu } {
+    let _ = q.c.objc.retain(event)
+    std.sync.Shared.with_mutex(q.line, |mut l: Line| { l.signals.push(EventValue { event, value }) })
+}
+
+/// Takes an event out of a list. Whether it was there.
+priv fn take_event(mut l: Vec<EventValue>, event: u64, o: bgpu_metal.Objc) -> bool needs { bgpu_hal.Gpu } {
+    for i in 0..l.len() {
+        if l[i].event != event { continue }
+        let _ = l.remove(i) ?? EventValue { event, value: 0 }
+        o.release(event)
+        return true
+    }
+    false
+}
+fn Queue.remove_wait(q: Queue, event: u64) -> bool needs { bgpu_hal.Gpu } { std.sync.Shared.with_mutex(q.line, |mut l: Line| -> bool { take_event(mut l.waits, event, q.c.objc) }) }
+fn Queue.remove_signal(q: Queue, event: u64) -> bool needs { bgpu_hal.Gpu } { std.sync.Shared.with_mutex(q.line, |mut l: Line| -> bool { take_event(mut l.signals, event, q.c.objc) }) }
+
+fn Device.create_fence(d: Device) -> bgpu_hal.Fence needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let event = d.c.device.new_shared_event(d.c.objc)
+    if event.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    let entry = std.sync.Shared.with_mutex(d.line, |mut l: Line| -> u32 { l.fences.insert(FenceState { event }) })
+    bgpu_hal.Fence { raw: event.raw, entry }
+}
+
+fn Device.destroy_fence(d: Device, fence: bgpu_hal.Fence) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.line, |mut l: Line| { if l.fences.remove(fence.entry) is .Some(f) { f.release(d.c.objc) } })
+}
+
+fn Device.get_fence_value(d: Device, fence: bgpu_hal.Fence) -> u64 needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.line, |mut l: Line| -> u64 { l.with_fence(fence.entry, |mut f: FenceState| -> u64 { f.update(d.c.objc) }) })
+}
+
+/// How long one wait lasts, in milliseconds, before it looks whether a command buffer has failed.
+priv const SLICE: u64 = 100
+
+fn Device.wait(d: Device, fence: bgpu_hal.Fence, value: u64, timeout: Option<std.time.Duration>) -> bool needs { bgpu_hal.Gpu } {
+    if d.get_fence_value(fence) >= value { return true }
+    let start = d.c.clock.read()
+    let event = bgpu_metal.MTLSharedEvent { raw: fence.raw }
+    loop {
+        let slice = match timeout {
+            .None => SLICE,
+            .Some(t) => {
+                let elapsed = d.c.clock.read() - start
+                let whole = std.num.max(t.ns, 0).to_u64()
+                if elapsed >= whole { return d.get_fence_value(fence) >= value }
+                std.num.min((whole - elapsed + 999_999) / 1_000_000, SLICE)
+            }
+        }
+        event.wait_slice(d.c.objc, value, slice)
+        if d.get_fence_value(fence) >= value { return true }
+    }
+}

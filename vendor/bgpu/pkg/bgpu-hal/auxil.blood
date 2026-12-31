@@ -1,0 +1,121 @@
+/// What several back ends share.
+namespace bgpu_hal
+
+/// The numbers PCI knows makers of GPUs by.
+const VENDOR_AMD: u32 = 0x1002
+const VENDOR_APPLE: u32 = 0x106B
+const VENDOR_ARM: u32 = 0x13B5
+const VENDOR_BROADCOM: u32 = 0x14E4
+const VENDOR_IMGTEC: u32 = 0x1010
+const VENDOR_INTEL: u32 = 0x8086
+/// Not PCI's, which Mesa has none of, but Vulkan's.
+const VENDOR_MESA: u32 = 0x10005
+const VENDOR_NVIDIA: u32 = 0x10DE
+const VENDOR_QUALCOMM: u32 = 0x5143
+const VENDOR_VERISILICON: u32 = 0x10002
+
+/// naga counts the size of a binding with a signed number.
+const MAX_I32_BINDING_SIZE: u32 = 0x7FFF_FFFF
+
+/// Shares `sum_limit` out evenly between `limits`, and lowers only those that ask for more than their share.
+fn cap_limits_to_be_under_the_sum_limit(mut limits: [u32], sum_limit: u32) {
+    let order: Vec<u64> = [i for i in 0..limits.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { limits[a].cmp(limits[b]) })
+    let left = sum_limit
+    for k in 0..order.len() {
+        let limit = std.num.min(limits[order[k]], left / (order.len() - k).to_u32())
+        limits[order[k]] = limit
+        left -= limit
+    }
+}
+
+/// Brings what a driver says within what WebGPU's limits can say, and within each other.
+fn adjust_raw_limits(raw: bgpu_types.Limits) -> bgpu_types.Limits {
+    let l = raw.clone()
+    l.max_bind_groups = std.num.min(l.max_bind_groups, MAX_BIND_GROUPS.to_u32())
+    l.max_vertex_buffers = std.num.min(l.max_vertex_buffers, MAX_VERTEX_BUFFERS.to_u32())
+    l.max_bind_groups_plus_vertex_buffers = std.num.min(l.max_bind_groups_plus_vertex_buffers, 24)
+    l.max_color_attachments = std.num.min(l.max_color_attachments, MAX_COLOR_ATTACHMENTS.to_u32())
+
+    let shared: [u32; 6] = [
+        l.max_sampled_textures_per_shader_stage,
+        l.max_uniform_buffers_per_shader_stage,
+        l.max_storage_textures_per_shader_stage,
+        l.max_storage_buffers_per_shader_stage,
+        l.max_samplers_per_shader_stage,
+        l.max_acceleration_structures_per_shader_stage,
+    ]
+    cap_limits_to_be_under_the_sum_limit(mut shared, l.max_bindings_per_bind_group / MAX_SHADER_STAGES_PER_PIPELINE)
+    l.max_sampled_textures_per_shader_stage = shared[0]
+    l.max_uniform_buffers_per_shader_stage = shared[1]
+    l.max_storage_textures_per_shader_stage = shared[2]
+    l.max_storage_buffers_per_shader_stage = shared[3]
+    l.max_samplers_per_shader_stage = shared[4]
+    l.max_acceleration_structures_per_shader_stage = shared[5]
+
+    l.max_storage_buffers_in_vertex_stage = l.max_storage_buffers_per_shader_stage
+    l.max_storage_buffers_in_fragment_stage = l.max_storage_buffers_per_shader_stage
+    l.max_storage_textures_in_vertex_stage = l.max_storage_textures_per_shader_stage
+    l.max_storage_textures_in_fragment_stage = l.max_storage_textures_per_shader_stage
+    l.max_dynamic_uniform_buffers_per_pipeline_layout = std.num.min(l.max_dynamic_uniform_buffers_per_pipeline_layout, l.max_uniform_buffers_per_shader_stage)
+    l.max_dynamic_storage_buffers_per_pipeline_layout = std.num.min(l.max_dynamic_storage_buffers_per_pipeline_layout, l.max_storage_buffers_per_shader_stage)
+
+    l.min_uniform_buffer_offset_alignment = std.num.max(l.min_uniform_buffer_offset_alignment, 32)
+    l.min_storage_buffer_offset_alignment = std.num.max(l.min_storage_buffer_offset_alignment, 32)
+    l.max_uniform_buffer_binding_size = std.num.min(l.max_uniform_buffer_binding_size, l.max_buffer_size)
+    l.max_storage_buffer_binding_size = std.num.min(l.max_storage_buffer_binding_size, l.max_buffer_size)
+    l.max_storage_buffer_binding_size = l.max_storage_buffer_binding_size & ~(bgpu_types.STORAGE_BINDING_SIZE_ALIGNMENT.to_u64() - 1)
+    l.max_vertex_buffer_array_stride = l.max_vertex_buffer_array_stride & ~(bgpu_types.VERTEX_ALIGNMENT.to_u32() - 1)
+
+    let x = l.max_compute_workgroup_size_x
+    let y = l.max_compute_workgroup_size_y
+    let z = l.max_compute_workgroup_size_z
+    let most = l.max_compute_invocations_per_workgroup
+    l.max_compute_workgroup_size_x = std.num.min(x, most)
+    l.max_compute_workgroup_size_y = std.num.min(y, most)
+    l.max_compute_workgroup_size_z = std.num.min(z, most)
+    l.max_compute_invocations_per_workgroup = std.num.min(most, x.saturating_mul(y).saturating_mul(z))
+    l.max_immediate_size = std.num.min(l.max_immediate_size, 256)
+    l
+}
+
+/// Draws use a vertex and a fragment stage, and a driver's limit for all of a set's stages covers both.
+const MAX_SHADER_STAGES_PER_PIPELINE: u32 = 2
+
+fn is_power_of_two(n: u64) -> bool { n != 0 && n & (n - 1) == 0 }
+
+/// Whether an adapter does all that WebGPU asks of a core one.
+fn supports_core_features_and_limits(limits: bgpu_types.Limits, downlevel: bgpu_types.DownlevelCapabilities) -> bool {
+    if !is_power_of_two(limits.min_uniform_buffer_offset_alignment.to_u64()) || !is_power_of_two(limits.min_storage_buffer_offset_alignment.to_u64()) { return false }
+    let least = bgpu_types.Limits.defaults()
+    least.zero_native_only()
+    least.check_limits(limits) && downlevel.is_webgpu_compliant()
+}
+
+/// The stage of the interface that a stage of a shader is.
+fn map_naga_stage(stage: bnaga.ShaderStage) -> u64 {
+    match stage {
+        .Vertex => bgpu_types.ShaderStages.VERTEX,
+        .Fragment => bgpu_types.ShaderStages.FRAGMENT,
+        .Compute => bgpu_types.ShaderStages.COMPUTE,
+        .Task => bgpu_types.ShaderStages.TASK,
+        .Mesh => bgpu_types.ShaderStages.MESH,
+        .RayGeneration => bgpu_types.ShaderStages.RAY_GENERATION,
+        .Miss => bgpu_types.ShaderStages.MISS,
+        .AnyHit => bgpu_types.ShaderStages.ANY_HIT,
+        .ClosestHit => bgpu_types.ShaderStages.CLOSEST_HIT,
+    }
+}
+
+/// How much of a texture is left from where a copy starts.
+fn TextureCopyBase.max_copy_size(b: TextureCopyBase, full: CopyExtent) -> CopyExtent {
+    let mip = full.at_mip_level(b.mip_level)
+    CopyExtent { width: mip.width - b.origin.x, height: mip.height - b.origin.y, depth: mip.depth - b.origin.z }
+}
+
+/// Without the rounding up to whole blocks, where the mip itself ends within one.
+fn BufferTextureCopy.clamped(c: BufferTextureCopy, full: CopyExtent) -> CopyExtent { c.size.min(c.texture_base.max_copy_size(full)) }
+
+fn TextureCopy.clamped(c: TextureCopy, full_src: CopyExtent, full_dst: CopyExtent) -> CopyExtent {
+    c.size.min(c.src_base.max_copy_size(full_src)).min(c.dst_base.max_copy_size(full_dst))
+}

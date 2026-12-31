@@ -1,0 +1,483 @@
+/// A device, and its buffers, textures, samplers and sets of queries.
+namespace bgpu_hal.gles
+
+/// Several threads may use it at once: what calls OpenGL takes the context's lock. Each table has a lock of its own, held only to
+/// look something up or to put it in.
+struct Device {
+    common: Common
+    main_vao: u32
+    /// Buffers that are or may be mapped.
+    maps: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<MapState>>>
+    group_layouts: std.sync.Shared<std.sync.Mutex<bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>>>
+    pipeline_layouts: std.sync.Shared<std.sync.Mutex<bgpu_hal.dx12.SharedTable<LayoutOptions>>>
+    shaders: std.sync.Shared<std.sync.Mutex<bgpu_hal.dx12.SharedTable<ShaderModule>>>
+    next_shader_id: std.sync.Shared<std.sync.Mutex<u32>>
+    programs: std.sync.Shared<std.sync.Mutex<ProgramCache>>
+    fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>>
+    recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>>
+    counts: std.sync.Shared<std.sync.Mutex<bgpu_hal.MemoryCount>>
+}
+
+fn Adapter.open(a: Adapter, features: bgpu_types.Features) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let c = a.base()
+    let g = c.calls()
+    c.context.lock()
+    defer c.context.unlock()
+    // Rows of texels follow one another without room between them.
+    g.pixel_storei(bgpu_gl.UNPACK_ALIGNMENT, 1)
+    g.pixel_storei(bgpu_gl.PACK_ALIGNMENT, 1)
+    let main_vao = g.new_vertex_array()
+    if main_vao == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    g.bind_vertex_array(main_vao)
+    // OpenGL ES always reads across the edges of a cube, as the interface wants.
+    if !c.version.is_es { g.enable(bgpu_gl.TEXTURE_CUBE_MAP_SEAMLESS) }
+
+    let zero_buffer = g.new_buffer()
+    let draw_fbo = g.new_framebuffer()
+    let copy_fbo = g.new_framebuffer()
+    let clear_program: Option<ClearProgram> = if c.workarounds & Workarounds.SRGB_SHADER_CLEAR != 0 { c.create_clear_program() } else { .None }
+    let lacks_program = c.workarounds & Workarounds.SRGB_SHADER_CLEAR != 0 && clear_program is .None
+    if zero_buffer == 0 || draw_fbo == 0 || copy_fbo == 0 || lacks_program {
+        g.delete_vertex_array(main_vao)
+        g.delete_buffer(zero_buffer)
+        g.delete_framebuffer(draw_fbo)
+        g.delete_framebuffer(copy_fbo)
+        if clear_program is .Some(p) { g.delete_program(p.program) }
+        fail if lacks_program { bgpu_hal.DeviceError.Lost } else { bgpu_hal.DeviceError.OutOfMemory }
+    }
+    g.bind_buffer(bgpu_gl.COPY_READ_BUFFER, zero_buffer)
+    let zeros: Vec<u8> = Vec.filled(ZERO_BUFFER_SIZE, 0)
+    g.buffer_data(bgpu_gl.COPY_READ_BUFFER, ZERO_BUFFER_SIZE.to_i64(), bgpu_gl.At.bytes(zeros), bgpu_gl.STATIC_DRAW)
+    bgpu_gl.keep(zeros)
+
+    let fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<FenceState>())
+    let recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<Recorded>())
+    let queue = Queue {
+        common: c.to_owned(), features, draw_fbo, copy_fbo, zero_buffer, clear_program,
+        clips_depth: bgpu_hal.vulkan.has(features, bgpu_types.Features.DEPTH_CLIP_CONTROL), draws_lines: bgpu_hal.vulkan.has(features, bgpu_types.Features.POLYGON_MODE_LINE),
+        fences: fences.share(), recorded: recorded.share(),
+    }
+    let device = Device {
+        common: c.to_owned(), main_vao,
+        maps: std.sync.Shared.new_mutex(bgpu_hal.Slab.new<MapState>()),
+        group_layouts: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<Vec<bgpu_types.BindGroupLayoutEntry>>()),
+        pipeline_layouts: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<LayoutOptions>()),
+        shaders: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<ShaderModule>()),
+        next_shader_id: std.sync.Shared.new_mutex(0u32),
+        programs: std.sync.Shared.new_mutex(ProgramCache.new()),
+        fences: move fences, recorded: move recorded, counts: std.sync.Shared.new_mutex(bgpu_hal.MemoryCount {}),
+    }
+    bgpu_hal.OpenDevice.new(bgpu_hal.Device.from_gles(move device), bgpu_hal.Queue.from_gles(move queue))
+}
+
+fn Device.close(move d: Device) needs { bgpu_hal.Gpu } {
+    let Device { common: c, main_vao, maps, group_layouts, pipeline_layouts, shaders, next_shader_id, programs, fences, recorded, counts, .. } = move d
+    // With the last handle, what is OpenGL's goes too.
+    std.sync.Shared.release_mutex_with(move programs, |move p: ProgramCache| {
+        c.context.lock()
+        defer c.context.unlock()
+        c.gl.delete_vertex_array(main_vao)
+        p.delete_left(c)
+    })
+    std.sync.Shared.release_mutex(move maps)
+    std.sync.Shared.release_mutex(move next_shader_id)
+    std.sync.Shared.release_mutex(move counts)
+    std.sync.Shared.release_mutex_with(move group_layouts, |move t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| { bgpu_hal.dx12.SharedTable.close(move t) })
+    std.sync.Shared.release_mutex_with(move pipeline_layouts, |move t: bgpu_hal.dx12.SharedTable<LayoutOptions>| { bgpu_hal.dx12.SharedTable.close(move t) })
+    std.sync.Shared.release_mutex_with(move shaders, |move t: bgpu_hal.dx12.SharedTable<ShaderModule>| { bgpu_hal.dx12.SharedTable.close(move t) })
+    std.sync.Shared.release_mutex(move fences)
+    std.sync.Shared.release_mutex(move recorded)
+}
+
+fn Device.share(d: Device) -> Device {
+    Device {
+        common: d.base().to_owned(), main_vao: d.main_vao, maps: d.maps.share(), group_layouts: d.group_layouts.share(), pipeline_layouts: d.pipeline_layouts.share(),
+        shaders: d.shaders.share(), next_shader_id: d.next_shader_id.share(), programs: d.programs.share(), fences: d.fences.share(), recorded: d.recorded.share(),
+        counts: d.counts.share(),
+    }
+}
+
+/// How many buffers and textures there are. OpenGL does not say how much memory they take.
+fn Device.count_memory(d: Device) -> bgpu_hal.MemoryCount { std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| -> bgpu_hal.MemoryCount { m }) }
+
+fn Device.count_one_more(d: Device, is_image: bool) { std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { m.add(is_image, 0) }) }
+priv fn Device.count_one_less(d: Device, is_image: bool) { std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { if is_image { m.images -= 1 } else { m.buffers -= 1 } }) }
+
+/// Gives an object the name that debuggers and messages show.
+fn Common.label(c: Common, kind: u32, name: u32, label: Option<view str>) needs { bgpu_hal.Gpu } {
+    let .Some(text) = label else { return }
+    if c.can(PrivateCapabilities.DEBUG_FNS) { c.gl.label(kind, name, text) }
+}
+
+// ---------------------------------------------------------------- buffers
+
+/// What a buffer that can be mapped must remember.
+@derive(Copy) struct MapState {
+    /// OpenGL has mapped it. A range of no bytes, or one of `data`, is not mapped by it.
+    is_mapped: bool = false
+    /// Where the mapping starts.
+    offset: u64 = 0
+    /// A copy to read, where the context cannot keep a buffer mapped while it is used.
+    data: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+    size: u64 = 0
+}
+
+const MAPPABLE: u16 = bgpu_types.BufferUses.MAP_READ | bgpu_types.BufferUses.MAP_WRITE
+
+/// How a buffer of this kind is mapped.
+fn flags_to_map(desc: bgpu_hal.BufferDescriptor) -> u32 {
+    let is_coherent = desc.memory_flags & bgpu_hal.MemoryFlags.PREFER_COHERENT != 0
+    let flags = 0u32
+    if desc.usage & bgpu_types.BufferUses.MAP_READ != 0 { flags |= bgpu_gl.MAP_READ_BIT }
+    if desc.usage & bgpu_types.BufferUses.MAP_WRITE != 0 { flags |= bgpu_gl.MAP_WRITE_BIT }
+    if desc.usage & MAPPABLE != 0 { flags |= bgpu_gl.MAP_PERSISTENT_BIT | if is_coherent { bgpu_gl.MAP_COHERENT_BIT } else { 0 } }
+    flags
+}
+
+fn index_bit(usage: u16) -> u64 { if usage & bgpu_types.BufferUses.INDEX != 0 { BUFFER_IS_INDEX } else { 0 } }
+
+fn Device.remember(d: Device, m: MapState) -> u32 { std.sync.Shared.with_mutex(d.maps, |mut t: bgpu_hal.Slab<MapState>| -> u32 { t.insert(m) }) }
+
+fn Device.create_buffer(d: Device, desc: bgpu_hal.BufferDescriptor) -> (bgpu_hal.Buffer, u64) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let c = d.base()
+    let has_storage = c.can(PrivateCapabilities.BUFFER_ALLOCATION)
+    let emulates = c.workarounds & Workarounds.EMULATE_BUFFER_MAP != 0 || !has_storage
+    if emulates && desc.usage & bgpu_types.BufferUses.MAP_WRITE != 0 {
+        let data = bgpu_vk.Ptr.alloc_zeroed(desc.size)
+        if data.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+        d.count_one_more(false)
+        return (bgpu_hal.Buffer { raw: data.addr | BUFFER_EMULATED | index_bit(desc.usage) }, desc.size)
+    }
+    if desc.size > 0x7FFF_FFFF { fail bgpu_hal.DeviceError.OutOfMemory }
+    let is_coherent = desc.memory_flags & bgpu_hal.MemoryFlags.PREFER_COHERENT != 0
+    let flags = if has_storage { flags_to_map(desc) } else { flags_to_map(desc) & (bgpu_gl.MAP_READ_BIT | bgpu_gl.MAP_WRITE_BIT) }
+    let raw = index_bit(desc.usage)
+    let target = buffer_target(raw)
+    {
+        c.context.lock()
+        defer c.context.unlock()
+        let g = c.calls()
+        let name = g.new_buffer()
+        if name == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+        raw |= name.to_u64()
+        g.bind_buffer(target, name)
+        if has_storage {
+            g.buffer_storage(target, desc.size.to_i64(), bgpu_gl.Ptr {}, flags)
+        } else {
+            // The caller writes every buffer at least once, whatever it is for.
+            let usage = if desc.usage & bgpu_types.BufferUses.MAP_READ != 0 { bgpu_gl.STREAM_READ } else { bgpu_gl.DYNAMIC_DRAW }
+            g.buffer_data(target, desc.size.to_i64(), bgpu_gl.Ptr {}, usage)
+        }
+        g.bind_buffer(target, 0)
+        c.label(bgpu_gl.BUFFER, name, desc.label)
+    }
+    if !is_coherent && desc.usage & bgpu_types.BufferUses.MAP_WRITE != 0 { flags |= bgpu_gl.MAP_FLUSH_EXPLICIT_BIT }
+    d.count_one_more(false)
+    let state = MapState { size: desc.size }
+    if emulates && desc.usage & bgpu_types.BufferUses.MAP_READ != 0 {
+        state.data = bgpu_vk.Ptr.alloc_zeroed(desc.size)
+        if state.data.is_null() {
+            d.destroy_buffer(bgpu_hal.Buffer { raw })
+            fail bgpu_hal.DeviceError.OutOfMemory
+        }
+    }
+    let memory = if desc.usage & MAPPABLE != 0 { d.remember(state) } else { 0 }
+    (bgpu_hal.Buffer { raw: raw | (flags.to_u64() << 32), memory }, desc.size)
+}
+
+fn Device.destroy_buffer(d: Device, b: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    if b.raw == 0 { return }
+    d.count_one_less(false)
+    if is_emulated(b.raw) {
+        emulated_bytes(b.raw).free_heap()
+        return
+    }
+    if std.sync.Shared.with_mutex(d.maps, |mut t: bgpu_hal.Slab<MapState>| -> Option<MapState> { t.remove(b.memory) }) is .Some(m) { if !m.data.is_null() { m.data.free_heap() } }
+    if b.raw & BUFFER_BORROWED != 0 { return }
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.delete_buffer(buffer_name(b))
+}
+
+/// Reads from the buffer bound to `target`.
+fn Common.get_buffer_sub_data(c: Common, target: u32, offset: u64, to: bgpu_vk.Ptr, size: u64) needs { bgpu_hal.Gpu } {
+    if size == 0 { return }
+    if c.can(PrivateCapabilities.GET_BUFFER_SUB_DATA) {
+        c.gl.get_buffer_sub_data(target, offset.to_i64(), size.to_i64(), gl_ptr(to))
+        return
+    }
+    let from_ = c.gl.map_buffer_range(target, offset.to_i64(), size.to_i64(), bgpu_gl.MAP_READ_BIT)
+    if !from_.is_null() { to.copy_from(vk_ptr(from_), size) }
+    let _ = c.gl.unmap_buffer(target)
+}
+
+priv fn Device.map_state(d: Device, b: bgpu_hal.Buffer) -> MapState {
+    std.sync.Shared.with_mutex(d.maps, |mut t: bgpu_hal.Slab<MapState>| -> MapState { t.at(b.memory) ?? MapState {} })
+}
+priv fn Device.set_map_state(d: Device, b: bgpu_hal.Buffer, m: MapState) { std.sync.Shared.with_mutex(d.maps, |mut t: bgpu_hal.Slab<MapState>| { t.set(b.memory, m) }) }
+
+fn Device.map_buffer(d: Device, b: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    // The queue reads these bytes themselves.
+    if is_emulated(b.raw) { return bgpu_hal.BufferMapping { ptr: emulated_bytes(b.raw).add(range.start), is_coherent: true } }
+    let is_coherent = map_flags(b) & bgpu_gl.MAP_COHERENT_BIT != 0
+    let c = d.base()
+    let target = buffer_target(b.raw)
+    let m = d.map_state(b)
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.bind_buffer(target, buffer_name(b))
+    let ptr = bgpu_vk.Ptr {}
+    if !m.data.is_null() {
+        c.get_buffer_sub_data(target, 0, m.data, m.size)
+        ptr = m.data.add(range.start)
+    } else if range.end == range.start {
+        // OpenGL maps no empty range, and nobody will read or write through this.
+        ptr = bgpu_vk.Ptr { addr: 1 }
+    } else {
+        ptr = vk_ptr(c.gl.map_buffer_range(target, range.start.to_i64(), (range.end - range.start).to_i64(), map_flags(b)))
+        m.is_mapped = !ptr.is_null()
+        m.offset = range.start
+        d.set_map_state(b, m)
+    }
+    c.gl.bind_buffer(target, 0)
+    if ptr.is_null() { fail bgpu_hal.DeviceError.Lost }
+    bgpu_hal.BufferMapping { ptr, is_coherent }
+}
+
+fn Device.unmap_buffer(d: Device, b: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    let m = d.map_state(b)
+    if !m.is_mapped { return }
+    d.set_map_state(b, MapState { is_mapped: false, offset: 0, ..m })
+    let c = d.base()
+    let target = buffer_target(b.raw)
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.bind_buffer(target, buffer_name(b))
+    let _ = c.gl.unmap_buffer(target)
+    c.gl.bind_buffer(target, 0)
+}
+
+fn Device.flush_mapped_ranges(d: Device, b: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) needs { bgpu_hal.Gpu } {
+    let m = d.map_state(b)
+    // OpenGL takes this only for what it does not send by itself.
+    if !m.is_mapped || map_flags(b) & bgpu_gl.MAP_FLUSH_EXPLICIT_BIT == 0 { return }
+    let c = d.base()
+    let target = buffer_target(b.raw)
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.bind_buffer(target, buffer_name(b))
+    for i in 0..ranges.len() { c.gl.flush_mapped_buffer_range(target, (ranges[i].start - m.offset).to_i64(), (ranges[i].end - ranges[i].start).to_i64()) }
+}
+
+/// Where the CPU reads a copy, it is made again.
+fn Device.invalidate_mapped_ranges(d: Device, b: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) needs { bgpu_hal.Gpu } {
+    let m = d.map_state(b)
+    if m.data.is_null() { return }
+    let c = d.base()
+    let target = buffer_target(b.raw)
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.bind_buffer(target, buffer_name(b))
+    for i in 0..ranges.len() { c.get_buffer_sub_data(target, ranges[i].start, m.data.add(ranges[i].start), ranges[i].end - ranges[i].start) }
+    c.gl.bind_buffer(target, 0)
+}
+
+// ---------------------------------------------------------------- textures
+
+/// The uses a renderbuffer is enough for: no shader reads it, and nothing copies it.
+const RENDER_USES: u32 = bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.DEPTH_READ
+    | bgpu_types.TextureUses.STENCIL_WRITE | bgpu_types.TextureUses.STENCIL_READ | bgpu_types.TextureUses.TRANSIENT
+
+/// The target of a texture. OpenGL must know when it is made how it will be bound.
+fn target_from_desc(desc: bgpu_hal.TextureDescriptor) -> u32 {
+    let .Some(dimension) = desc.texture_binding_view_dimension else {
+        // The caller must say it to this back end.
+        assert false
+        return 0
+    }
+    target_for_view_dimension(dimension)
+}
+
+priv fn Common.create_renderbuffer(c: Common, desc: bgpu_hal.TextureDescriptor, internal: u32) -> TextureBits needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let g = c.calls()
+    let name = g.new_renderbuffer()
+    if name == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    g.bind_renderbuffer(bgpu_gl.RENDERBUFFER, name)
+    let (w, h) = (desc.size.width.to_i32(), desc.size.height.to_i32())
+    if desc.sample_count > 1 {
+        g.renderbuffer_storage_multisample(bgpu_gl.RENDERBUFFER, desc.sample_count.to_i32(), internal, w, h)
+    } else {
+        g.renderbuffer_storage(bgpu_gl.RENDERBUFFER, internal, w, h)
+    }
+    c.label(bgpu_gl.RENDERBUFFER, name, desc.label)
+    g.bind_renderbuffer(bgpu_gl.RENDERBUFFER, 0)
+    TextureBits { name, kind: KIND_RENDERBUFFER, mip_levels: desc.mip_level_count }
+}
+
+priv fn half(n: i32) -> i32 { std.num.max(n / 2, 1) }
+
+/// Gives the bound texture room for all of its levels, one after another, where OpenGL has no call for all at once.
+priv fn Common.define_levels(c: Common, target: u32, desc: bgpu_hal.TextureDescriptor, f: TextureFormatDesc) needs { bgpu_hal.Gpu } {
+    let g = c.calls()
+    let (w, h, depth) = (desc.size.width.to_i32(), desc.size.height.to_i32(), desc.size.depth_or_array_layers.to_i32())
+    let nothing = bgpu_gl.Ptr {}
+    let is_compressed = desc.format.is_compressed()
+    let (block_width, block_height) = desc.format.block_dimensions()
+    let block_size = desc.format.block_copy_size(.None) ?? 1
+    for level in 0..desc.mip_level_count.to_i32() {
+        // Of one picture, if it is compressed.
+        let bytes = ((w.to_u32() + block_width - 1) / block_width * ((h.to_u32() + block_height - 1) / block_height) * block_size).to_i32()
+        if is_layered_target(target) {
+            if is_compressed {
+                g.compressed_tex_image3d(target, level, f.internal, w, h, depth, 0, bytes * depth, nothing)
+            } else {
+                g.tex_image3d(target, level, f.internal.to_i32(), w, h, depth, 0, f.external, f.data_type, nothing)
+            }
+        } else {
+            for face in 0..if target == bgpu_gl.TEXTURE_CUBE_MAP { 6u32 } else { 1 } {
+                let to = target_of_layer(target, face)
+                if is_compressed {
+                    g.compressed_tex_image2d(to, level, f.internal, w, h, 0, bytes, nothing)
+                } else {
+                    g.tex_image2d(to, level, f.internal.to_i32(), w, h, 0, f.external, f.data_type, nothing)
+                }
+            }
+        }
+        w = half(w)
+        h = half(h)
+        // Layers do not get fewer.
+        if target == bgpu_gl.TEXTURE_3D { depth = half(depth) }
+    }
+}
+
+priv fn Common.create_native_texture(c: Common, desc: bgpu_hal.TextureDescriptor, f: TextureFormatDesc) -> TextureBits needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let g = c.calls()
+    let target = target_from_desc(desc)
+    let name = g.new_texture()
+    if name == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    g.bind_texture(target, name)
+    // Before it has storage. Loads from a texture that cannot be filtered give zeros while its filters are the usual ones.
+    let is_filterable = match desc.format.sample_type(.None, .Some(c.features)) {
+        .Some(.Float { filterable: false }) | .Some(.Depth) | .Some(.Uint) | .Some(.Sint) => false,
+        _ => true,
+    }
+    if !is_filterable {
+        g.tex_parameteri(target, bgpu_gl.TEXTURE_MIN_FILTER, bgpu_gl.NEAREST.to_i32())
+        g.tex_parameteri(target, bgpu_gl.TEXTURE_MAG_FILTER, bgpu_gl.NEAREST.to_i32())
+    }
+    let (w, h, depth) = (desc.size.width.to_i32(), desc.size.height.to_i32(), desc.size.depth_or_array_layers.to_i32())
+    let levels = desc.mip_level_count.to_i32()
+    if !is_layered_target(target) && desc.sample_count > 1 {
+        g.tex_storage2d_multisample(target, desc.sample_count.to_i32(), f.internal, w, h, 1)
+    } else if !c.can(PrivateCapabilities.TEXTURE_STORAGE) {
+        c.define_levels(target, desc, f)
+    } else if is_layered_target(target) {
+        g.tex_storage3d(target, levels, f.internal, w, h, depth)
+    } else {
+        g.tex_storage2d(target, levels, f.internal, w, h)
+    }
+    c.label(bgpu_gl.TEXTURE, name, desc.label)
+    g.bind_texture(target, 0)
+    TextureBits { name, target, kind: KIND_TEXTURE, mip_levels: desc.mip_level_count }
+}
+
+/// A handle for what `t` names, made as `desc` says.
+fn texture_of(t: TextureBits, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture {
+    bgpu_hal.Texture { raw: t.pack(), id: desc.array_layer_count().to_u64(), format: desc.format, copy_size: desc.copy_extent() }
+}
+
+fn Device.create_texture(d: Device, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let c = d.base()
+    let f = describe_texture_format(desc.format)
+    c.context.lock()
+    defer c.context.unlock()
+    let only_drawn_on = desc.usage & ~RENDER_USES == 0 && desc.dimension is .D2 && desc.size.depth_or_array_layers == 1
+    let made = if only_drawn_on { c.create_renderbuffer(desc, f.internal)? } else { c.create_native_texture(desc, f)? }
+    d.count_one_more(true)
+    texture_of(made, desc)
+}
+
+fn Device.destroy_texture(d: Device, t: bgpu_hal.Texture) needs { bgpu_hal.Gpu } {
+    let b = TextureBits.of(t.raw)
+    if b.name == 0 || (b.kind != KIND_TEXTURE && b.kind != KIND_RENDERBUFFER) { return }
+    d.count_one_less(true)
+    if b.is_borrowed { return }
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    if b.kind == KIND_TEXTURE { c.gl.delete_texture(b.name) } else { c.gl.delete_renderbuffer(b.name) }
+}
+
+// ---------------------------------------------------------------- samplers
+
+fn Device.create_sampler(d: Device, desc: bgpu_hal.SamplerDescriptor) -> bgpu_hal.Sampler needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let c = d.base()
+    let g = c.calls()
+    c.context.lock()
+    defer c.context.unlock()
+    let name = g.new_sampler()
+    if name == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    g.sampler_parameteri(name, bgpu_gl.TEXTURE_MIN_FILTER, map_min_filter(desc.min_filter, desc.mipmap_filter).to_i32())
+    g.sampler_parameteri(name, bgpu_gl.TEXTURE_MAG_FILTER, map_mag_filter(desc.mag_filter).to_i32())
+    g.sampler_parameteri(name, bgpu_gl.TEXTURE_WRAP_S, map_address_mode(desc.address_modes[0]).to_i32())
+    g.sampler_parameteri(name, bgpu_gl.TEXTURE_WRAP_T, map_address_mode(desc.address_modes[1]).to_i32())
+    g.sampler_parameteri(name, bgpu_gl.TEXTURE_WRAP_R, map_address_mode(desc.address_modes[2]).to_i32())
+    if desc.border_color is .Some(color) { g.sampler_parameterfv(name, bgpu_gl.TEXTURE_BORDER_COLOR, map_border_color(color)) }
+    g.sampler_parameterf(name, bgpu_gl.TEXTURE_MIN_LOD, desc.lod_min_clamp)
+    g.sampler_parameterf(name, bgpu_gl.TEXTURE_MAX_LOD, desc.lod_max_clamp)
+    // The caller asks for it only where there is some.
+    if desc.anisotropy_clamp != 1 { g.sampler_parameterf(name, bgpu_gl.TEXTURE_MAX_ANISOTROPY, desc.anisotropy_clamp.to_f32()) }
+    if desc.compare is .Some(f) {
+        g.sampler_parameteri(name, bgpu_gl.TEXTURE_COMPARE_MODE, bgpu_gl.COMPARE_REF_TO_TEXTURE.to_i32())
+        g.sampler_parameteri(name, bgpu_gl.TEXTURE_COMPARE_FUNC, map_compare_func(f).to_i32())
+    }
+    c.label(bgpu_gl.SAMPLER, name, desc.label)
+    bgpu_hal.Sampler { raw: name.to_u64() }
+}
+
+fn Device.destroy_sampler(d: Device, s: bgpu_hal.Sampler) needs { bgpu_hal.Gpu } {
+    if s.raw == 0 { return }
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.delete_sampler(s.raw.to_u32())
+}
+
+// ---------------------------------------------------------------- queries
+
+/// A set is a block: the target of its queries, and then their names.
+fn Device.create_query_set(d: Device, desc: bgpu_types.QuerySetDescriptor) -> bgpu_hal.QuerySet needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let target = match desc.ty {
+        .Occlusion => bgpu_gl.ANY_SAMPLES_PASSED_CONSERVATIVE,
+        .Timestamp => bgpu_gl.TIMESTAMP,
+        .PipelineStatistics(_) => {
+            bgpu_hal.vulkan.usage_error("OpenGL has no queries of pipeline statistics")
+            0
+        }
+    }
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    let names: Vec<u32> = Vec.filled(desc.count.to_u64(), 0)
+    c.gl.gen_queries(desc.count.to_i32(), mut names)
+    if names.contains(0) { fail bgpu_hal.DeviceError.OutOfMemory }
+    let words: Vec<u32> = [target]
+    words.append_copy(names)
+    bgpu_hal.QuerySet { raw: keep_words(words)? }
+}
+
+@inline fn query_target(s: bgpu_hal.QuerySet) -> u32 needs { bgpu_hal.Gpu } { word_at(s.raw, 0) }
+@inline fn query_name(s: bgpu_hal.QuerySet, index: u32) -> u32 needs { bgpu_hal.Gpu } { word_at(s.raw, 1 + index.to_u64()) }
+
+fn Device.destroy_query_set(d: Device, s: bgpu_hal.QuerySet) needs { bgpu_hal.Gpu } {
+    if s.raw == 0 { return }
+    let words: Vec<u32> = []
+    load_words(s.raw, mut words)
+    free_words(s.raw)
+    let names: [u32] = words
+    let c = d.base()
+    c.context.lock()
+    defer c.context.unlock()
+    c.gl.delete_queries((words.len() - 1).to_i32(), names[1..])
+}

@@ -1,0 +1,202 @@
+/// Ray tracing pipelines.
+namespace bgpu_core
+
+/// The shaders for what a ray hits. `any_hit` can turn a hit down, and `closest_hit` gets the one that is left.
+@derive(Copy) pub enum RayTracingIntersection { Triangle { closest_hit: ProgrammableStage, any_hit: Option<ProgrammableStage> } }
+
+@derive(Copy) pub struct RayTracingPipelineDescriptor {
+    pub label: view str = ""
+    /// Without one, the layout is what the shaders need, and only this pipeline can use it.
+    pub layout: Option<PipelineLayoutId> = .None
+    pub ray_generation: ProgrammableStage
+    pub miss: ProgrammableStage
+    /// Instances say which of these they take: [[TlasInstance.intersection_index]].
+    pub intersections: [RayTracingIntersection]
+    /// How many calls of `traceRay` may be within one another. The ray generation shader is at depth 0.
+    pub max_recursion_depth: u32
+    pub cache: Option<PipelineCacheId> = .None
+}
+
+struct RayTracingPipeline {
+    raw: bgpu_hal.RayTracingPipeline = bgpu_hal.RayTracingPipeline {}
+    label: str = ""
+    /// The pipeline layout, which is held.
+    layout: u32 = 0
+    /// The shader modules, which are held.
+    modules: Vec<u32> = []
+    /// For each group, the least sizes of the buffers whose layout says none.
+    late_sizes: Vec<Vec<u64>> = []
+    /// The immediates that must be set.
+    immediates: ImmediateSlots = ImmediateSlots {}
+    /// What each intersection is for.
+    hits: Vec<RayTracingIntersectionType> = []
+    /// What the hal needs to find the shaders.
+    table: ShaderTable = ShaderTable {}
+}
+
+/// The data of the ray generation shader is at the start.
+@derive(Copy) struct ShaderTable { buffer: bgpu_hal.Buffer = bgpu_hal.Buffer {}, miss: u64 = 0, intersections: u64 = 0 }
+
+fn State.ray_pipeline_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .RayTracingPipeline, label: s.ray_pipelines.items[i.to_u64()].label.clone() } }
+
+/// Makes a pipeline. The shaders are checked and compiled on this thread, which can take long, and other threads can use the
+/// device meanwhile, also to make pipelines.
+pub fn Device.create_ray_tracing_pipeline(d: Device, desc: RayTracingPipelineDescriptor) -> RayTracingPipelineId needs { bgpu_hal.Gpu, std.Log } {
+    let c = StageCompiler {}
+    let (m, checked) = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> (Making, Result<(), CreatePipelineError>) {
+        let m = Making.new(l.state[0], l.gear[0])
+        let checked = try start_ray_pipeline(mut l.state[0], l.gear[0], mut m, mut c, desc)
+        (move m, move checked)
+    })
+    let made: Result<MadeRayPipeline, CreatePipelineError> = try {
+        (move checked)?
+        let built = std.sync.Shared.with(m.hal, |hal: bgpu_hal.Device| -> Result<MadeRayPipeline, CreatePipelineError> { try d.build_ray_pipeline(hal, m, mut c, desc) })
+        (move built)?
+    }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> RayTracingPipelineId {
+        // The queue has yet to write the table, so that is for who has the lock.
+        let added = try add_ray_pipeline(mut l.state[0], mut l.gear[0], m, move made, desc)
+        c.finish(l.gear[0])
+        let is_made = added is .Ok
+        let i = match move added {
+            .Ok(i) => i,
+            .Err(e) => {
+                l.state[0].handle_error(ErrorSource.CreatePipeline(move e), desc.label, "Device::create_ray_tracing_pipeline")
+                l.state[0].ray_pipelines.insert(RayTracingPipeline { label: desc.label.to_owned() }, false)
+            }
+        }
+        if l.state[0].trace.is_on { l.state[0].trace_ray_pipeline(i, desc) }
+        m.finish(mut l.state[0], mut l.gear[0], is_made)
+        RayTracingPipelineId { at: l.state[0].ray_pipelines.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+/// What the hal made, and what is known of it. The layout is held.
+priv struct MadeRayPipeline { raw: bgpu_hal.RayTracingPipeline, settled: Settled, kinds: Vec<RayTracingIntersectionType> }
+
+priv fn add_ray_pipeline(mut s: State, mut g: Gear, m: Making, move made: Result<MadeRayPipeline, CreatePipelineError>, desc: RayTracingPipelineDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let MadeRayPipeline { raw, settled, kinds } = (move made)?
+    let table = try { make_table(mut s, mut g, raw, kinds.len().to_u32())? } catch { e => {
+        g.hal.destroy_ray_tracing_pipeline(raw)
+        release(mut s, mut g, .PipelineLayout, settled.layout)
+        fail CreatePipelineError.Device(move e)
+    } }
+    let i = s.ray_pipelines.insert(RayTracingPipeline {
+        raw, label: desc.label.to_owned(), layout: settled.layout, modules: m.modules.clone(), late_sizes: settled.late_sizes.clone(), immediates: settled.immediates, hits: move kinds, table,
+    }, true)
+    // The queue has yet to write the table.
+    s.ray_pipelines.hold(i)
+    s.pending.ray_pipelines.push(i)
+    if m.layout.is_none() { s.mark_exclusive(settled.layout, .RayTracing(s.ray_pipelines.weak(i))) }
+    i
+}
+
+/// Finds what the pipeline is made of. The shaders are in the order that wgpu looks at them, and the modules in the same.
+priv fn start_ray_pipeline(mut s: State, g: Gear, mut m: Making, mut c: StageCompiler, desc: RayTracingPipelineDescriptor) fails { CreatePipelineError } {
+    if !s.valid { fail CreatePipelineError.Device(.Lost) }
+    if s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) is .Some(x) { fail CreatePipelineError.MissingFeatures(x) }
+    // Whether it is valid is only looked at when the shaders are known to be.
+    m.take_layout(mut s, g, desc.layout)?
+    c.resources = s.pipeline_resources(m.layout)
+    m.take_stage(mut s, g, .RayGeneration, desc.ray_generation.module)
+    m.take_stage(mut s, g, .Miss, desc.miss.module)
+    for x in desc.intersections {
+        let .Triangle { closest_hit, any_hit } = x
+        m.take_stage(mut s, g, .ClosestHit, closest_hit.module)
+        if any_hit is .Some(a) { m.take_stage(mut s, g, .AnyHit, a.module) }
+    }
+    m.take_cache(mut s, g, desc.cache)
+}
+
+/// Compiles the shaders and makes the pipeline. The device is only locked in between, to settle the layout.
+priv fn Device.build_ray_pipeline(d: Device, hal: bgpu_hal.Device, m: Making, mut c: StageCompiler, desc: RayTracingPipelineDescriptor) -> MadeRayPipeline needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let ray_generation = d.compile_stage(hal, m, mut c, desc.ray_generation, .RayGeneration, .None)?
+    let miss = d.compile_stage(hal, m, mut c, desc.miss, .Miss, .None)?
+    let n = desc.intersections.len()
+    if n > 1 << 24 { fail CreatePipelineError.RayTracing(.TooManyIntersectionGroups(n)) }
+    let limit = m.limits.max_ray_recursion_depth
+    if desc.max_recursion_depth > limit { fail CreatePipelineError.RayTracing(.TooHighRayRecursionDepth { given: desc.max_recursion_depth, limit }) }
+    let closest: Vec<CompiledStage> = []
+    let any: Vec<CompiledStage> = []
+    // Where each intersection has its shader in the last list.
+    let any_at: Vec<Option<u64>> = []
+    let kinds: Vec<RayTracingIntersectionType> = []
+    for x in desc.intersections {
+        let .Triangle { closest_hit, any_hit } = x
+        closest.push(d.compile_stage(hal, m, mut c, closest_hit, .ClosestHit, .None)?)
+        any_at.push(if any_hit.is_some() { .Some(any.len()) } else { .None })
+        if any_hit is .Some(a) { any.push(d.compile_stage(hal, m, mut c, a, .AnyHit, .None)?) }
+        kinds.push(.Triangle)
+    }
+    let settled = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Settled {
+        let out = settle(mut l.state[0], mut l.gear[0], m, mut c)?
+        try {
+            l.state[0].check_layout(out.layout)?
+            let _ = m.good_cache()?
+        } catch { e => {
+            release(mut l.state[0], mut l.gear[0], .PipelineLayout, out.layout)
+            fail e
+        } }
+        out
+    })
+    let intersection: Vec<bgpu_hal.RayObjectIntersectionState> = Vec.with_capacity(closest.len())
+    for i in 0..closest.len() {
+        let hit = bgpu_hal.RayObjectIntersectionState { closest_hit: closest[i].to_hal() }
+        if any_at[i] is .Some(k) { hit.any_hit = .Some(any[k].to_hal()) }
+        intersection.push(hit)
+    }
+    let hal_desc = bgpu_hal.RayTracingPipelineDescriptor {
+        label: hal_label(m.flags, desc.label), layout: settled.raw, ray_generation: ray_generation.to_hal(), miss: miss.to_hal(), intersection, max_recursion_depth: desc.max_recursion_depth, cache: m.raw_cache,
+    }
+    let raw = try { hal.create_ray_tracing_pipeline(hal_desc)? } catch { e => fail d.pipeline_failed(settled.layout, e) }
+    MadeRayPipeline { raw, settled: move settled, kinds: move kinds }
+}
+
+/// Puts the data of all the groups of a pipeline in a buffer.
+priv fn make_table(mut s: State, mut g: Gear, raw: bgpu_hal.RayTracingPipeline, intersections: u32) -> ShaderTable needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    let align = s.facts.alignments.ray_tracing_pipeline_data_offset_alignment.to_u64()
+    let bytes: Vec<u8> = []
+    let starts: [u64; 3] = [0, 0, 0]
+    let groups: [bgpu_hal.IndexRange; 3] = [bgpu_hal.IndexRange { start: 0, end: 1 }, bgpu_hal.IndexRange { start: 1, end: 2 }, bgpu_hal.IndexRange { start: 2, end: 2 + intersections }]
+    for k in 0..3 {
+        while bytes.len() % align != 0 { bytes.push(0) }
+        starts[k] = bytes.len()
+        if groups[k].end == groups[k].start { continue }
+        let data = try { g.hal.get_raytracing_pipeline_group_data(raw, groups[k])? } catch { e => fail s.hal_error(e) }
+        bytes.append_copy(data)
+    }
+    let used = bgpu_types.BufferUses.RAY_TRACING_PIPELINE_SHADER_DATA
+    let desc = bgpu_hal.BufferDescriptor { size: bytes.len(), usage: used | bgpu_types.BufferUses.COPY_DST, memory_flags: bgpu_hal.MemoryFlags.PREFER_COHERENT }
+    let (buffer, _) = try { g.hal.create_buffer(desc)? } catch { e => fail s.hal_error(e) }
+    try {
+        let staging = new_staging(mut s, g, bytes.len())?
+        staging.mapping.write(0, bytes)
+        staging.flush(g)
+        let e = try { activate(mut s, mut g)? } catch { x => {
+            g.hal.destroy_buffer(staging.raw)
+            fail x
+        } }
+        g.encoders[e].transition_buffers([barrier_of(staging.raw, bgpu_types.BufferUses.MAP_WRITE, bgpu_types.BufferUses.COPY_SRC), barrier_of(buffer, 0, bgpu_types.BufferUses.COPY_DST)])
+        g.encoders[e].copy_buffer_to_buffer(staging.raw, buffer, [bgpu_hal.BufferCopy { size: bytes.len() }])
+        g.encoders[e].transition_buffers([barrier_of(buffer, bgpu_types.BufferUses.COPY_DST, used)])
+        s.pending.staging.push(staging.raw)
+    } catch { e => {
+        g.hal.destroy_buffer(buffer)
+        fail e
+    } }
+    ShaderTable { buffer, miss: starts[1], intersections: starts[2] }
+}
+
+fn State.ray_pipeline_at(s: State, id: RayTracingPipelineId) -> Option<u32> { s.ray_pipelines.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_ray_tracing_pipeline(d: Device, id: RayTracingPipelineId) needs { bgpu_hal.Gpu } { d.drop_resource(.RayTracingPipeline, id.at) }
+
+fn free_ray_pipeline(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.ray_pipelines.is_valid(i)
+    let p = s.ray_pipelines.remove(i, RayTracingPipeline {})
+    if !was_valid { return }
+    g.hal.destroy_ray_tracing_pipeline(p.raw)
+    g.hal.destroy_buffer(p.table.buffer)
+    release(mut s, mut g, .PipelineLayout, p.layout)
+    for m in p.modules { release(mut s, mut g, .ShaderModule, m) }
+}

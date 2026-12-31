@@ -1,0 +1,219 @@
+/// Expressions.
+namespace bnaga.hlsl
+
+/// Writes `text` with `a` for each `@`.
+priv fn put_with(mut w: Writer, c: Ctx, text: str, a: bnaga.ExprId) fails { Error } { put_two(mut w, c, text, a, a)? }
+
+/// Writes `text` with `a` for each `@` and `b` for each `#`.
+priv fn put_two(mut w: Writer, c: Ctx, text: str, a: bnaga.ExprId, b: bnaga.ExprId) fails { Error } {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    loop {
+        let i = bytes.find_byte2(from, bytes.len(), '@', '#')
+        w.out.push(text[from..i])
+        if i == bytes.len() { return }
+        put_expr(mut w, c, if bytes[i] == '@' { a } else { b })?
+        from = i + 1
+    }
+}
+
+/// Writes an expression of `e`, all of whose operands are constants.
+priv fn put_const(mut w: Writer, c: Ctx, e: bnaga.Exprs, id: bnaga.ExprId) fails { Error } {
+    match e.get(id) {
+        .Literal(l) => put_literal(mut w, l)?
+        .Constant(k) => put_constant_value(mut w, c, k)?
+        .ZeroValue(ty) => put_zero_value(mut w, c, ty)?
+        .Compose { ty, components } => {
+            put_constructor(mut w, c, ty)?
+            for i in 0..components.len {
+                if i > 0 { put(mut w, ", ") }
+                put_const(mut w, c, e, e.item(components, i))?
+            }
+            put(mut w, ")")
+        }
+        .Splat { size, value } => {
+            put(mut w, "(")
+            put_const(mut w, c, e, value)?
+            put(mut w, splat_end(size))
+        }
+        _ => fail .Override
+    }
+}
+
+priv fn put_constant_value(mut w: Writer, c: Ctx, id: bnaga.ConstId) fails { Error } {
+    let k = c.m.constants[id.ix.to_u64()]
+    if k.name.is_some() { put(mut w, c.names.constant(id)) } else { put_const(mut w, c, c.m.global_exprs, k.init)? }
+}
+
+priv fn put_zero_value(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    put(mut w, "ZeroValue")
+    put_type_id(mut w, c, ty)?
+    put(mut w, "()")
+}
+
+/// Writes what builds a `ty`, up to its first argument.
+priv fn put_constructor(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    if c.m.types.inner(ty) is .Struct { .. } | .Array { .. } {
+        put(mut w, "Construct")
+        put_type_id(mut w, c, ty)?
+    } else { put_type(mut w, c, ty)? }
+    put(mut w, "(")
+}
+
+priv fn splat_end(size: bnaga.VectorSize) -> str { match size { .Bi => ").xx", .Tri => ").xxx", .Quad => ").xxxx" } }
+
+priv fn put_component(mut w: Writer, i: u32) { w.out.push_byte(match i { 0 => 'x', 1 => 'y', 2 => 'z', _ => 'w' }) }
+
+priv fn put_expr(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    if c.o.special_constants_binding.is_some() && bnaga.back.built_in_input(c.m, c.owner, c.info, e) is .Some(.NumWorkGroups) {
+        return put(mut w, "uint3(_NagaConstants.first_vertex, _NagaConstants.first_instance, _NagaConstants.other)")
+    }
+    let name = w.named[e.ix.to_u64()]
+    if name != 0 { return put_name(mut w, e, name) }
+    match c.f.exprs.get(e) {
+        .Literal(l) => put_literal(mut w, l)?
+        .Constant(k) => put_constant_value(mut w, c, k)?
+        .Override(_) => fail .Override
+        .ZeroValue(ty) => put_zero_value(mut w, c, ty)?
+        .Compose { ty, components } => {
+            put_constructor(mut w, c, ty)?
+            for i in 0..components.len {
+                if i > 0 { put(mut w, ", ") }
+                put_expr(mut w, c, c.f.exprs.item(components, i))?
+            }
+            put(mut w, ")")
+        }
+        .Splat { size, value } => {
+            put(mut w, "(")
+            put_expr(mut w, c, value)?
+            put(mut w, splat_end(size))
+        }
+        .Access { base, index } => put_access(mut w, c, e, base, index)?
+        .AccessIndex { base, index } => put_access_index(mut w, c, e, base, index)?
+        .Swizzle { size, vector, pattern } => {
+            put_expr(mut w, c, vector)?
+            put(mut w, ".")
+            put_component(mut w, pattern.x.index())
+            put_component(mut w, pattern.y.index())
+            if size.count() > 2 { put_component(mut w, pattern.z.index()) }
+            if size.count() > 3 { put_component(mut w, pattern.w.index()) }
+        }
+        .FunctionArgument(i) => {
+            let names = c.names.of(c.owner)
+            if !inner(c, e).is_external_image() { return put(mut w, names.arguments[i.to_u64()]) }
+            let .Some(parts) = names.external.get_view(i) else { fail unsupported("An external texture as an argument of an entry point") }
+            put_external(mut w, parts)
+        }
+        .GlobalVariable(g) => {
+            let v = c.m.globals[g.ix.to_u64()]
+            let kind = c.m.types.inner(v.ty)
+            if kind.is_external_image() {
+                let .Some(parts) = c.names.external_globals.get_view(g.ix) else { fail unsupported("This external texture") }
+                return put_external(mut w, parts)
+            }
+            // What uses these writes their names.
+            if v.space is .Storage { .. } || kind is .BindingArray { base, .. } && c.m.types.inner(base) is .Sampler { .. } { return }
+            put(mut w, c.names.global(g))
+        }
+        .LocalVariable(l) => put(mut w, local_name(c, l))
+        .Load { pointer } => put_load(mut w, c, e, pointer)?
+        .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            let k = Sample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge }
+            put_image_sample(mut w, c, k)?
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => put_image_load(mut w, c, e, image, coordinate, array_index, sample, level)?
+        .ImageQuery { image, query } => {
+            let .Image { dim, arrayed, class } = inner(c, image) else { return }
+            put_query_name(mut w, dim, arrayed, class, query)
+            put_with(mut w, c, "(@", image)?
+            if query is .Size { level: .Some(level) } { put_with(mut w, c, ", @", level)? }
+            put(mut w, ")")
+        }
+        .Unary { op, expr } => {
+            put(mut w, match op {
+                .Negate => if inner(c, expr).scalar() is .Some(s) && s == bnaga.I32 { "naga_neg(" } else { "-(" }
+                .LogicalNot => "!("
+                .BitwiseNot => "~("
+            })
+            put_expr(mut w, c, expr)?
+            put(mut w, ")")
+        }
+        .Binary { op, left, right } => put_binary(mut w, c, e, op, left, right)?
+        .Select { condition, accept, reject } => {
+            put_two(mut w, c, "(@ ? # : ", condition, accept)?
+            put_expr(mut w, c, reject)?
+            put(mut w, ")")
+        }
+        .Derivative { axis, ctrl, expr } => put_with(mut w, c, derivative_text(axis, ctrl), expr)?
+        .Relational { fun, argument } => {
+            put(mut w, match fun { .All => "all(", .Any => "any(", .IsNan => "isnan(", .IsInf => "isinf(" })
+            put_expr(mut w, c, argument)?
+            put(mut w, ")")
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => put_math(mut w, c, fun, arg, arg1, arg2, arg3)?
+        .As { expr, target } => put_conversion(mut w, c, expr, target)?
+        .Bitcast { expr, ty } => put_bitcast(mut w, c, expr, ty)?
+        .ArrayLength(array) => put_array_length(mut w, c, array)?
+        .RayQueryGetIntersection { query, committed } => {
+            put(mut w, if committed { "GetCommittedIntersection(" } else { "GetCandidateIntersection(" })
+            put_query_and_tracker(mut w, c, query)?
+        }
+        .RayQueryGetCurrentTMax { query } => {
+            put(mut w, "GetCurrentTMax(")
+            put_query_and_tracker(mut w, c, query)?
+        }
+        .RayQueryVertexPositions { .. } => fail unsupported("The vertices a ray hit")
+        .HitObjectQuery { .. } => fail unsupported("A hit object")
+        .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => fail unsupported("A cooperative matrix")
+        .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .RayQueryProceedResult | .SubgroupBallotResult
+            | .SubgroupOperationResult { .. } => {}
+    }
+}
+
+priv fn put_external(mut w: Writer, parts: [str; 4]) {
+    fill(mut w, "@, #, `, ", [parts[0], parts[1], parts[2]])
+    put(mut w, parts[3])
+}
+
+priv fn is_int(s: bnaga.Scalar) -> bool { s.kind is .Sint | .Uint }
+
+priv fn put_binary(
+    mut w: Writer, c: Ctx, e: bnaga.ExprId, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId,
+) fails { Error } {
+    let scalar = inner(c, e).scalar()
+    let ints = scalar is .Some(s) && is_int(s)
+    let floats = scalar is .Some(s) && s.kind is .Float
+    if op is .Add | .Subtract | .Multiply {
+        // Overflowing a signed integer is undefined in HLSL, but wraps in WGSL.
+        if ints && scalar == Option<bnaga.Scalar>.Some(bnaga.I32) {
+            put_with(mut w, c, "asint(asuint(@) ", left)?
+            put(mut w, bnaga.back.binary_text(op))
+            return put_with(mut w, c, " asuint(@))", right)?
+        }
+        // The rows of HLSL are the columns of WGSL, which also turns products around.
+        if op is .Multiply && (inner(c, left) is .Matrix { .. } || inner(c, right) is .Matrix { .. }) {
+            return put_two(mut w, c, "mul(#, @)", left, right)?
+        }
+    }
+    if ints && op is .Divide { return put_two(mut w, c, "naga_div(@, #)", left, right)? }
+    if (ints || floats) && op is .Modulo { return put_two(mut w, c, "naga_mod(@, #)", left, right)? }
+    put(mut w, "(")
+    put_expr(mut w, c, left)?
+    put(mut w, " ")
+    put(mut w, bnaga.back.binary_text(op))
+    put(mut w, " ")
+    put_expr(mut w, c, right)?
+    put(mut w, ")")
+}
+
+priv fn derivative_text(axis: bnaga.DerivativeAxis, ctrl: bnaga.DerivativeControl) -> str {
+    match axis {
+        .X => match ctrl { .Coarse => "ddx_coarse(@)", .Fine => "ddx_fine(@)", .None => "ddx(@)" }
+        .Y => match ctrl { .Coarse => "ddy_coarse(@)", .Fine => "ddy_fine(@)", .None => "ddy(@)" }
+        .Width => match ctrl {
+            .Coarse => "abs(ddx_coarse(@)) + abs(ddy_coarse(@))"
+            .Fine => "abs(ddx_fine(@)) + abs(ddy_fine(@))"
+            .None => "fwidth(@)"
+        }
+    }
+}

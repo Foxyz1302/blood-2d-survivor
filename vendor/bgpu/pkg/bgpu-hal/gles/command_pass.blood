@@ -1,0 +1,584 @@
+/// Recording render and compute passes. OpenGL has one state for all, where the interface has pipelines and groups: what a
+/// pipeline sets and what the caller sets meet here, and go down when a draw needs them.
+namespace bgpu_hal.gles
+
+/// A vertex buffer: how the pipeline goes through it, and which the caller set.
+@derive(Copy) struct VertexSlot {
+    has_layout: bool = false
+    by_instance: bool = false
+    stride: u32 = 0
+    /// Its name, or zero.
+    buffer: u32 = 0
+    offset: u32 = 0
+}
+
+/// What the context will be told of when the queue comes to the end of what is recorded so far.
+struct State {
+    topology: u32 = 0
+    primitive: PrimitiveState = PrimitiveState {}
+    /// The type of an index, and the bytes it takes.
+    index_type: u32 = 0
+    index_size: u32 = 0
+    index_offset: u32 = 0
+    vertex_buffers: [VertexSlot; 16] = [VertexSlot {}; 16]
+    /// The words of the attributes, where they are bound with their buffers.
+    attributes: Vec<u32> = []
+    color_targets: Vec<u32> = []
+    front: StencilSide = StencilSide {}
+    back: StencilSide = StencilSide {}
+    /// The constant and the slope.
+    depth_bias: [u32; 2] = [0; 2]
+    alpha_to_coverage: bool = false
+    /// The samplers of the groups, and which of them each texture is used with.
+    samplers: [u32; 16] = [0; 16]
+    sampler_of: [u32; 16] = [0xFFFF_FFFF; 16]
+    render_width: u32 = 0
+    render_height: u32 = 0
+    resolves: Vec<Command> = []
+    /// As `OP_INVALIDATE` has them.
+    invalid: u32 = 0
+    has_pass_label: bool = false
+    /// A bit for each vertex buffer that goes on by instances, and for each that a draw must bind first.
+    instance_buffers: u32 = 0
+    dirty_buffers: u32 = 0
+    /// Added to the buffers that go on by instances, where draws take no first instance.
+    active_first_instance: u32 = 0
+    /// The uniform with the first instance, or -1.
+    first_instance: u32 = 0xFFFF_FFFF
+    /// The words of the program's immediates, and the immediates themselves: OpenGL sets no part of a vector or matrix.
+    immediates: Vec<u32> = []
+    immediate_data: [u32; 64] = [0; 64]
+    /// A query, or zero.
+    end_of_pass_timestamp: u32 = 0
+    clip_distances: u32 = 0
+}
+
+/// Back to what a command buffer starts with. The vectors keep their memory.
+fn State.reset(mut s: State) {
+    let fresh = State {}
+    let attributes = std.mem.replace(mut s.attributes, [])
+    let color_targets = std.mem.replace(mut s.color_targets, [])
+    let resolves = std.mem.replace(mut s.resolves, [])
+    let immediates = std.mem.replace(mut s.immediates, [])
+    attributes.clear()
+    color_targets.clear()
+    resolves.clear()
+    immediates.clear()
+    fresh.attributes = move attributes
+    fresh.color_targets = move color_targets
+    fresh.resolves = move resolves
+    fresh.immediates = move immediates
+    s = move fresh
+}
+
+// ---------------------------------------------------------------- render passes
+
+/// A view as an attachment. `slice` is of a volume, and `samples` is 1 but where OpenGL resolves by itself.
+priv fn attach(attachment: u32, v: ViewParts, slice: u32, samples: u32) -> Command {
+    Command {
+        op: OP_BIND_ATTACHMENT | (samples << 8) | (v.texture.kind << 16), a: attachment | (v.texture.target << 16), b: v.texture.name, c: v.first_mip, d: v.first_layer,
+        e: v.end_layer - v.first_layer, f: slice,
+    }
+}
+
+fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: bgpu_hal.RenderPassDescriptor) needs { bgpu_hal.Gpu } {
+    assert e.state.end_of_pass_timestamp == 0
+    e.start_timestamps(desc.timestamp_writes)
+    e.state.render_width = desc.extent.width
+    e.state.render_height = desc.extent.height
+    e.state.resolves.clear()
+    e.state.invalid = 0
+    e.start_label(desc.label)
+
+    let n = desc.color_attachments.len()
+    assert n <= bgpu_hal.MAX_COLOR_ATTACHMENTS
+    let kind_of_first = KIND_TEXTURE
+    let is_external = false
+    for i in 0..n {
+        let .Some(at) = desc.color_attachments[i] else { continue }
+        let kind = TextureBits.of(at.target.view.raw).kind
+        if i == 0 { kind_of_first = kind }
+        if kind == KIND_FRAMEBUFFER { is_external = true }
+    }
+    // A framebuffer of the caller's has all its attachments already.
+    assert !is_external || n == 1
+    let is_default = kind_of_first == KIND_DEFAULT
+    e.push(Command { op: OP_RESET_FRAMEBUFFER | (word_of(is_default) << 8) })
+    if !is_default { e.bind_attachments(desc) }
+
+    let (w, h) = (desc.extent.width, desc.extent.height)
+    e.push(Command { op: OP_SET_SCISSOR, a: 0, b: 0, c: w, d: h })
+    e.push(Command { op: OP_SET_VIEWPORT, a: 0, b: 0, c: w, d: h, e: 0.0f32.to_bits(), f: 1.0f32.to_bits() })
+    if !is_external { e.push(Command { op: OP_SET_DRAW_BUFFERS, a: n.to_u32() }) }
+
+    for i in 0..n {
+        let .Some(at) = desc.color_attachments[i] else { continue }
+        if at.ops & bgpu_hal.AttachmentOps.LOAD_CLEAR == 0 { continue }
+        let v = at.clear_value
+        let format = at.target.view.format
+        let buffer = i.to_u32() << 16
+        e.push(match format.sample_type(.None, .None) {
+            .Some(.Uint) => Command {
+                op: OP_CLEAR_UINT | buffer, a: bgpu_hal.vulkan.whole_u32(v.r), b: bgpu_hal.vulkan.whole_u32(v.g), c: bgpu_hal.vulkan.whole_u32(v.b), d: bgpu_hal.vulkan.whole_u32(v.a),
+            },
+            .Some(.Sint) => Command {
+                op: OP_CLEAR_SINT | buffer, a: bgpu_hal.vulkan.whole_i32(v.r).to_u32(), b: bgpu_hal.vulkan.whole_i32(v.g).to_u32(), c: bgpu_hal.vulkan.whole_i32(v.b).to_u32(),
+                d: bgpu_hal.vulkan.whole_i32(v.a).to_u32(),
+            },
+            _ => Command {
+                op: OP_CLEAR_FLOAT | (word_of(format.has_srgb_suffix()) << 8) | buffer, a: v.r.to_f32().to_bits(), b: v.g.to_f32().to_bits(), c: v.b.to_f32().to_bits(), d: v.a.to_f32().to_bits(),
+            },
+        })
+    }
+    if desc.depth_stencil_attachment is .Some(at) {
+        let which = word_of(at.depth_ops & bgpu_hal.AttachmentOps.LOAD_CLEAR != 0) | (word_of(at.stencil_ops & bgpu_hal.AttachmentOps.LOAD_CLEAR != 0) << 1)
+        if which != 0 { e.push(Command { op: OP_CLEAR_DEPTH_STENCIL | (which << 8), a: at.clear_depth.to_bits(), b: at.clear_stencil }) }
+    }
+}
+
+priv fn CommandEncoder.bind_attachments(mut e: CommandEncoder, desc: bgpu_hal.RenderPassDescriptor) {
+    for i in 0..desc.color_attachments.len() {
+        let .Some(at) = desc.color_attachments[i] else { continue }
+        let attachment = bgpu_gl.COLOR_ATTACHMENT0 + i.to_u32()
+        if at.resolve_target is .Some(resolve) {
+            let to = ViewParts.of(resolve.view)
+            let keeps = at.ops & bgpu_hal.AttachmentOps.STORE != 0
+            // OpenGL can draw with several samples to the texture itself, if nobody wants the samples. Only the first attachment.
+            if i == 0 && !keeps && to.texture.kind == KIND_TEXTURE && e.can(PrivateCapabilities.MULTISAMPLED_RENDER_TO_TEXTURE) {
+                e.push(attach(attachment, to, 0, desc.sample_count))
+                continue
+            }
+            e.state.resolves.push(Command {
+                op: OP_RESOLVE | (word_of(to.end_layer - to.first_layer > 1) << 8) | (to.texture.kind << 16), a: attachment | (to.texture.target << 16), b: to.texture.name,
+                c: to.first_mip, d: to.first_layer, e: desc.extent.width, f: desc.extent.height,
+            })
+        }
+        e.push(attach(attachment, ViewParts.of(at.target.view), at.depth_slice ?? 0, 1))
+        if at.ops & bgpu_hal.AttachmentOps.STORE_DISCARD != 0 { e.state.invalid |= 1 << i.to_u32() }
+    }
+    let .Some(at) = desc.depth_stencil_attachment else { return }
+    let v = ViewParts.of(at.target.view)
+    let attachment = if v.aspects == bgpu_hal.FormatAspects.DEPTH {
+        bgpu_gl.DEPTH_ATTACHMENT
+    } else if v.aspects == bgpu_hal.FormatAspects.STENCIL {
+        bgpu_gl.STENCIL_ATTACHMENT
+    } else {
+        bgpu_gl.DEPTH_STENCIL_ATTACHMENT
+    }
+    e.push(attach(attachment, v, 0, 1))
+    if v.aspects & bgpu_hal.FormatAspects.DEPTH != 0 && at.depth_ops & bgpu_hal.AttachmentOps.STORE_DISCARD != 0 { e.state.invalid |= 1 << 8 }
+    if v.aspects & bgpu_hal.FormatAspects.STENCIL != 0 && at.stencil_ops & bgpu_hal.AttachmentOps.STORE_DISCARD != 0 { e.state.invalid |= 1 << 9 }
+}
+
+fn CommandEncoder.end_render_pass(mut e: CommandEncoder) {
+    for i in 0..e.state.resolves.len() {
+        let c = e.state.resolves[i]
+        e.push(c)
+    }
+    e.state.resolves.clear()
+    if e.state.invalid != 0 { e.push(Command { op: OP_INVALIDATE, a: e.state.invalid }) }
+    e.state.invalid = 0
+    e.finish_label()
+    e.state.instance_buffers = 0
+    e.state.dirty_buffers = 0
+    e.state.active_first_instance = 0
+    e.state.color_targets.clear()
+    e.unset_attributes()
+    e.state.primitive = PrimitiveState {}
+    e.finish_timestamps()
+}
+
+priv fn CommandEncoder.unset_attributes(mut e: CommandEncoder) {
+    for i in 0..e.state.attributes.len() / ATTRIBUTE_WORDS {
+        let location = e.state.attributes[i * ATTRIBUTE_WORDS]
+        e.push(Command { op: OP_UNSET_ATTRIBUTE, a: location })
+    }
+    e.state.attributes.clear()
+}
+
+fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: bgpu_hal.ComputePassDescriptor) needs { bgpu_hal.Gpu } {
+    assert e.state.end_of_pass_timestamp == 0
+    e.start_timestamps(desc.timestamp_writes)
+    e.start_label(desc.label)
+}
+
+fn CommandEncoder.end_compute_pass(mut e: CommandEncoder) {
+    e.finish_label()
+    e.finish_timestamps()
+}
+
+// ---------------------------------------------------------------- groups
+
+/// Tells OpenGL the sampler of each texture slot whose texture or whose sampler changed. Both masks have a bit for each slot.
+priv fn CommandEncoder.rebind_samplers(mut e: CommandEncoder, dirty_textures: u32, dirty_samplers: u32) {
+    if dirty_textures | dirty_samplers == 0 { return }
+    for i in 0..MAX_TEXTURE_SLOTS {
+        let own = e.state.sampler_of[i]
+        let has_sampler = own != NO_SLOT
+        if dirty_textures & (1 << i.to_u32()) == 0 && !(has_sampler && dirty_samplers & (1 << own) != 0) { continue }
+        let sampler = if has_sampler { e.state.samplers[own.to_u64()] } else { 0 }
+        e.push(Command { op: OP_BIND_SAMPLER | (i.to_u32() << 8), a: sampler })
+    }
+}
+
+@inline(never) fn CommandEncoder.set_bind_group(mut e: CommandEncoder, layout: bgpu_hal.PipelineLayout, index: u32, group: bgpu_hal.BindGroup, offsets: [u32]) needs { bgpu_hal.Gpu } {
+    if group.raw != e.group_raw {
+        load_words(group.raw, mut e.group)
+        e.group_raw = group.raw
+    }
+    let start = word_at(layout.raw, index.to_u64())
+    assert start != NO_SLOT
+    let dirty_textures = 0u32
+    let dirty_samplers = 0u32
+    let next_offset = 0u64
+    let at = 0u64
+    while at < e.group.len() {
+        let what = e.group[at]
+        // Both are in the order of the layout.
+        let slot = word_at(layout.raw, start.to_u64() + at / ITEM_WORDS)
+        let name = e.group[at + 2]
+        let (x, y, z, w) = (e.group[at + 3], e.group[at + 4], e.group[at + 5], e.group[at + 6])
+        at += ITEM_WORDS
+        match what & ITEM_KIND {
+            ITEM_UNIFORM_BUFFER | ITEM_STORAGE_BUFFER => {
+                let offset = x
+                if what & ITEM_DYNAMIC != 0 {
+                    offset += offsets[next_offset]
+                    next_offset += 1
+                }
+                let target = if what & ITEM_KIND == ITEM_UNIFORM_BUFFER { bgpu_gl.UNIFORM_BUFFER } else { bgpu_gl.SHADER_STORAGE_BUFFER }
+                e.push(Command { op: OP_BIND_BUFFER | (slot << 8), a: target, b: name, c: offset, d: y })
+            }
+            ITEM_SAMPLER => {
+                dirty_samplers |= 1 << slot
+                e.state.samplers[slot.to_u64()] = name
+            }
+            ITEM_TEXTURE => {
+                dirty_textures |= 1 << slot
+                e.push(Command { op: OP_BIND_TEXTURE | (slot << 8) | (y << 16), a: name, b: x, c: z, d: w })
+            }
+            _ => e.push(Command { op: OP_BIND_IMAGE | (slot << 8), a: name, b: x, c: y, d: z, e: w }),
+        }
+    }
+    e.rebind_samplers(dirty_textures, dirty_samplers)
+}
+
+/// `offset` is in bytes.
+@inline(never) fn CommandEncoder.set_immediates(mut e: CommandEncoder, offset: u32, data: [u32]) {
+    let first = (offset / 4).to_u64()
+    for i in 0..data.len() { e.state.immediate_data[first + i] = data[i] }
+    e.push_immediates(first, first + data.len())
+}
+
+/// Sets the uniforms that have any of the words from `first` to `end`. Each stage has some of its own for the same data.
+priv fn CommandEncoder.push_immediates(mut e: CommandEncoder, first: u64, end: u64) {
+    for i in 0..e.state.immediates.len() / IMMEDIATE_WORDS {
+        let at = i * IMMEDIATE_WORDS
+        let start = e.state.immediates[at + 2].to_u64()
+        let size = e.state.immediates[at + 3].to_u64()
+        if start >= end || start + size <= first { continue }
+        let kept = e.now.data.len().to_u32()
+        for k in start..start + size {
+            let x = e.state.immediate_data[k]
+            e.now.data.push(x)
+        }
+        e.push(Command { op: OP_SET_IMMEDIATE | (e.state.immediates[at + 1] << 16), a: e.state.immediates[at], b: kept })
+    }
+}
+
+// ---------------------------------------------------------------- pipelines
+
+/// Reads the words of a pipeline, and sets what is its program's.
+priv fn CommandEncoder.use_program(mut e: CommandEncoder, raw: u64) needs { bgpu_hal.Gpu } {
+    if raw != e.pipeline_raw {
+        load_words(raw, mut e.pipeline)
+        e.pipeline_raw = raw
+    }
+    e.push(Command { op: OP_SET_PROGRAM, a: e.pipeline[PROGRAM_NAME] })
+    e.state.first_instance = e.pipeline[PROGRAM_FIRST_INSTANCE]
+    e.state.immediates.clear()
+    let words = e.pipeline[PROGRAM_IMMEDIATES].to_u64() * IMMEDIATE_WORDS
+    for i in 0..words {
+        let x = e.pipeline[PIPELINE_WORDS + i]
+        e.state.immediates.push(x)
+    }
+    // Immediates are the caller's and stay as they were, but in OpenGL each program has its own.
+    e.push_immediates(0, MAX_IMMEDIATES)
+    let dirty = 0u32
+    for i in 0..MAX_TEXTURE_SLOTS {
+        let own = e.pipeline[PROGRAM_SAMPLERS + i]
+        if own != e.state.sampler_of[i] {
+            e.state.sampler_of[i] = own
+            dirty |= 1 << i.to_u32()
+        }
+    }
+    e.rebind_samplers(dirty, 0)
+}
+
+@inline(never) fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, p: bgpu_hal.ComputePipeline) needs { bgpu_hal.Gpu } { e.use_program(p.raw) }
+
+@inline(never) fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, p: bgpu_hal.RenderPipeline) needs { bgpu_hal.Gpu } {
+    e.use_program(p.raw)
+    e.state.topology = e.pipeline[PIPELINE_TOPOLOGY]
+    let targets = PIPELINE_WORDS + e.pipeline[PROGRAM_IMMEDIATES].to_u64() * IMMEDIATE_WORDS
+    let buffers = targets + e.pipeline[PIPELINE_COUNTS].to_u64() * TARGET_WORDS
+    let attributes = buffers + e.pipeline[PIPELINE_COUNTS + 1].to_u64() * VERTEX_BUFFER_WORDS
+    e.set_vertex_layout(buffers, attributes)
+    e.set_primitive()
+    e.set_depth_stencil()
+    let coverage = e.pipeline[PIPELINE_ALPHA_TO_COVERAGE] != 0
+    if coverage != e.state.alpha_to_coverage {
+        e.state.alpha_to_coverage = coverage
+        e.push(Command { op: OP_SET_ALPHA_TO_COVERAGE | (word_of(coverage) << 8) })
+    }
+    e.set_color_targets(targets, buffers)
+    let clips = e.pipeline[PROGRAM_CLIP_DISTANCES]
+    if clips != e.state.clip_distances {
+        e.push(Command { op: OP_SET_CLIP_DISTANCES, a: e.state.clip_distances, b: clips })
+        e.state.clip_distances = clips
+    }
+}
+
+/// The pipeline's words have its vertex buffers from `buffers` on, and its attributes from `attributes` on.
+priv fn CommandEncoder.set_vertex_layout(mut e: CommandEncoder, buffers: u64, attributes: u64) {
+    let count = e.pipeline[PIPELINE_COUNTS + 2].to_u64()
+    if e.can(PrivateCapabilities.VERTEX_BUFFER_LAYOUT) {
+        for i in 0..count {
+            let at = attributes + i * ATTRIBUTE_WORDS
+            e.push(Command {
+                op: OP_SET_ATTRIBUTE_FORMAT | (e.pipeline[at] << 8) | (e.pipeline[at + 5] << 16), a: e.pipeline[at + 1], b: e.pipeline[at + 3], c: e.pipeline[at + 4], d: e.pipeline[at + 2],
+            })
+        }
+    } else {
+        e.unset_attributes()
+        e.state.dirty_buffers = 0
+        for i in 0..count {
+            let at = attributes + i * ATTRIBUTE_WORDS
+            e.state.dirty_buffers |= 1 << e.pipeline[at + 2]
+            for k in 0..ATTRIBUTE_WORDS {
+                let x = e.pipeline[at + k]
+                e.state.attributes.push(x)
+            }
+        }
+    }
+    e.state.instance_buffers = 0
+    for i in 0..e.pipeline[PIPELINE_COUNTS + 1].to_u64() {
+        let at = buffers + i * VERTEX_BUFFER_WORDS
+        if e.pipeline[at] == 0 { continue }
+        let by_instance = e.pipeline[at + 1] != 0
+        let stride = e.pipeline[at + 2]
+        if by_instance { e.state.instance_buffers |= 1 << i.to_u32() }
+        let old = e.state.vertex_buffers[i]
+        if old.has_layout && old.by_instance == by_instance && old.stride == stride { continue }
+        e.state.dirty_buffers |= 1 << i.to_u32()
+        e.state.vertex_buffers[i] = VertexSlot { has_layout: true, by_instance, stride, ..old }
+    }
+}
+
+priv fn CommandEncoder.set_primitive(mut e: CommandEncoder) {
+    let at = PIPELINE_PRIMITIVE
+    let p = PrimitiveState { front_face: e.pipeline[at], cull_face: e.pipeline[at + 1], unclipped_depth: e.pipeline[at + 2] != 0, polygon_mode: e.pipeline[at + 3] }
+    if p == e.state.primitive { return }
+    e.push(Command { op: OP_SET_PRIMITIVE, a: p.front_face, b: p.cull_face, c: word_of(p.unclipped_depth), d: p.polygon_mode })
+    e.state.primitive = p
+}
+
+priv fn CommandEncoder.set_depth_stencil(mut e: CommandEncoder) {
+    let constant = e.pipeline[PIPELINE_DEPTH_BIAS]
+    let slope = e.pipeline[PIPELINE_DEPTH_BIAS + 1]
+    if constant != e.state.depth_bias[0] || slope != e.state.depth_bias[1] {
+        e.state.depth_bias = [constant, slope]
+        e.push(Command { op: OP_SET_DEPTH_BIAS, a: constant, b: slope })
+    }
+    let tests = 0u8
+    if e.pipeline[PIPELINE_DEPTH] != 0 {
+        tests |= bgpu_hal.FormatAspects.DEPTH
+        e.push(Command { op: OP_SET_DEPTH, a: e.pipeline[PIPELINE_DEPTH + 1], b: e.pipeline[PIPELINE_DEPTH + 2] })
+    }
+    if e.pipeline[PIPELINE_STENCIL] != 0 {
+        tests |= bgpu_hal.FormatAspects.STENCIL
+        // The reference is the caller's.
+        let front = side_at(e.pipeline, PIPELINE_STENCIL + 1)
+        let back = side_at(e.pipeline, PIPELINE_STENCIL + 8)
+        front.reference = e.state.front.reference
+        back.reference = e.state.back.reference
+        e.state.front = front
+        e.state.back = back
+        e.rebind_stencil_func()
+        if front.pass == back.pass && front.fail_op == back.fail_op && front.depth_fail == back.depth_fail && front.mask_write == back.mask_write {
+            e.push(stencil_ops(bgpu_gl.FRONT_AND_BACK, front))
+        } else {
+            e.push(stencil_ops(bgpu_gl.FRONT, front))
+            e.push(stencil_ops(bgpu_gl.BACK, back))
+        }
+    }
+    e.push(Command { op: OP_SET_TESTS | (tests.to_u32() << 8) })
+}
+
+priv fn stencil_ops(face: u32, s: StencilSide) -> Command { Command { op: OP_SET_STENCIL_OPS, a: face, b: s.mask_write, c: s.fail_op, d: s.depth_fail, e: s.pass } }
+priv fn stencil_func(face: u32, s: StencilSide) -> Command { Command { op: OP_SET_STENCIL_FUNC, a: face, b: s.function, c: s.reference, d: s.mask_read } }
+
+priv fn CommandEncoder.rebind_stencil_func(mut e: CommandEncoder) {
+    let front = e.state.front
+    let back = e.state.back
+    if front.function == back.function && front.mask_read == back.mask_read && front.reference == back.reference {
+        e.push(stencil_func(bgpu_gl.FRONT_AND_BACK, front))
+    } else {
+        e.push(stencil_func(bgpu_gl.FRONT, front))
+        e.push(stencil_func(bgpu_gl.BACK, back))
+    }
+}
+
+priv fn same_words(a: Vec<u32>, a_at: u64, b: Vec<u32>, b_at: u64, count: u64) -> bool {
+    for i in 0..count { if a[a_at + i] != b[b_at + i] { return false } }
+    true
+}
+
+/// The pipeline's words have its color targets from `start` to `end`. The first word of each is its mask, and from bit 8 its number.
+priv fn CommandEncoder.set_color_targets(mut e: CommandEncoder, start: u64, end: u64) {
+    if e.state.color_targets.len() == end - start && same_words(e.state.color_targets, 0, e.pipeline, start, end - start) { return }
+    let all_same = true
+    let at = start + TARGET_WORDS
+    while at < end {
+        if e.pipeline[at] & 0xFF != e.pipeline[start] & 0xFF || !same_words(e.pipeline, start + 1, e.pipeline, at + 1, TARGET_WORDS - 1) { all_same = false }
+        at += TARGET_WORDS
+    }
+    if start == end {
+        e.push(Command { op: OP_SET_COLOR_TARGET })
+    } else if all_same {
+        e.push(color_target(e.pipeline, start, false))
+    } else {
+        at = start
+        while at < end {
+            e.push(color_target(e.pipeline, at, true))
+            at += TARGET_WORDS
+        }
+    }
+    e.state.color_targets.clear()
+    for i in start..end {
+        let x = e.pipeline[i]
+        e.state.color_targets.push(x)
+    }
+}
+
+priv fn color_target(w: Vec<u32>, at: u64, is_for_one: bool) -> Command {
+    let t = target_at(w, at)
+    let how = word_of(t.blends) | (word_of(is_for_one) << 1)
+    Command {
+        op: OP_SET_COLOR_TARGET | ((t.mask & 0xFF) << 8) | (how << 16) | ((t.mask >> 8) << 24), a: t.color_equation, b: t.alpha_equation, c: t.color_src, d: t.color_dst,
+        e: t.alpha_src, f: t.alpha_dst,
+    }
+}
+
+// ---------------------------------------------------------------- state of the caller's
+
+@inline(never) fn CommandEncoder.set_index_buffer(mut e: CommandEncoder, b: bgpu_hal.BufferBinding, format: bgpu_types.IndexFormat) {
+    e.state.index_offset = b.offset.to_u32()
+    e.state.index_type = if format is .Uint16 { bgpu_gl.UNSIGNED_SHORT } else { bgpu_gl.UNSIGNED_INT }
+    e.state.index_size = if format is .Uint16 { 2 } else { 4 }
+    e.push(Command { op: OP_SET_INDEX_BUFFER, a: buffer_name(b.buffer) })
+}
+
+@inline(never) fn CommandEncoder.set_vertex_buffer(mut e: CommandEncoder, index: u32, b: bgpu_hal.BufferBinding) {
+    e.state.dirty_buffers |= 1 << index
+    let i = index.to_u64()
+    e.state.vertex_buffers[i].buffer = buffer_name(b.buffer)
+    e.state.vertex_buffers[i].offset = b.offset.to_u32()
+}
+
+fn CommandEncoder.set_viewport(mut e: CommandEncoder, r: bgpu_hal.Rect<f32>, min_depth: f32, max_depth: f32) {
+    e.push(Command {
+        op: OP_SET_VIEWPORT, a: r.x.to_i32().to_u32(), b: r.y.to_i32().to_u32(), c: r.w.to_i32().to_u32(), d: r.h.to_i32().to_u32(), e: min_depth.to_bits(), f: max_depth.to_bits(),
+    })
+}
+
+fn CommandEncoder.set_scissor_rect(mut e: CommandEncoder, r: bgpu_hal.Rect<u32>) { e.push(Command { op: OP_SET_SCISSOR, a: r.x, b: r.y, c: r.w, d: r.h }) }
+
+fn CommandEncoder.set_stencil_reference(mut e: CommandEncoder, value: u32) {
+    e.state.front.reference = value
+    e.state.back.reference = value
+    e.rebind_stencil_func()
+}
+
+fn CommandEncoder.set_blend_constants(mut e: CommandEncoder, c: [f32; 4]) {
+    e.push(Command { op: OP_SET_BLEND_CONSTANT, a: c[0].to_bits(), b: c[1].to_bits(), c: c[2].to_bits(), d: c[3].to_bits() })
+}
+
+// ---------------------------------------------------------------- draws
+
+/// Binds the vertex buffers that changed, with `first_instance` strides added to those that go on by instances.
+priv fn CommandEncoder.rebind_vertex_data(mut e: CommandEncoder, first_instance: u32) {
+    if e.can(PrivateCapabilities.VERTEX_BUFFER_LAYOUT) {
+        let left = e.state.dirty_buffers
+        while left != 0 {
+            let i = left.trailing_zeros()
+            left &= left - 1
+            let b = e.state.vertex_buffers[i.to_u64()]
+            // One that the pipeline does not read, or that the caller has not set, waits.
+            if !b.has_layout || b.buffer == 0 { continue }
+            let more = if b.by_instance { first_instance * b.stride } else { 0 }
+            e.push(Command { op: OP_SET_VERTEX_BUFFER | (i << 8) | (word_of(b.by_instance) << 16), a: b.buffer, b: b.offset + more, c: b.stride })
+            e.state.dirty_buffers &= ~(1 << i)
+        }
+        return
+    }
+    let bound = 0u32
+    for i in 0..e.state.attributes.len() / ATTRIBUTE_WORDS {
+        let at = i * ATTRIBUTE_WORDS
+        let slot = e.state.attributes[at + 2]
+        if e.state.dirty_buffers & (1 << slot) == 0 { continue }
+        let b = e.state.vertex_buffers[slot.to_u64()]
+        if !b.has_layout || b.buffer == 0 { continue }
+        let more = if b.by_instance { first_instance * b.stride } else { 0 }
+        e.push(Command {
+            op: OP_SET_ATTRIBUTE_BUFFER | (e.state.attributes[at] << 8) | (e.state.attributes[at + 5] << 16), a: e.state.attributes[at + 1] + b.offset + more, b: e.state.attributes[at + 3],
+            c: e.state.attributes[at + 4], d: b.buffer, e: b.stride, f: word_of(b.by_instance),
+        })
+        bound |= 1 << slot
+    }
+    e.state.dirty_buffers &= ~bound
+}
+
+@inline priv fn CommandEncoder.prepare_draw(mut e: CommandEncoder, first_instance: u32) {
+    let first = if e.can(PrivateCapabilities.FULLY_FEATURED_INSTANCING) { 0 } else { first_instance }
+    if first != e.state.active_first_instance {
+        e.state.dirty_buffers |= e.state.instance_buffers
+        e.state.active_first_instance = first
+    }
+    if e.state.dirty_buffers != 0 { e.rebind_vertex_data(first) }
+}
+
+@inline(never) fn CommandEncoder.draw(mut e: CommandEncoder, first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32) {
+    e.prepare_draw(first_instance)
+    e.push(Command { op: OP_DRAW | (e.state.topology << 8), a: first_vertex, b: vertex_count, c: first_instance, d: instance_count, e: e.state.first_instance })
+}
+
+@inline(never) fn CommandEncoder.draw_indexed(mut e: CommandEncoder, first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32) {
+    e.prepare_draw(first_instance)
+    e.push(Command {
+        op: OP_DRAW_INDEXED | (e.state.topology << 8) | (e.state.index_type << 16), a: index_count, b: e.state.index_offset + e.state.index_size * first_index, c: base_vertex.to_u32(),
+        d: first_instance, e: instance_count, f: e.state.first_instance,
+    })
+}
+
+fn CommandEncoder.draw_indirect(mut e: CommandEncoder, b: bgpu_hal.Buffer, offset: u64, draw_count: u32) {
+    e.prepare_draw(0)
+    for i in 0..draw_count { e.push(Command { op: OP_DRAW_INDIRECT | (e.state.topology << 8), a: buffer_name(b), b: offset.to_u32() + i * bgpu_hal.dx12.DRAW_ARGS, c: e.state.first_instance }) }
+}
+
+fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, b: bgpu_hal.Buffer, offset: u64, draw_count: u32) {
+    e.prepare_draw(0)
+    for i in 0..draw_count {
+        e.push(Command {
+            op: OP_DRAW_INDEXED_INDIRECT | (e.state.topology << 8) | (e.state.index_type << 16), a: buffer_name(b), b: offset.to_u32() + i * bgpu_hal.dx12.DRAW_INDEXED_ARGS,
+            c: e.state.first_instance,
+        })
+    }
+}
+
+/// OpenGL refuses a dispatch of nothing.
+@inline(never) fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) { if x != 0 && y != 0 && z != 0 { e.push(Command { op: OP_DISPATCH, a: x, b: y, c: z }) } }
+
+@inline(never) fn CommandEncoder.dispatch_workgroups_indirect(mut e: CommandEncoder, b: bgpu_hal.Buffer, offset: u64) {
+    e.push(Command { op: OP_DISPATCH_INDIRECT, a: buffer_name(b), b: offset.to_u32() })
+}

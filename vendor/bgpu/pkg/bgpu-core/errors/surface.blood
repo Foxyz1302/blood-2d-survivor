@@ -1,0 +1,116 @@
+/// Errors of surfaces.
+namespace bgpu_core
+
+/// Why an API could not make a surface.
+@derive(Eq) pub struct BackendError { pub backend: bgpu_types.Backend, pub message: str }
+
+@derive(Eq) pub enum CreateSurfaceError {
+    /// No API of the instance can show anything in the window.
+    FailedForAnyBackend(Vec<BackendError>),
+    MismatchingDisplayHandle,
+    MissingDisplayHandle,
+}
+
+pub fn CreateSurfaceError.text(e: CreateSurfaceError) -> str {
+    match e {
+        .FailedForAnyBackend(errors) => {
+            let each: Vec<str> = [bnaga.rust_debug("${x.backend}: ${x.message}") for x in errors]
+            "Failed to create surface for any enabled backend: {${std.text.join(each, ", ")}}"
+        }
+        .MismatchingDisplayHandle => "The display handle used to create this Instance does not match the one used to create a surface on it",
+        .MissingDisplayHandle => "No `DisplayHandle` is available to create this surface with.  When creating a surface with `create_surface()` you must specify a display handle in `InstanceDescriptor::display`.  Rarely, if you need to create surfaces from different `DisplayHandle`s (ex. different Wayland or X11 connections), you must use `create_surface_unsafe()`.",
+    }
+}
+
+/// Why there is nothing to say of what an adapter can show on a surface.
+@derive(Copy, Eq) pub enum GetSurfaceSupportError {
+    NotSupportedByBackend(bgpu_types.Backend),
+    FailedToRetrieveSurfaceCapabilitiesForAdapter,
+}
+
+pub fn GetSurfaceSupportError.text(e: GetSurfaceSupportError) -> str {
+    match e {
+        .NotSupportedByBackend(b) => "Surface is not supported for the specified backend ${b.to_str()}",
+        .FailedToRetrieveSurfaceCapabilitiesForAdapter => "Failed to retrieve surface capabilities for the specified adapter.",
+    }
+}
+
+pub enum SurfaceError {
+    Invalid,
+    NotConfigured,
+    Device(DeviceError),
+    AlreadyAcquired,
+    NothingToPresent,
+    TextureDestroyed,
+}
+
+pub fn SurfaceError.text(e: SurfaceError) -> str {
+    match e {
+        .Invalid => "Surface is invalid",
+        .NotConfigured => "Surface is not configured for presentation",
+        .Device(d) => d.text(),
+        .AlreadyAcquired => "Surface image is already acquired",
+        .NothingToPresent => "No surface image is currently acquired to present",
+        .TextureDestroyed => "Texture has been destroyed",
+    }
+}
+fn SurfaceError.report(e: SurfaceError, mut r: Report) { r.line(e.text()) }
+pub fn SurfaceError.error_type(e: SurfaceError) -> bgpu_types.ErrorType { match e { .Device(d) => d.error_type(), _ => .Validation } }
+
+pub enum ConfigureSurfaceError {
+    Device(DeviceError),
+    InvalidSurface,
+    InvalidViewFormat { view_: bgpu_types.TextureFormat, format: bgpu_types.TextureFormat },
+    MissingDownlevelFlags(MissingDownlevelFlags),
+    PreviousOutputExists,
+    GpuWaitTimeout,
+    ZeroArea,
+    TooLarge { width: u32, height: u32, max_texture_dimension_2d: u32 },
+    UnsupportedQueueFamily,
+    UnsupportedFormat { requested: bgpu_types.TextureFormat, available: Vec<bgpu_types.TextureFormat> },
+    /// `available` is `SurfaceColorSpaces` bits.
+    UnsupportedColorSpace { requested: bgpu_types.SurfaceColorSpace, format: bgpu_types.TextureFormat, available: u32 },
+    UnsupportedPresentMode { requested: bgpu_types.PresentMode, available: Vec<bgpu_types.PresentMode> },
+    UnsupportedAlphaMode { requested: bgpu_types.CompositeAlphaMode, available: Vec<bgpu_types.CompositeAlphaMode> },
+    /// `TextureUses` bits.
+    UnsupportedUsage { requested: u32, available: u32 },
+}
+
+priv fn listed(names: Vec<str>) -> str { "[${std.text.join(names, ", ")}]" }
+
+pub fn ConfigureSurfaceError.text(e: ConfigureSurfaceError) -> str {
+    match e {
+        .Device(d) => d.text(),
+        .InvalidSurface => "Invalid surface",
+        .InvalidViewFormat { view_, format } => "The view format ${format_debug(view_)} is not compatible with texture format ${format_debug(format)}, only changing srgb-ness is allowed.",
+        .MissingDownlevelFlags(m) => m.text(),
+        .PreviousOutputExists => "The `SurfaceOutput` returned by `get_current_texture` must be dropped before re-configuring via `configure` or  retrieving a new texture via `get_current_texture`.",
+        .GpuWaitTimeout => "Failed to wait for GPU to come idle before reconfiguring the Surface",
+        .ZeroArea => "Both `Surface` width and height must be non-zero. Wait to recreate the `Surface` until the window has non-zero area.",
+        .TooLarge { width, height, max_texture_dimension_2d } => "`Surface` width and height must be within the maximum supported texture size. Requested was ($width, $height), maximum extent for either dimension is $max_texture_dimension_2d.",
+        .UnsupportedQueueFamily => "Surface does not support the adapter's queue family",
+        .UnsupportedFormat { requested, available } => {
+            let names: Vec<str> = [format_debug(f) for f in available]
+            "Requested format ${format_debug(requested)} is not in list of supported formats: ${listed(names)}"
+        }
+        .UnsupportedColorSpace { requested, format, available } => {
+            let spaces = rust_flags("SurfaceColorSpaces", bgpu_types.SurfaceColorSpaces.text(available))
+            "Requested color space ${bnaga.rust_debug("$requested")} is not in the list of color spaces supported for format ${format_debug(format)}: $spaces"
+        }
+        .UnsupportedPresentMode { requested, available } => {
+            let names: Vec<str> = [bnaga.rust_debug("$m") for m in available]
+            "Requested present mode ${bnaga.rust_debug("$requested")} is not in the list of supported present modes: ${listed(names)}"
+        }
+        .UnsupportedAlphaMode { requested, available } => {
+            let names: Vec<str> = [bnaga.rust_debug("$m") for m in available]
+            "Requested alpha mode ${bnaga.rust_debug("$requested")} is not in the list of supported alpha modes: ${listed(names)}"
+        }
+        .UnsupportedUsage { requested, available } => {
+            let wanted = rust_flags("TextureUses", bgpu_types.TextureUses.text(requested))
+            let has = rust_flags("TextureUses", bgpu_types.TextureUses.text(available))
+            "Requested usage $wanted is not in the list of supported usages: $has"
+        }
+    }
+}
+fn ConfigureSurfaceError.report(e: ConfigureSurfaceError, mut r: Report) { r.line(e.text()) }
+pub fn ConfigureSurfaceError.error_type(e: ConfigureSurfaceError) -> bgpu_types.ErrorType { match e { .Device(d) => d.error_type(), _ => .Validation } }

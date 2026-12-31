@@ -1,0 +1,107 @@
+/// Bind groups: what a shader finds at each binding.
+namespace bgpu
+
+/// Part of a buffer. Without a size it goes to the end.
+@derive(Copy) pub struct BufferBinding { pub buffer: Buffer, pub offset: u64 = 0, pub size: Option<u64> = .None }
+
+/// The arrays are for binding arrays.
+@derive(Copy) pub enum BindingResource {
+    Buffer(BufferBinding),
+    BufferArray([BufferBinding]),
+    Sampler(Sampler),
+    SamplerArray([Sampler]),
+    TextureView(TextureView),
+    TextureViewArray([TextureView]),
+    ExternalTexture(ExternalTexture),
+    AccelerationStructure(Tlas),
+    AccelerationStructureArray([Tlas]),
+}
+
+/// All of a buffer, for `BindingResource.BufferArray`.
+pub fn Buffer.as_entire_buffer_binding(b: Buffer) -> BufferBinding { BufferBinding { buffer: b } }
+/// All of a buffer.
+pub fn Buffer.as_entire_binding(b: Buffer) -> BindingResource { .Buffer(BufferBinding { buffer: b }) }
+
+/// What is at one binding of a group.
+@derive(Copy) pub struct BindGroupEntry { pub binding: u32, pub resource: BindingResource }
+
+/// `entries` has one for each binding of the layout, in any order.
+pub struct BindGroupDescriptor { pub label: str = "", pub layout: BindGroupLayout, pub entries: [BindGroupEntry] }
+
+/// `entries` has one for each binding, in any order.
+pub struct BindGroupLayoutDescriptor { pub label: str = "", pub entries: [bgpu_types.BindGroupLayoutEntry] }
+
+/// What [[Device.create_pipeline_layout]] takes.
+pub struct PipelineLayoutDescriptor {
+    pub label: str = ""
+    /// By index. A group that no pipeline uses may be left out.
+    pub bind_group_layouts: [Option<BindGroupLayout>]
+    /// The bytes of immediate data.
+    pub immediate_size: u32 = 0
+}
+
+/// Says what each binding of a group is. Two that say the same are the same.
+pub fn Device.create_bind_group_layout(d: Device, desc: BindGroupLayoutDescriptor) -> BindGroupLayout needs { Gpu, std.Log } {
+    let id = d.core.create_bind_group_layout(bgpu_core.BindGroupLayoutDescriptor { label: desc.label, entries: desc.entries })
+    d.check()
+    BindGroupLayout { id }
+}
+
+/// Says which groups the pipelines that have it use.
+pub fn Device.create_pipeline_layout(d: Device, desc: PipelineLayoutDescriptor) -> PipelineLayout needs { Gpu, std.Log } {
+    let ids: Vec<Option<bgpu_core.BindGroupLayoutId>> = []
+    for l in desc.bind_group_layouts { ids.push(if l is .Some(x) { .Some(x.id) } else { .None }) }
+    let id = d.core.create_pipeline_layout(bgpu_core.PipelineLayoutDescriptor { label: desc.label, bind_group_layouts: ids, immediate_size: desc.immediate_size })
+    d.check()
+    PipelineLayout { id }
+}
+
+priv fn core_binding(b: BufferBinding) -> bgpu_core.BufferBinding { bgpu_core.BufferBinding { buffer: b.buffer.id, offset: b.offset, size: b.size } }
+
+/// The lists of the entries that are arrays, one for each kind.
+priv struct Lists { buffers: Vec<bgpu_core.BufferBinding> = [], samplers: Vec<bgpu_core.SamplerId> = [], views: Vec<bgpu_core.TextureViewId> = [], structures: Vec<bgpu_core.TlasId> = [] }
+
+/// Puts something at each binding of a layout.
+pub fn Device.create_bind_group(d: Device, desc: BindGroupDescriptor) -> BindGroup needs { Gpu, std.Log } {
+    let lists = Lists {}
+    for e in desc.entries {
+        match e.resource {
+            .BufferArray(all) => for b in all { lists.buffers.push(core_binding(b)) },
+            .SamplerArray(all) => for s in all { lists.samplers.push(s.id) },
+            .TextureViewArray(all) => for v in all { lists.views.push(v.id) },
+            .AccelerationStructureArray(all) => for t in all { lists.structures.push(t.id) },
+            _ => (),
+        }
+    }
+    let (buffers, samplers, views, structures): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let entries: Vec<bgpu_core.BindGroupEntry> = Vec.with_capacity(desc.entries.len())
+    for e in desc.entries {
+        let resource: bgpu_core.BindingResource = match e.resource {
+            .Buffer(b) => .Buffer(core_binding(b)),
+            .BufferArray(all) => {
+                buffers += all.len()
+                .BufferArray(lists.buffers[buffers - all.len()..buffers])
+            }
+            .Sampler(s) => .Sampler(s.id),
+            .SamplerArray(all) => {
+                samplers += all.len()
+                .SamplerArray(lists.samplers[samplers - all.len()..samplers])
+            }
+            .TextureView(v) => .TextureView(v.id),
+            .TextureViewArray(all) => {
+                views += all.len()
+                .TextureViewArray(lists.views[views - all.len()..views])
+            }
+            .ExternalTexture(t) => .ExternalTexture(t.id),
+            .AccelerationStructure(t) => .AccelerationStructure(t.id),
+            .AccelerationStructureArray(all) => {
+                structures += all.len()
+                .AccelerationStructureArray(lists.structures[structures - all.len()..structures])
+            }
+        }
+        entries.push(bgpu_core.BindGroupEntry { binding: e.binding, resource })
+    }
+    let id = d.core.create_bind_group(bgpu_core.BindGroupDescriptor { label: desc.label, layout: desc.layout.id, entries })
+    d.check()
+    BindGroup { id }
+}

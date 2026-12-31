@@ -1,0 +1,206 @@
+/// A command buffer as it is made, until it is submitted.
+namespace bgpu_core
+
+/// What a tape comes to. Its memory is used again: [[State.spare_works]]. It is large and goes through many hands, so it
+/// stays in a box.
+struct Work {
+    /// The encoder of the hal, by its place in [[Gear.encoders]], and what it recorded, in the order it is to run.
+    encoder: u32 = 0
+    list: Vec<bgpu_hal.CommandBuffer> = []
+    /// It is recording another one.
+    is_open: bool = false
+    label: str = ""
+    /// Clears that are due and barriers from what was before are only known when it is submitted.
+    buffers: BufferTracker
+    textures: TextureTracker
+    buffer_inits: Vec<BufferInitAction> = []
+    memory: TextureMemoryActions = TextureMemoryActions {}
+    /// The queries it writes, by query set.
+    query_writes: Vec<QueryWrites> = []
+    resolves: Vec<DeferredResolve> = []
+    /// What it needs, each once.
+    held: Vec<Held>
+    /// What it needs until it has run.
+    temps: Vec<Temp> = []
+    /// The buffers that the indirect draws of its passes take their arguments from, and those of what to check.
+    draw_buffers: Vec<DrawBuffer> = []
+    draw_metadata: Vec<DrawBuffer> = []
+    /// What it does with acceleration structures.
+    rays: Vec<RayAction> = []
+    built: Vec<PlannedBuild> = []
+    debug_depth: u32 = 0
+    /// Barriers on their way to the hal.
+    buffer_barriers: Vec<bgpu_hal.BufferBarrier> = []
+    texture_barriers: Vec<bgpu_hal.TextureBarrier> = []
+}
+
+struct QueryWrites { set: u32, written: IndexSet }
+
+/// Results of queries of which some may never have been written. Which ones is known when it is submitted.
+struct DeferredResolve {
+    set: u32
+    /// Those written before it in the same command buffer.
+    written: IndexSet
+    start: u32
+    end: u32
+    buffer: u32
+    offset: u64
+    stride: u64
+    /// Where in [[Work.list]] it goes.
+    position: u64
+}
+
+struct CommandBuffer {
+    label: str = ""
+    work: Option<Vec<Work>> = .None
+    /// Why there is nothing to submit.
+    error: Option<CommandEncoderError> = .None
+    /// What to map once it is submitted.
+    maps: Vec<DeferredMap> = []
+    /// The commands, for a trace: see [[State.trace_tape]].
+    trace: str = ""
+}
+
+fn State.new_work(mut s: State, encoder: u32, move label: str) -> Vec<Work> {
+    let w = s.spare_works.try_pop() ?? [Work { buffers: BufferTracker.new(s.facts.ordered_buffer_uses), textures: TextureTracker.new(s.facts.ordered_texture_uses), held: no_held() }]
+    w[0].encoder = encoder
+    w[0].label = move label
+    w[0].held = s.new_held()
+    w[0].buffers.reserve(s.buffers.size())
+    w[0].textures.reserve(s.textures.size())
+    // Whatever is held by this one is marked with this number.
+    s.mark += 1
+    w
+}
+
+/// Puts back what is left once the list and what is held have gone elsewhere.
+fn State.recycle_work(mut s: State, move w: Vec<Work>) {
+    w[0].clear()
+    s.spare_works.push(move w)
+}
+
+priv fn Work.clear(mut w: Work) {
+    w.buffers.clear()
+    w.textures.clear()
+    w.list = []
+    w.buffer_inits.clear()
+    w.memory.actions.clear()
+    w.memory.discards.clear()
+    w.query_writes.clear()
+    w.resolves.clear()
+    w.debug_depth = 0
+    w.rays.clear()
+    w.built.clear()
+    w.buffer_barriers.clear()
+    w.texture_barriers.clear()
+}
+
+/// Gets rid of a command buffer that will not run.
+fn discard_work(mut s: State, mut g: Gear, move w: Vec<Work>) needs { bgpu_hal.Gpu } {
+    let e = w[0].encoder.to_u64()
+    if w[0].is_open { g.encoders[e].discard_encoding() }
+    w[0].is_open = false
+    g.encoders[e].reset_all(w[0].list)
+    s.idle_encoders.push(w[0].encoder)
+    let temps = w[0].take_temps()
+    let held = std.mem.replace(mut w[0].held, no_held())
+    s.recycle_work(move w)
+    for t in move temps { t.destroy(mut s, mut g) }
+    release_held(mut s, mut g, move held)
+}
+
+/// What goes when it has run, or if it never does.
+fn Work.take_temps(mut w: Work) -> Vec<Temp> {
+    for b in w.draw_buffers { w.temps.push(.Draws(b)) }
+    for b in w.draw_metadata { w.temps.push(.Draws(b)) }
+    w.draw_buffers.clear()
+    w.draw_metadata.clear()
+    std.mem.replace(mut w.temps, [])
+}
+
+fn free_command_buffer(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let c = s.command_buffers.remove(i, CommandBuffer {})
+    let CommandBuffer { work, .. } = move c
+    if move work is .Some(w) { discard_work(mut s, mut g, move w) }
+}
+
+fn Work.open(mut w: Work, mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    if w.is_open { return }
+    try { g.encoders[w.encoder.to_u64()].begin_encoding(s.label(w.label))? } catch { e => fail s.hal_error(e) }
+    w.is_open = true
+}
+
+/// Starts another command buffer of the hal.
+fn Work.open_new(mut w: Work, mut s: State, mut g: Gear, label: view str) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    try { g.encoders[w.encoder.to_u64()].begin_encoding(s.label(label))? } catch { e => fail s.hal_error(e) }
+    w.is_open = true
+}
+
+/// Ends the one that is recording, and puts it at `at` in the list.
+fn Work.close_at(mut w: Work, mut s: State, mut g: Gear, at: u64) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    w.is_open = false
+    let made = try { g.encoders[w.encoder.to_u64()].end_encoding()? } catch { e => fail s.hal_error(e) }
+    insert_at(mut w.list, at, made)
+}
+
+/// Ends the one that is recording, if any.
+fn Work.close(mut w: Work, mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } { if w.is_open { w.close_at(mut s, mut g, w.list.len())? } }
+
+/// Records a barrier for a buffer, if it takes one.
+fn Work.use_buffer(mut w: Work, s: State, mut g: Gear, i: u32, state: u16) needs { bgpu_hal.Gpu } {
+    if w.buffers.set_single(i, state) is .Some(b) { g.encoders[w.encoder.to_u64()].transition_buffers([s.hal_buffer_barrier(b)]) }
+}
+
+/// Records what the trackers found necessary.
+fn Work.flush_barriers(mut w: Work, s: State, mut g: Gear) needs { bgpu_hal.Gpu } {
+    record_barriers(s, mut g, w.encoder.to_u64(), mut w.buffers.barriers, mut w.textures.barriers, mut w.buffer_barriers, mut w.texture_barriers)
+}
+
+/// Records barriers and takes them off their lists. The last two only lend their memory.
+fn record_barriers(
+    s: State, mut g: Gear, e: u64, mut buffers: Vec<BufferBarrier>, mut textures: Vec<TextureBarrier>, mut hal_buffers: Vec<bgpu_hal.BufferBarrier>, mut hal_textures: Vec<bgpu_hal.TextureBarrier>,
+) needs { bgpu_hal.Gpu } {
+    if !buffers.is_empty() {
+        hal_buffers.clear()
+        for b in buffers { hal_buffers.push(s.hal_buffer_barrier(b)) }
+        buffers.clear()
+        g.encoders[e].transition_buffers(hal_buffers)
+    }
+    if !textures.is_empty() {
+        hal_textures.clear()
+        for t in textures { hal_textures.push(s.hal_texture_barrier(t)) }
+        textures.clear()
+        g.encoders[e].transition_textures(hal_textures)
+    }
+}
+
+fn State.hal_texture_barrier(s: State, b: TextureBarrier) -> bgpu_hal.TextureBarrier {
+    let mips = b.selector.mips
+    let layers = b.selector.layers
+    let range = bgpu_types.ImageSubresourceRange {
+        base_mip_level: mips.start, mip_level_count: .Some(mips.end - mips.start), base_array_layer: layers.start, array_layer_count: .Some(layers.end - layers.start),
+    }
+    bgpu_hal.TextureBarrier { texture: s.textures.items[b.index.to_u64()].raw, range, usage: bgpu_hal.StateTransition { from: b.from, to: b.to } }
+}
+
+/// Notes what a command does to the contents of a buffer.
+fn Work.note_init(mut w: Work, s: State, i: u32, start: u64, end: u64, kind: MemoryInitKind) {
+    let action = BufferInitAction { index: i, range: bgpu_hal.MemoryRange { start, end }, kind }
+    if s.buffers.items[i.to_u64()].init.check_action(action) is .Some(a) { w.buffer_inits.push(a) }
+}
+
+/// The queries of a set that were written so far.
+fn Work.queries_of(w: Work, set: u32) -> Option<u64> {
+    for i in 0..w.query_writes.len() { if w.query_writes[i].set == set { return .Some(i) } }
+    .None
+}
+
+fn Work.note_query(mut w: Work, set: u32, query: u32) {
+    if w.queries_of(set) is .Some(i) {
+        w.query_writes[i].written.insert(query)
+        return
+    }
+    let written = IndexSet {}
+    written.insert(query)
+    w.query_writes.push(QueryWrites { set, written: move written })
+}

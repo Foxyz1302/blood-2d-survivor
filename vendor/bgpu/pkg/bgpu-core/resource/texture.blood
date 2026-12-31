@@ -1,0 +1,244 @@
+/// Textures.
+namespace bgpu_core
+
+struct Texture {
+    raw: bgpu_hal.Texture = bgpu_hal.Texture {}
+    /// Set if it belongs to a surface: it is only shown or given back, never destroyed.
+    surface: Option<bgpu_hal.SurfaceTexture> = .None
+    desc: bgpu_types.TextureDescriptor
+    features: bgpu_types.TextureFormatFeatures = bgpu_types.TextureFormatFeatures { allowed_usages: 0, flags: 0 }
+    init: TextureInitTracker = TextureInitTracker.new(0, 0)
+    clear: ClearMode = ClearMode.None
+    /// The dimension that bindings must view it with, on a device that needs to know beforehand.
+    binding_dimension: Option<bgpu_types.TextureViewDimension> = .None
+    /// What was made from it, some of which may be gone.
+    views: Vec<WeakRef> = []
+    groups: Vec<WeakRef> = []
+    /// A write that waits for the next submission is to it.
+    is_pending: bool = false
+}
+
+/// How to fill a texture with zeros.
+enum ClearMode {
+    /// With copies from the buffer of zeros.
+    BufferCopy,
+    /// With render passes that do nothing else. There is a view for each layer and plane of each mip level, in that order.
+    RenderPass { views: Vec<bgpu_hal.TextureView>, is_color: bool },
+    None,
+}
+
+fn Texture.blank() -> Texture {
+    Texture { desc: bgpu_types.TextureDescriptor { size: bgpu_types.Extent3d {}, mip_level_count: 0, sample_count: 0, dimension: .D2, format: .R8Unorm, usage: 0 } }
+}
+
+fn Texture.extent(t: Texture) -> TextureExtent { TextureExtent { mips: t.desc.mip_level_count, layers: t.desc.array_layer_count() } }
+
+fn State.texture_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .Texture, label: s.textures.items[i.to_u64()].desc.label.clone() } }
+
+fn State.check_texture_usage(s: State, i: u32, expected: u32) fails { MissingTextureUsage } {
+    let actual = s.textures.items[i.to_u64()].desc.usage
+    if actual & expected != expected { fail MissingTextureUsage { res: s.texture_ident(i), actual, expected } }
+}
+
+/// What a format can do on this device: what WebGPU promises, or what the adapter has if the device was told to use that.
+fn State.describe_format(s: State, format: bgpu_types.TextureFormat) -> bgpu_types.TextureFormatFeatures needs { bgpu_hal.Gpu } fails { MissingFeatures } {
+    if s.lacks(format.required_features()) is .Some(m) { fail m }
+    let from_adapter = s.facts.features.contains(bgpu_types.Features.TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    let promises = s.facts.downlevel & bgpu_types.DownlevelFlags.WEBGPU_TEXTURE_FORMAT_SUPPORT != 0
+    if !from_adapter && promises { return format.guaranteed_format_features(s.facts.features) }
+    let f = format_features_of(s.facts.adapter, format)
+    if format is .R32Float | .Rg32Float | .Rgba32Float && !s.facts.features.contains(bgpu_types.Features.FLOAT32_FILTERABLE) {
+        f.flags = f.flags & ~bgpu_types.TextureFormatFeatureFlags.FILTERABLE
+    }
+    f
+}
+
+/// The sample counts that WebGPU promises for a format, and those that the adapter has.
+fn State.sample_counts(s: State, format: bgpu_types.TextureFormat) -> (Vec<u32>, Vec<u32>) needs { bgpu_hal.Gpu } {
+    let promised = format.guaranteed_format_features(s.facts.features).flags
+    let has = format_features_of(s.facts.adapter, format).flags
+    (bgpu_types.TextureFormatFeatureFlags.supported_sample_counts(promised), bgpu_types.TextureFormatFeatureFlags.supported_sample_counts(has))
+}
+
+pub fn Device.create_texture(d: Device, desc: bgpu_types.TextureDescriptor) -> TextureId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> TextureId {
+        let i = add_texture(mut l.state[0], mut l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_texture(i, desc) }
+        TextureId { at: l.state[0].textures.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+/// Whether a texture could be made like this. The error does not go to an error scope.
+pub fn Device.validate_texture_descriptor(d: Device, desc: bgpu_types.TextureDescriptor) needs { bgpu_hal.Gpu } fails { CreateTextureError } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { let _ = check_texture(l.state[0], desc)? })
+}
+
+fn add_texture(mut s: State, mut g: Gear, desc: bgpu_types.TextureDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    try { build_texture(mut s, g, desc)? } catch { e => {
+        s.handle_error(ErrorSource.CreateTexture(move e), desc.label, "Device::create_texture")
+        s.textures.insert(Texture { desc: desc.clone() }, false)
+    } }
+}
+
+fn build_texture(mut s: State, g: Gear, desc: bgpu_types.TextureDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreateTextureError } {
+    let (features, view_formats) = check_texture(s, desc)?
+    let usage = map_texture_usage_for_texture(desc, features)
+    let binding_dimension = s.binding_dimension_of(desc)
+    let raw = try { g.hal.create_texture(bgpu_hal.TextureDescriptor {
+        label: s.label(desc.label),
+        size: desc.size,
+        mip_level_count: desc.mip_level_count,
+        sample_count: desc.sample_count,
+        dimension: desc.dimension,
+        format: desc.format,
+        usage,
+        texture_binding_view_dimension: binding_dimension,
+        view_formats,
+    })? } catch { e => fail CreateTextureError.Device(s.hal_error_unless_oom(e)) }
+
+    let clear = ClearMode.BufferCopy
+    let depth_stencil = bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE
+    if usage & depth_stencil == depth_stencil || (usage & bgpu_types.TextureUses.COLOR_TARGET != 0 && desc.dimension is .D2) {
+        let is_color = !desc.format.is_depth_stencil_format()
+        let views = try { clear_views(g, raw, desc, if is_color { bgpu_types.TextureUses.COLOR_TARGET } else { depth_stencil }, s.label("(wgpu internal) clear texture view"))? } catch { e => {
+            g.hal.destroy_texture(raw)
+            fail CreateTextureError.Device(s.hal_error(e))
+        } }
+        clear = ClearMode.RenderPass { views: move views, is_color }
+    }
+    let layers = desc.array_layer_count()
+    let i = s.textures.insert(Texture {
+        raw, desc: desc.clone(), features, init: TextureInitTracker.new(desc.mip_level_count, layers), clear: move clear, binding_dimension,
+    }, true)
+    s.texture_uses.insert(i, TextureExtent { mips: desc.mip_level_count, layers }, bgpu_types.TextureUses.UNINITIALIZED)
+    i
+}
+
+/// Makes a texture of one of the hal. There is no way to fill it with zeros.
+fn adopt_texture(mut s: State, g: Gear, raw: bgpu_hal.Texture, desc: bgpu_types.TextureDescriptor, initial_state: u32, is_written: bool) -> u32 needs { bgpu_hal.Gpu } {
+    let checked = move try {
+        if !s.valid { fail CreateTextureError.Device(.Lost) }
+        try { s.describe_format(desc.format)? } catch { m => fail CreateTextureError.MissingFeatures(desc.format, m) }
+    }
+    g.hal.add_raw_texture(raw)
+    match move checked {
+        .Ok(features) => {
+            let extent = TextureExtent { mips: desc.mip_level_count, layers: desc.array_layer_count() }
+            let t = Texture { raw, desc: desc.clone(), features, init: TextureInitTracker.new(extent.mips, extent.layers), binding_dimension: s.binding_dimension_of(desc) }
+            if is_written { t.mark_written() }
+            let i = s.textures.insert(move t, true)
+            s.texture_uses.insert(i, extent, initial_state)
+            i
+        }
+        .Err(e) => {
+            g.hal.destroy_texture(raw)
+            s.handle_error(ErrorSource.CreateTexture(move e), desc.label, "Device::create_texture_from_hal")
+            s.textures.insert(Texture { desc: desc.clone() }, false)
+        }
+    }
+}
+
+/// Takes all of it as written.
+fn Texture.mark_written(mut t: Texture) {
+    let changed: Vec<bgpu_hal.IndexRange> = []
+    for mip in 0..t.desc.mip_level_count { t.init.drain(mut changed, mip, bgpu_hal.IndexRange { start: 0, end: t.desc.array_layer_count() }) }
+}
+
+/// The dimension that bindings must view a texture with, on a device that needs to know beforehand.
+priv fn State.binding_dimension_of(s: State, desc: bgpu_types.TextureDescriptor) -> Option<bgpu_types.TextureViewDimension> {
+    if s.facts.downlevel & bgpu_types.DownlevelFlags.ARBITRARY_BINDING_VIEW_DIMENSIONS != 0 { return .None }
+    .Some(desc.texture_binding_view_dimension ?? desc.default_view_dimension())
+}
+
+/// The aspects that are cleared apart from each other.
+fn clear_aspects(format: bgpu_types.TextureFormat) -> Vec<bgpu_types.TextureAspect> {
+    let .Some(planes) = format.planes() else { return [.All] }
+    let out: Vec<bgpu_types.TextureAspect> = []
+    for p in 0..planes { out.push(bgpu_types.TextureAspect.from_plane(p) ?? .All) }
+    out
+}
+
+priv fn clear_views(g: Gear, raw: bgpu_hal.Texture, desc: bgpu_types.TextureDescriptor, usage: u32, label: Option<view str>) -> Vec<bgpu_hal.TextureView> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let aspects = clear_aspects(desc.format)
+    let out: Vec<bgpu_hal.TextureView> = Vec.with_capacity(desc.mip_level_count.to_u64() * desc.size.depth_or_array_layers.to_u64() * aspects.len())
+    for mip in 0..desc.mip_level_count {
+        for layer in 0..desc.size.depth_or_array_layers {
+            for aspect in aspects {
+                let range = bgpu_types.ImageSubresourceRange { aspect, base_mip_level: mip, mip_level_count: .Some(1), base_array_layer: layer, array_layer_count: .Some(1) }
+                let format = desc.format.aspect_specific_format(aspect) ?? desc.format
+                out.push(try { g.hal.create_texture_view(raw, bgpu_hal.TextureViewDescriptor { label, format, usage, range })? } catch { e => {
+                    for v in out { g.hal.destroy_texture_view(v) }
+                    fail e
+                } })
+            }
+        }
+    }
+    out
+}
+
+pub fn Device.texture_descriptor(d: Device, id: TextureId) -> Option<bgpu_types.TextureDescriptor> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_types.TextureDescriptor> {
+        let .Some(i) = l.state[0].texture_at(id) else { return .None }
+        .Some(l.state[0].textures.items[i.to_u64()].desc.clone())
+    })
+}
+
+fn State.texture_at(s: State, id: TextureId) -> Option<u32> { s.textures.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_texture(d: Device, id: TextureId) needs { bgpu_hal.Gpu } { d.drop_resource(.Texture, id.at) }
+
+/// Takes a texture away at once, whoever needs it.
+pub fn Device.destroy_texture(d: Device, id: TextureId) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].texture_at(id) else {
+            l.state[0].report_bad_id(l.gear[0], .Texture, id.at, "Texture::destroy")
+            return
+        }
+        if l.state[0].trace.is_on { l.state[0].trace_one("DestroyTexture", id.at) }
+        discard_texture(mut l.state[0], mut l.gear[0], i)
+    })
+}
+
+/// Forgets what was written to a texture: it is all zeros for whoever reads it next. They are only written if somebody does.
+pub fn Device.mark_texture_uninitialized(d: Device, id: TextureId) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].texture_at(id) else {
+            l.state[0].report_bad_id(l.gear[0], .Texture, id.at, "Texture::mark_uninitialized")
+            return
+        }
+        let extent = l.state[0].textures.items[i.to_u64()].extent()
+        l.state[0].textures.items[i.to_u64()].init = TextureInitTracker.new(extent.mips, extent.layers)
+    })
+}
+
+fn discard_texture(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if !s.textures.is_usable(i) { return }
+    s.textures.slots[i.to_u64()].destroyed = true
+    s.destroys += 1
+    let temp = take_texture(mut s, i)
+    if s.textures.items[i.to_u64()].is_pending { s.pending.temps.push(move temp) } else { s.destroy_after(mut g, s.textures.slots[i.to_u64()].last_use, move temp) }
+}
+
+/// The hal's part of a texture, which has none after this.
+priv fn take_texture(mut s: State, i: u32) -> Temp {
+    let no_clear = ClearMode.None
+    let mode = std.mem.replace(mut s.textures.items[i.to_u64()].clear, move no_clear)
+    let clear_views: Vec<bgpu_hal.TextureView> = match move mode { .RenderPass { views, .. } => move views, .BufferCopy | .None => [] }
+    Temp.Texture {
+        is_ours: s.textures.items[i.to_u64()].surface is .None,
+        raw: s.textures.items[i.to_u64()].raw,
+        clear_views: move clear_views,
+        views: std.mem.take(mut s.textures.items[i.to_u64()].views),
+        groups: std.mem.take(mut s.textures.items[i.to_u64()].groups),
+    }
+}
+
+/// Takes a texture that nothing needs out of its table.
+fn free_texture(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if s.textures.is_valid(i) { s.texture_uses.remove(i) }
+    if s.textures.is_usable(i) {
+        let temp = take_texture(mut s, i)
+        temp.destroy(mut s, mut g)
+    }
+    let _ = s.textures.remove(i, Texture.blank())
+}

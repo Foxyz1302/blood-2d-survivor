@@ -1,0 +1,161 @@
+/// More of naga's `tests/naga/validation.rs`: types, locals and entry points built by hand.
+namespace bnaga
+
+priv fn naga_held(of: u32) -> str {
+    let m = Module {}
+    let word = m.types.insert(.None, .Scalar(U32), Span {})
+    let array = m.types.insert(.None, .Array { base: word, size: .Constant(10), stride: 4 }, Span {})
+    let start = m.types.members.len()
+    m.types.members.push(StructMember { name: .Some("m"), ty: word, binding: .None, offset: 0 })
+    let record = m.types.insert(.Some("S"), .Struct { members: Run { start: start.to_u32(), len: 1 }, span: 4 }, Span {})
+    let base = if of == 0 { record } else if of == 1 { array } else { word }
+    let _ = m.types.insert(.None, .BindingArray { base, size: .Dynamic }, Span {})
+    try {
+        let _ = validate(m, ValidationOptions {})?
+        ""
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+test "binding_arrays_hold_structs_but_not_arrays_or_scalars" {
+    assert naga_held(0) == ""
+    assert naga_held(1) != ""
+    assert naga_held(2) != ""
+}
+
+priv fn naga_override_array(mut m: Module) -> TypeId {
+    let word = m.types.insert(.None, .Scalar(U32), Span {})
+    m.overrides.push(Override { name: .Some("len"), id: .None, ty: word, init: .None })
+    m.types.insert(.None, .Array { base: word, size: .Pending(OverrideId { ix: 0 }), stride: 4 }, Span {})
+}
+
+priv fn naga_runtime_array(mut m: Module) -> TypeId {
+    let word = m.types.insert(.None, .Scalar(U32), Span {})
+    m.types.insert(.None, .Array { base: word, size: .Dynamic, stride: 4 }, Span {})
+}
+
+/// Validates `f` with a local `x` of type `of` that starts as `init`, and requires it to be refused
+/// for the type of that local.
+priv fn naga_bad_local(mut m: Module, move f: Function, of: TypeId, init: ExprId) -> bool {
+    f.locals.push(LocalVariable { name: .Some("x"), ty: of, init: .Some(init) })
+    m.functions.push(f)
+    try {
+        let _ = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+        false
+    } catch { e => {
+        let all = std.text.join(e.chain, ": ")
+        all.contains("Local variable [0] 'x' is invalid") && all.contains("can't be stored in a local variable")
+    } }
+}
+
+priv fn naga_zero_local(mut m: Module, of: TypeId) -> bool {
+    let f = Function {}
+    let zero = f.exprs.push(.ZeroValue(of), Span {})
+    naga_bad_local(mut m, move f, of, zero)
+}
+
+test "invalid_local_var_override_sized_array" {
+    let m = Module {}
+    let array = naga_override_array(mut m)
+    m.globals.push(GlobalVariable { name: .Some("arr"), space: .WorkGroup, binding: .None, ty: array, init: .None, memory: 0 })
+    let f = Function {}
+    let pointer = f.exprs.push(.GlobalVariable(GlobalId { ix: 0 }), Span {})
+    let load = f.exprs.push(.Load { pointer }, Span {})
+    assert naga_bad_local(mut m, move f, array, load)
+}
+
+test "invalid_zero_value_runtime_array" {
+    let m = Module {}
+    let array = naga_runtime_array(mut m)
+    assert naga_zero_local(mut m, array)
+}
+
+test "invalid_zero_value_override_array" {
+    let m = Module {}
+    let array = naga_override_array(mut m)
+    assert naga_zero_local(mut m, array)
+}
+
+test "invalid_zero_value_texture" {
+    let m = Module {}
+    let texture = m.types.insert(.None, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } }, Span {})
+    assert naga_zero_local(mut m, texture)
+}
+
+test "invalid_constructor_runtime_array" {
+    let m = Module {}
+    let array = naga_runtime_array(mut m)
+    let f = Function {}
+    let parts: Vec<ExprId> = []
+    for i in 0..3u32 { parts.push(f.exprs.push(.Literal(.U32(i)), Span {})) }
+    let components = f.exprs.list(parts)
+    let made = f.exprs.push(.Compose { ty: array, components }, Span {})
+    assert naga_bad_local(mut m, move f, array, made)
+}
+
+test "invalid_constructor_unsized_struct" {
+    let m = Module {}
+    let array = naga_runtime_array(mut m)
+    let start = m.types.members.len()
+    m.types.members.push(StructMember { name: .Some("data"), ty: array, binding: .None, offset: 0 })
+    let unsized = m.types.insert(.Some("Unsized"), .Struct { members: Run { start: start.to_u32(), len: 1 }, span: 4 }, Span {})
+    assert naga_zero_local(mut m, unsized)
+}
+
+priv fn naga_entry(name: str, stage: ShaderStage, move function: Function) -> EntryPoint {
+    let size: u32 = if stage is .Compute { 1 } else { 0 }
+    EntryPoint {
+        name: name.clone(), stage, early_depth_test: .None, workgroup_size: WorkgroupSize { x: size, y: size, z: size },
+        workgroup_overrides: .None, function, mesh_info: .None, task_payload: .None, incoming_ray_payload: .None,
+    }
+}
+
+priv fn naga_refusal(m: Module) -> str {
+    try {
+        let _ = validate(m, ValidationOptions {})?
+        ""
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+test "unexpected_task_payload" {
+    let m = Module {}
+    let word = m.types.insert(.None, .Scalar(U32), Span { start: 0, end: 1 })
+    m.globals.push(GlobalVariable { name: .Some("task_payload"), space: .TaskPayload, binding: .None, ty: word, init: .None, memory: 0, span: Span { start: 1, end: 2 } })
+    let e = naga_entry("main", .Compute, Function {})
+    e.task_payload = .Some(GlobalId { ix: 0 })
+    m.entry_points.push(e)
+    try {
+        let _ = validate(m, ValidationOptions { capabilities: CAP_MESH_SHADER })?
+        assert false
+    } catch { why => {
+        assert std.text.join(why.chain, ": ").contains("Non mesh/task shader entry point cannot have task payload attribute")
+        assert why.labels.len() == 1 && why.labels[0].span == (Span { start: 1, end: 2 })
+    } }
+}
+
+test "entry_points_distinguished_by_stage" {
+    let m = Module {}
+    let position = m.types.insert(.None, .Vector { size: .Quad, scalar: F32 }, Span {})
+    let vertex = Function { result: .Some(FunctionResult { ty: position, binding: .Some(.BuiltIn(.Position { invariant: false })) }) }
+    let zero = vertex.exprs.push(.ZeroValue(position), Span {})
+    vertex.body.stmts.push(.Return { value: .Some(zero) })
+    vertex.body.spans.push(Span {})
+    vertex.body.lists.push(0)
+    vertex.body.root = Run { start: 0, len: 1 }
+    m.entry_points.push(naga_entry("non_unique_name", .Vertex, move vertex))
+    m.entry_points.push(naga_entry("non_unique_name", .Compute, Function {}))
+    assert naga_refusal(m) == ""
+}
+
+test "entry_points_share_name" {
+    let m = Module {}
+    m.entry_points.push(naga_entry("non_unique_name", .Compute, Function {}))
+    m.entry_points.push(naga_entry("non_unique_name", .Compute, Function {}))
+    assert naga_refusal(m).contains("Multiple conflicting entry points")
+}
+
+test "functions_share_name" {
+    let m = Module {}
+    m.functions.push(Function { name: .Some("non_unique_name") })
+    m.functions.push(Function { name: .Some("non_unique_name") })
+    assert naga_refusal(m) == ""
+}

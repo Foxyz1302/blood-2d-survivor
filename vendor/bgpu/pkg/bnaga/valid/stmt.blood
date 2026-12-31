@@ -1,0 +1,751 @@
+/// Statements and functions.
+namespace bnaga
+
+/// The jumps a block may end in.
+@derive(Copy)
+priv struct Jumps { returns: bool = false, breaks: bool = false, continues: bool = false }
+
+priv fn scope_type(m: Module, s: Scope, e: ExprId) -> TypeInner { m.types.resolve(s.info.types[e.ix.to_u64()]) }
+
+/// The type of `e`, which has to have been evaluated by now.
+priv fn ready(c: Checker, f: Function, s: Scope, e: ExprId) -> Resolution fails { ValidationError } {
+    if !c.in_scope[e.ix.to_u64()] {
+        fail because(
+            invalid("Expression [${e.ix}] is invalid"),
+            invalid_expr(f.exprs, e, "Used by a statement before it was introduced into the scope by any of the dominating blocks"),
+        )
+    }
+    s.info.types[e.ix.to_u64()]
+}
+
+priv fn ready_inner(c: Checker, m: Module, f: Function, s: Scope, e: ExprId) -> TypeInner fails { ValidationError } {
+    m.types.resolve(ready(c, f, s, e)?)
+}
+
+/// Brings `e` into scope until the block ends.
+priv fn emit(mut c: Checker, f: Function, e: ExprId) fails { ValidationError } {
+    if c.in_scope[e.ix.to_u64()] { fail invalid_expr(f.exprs, e, "Expression [${e.ix}] can't be introduced - it's already in scope") }
+    c.in_scope[e.ix.to_u64()] = true
+    c.emitted.push(e)
+}
+
+/// Ends the scope of what was emitted after the first `base`.
+priv fn leave(mut c: Checker, base: u64) {
+    for i in base..c.emitted.len() { c.in_scope[c.emitted[i].ix.to_u64()] = false }
+    c.emitted.truncate(base)
+}
+
+/// Marks the result `e` as set. Answers whether it was already.
+priv fn visited_before(mut c: Checker, e: ExprId) -> bool {
+    let first = c.unset[e.ix.to_u64()]
+    c.unset[e.ix.to_u64()] = false
+    !first
+}
+
+/// Whether `x` is the result of a statement, which no `Emit` may cover.
+priv fn is_result(x: Expr) -> bool {
+    x is .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .RayQueryProceedResult | .SubgroupBallotResult | .SubgroupOperationResult { .. }
+}
+
+/// Checks a block. Answers the stages that can run it.
+priv fn check_block(mut c: Checker, m: Module, f: Function, s: Scope, block: Run, jumps: Jumps) -> u16 fails { ValidationError } {
+    let base = c.emitted.len()
+    let stages = check_stmts(mut c, m, f, s, block, jumps)?
+    leave(mut c, base)
+    stages
+}
+
+/// [[check_block]], leaving what it emits in scope.
+priv fn check_stmts(mut c: Checker, m: Module, f: Function, s: Scope, block: Run, jumps: Jumps) -> u16 fails { ValidationError } {
+    let stages = STAGE_ALL
+    for k in block.start.to_u64()..(block.start + block.len).to_u64() {
+        let i = f.body.lists[k].to_u64()
+        stages &= check_stmt(mut c, m, f, s, f.body.stmts[i], f.body.spans[i], jumps)?
+    }
+    stages
+}
+
+priv fn is_bool(i: TypeInner) -> bool { i is .Scalar(k) && k.kind is .Bool }
+
+/// Where the first statement of `block` is.
+priv fn block_span(f: Function, block: Run) -> Span {
+    if block.len == 0 { Span {} } else { f.body.spans[f.body.lists[block.start.to_u64()].to_u64()] }
+}
+
+priv fn need_at(c: Checker, cap: u64, span: Span) fails { ValidationError } {
+    if c.o.capabilities & cap != cap {
+        fail invalid_at(span, "missing capability for this operation", "Shader requires capability ${caps_debug(cap)}")
+    }
+}
+
+priv fn check_stmt(mut c: Checker, m: Module, f: Function, s: Scope, x: Stmt, span: Span, jumps: Jumps) -> u16 fails { ValidationError } {
+    let stages = STAGE_ALL
+    match x {
+        .Block(b) => stages = check_block(mut c, m, f, s, b, jumps)?
+        .If { condition, accept, reject } => {
+            if !is_bool(ready_inner(c, m, f, s, condition)?) { fail bad_condition(f, condition) }
+            stages = check_block(mut c, m, f, s, accept, jumps)?
+            stages &= check_block(mut c, m, f, s, reject, jumps)?
+        }
+        .Switch { selector, cases } => {
+            check_cases(c, m, f, s, selector, cases, span)?
+            let inner_ = Jumps { returns: jumps.returns, breaks: true, continues: jumps.continues }
+            for k in cases.start.to_u64()..(cases.start + cases.len).to_u64() { stages &= check_block(mut c, m, f, s, f.body.cases[k].body, inner_)? }
+        }
+        .Loop { body, continuing, break_if } => {
+            // `continuing` sees what `body` declares.
+            let base = c.emitted.len()
+            stages = check_stmts(mut c, m, f, s, body, Jumps { returns: jumps.returns, breaks: true, continues: true })?
+            stages &= check_stmts(mut c, m, f, s, continuing, Jumps {})?
+            if break_if is .Some(e) && !is_bool(ready_inner(c, m, f, s, e)?) { fail bad_condition(f, e) }
+            leave(mut c, base)
+        }
+        _ => stages = check_simple_stmt(mut c, m, f, s, x, span, jumps)?
+    }
+    stages
+}
+
+/// [[check_stmt]] for a statement without blocks, apart because the others nest deeply and need little of this.
+@inline(never)
+priv fn check_simple_stmt(mut c: Checker, m: Module, f: Function, s: Scope, x: Stmt, span: Span, jumps: Jumps) -> u16 fails { ValidationError } {
+    let t = m.types
+    let stages = STAGE_ALL
+    match x {
+        .Emit { start, end } => for i in start..end {
+            let id = ExprId { ix: i }
+            if is_result(f.exprs.get(id)) { fail invalid_expr(f.exprs, id, "Emit statement should not cover \"result\" expressions like [$i]") }
+            emit(mut c, f, id)?
+        }
+        // [[check_stmt]] keeps these.
+        .Block(_) | .If { .. } | .Switch { .. } | .Loop { .. } => {}
+        .Break => if !jumps.breaks { fail invalid_at(span, "invalid break", "The `break` is used outside of a `loop` or `switch` context") }
+        .Continue => if !jumps.continues { fail invalid_at(span, "invalid continue", "The `continue` is used outside of a `loop` context") }
+        .Return { value } => {
+            if !jumps.returns { fail invalid_at(span, "invalid return", "The `return` is called within a `continuing` block") }
+            let have: Option<Resolution> = if value is .Some(e) { .Some(ready(c, f, s, e)?) } else { .None }
+            let want: Option<TypeId> = if f.result is .Some(r) { .Some(r.ty) } else { .None }
+            let ok = if have is .Some(a) { want is .Some(b) && same_type(t, a, .Stored(b)) } else { want.is_none() }
+            if !ok {
+                let text = "The `return` expression ${debug("$value")} does not match the declared return type ${debug("$want")}"
+                if value is .Some(e) { fail invalid_expr(f.exprs, e, text) }
+                fail invalid_at(span, "invalid return", text)
+            }
+        }
+        .Kill => stages = STAGE_FRAGMENT
+        .ControlBarrier(b) => stages = check_barrier(c, b, span)?
+        .MemoryBarrier(b) => stages = check_barrier(c, b, span)?
+        .Store { pointer, value } => check_store(c, m, f, s, pointer, value, span)?
+        .ImageStore { .. } => check_image_store(c, m, f, s, x, span)?
+        .Call { function, arguments, result } => {
+            stages = try { check_call(mut c, m, f, s, function, arguments, result)? } catch {
+                e => fail because(invalid_at(span, "invalid function call", "Call to [${function.ix}] is invalid"), e)
+            }
+        }
+        .Atomic { pointer, fun, value, result } => check_atomic(mut c, m, f, s, pointer, fun, value, result, span)?
+        .ImageAtomic { .. } => check_image_atomic(c, m, f, s, x, span)?
+        .WorkGroupUniformLoad { pointer, result } => {
+            stages = STAGE_COMPUTE_LIKE
+            check_uniform_load(mut c, m, f, s, pointer, result, span)?
+        }
+        .RayQuery { query, fun } => check_ray_query(mut c, m, f, s, query, fun, span)?
+        .SubgroupBallot { result, predicate } => {
+            stages = c.subgroup_stages
+            need_subgroup(c, SUBGROUP_BALLOT, span)?
+            if ready_inner(c, m, f, s, predicate)? != TypeInner.Scalar(BOOL) { fail bad_subgroup_operand(f, predicate, predicate) }
+            emit(mut c, f, result)?
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            stages = c.subgroup_stages
+            need_subgroup(c, if op is .All | .Any { SUBGROUP_VOTE } else { SUBGROUP_ARITHMETIC }, span)?
+            let i = ready_inner(c, m, f, s, argument)?
+            let .Some(k) = sized(i) else { fail bad_subgroup_operand(f, argument, argument) }
+            let ok = match op {
+                .All | .Any => is_bool(i)
+                .Add | .Mul | .Min | .Max => is_number(k.scalar)
+                .And | .Or | .Xor => is_int(k.scalar) && k.scalar.width >= 4
+            }
+            if !ok { fail bad_subgroup_operand(f, argument, argument) }
+            if !(collective_op is .Reduce) && !(op is .Add | .Mul) { fail because(invalid("Subgroup operation is invalid"), invalid("Unknown operation")) }
+            check_subgroup_result(mut c, m, f, result, i)?
+        }
+        .SubgroupGather { mode, argument, result } => {
+            stages = c.subgroup_stages
+            need_subgroup(c, match mode {
+                .BroadcastFirst | .Broadcast(_) => SUBGROUP_BALLOT
+                .Shuffle(_) | .ShuffleXor(_) => SUBGROUP_SHUFFLE
+                .ShuffleUp(_) | .ShuffleDown(_) => SUBGROUP_SHUFFLE_RELATIVE
+                .QuadBroadcast(_) | .QuadSwap(_) => SUBGROUP_QUAD
+            }, span)?
+            if gather_index(mode) is .Some(index) {
+                if ready_inner(c, m, f, s, index)? != TypeInner.Scalar(U32) { fail bad_subgroup_operand(f, argument, index) }
+                if mode is .Broadcast(_) | .QuadBroadcast(_) && !(s.known[index.ix.to_u64()] is .Const) {
+                    fail because(invalid("Subgroup operation is invalid"), invalid_expr(f.exprs, index, "Invocation ID must be a const-expression"))
+                }
+            }
+            let i = ready_inner(c, m, f, s, argument)?
+            if !(sized(i) is .Some(k) && is_number(k.scalar)) { fail bad_subgroup_operand(f, argument, argument) }
+            check_subgroup_result(mut c, m, f, result, i)?
+        }
+        .SubgroupBallotFindBit { argument, result, .. } => {
+            stages = c.subgroup_stages
+            need_subgroup(c, SUBGROUP_BALLOT, span)?
+            if ready_inner(c, m, f, s, argument)? != VEC4U { fail bad_subgroup_operand(f, argument, argument) }
+            check_subgroup_result(mut c, m, f, result, .Scalar(U32))?
+        }
+        .CooperativeStore { target, data } => {
+            stages = STAGE_COMPUTE
+            let .CooperativeMatrix { scalar, .. } = ready_inner(c, m, f, s, target)? else {
+                fail invalid_expr(f.exprs, target, "Invalid target type for a cooperative store")
+            }
+            let p = scope_type(m, s, data.pointer)
+            let have: Option<Scalar> = if p.pointee() is .Some(r) { t.resolve(r).scalar() } else { .None }
+            if have != Option<Scalar>.Some(scalar) { fail invalid_expr(f.exprs, data.pointer, "Cooperative load/store data pointer has invalid type") }
+            check_writable(f, p, data.pointer)?
+        }
+        .RayPipeline(.TraceRay { acceleration_structure, descriptor, payload }) => {
+            check_trace_structure(c, m, f, s, acceleration_structure)?
+            check_payload(mut c, m, f, s, payload)?
+            check_descriptor(c, m, f, s, descriptor, span)?
+        }
+        .RayPipeline(.ReorderThread { hint, bits }) => {
+            stages = STAGE_RAY_GENERATION
+            need_at(c, CAP_RAY_TRACING_INVOCATION_REORDER, span)?
+            check_reorder(c, m, f, s, hint)?
+            check_reorder(c, m, f, s, bits)?
+        }
+        .HitObject { hit_object, fun } => stages = check_hit_object(mut c, m, f, s, hit_object, fun, span)?
+        .DebugPrintf { format, arguments } => check_printf(c, m, f, s, f.body.formats[format.to_u64()], arguments, span)?
+    }
+    stages
+}
+
+@cold priv fn bad_condition(f: Function, e: ExprId) -> ValidationError { invalid_expr(f.exprs, e, "The `if` condition [${e.ix}] is not a boolean scalar") }
+
+priv fn check_cases(c: Checker, m: Module, f: Function, s: Scope, selector: ExprId, cases: Run, span: Span) fails { ValidationError } {
+    let kind: Option<Scalar> = ready_inner(c, m, f, s, selector)?.scalar()
+    if !(kind is .Some(k) && is_int(k)) { fail invalid_expr(f.exprs, selector, "The `switch` value [${selector.ix}] is not an integer scalar") }
+    let unsigned = kind is .Some(k) && k.kind is .Uint
+    let has_default = false
+    let seen: Set<u32> = Set.new()
+    for k in cases.start.to_u64()..(cases.start + cases.len).to_u64() {
+        let one = f.body.cases[k]
+        let bits: u32 = match one.value {
+            .Default => {
+                if has_default { fail invalid_at(block_span(f, one.body), "duplicated switch arm here", "Multiple `default` cases are present") }
+                has_default = true
+                continue
+            }
+            .I32(v) if !unsigned => v.to_i64().to_u64().to_u32()
+            .U32(v) if unsigned => v
+            _ => fail invalid_at(block_span(f, one.body), "conflicting switch arm here", "The `switch` contains cases with conflicting types")
+        }
+        if !seen.insert(bits) {
+            fail invalid_at(block_span(f, one.body), "conflicting switch arm here", "Multiple `switch` cases for ${debug("${one.value}")} are present")
+        }
+    }
+    if !has_default { fail invalid_at(span, "missing default case", "The `switch` is missing a `default` case") }
+    let last = f.body.cases[(cases.start + cases.len - 1).to_u64()]
+    if last.fall_through { fail invalid_at(block_span(f, last.body), "bad switch arm here", "The last `switch` case contains a `fallthrough`") }
+}
+
+priv fn check_barrier(c: Checker, barrier: u32, span: Span) -> u16 fails { ValidationError } {
+    if barrier & BARRIER_SUB_GROUP != 0 {
+        need_at(c, CAP_SUBGROUP | CAP_SUBGROUP_BARRIER, span)?
+        need_operation(c, SUBGROUP_BASIC, span)?
+    }
+    STAGE_COMPUTE_LIKE
+}
+
+priv fn need_operation(c: Checker, op: u8, span: Span) fails { ValidationError } {
+    if c.subgroup_operations & op == 0 {
+        fail because(
+            invalid_at(span, "support for this operation is not present", "Subgroup operation is invalid"),
+            invalid("Support for subgroup operation ${subgroup_debug(op)} is required"),
+        )
+    }
+}
+
+priv fn need_subgroup(c: Checker, op: u8, span: Span) fails { ValidationError } {
+    need_at(c, CAP_SUBGROUP, span)?
+    need_operation(c, op, span)?
+}
+
+@cold priv fn bad_subgroup_operand(f: Function, operand_: ExprId, at: ExprId) -> ValidationError {
+    because(invalid("Subgroup operation is invalid"), invalid_expr(f.exprs, at, "Operand [${operand_.ix}] has invalid type."))
+}
+
+priv fn check_subgroup_result(mut c: Checker, m: Module, f: Function, result: ExprId, want: TypeInner) fails { ValidationError } {
+    emit(mut c, f, result)?
+    if f.exprs.get(result) is .SubgroupOperationResult { ty } && m.types.inner(ty) == want { return }
+    fail because(invalid("Subgroup operation is invalid"), invalid_expr(f.exprs, result, "Result type for [${result.ix}] doesn't match the statement"))
+}
+
+// ---------------------------------------------------------------- memory
+
+/// Fails when the memory `p` points at is read-only.
+priv fn check_writable(f: Function, p: TypeInner, pointer: ExprId) fails { ValidationError } {
+    let ok = match pointer_space(p) {
+        .Some(.Storage { access }) => access & ACCESS_STORE != 0
+        .Some(.Uniform) | .Some(.Handle) | .Some(.Immediate) | .None => false
+        _ => true
+    }
+    if !ok {
+        fail invalid_at(
+            f.exprs.span(pointer), "writing to this location is not permitted",
+            "The pointer [${pointer.ix}] doesn't relate to a valid destination for a store",
+        )
+    }
+}
+
+priv fn check_store(c: Checker, m: Module, f: Function, s: Scope, pointer: ExprId, value_: ExprId, span: Span) fails { ValidationError } {
+    let t = m.types
+    let at = pointer
+    loop {
+        match f.exprs.get(at) {
+            .Access { base, .. } => at = base
+            .AccessIndex { base, .. } => at = base
+            .LocalVariable(_) | .GlobalVariable(_) | .FunctionArgument(_) => break
+            _ => fail invalid_expr(f.exprs, pointer, "The pointer [${at.ix}] doesn't relate to a valid destination for a store")
+        }
+    }
+    let have = ready(c, f, s, value_)?
+    let i = t.resolve(have)
+    if i is .Image { .. } | .Sampler { .. } {
+        let e = invalid_at(f.exprs.span(value_), "this value is of type ${debug_inner(m, i)}", "Image store texture parameter type mismatch")
+        e.labels.push(bnaga.wgsl.Label { span, text: "expects a texture argument" })
+        fail e
+    }
+    let p = scope_type(m, s, pointer)
+    let ok = match p.pointee() {
+        .None => false
+        .Some(r) => match t.resolve(r) {
+            .Atomic(k) => i == TypeInner.Scalar(k)
+            .RayQuery { .. } => fail bad_opaque_store(f, m, pointer, t.resolve(r), "ray query", span)
+            .HitObject => fail bad_opaque_store(f, m, pointer, t.resolve(r), "hit object", span)
+            _ => same_type(t, have, r)
+        }
+    }
+    if !ok {
+        let e = invalid_expr(f.exprs, pointer, "The type of [${value_.ix}] doesn't match the type stored in [${pointer.ix}]")
+        e.labels.push(bnaga.wgsl.Label { span: f.exprs.span(value_), text: "Expression [${value_.ix}]" })
+        fail e
+    }
+    if pointer_space(p).is_some() { check_writable(f, p, pointer)? }
+}
+
+@cold
+priv fn bad_opaque_store(f: Function, m: Module, pointer: ExprId, base: TypeInner, what: str, span: Span) -> ValidationError {
+    let e = invalid_at(
+        f.exprs.span(pointer), "this pointer has a base type of Some(${debug_inner(m, base)}) which cannot be stored to",
+        "Tried to store to pointer [${pointer.ix}] which is a $what and so cannot be assigned to",
+    )
+    e.labels.push(bnaga.wgsl.Label { span, text: "store to a type which is not allowed to be stored to" })
+    e
+}
+
+priv fn check_image_store(c: Checker, m: Module, f: Function, s: Scope, x: Stmt, span: Span) fails { ValidationError } {
+    let .ImageStore { image, coordinate, array_index: layer, value: v } = x else { return }
+    let bad = "Image store parameters are invalid"
+    let variable: Option<GlobalId> = match f.exprs.get(image) {
+        .GlobalVariable(g) => .Some(g)
+        .Access { base, .. } => variable_of(f, base)
+        .AccessIndex { base, .. } => variable_of(f, base)
+        _ => .None
+    }
+    let .Some(g) = variable else { fail because(invalid(bad), invalid_expr(f.exprs, image, "Not a global variable")) }
+    let global_ty = m.globals[g.ix.to_u64()].ty
+    let image_ty = global_ty
+    if !(f.exprs.get(image) is .GlobalVariable(_)) {
+        let .BindingArray { base, .. } = m.types.inner(global_ty) else {
+            fail because(invalid(bad), invalid_type(m, global_ty, "Needs to be an binding array instead of [${global_ty.ix}]"))
+        }
+        image_ty = base
+    }
+    let .Image { dim, arrayed, class } = m.types.inner(image_ty) else { fail not_an_image(m, f, global_ty, image, bad) }
+    let .Storage { format, .. } = class else { fail because(invalid(bad), relabel(f, image, bad_image_class(class))) }
+    check_texel(c, m, f, s, dim, arrayed, coordinate, layer, bad)?
+    let want = TypeInner.Vector { size: .Quad, scalar: format_scalar(format) }
+    let have = ready_inner(c, m, f, s, v)?
+    if have != want {
+        let e = invalid_at(f.exprs.span(v), "this value is of type ${debug_inner(m, have)}", "Image store value parameter type mismatch")
+        e.labels.push(bnaga.wgsl.Label { span, text: "expects a value argument of type ${debug_inner(m, want)}" })
+        fail e
+    }
+}
+
+priv fn variable_of(f: Function, e: ExprId) -> Option<GlobalId> { if f.exprs.get(e) is .GlobalVariable(g) { .Some(g) } else { .None } }
+
+/// `e`, pointing at expression `id`.
+@cold
+priv fn relabel(f: Function, id: ExprId, e: ValidationError) -> ValidationError { invalid_expr(f.exprs, id, e.chain[0]) }
+
+@cold
+priv fn not_an_image(m: Module, f: Function, ty: TypeId, image: ExprId, outer: str) -> ValidationError {
+    let e = invalid_type(m, ty, outer)
+    e.chain.push("Needs to be an image instead of [${ty.ix}]")
+    e.labels.push(bnaga.wgsl.Label { span: f.exprs.span(image), text: "Expression [${image.ix}]" })
+    e
+}
+
+/// Checks the coordinates of a texel that `outer`'s operation writes.
+priv fn check_texel(c: Checker, m: Module, f: Function, s: Scope, dim: ImageDimension, arrayed: bool, coordinate: ExprId, layer: Option<ExprId>, outer: str) fails { ValidationError } {
+    if texel_dimension(ready_inner(c, m, f, s, coordinate)?) != Option<ImageDimension>.Some(dim) {
+        fail because(invalid(outer), relabel(f, coordinate, bad_coordinate(dim, coordinate)))
+    }
+    if arrayed != layer.is_some() { fail because(invalid(outer), invalid_expr(f.exprs, coordinate, "Image array index parameter is misplaced")) }
+    if layer is .Some(e) && !(ready_inner(c, m, f, s, e)? is .Scalar(k) && is_int(k)) { fail because(invalid(outer), relabel(f, e, bad_layer(e))) }
+}
+
+priv fn check_image_atomic(c: Checker, m: Module, f: Function, s: Scope, x: Stmt, span: Span) fails { ValidationError } {
+    let .ImageAtomic { image, coordinate, array_index: layer, fun, value: v } = x else { return }
+    let bad = "Image atomic parameters are invalid"
+    let variable: Option<GlobalId> = match f.exprs.get(image) {
+        .GlobalVariable(g) => .Some(g)
+        .Access { base, .. } => variable_of(f, base)
+        .AccessIndex { base, .. } => variable_of(f, base)
+        _ => .None
+    }
+    let .Some(g) = variable else { fail because(invalid(bad), invalid_expr(f.exprs, image, "Not a global variable")) }
+    let ty = m.globals[g.ix.to_u64()].ty
+    let i = m.types.inner(ty)
+    if i is .BindingArray { base, .. } { i = m.types.inner(base) }
+    let .Image { dim, arrayed, class } = i else { fail not_an_image(m, f, ty, image, bad) }
+    check_texel(c, m, f, s, dim, arrayed, coordinate, layer, bad)?
+    let .Storage { format, access } = class else { fail because(invalid(bad), relabel(f, image, bad_image_class(class))) }
+    if access & ACCESS_ATOMIC == 0 {
+        fail because(invalid(bad), invalid_expr(f.exprs, image, "Image atomics require atomic storage access, ${access_debug(access)} is insufficient"))
+    }
+    let ok = match format {
+        .R64Uint => {
+            need_at(c, CAP_TEXTURE_INT64_ATOMIC, span)?
+            fun is .Min | .Max
+        }
+        .R32Sint | .R32Uint => {
+            need_at(c, CAP_TEXTURE_ATOMIC, span)?
+            !(fun is .Subtract | .Exchange { .. })
+        }
+        _ => fail because(invalid(bad), invalid_expr(f.exprs, image, "Image atomics are not supported for storage format ${debug("$format")}"))
+    }
+    if !ok { fail invalid_expr(f.exprs, image, "Image atomic function is invalid") }
+    if ready_inner(c, m, f, s, v)? != TypeInner.Scalar(format_scalar(format)) { fail invalid_expr(f.exprs, v, "Image atomic value is invalid") }
+}
+
+@cold priv fn bad_atomic(f: Function, at: ExprId, text: str) -> ValidationError { because(invalid("Atomic operation is invalid"), invalid_expr(f.exprs, at, text)) }
+
+priv fn check_atomic(mut c: Checker, m: Module, f: Function, s: Scope, pointer: ExprId, fun: AtomicFunction, v: ExprId, result: Option<ExprId>, span: Span) fails { ValidationError } {
+    let t = m.types
+    let .Pointer { base, space } = ready_inner(c, m, f, s, pointer)? else { fail bad_atomic(f, pointer, "Pointer [${pointer.ix}] to atomic is invalid.") }
+    let .Atomic(k) = t.inner(base) else { fail bad_atomic(f, pointer, "Pointer [${pointer.ix}] to atomic is invalid.") }
+    let value_type_ = ready_inner(c, m, f, s, v)?
+    if value_type_ != TypeInner.Scalar(k) { fail bad_atomic(f, v, "Operand [${v.ix}] has invalid type.") }
+    let caps = c.o.capabilities
+    if is_int(k) && k.width == 8 && caps & CAP_SHADER_INT64_ATOMIC_ALL_OPS == 0 {
+        let simple = fun is .Min | .Max && space is .Storage { .. } && result.is_none()
+        let needs = if simple { CAP_SHADER_INT64_ATOMIC_MIN_MAX } else { CAP_SHADER_INT64_ATOMIC_ALL_OPS }
+        if caps & needs == 0 { fail bad_atomic(f, v, "Capability ${caps_debug(needs)} is required") }
+    }
+    if k == F32 {
+        if caps & CAP_SHADER_FLOAT32_ATOMIC == 0 { fail bad_atomic(f, v, "Capability ${caps_debug(CAP_SHADER_FLOAT32_ATOMIC)} is required") }
+        if !(fun is .Add | .Subtract | .Exchange { compare: .None }) { fail bad_atomic(f, v, "Operator ${debug("$fun")} is not supported.") }
+        if !(space is .Storage { .. }) { fail bad_atomic(f, v, "Address space ${debug("$space")} is not supported.") }
+    }
+    let .Some(r) = result else {
+        if fun is .Exchange { compare: .None } {
+            fail because(invalid("Atomic operation is invalid"), invalid_at(span, "atomic exchange operation", "Exchange operations must return a value"))
+        }
+        return
+    }
+    let .AtomicResult { ty, comparison } = f.exprs.get(r) else { fail bad_atomic(f, r, "Result expression [${r.ix}] is not an `AtomicResult` expression") }
+    if visited_before(mut c, r) { fail bad_atomic(f, r, "Result expression [${r.ix}] is populated by multiple `Atomic` statements") }
+    if fun is .Exchange { compare: .Some(other) } {
+        if canonical(t, ready_inner(c, m, f, s, other)?) != value_type_ { fail bad_atomic(f, other, "Operand [${other.ix}] has invalid type.") }
+        let ok = if t.inner(ty) is .Struct { members, .. } && members.len == 2 {
+            let old = t.member(members, 0)
+            let done = t.member(members, 1)
+            old.name == Option<str>.Some("old_value") && t.inner(old.ty) == TypeInner.Scalar(k)
+                && done.name == Option<str>.Some("exchanged") && t.inner(done.ty) == TypeInner.Scalar(BOOL)
+        } else { false }
+        if !ok { fail bad_atomic(f, r, "Result type for [${r.ix}] doesn't match the statement") }
+        if !comparison { fail bad_atomic(f, r, "Result expression [${r.ix}] is not marked as an `exchange`") }
+    } else {
+        if canonical(t, t.inner(ty)) != value_type_ { fail bad_atomic(f, r, "Result type for [${r.ix}] doesn't match the statement") }
+        if comparison { fail bad_atomic(f, r, "Result expression [${r.ix}] is marked as an `exchange`") }
+    }
+    emit(mut c, f, r)?
+}
+
+priv fn check_uniform_load(mut c: Checker, m: Module, f: Function, s: Scope, pointer: ExprId, result: ExprId, span: Span) fails { ValidationError } {
+    let t = m.types
+    let p = ready_inner(c, m, f, s, pointer)?
+    let bad = invalid_load_pointer(span, pointer)
+    if !(p is .Pointer { space: .WorkGroup, .. } | .ValuePointer { space: .WorkGroup, .. }) { fail bad }
+    emit(mut c, f, result)?
+    let .WorkGroupUniformLoadResult { ty } = f.exprs.get(result) else {
+        fail invalid_at(span, "WorkGroupUniformLoad", "The expression [${result.ix}] for a WorkGroupUniformLoad isn't a WorkgroupUniformLoadResult")
+    }
+    let atomic = p is .Pointer { base, .. } && t.inner(base) is .Atomic(k) && t.inner(ty) == TypeInner.Scalar(k)
+    if !atomic && canonical(t, .Pointer { base: ty, space: .WorkGroup }) != canonical(t, p) { fail bad }
+}
+
+@cold priv fn invalid_load_pointer(span: Span, p: ExprId) -> ValidationError {
+    invalid_at(
+        span, "WorkGroupUniformLoad",
+        "The expression [${p.ix}] is not valid as a WorkGroupUniformLoad argument. It should be a Pointer in Workgroup address space",
+    )
+}
+
+// ---------------------------------------------------------------- calls
+
+priv fn check_call(mut c: Checker, m: Module, f: Function, s: Scope, callee: FnId, arguments: Run, result: Option<ExprId>) -> u16 fails { ValidationError } {
+    let g = m.functions[callee.ix.to_u64()]
+    if g.arguments.len() != arguments.len { fail invalid("Requires ${g.arguments.len()} arguments, but ${arguments.len} are provided") }
+    for k in 0..arguments.len {
+        let e = body_arg(f.body, arguments, k)
+        if !c.in_scope[e.ix.to_u64()] {
+            let why = invalid_expr(f.exprs, e, "Used by a statement before it was introduced into the scope by any of the dominating blocks")
+            fail because(invalid_expr(f.exprs, e, "Argument $k expression is invalid"), why)
+        }
+        let want = g.arguments[k.to_u64()].ty
+        if !same_type(m.types, .Stored(want), s.info.types[e.ix.to_u64()]) {
+            fail invalid_expr(f.exprs, e, "Argument $k value [${e.ix}] doesn't match the type [${want.ix}]")
+        }
+        let partial = pointer_space(m.types.inner(want)).is_some() && f.exprs.get(e) is .Access { .. } | .AccessIndex { .. }
+        if partial && c.o.capabilities & CAP_UNRESTRICTED_POINTER_PARAMETERS == 0 {
+            fail invalid_expr(f.exprs, e, "Argument $k pointer [${e.ix}] does not have the same memory view as its root identifier")
+        }
+    }
+    let mismatch = "The emitted expression doesn't match the call"
+    if result is .Some(e) {
+        if c.in_scope[e.ix.to_u64()] { fail invalid_expr(f.exprs, e, "Result expression [${e.ix}] has already been introduced earlier") }
+        emit(mut c, f, e)?
+        if !(f.exprs.get(e) is .CallResult(h) && h == callee && g.result.is_some()) { fail invalid_expr(f.exprs, e, mismatch) }
+        if visited_before(mut c, e) { fail invalid_expr(f.exprs, e, "Result expression [${e.ix}] is populated by multiple `Call` statements") }
+    } else if g.result.is_some() {
+        fail invalid(mismatch)
+    }
+    c.info.functions[callee.ix.to_u64()].available_stages
+}
+
+@derive(Copy) priv struct Conversion { ty: Scalar, start: u64, end: u64 }
+
+/// The conversions `format` asks for: `%d`, `%5.2f`, `%lu` and so on.
+priv fn conversions(format: str, span: Span) -> Vec<Conversion> fails { ValidationError } {
+    let b: [u8] = format
+    let out: Vec<Conversion> = []
+    let i: u64 = 0
+    while i < b.len() {
+        i += 1
+        if b[i - 1] != '%' { continue }
+        if i < b.len() && b[i] == '%' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        if i < b.len() && b[i] == '.' {
+            i += 1
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        }
+        let kind: u8 = if i < b.len() { b[i] } else { 0 }
+        i = std.num.min(i + 1, b.len())
+        let ty: Option<Scalar> = match kind {
+            'd' | 'i' => .Some(I32)
+            'o' | 'u' | 'x' | 'X' => .Some(U32)
+            'e' | 'E' | 'f' | 'F' | 'g' | 'G' => .Some(F64)
+            'l' => {
+                let next: u8 = if i < b.len() { b[i] } else { 0 }
+                i = std.num.min(i + 1, b.len())
+                if next == 'u' || next == 'x' { .Some(U64) } else if next == 'd' { .Some(I64) } else { .None }
+            }
+            _ => .None
+        }
+        let .Some(k) = ty else {
+            fail invalid_at(span, "debugPrintf format string", "Invalid format specifier %${format[start..i]} for `debugPrintf`")
+        }
+        out.push(Conversion { ty: k, start, end: i })
+    }
+    out
+}
+
+priv fn check_printf(c: Checker, m: Module, f: Function, s: Scope, format: str, arguments: Run, span: Span) fails { ValidationError } {
+    if c.o.capabilities & CAP_DEBUG_PRINTF == 0 {
+        fail invalid_at(span, "`debugPrintf` requires the DEBUG_PRINTF capability", "Shader requires capability ${caps_debug(CAP_DEBUG_PRINTF)}")
+    }
+    let all = conversions(format, span)?
+    if all.len() != arguments.len {
+        let text = "Number of `debugPrintf` arguments (${arguments.len}) does not match number of specifiers (${all.len()})"
+        fail invalid_at(span, "debugPrintf format string", text)
+    }
+    for i in 0..all.len() {
+        let e = body_arg(f.body, arguments, i.to_u32())
+        let r = ready(c, f, s, e)?
+        if m.types.resolve(r) is .Scalar(k) && (k == all[i].ty || k.kind is .Float && all[i].ty.kind is .Float) { continue }
+        let specifier = format[all[i].start..all[i].end]
+        fail invalid_expr(f.exprs, e, "Argument [${e.ix}] for `debugPrintf` has type ${resolution_name(m, r)}, which does not match format specifier %$specifier")
+    }
+}
+
+// ---------------------------------------------------------------- ray tracing
+
+/// Checks that `query` is a local ray query. Answers whether it can return vertices.
+priv fn query_variable(m: Module, f: Function, query: ExprId, span: Span) -> bool fails { ValidationError } {
+    let .LocalVariable(v) = f.exprs.get(query) else { fail invalid_at(span, "invalid query expression", "Ray Query [${query.ix}] is not a local variable") }
+    let ty = f.locals[v.ix.to_u64()].ty
+    let .RayQuery { vertex_return } = m.types.inner(ty) else { fail invalid_at(span, "invalid query type", "Ray Query [${ty.ix}] does not have a matching type") }
+    vertex_return
+}
+
+priv fn check_descriptor(c: Checker, m: Module, f: Function, s: Scope, e: ExprId, span: Span) fails { ValidationError } {
+    let have = ready_inner(c, m, f, s, e)?
+    if m.special.ray_desc is .Some(ty) && m.types.inner(ty) == have { return }
+    fail invalid_at(span, "invalid ray descriptor", "Ray descriptor [${e.ix}] is not a matching expression")
+}
+
+priv fn check_ray_query(mut c: Checker, m: Module, f: Function, s: Scope, query: ExprId, fun: RayQueryFunction, span: Span) fails { ValidationError } {
+    let vertices = query_variable(m, f, query, span)?
+    match fun {
+        .Initialize { acceleration_structure: a, descriptor } => {
+            let bad = "invalid acceleration structure"
+            let .AccelerationStructure { vertex_return } = ready_inner(c, m, f, s, a)? else {
+                fail invalid_at(span, bad, "Acceleration structure [${a.ix}] is not a matching expression")
+            }
+            if vertices && !vertex_return {
+                fail invalid_at(span, bad, "Acceleration structure [${a.ix}] is missing flag vertex_return while Ray Query [${query.ix}] does")
+            }
+            check_descriptor(c, m, f, s, descriptor, span)?
+        }
+        .Proceed { result } => emit(mut c, f, result)?
+        .GenerateIntersection { hit_t } => {
+            if !(ready_inner(c, m, f, s, hit_t)? is .Scalar(k) && k.kind is .Float) { fail invalid_at(span, "invalid hit_t", "Hit distance [${hit_t.ix}] must be an f32") }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_trace_structure(c: Checker, m: Module, f: Function, s: Scope, a: ExprId) fails { ValidationError } {
+    if !(ready_inner(c, m, f, s, a)? is .AccelerationStructure { .. }) { fail invalid_expr(f.exprs, a, "Acceleration structure [${a.ix}] is not a matching expression") }
+}
+
+priv fn check_payload(mut c: Checker, m: Module, f: Function, s: Scope, e: ExprId) fails { ValidationError } {
+    let .Pointer { base, space } = ready_inner(c, m, f, s, e)? else { fail invalid_expr(f.exprs, e, "The payload type passed to `traceRay` must be a pointer") }
+    if !(space is .RayPayload | .IncomingRayPayload) {
+        fail invalid_expr(
+            f.exprs, e,
+            "The payload type passed to `traceRay` must be a pointer with an address space of `ray_payload` or `incoming_ray_payload`, instead got ${debug("$space")}",
+        )
+    }
+    if !(f.exprs.get(e) is .GlobalVariable(_)) { fail invalid_expr(f.exprs, e, "The payload passed to `traceRay` must be a pointer directly to a global variable") }
+    let first = c.payload ?? base
+    c.payload = .Some(first)
+    if first != base { fail invalid_type(m, first, "The payload type ([${base.ix}]) passed to `traceRay` does not match the previous one [${first.ix}]") }
+}
+
+priv fn check_reorder(c: Checker, m: Module, f: Function, s: Scope, e: ExprId) fails { ValidationError } {
+    if ready_inner(c, m, f, s, e)? != TypeInner.Scalar(U32) { fail invalid_expr(f.exprs, e, "Expression [${e.ix}] passed to a reordering operation should be a `u32`") }
+}
+
+priv fn check_hit_object(mut c: Checker, m: Module, f: Function, s: Scope, object: ExprId, fun: HitObjectFunction, span: Span) -> u16 fails { ValidationError } {
+    let .LocalVariable(v) = f.exprs.get(object) else {
+        fail invalid_at(span, "invalid hit object expression", "Hit object [${object.ix}] is not a local variable")
+    }
+    let ty = f.locals[v.ix.to_u64()].ty
+    if !(m.types.inner(ty) is .HitObject) { fail invalid_at(span, "invalid hit object type", "Hit object [${ty.ix}] does not have a matching type") }
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => {
+            check_trace_structure(c, m, f, s, acceleration_structure)?
+            check_payload(mut c, m, f, s, payload)?
+            check_descriptor(c, m, f, s, descriptor, span)?
+        }
+        .RecordMiss { descriptor } => check_descriptor(c, m, f, s, descriptor, span)?
+        .RecordFromQuery { query } => { let _ = query_variable(m, f, query, span)? }
+        .RecordEmpty => {}
+        .ExecuteShader { payload } => check_payload(mut c, m, f, s, payload)?
+        .Reorder { hint } => {
+            if hint is .Some(h) {
+                check_reorder(c, m, f, s, h.hint)?
+                check_reorder(c, m, f, s, h.bits)?
+            }
+            return STAGE_RAY_GENERATION
+        }
+    }
+    STAGE_RAY_GENERATION | STAGE_CLOSEST_HIT | STAGE_MISS
+}
+
+// ---------------------------------------------------------------- functions
+
+priv fn check_local(c: Checker, m: Module, s: Scope, v: LocalVariable) fails { ValidationError } {
+    if c.types[v.ty.ix.to_u64()].flags & TYPE_CONSTRUCTIBLE == 0 {
+        fail invalid("Local variable has a type [${v.ty.ix}] that can't be stored in a local variable.")
+    }
+    let .Some(init) = v.init else { return }
+    if !same_type(m.types, .Stored(v.ty), s.info.types[init.ix.to_u64()]) { fail invalid("Initializer doesn't match the variable type") }
+    if s.known[init.ix.to_u64()] is .Runtime { fail invalid("Initializer is not a const or override expression") }
+    if m.types.inner(v.ty) is .RayQuery { .. } { fail invalid("Local variable has a type `ray_query` and so cannot be initialized.") }
+    if m.types.inner(v.ty) is .HitObject { fail invalid("Local variable has a type `hit_object` and so cannot be initialized.") }
+}
+
+/// Checks function `f`, whose callees have been checked.
+priv fn check_function(mut c: Checker, m: Module, f: Function, entry: bool) -> FunctionInfo fails { ValidationError } {
+    let known = Vec.with_capacity<Known>(f.exprs.items.len())
+    let info = analyze_function(mut known, c, m, f)?
+    let s = Scope { info, known: move known }
+    for i in 0..f.locals.len() {
+        let v = f.locals[i]
+        try { check_local(c, m, s, v)? } catch {
+            e => {
+                let outer = invalid_type(m, v.ty, "Local variable [$i] '${v.name ?? ""}' is invalid")
+                outer.labels.push(bnaga.wgsl.Label { span: v.span, text: "LocalVariable [$i]" })
+                fail because(outer, e)
+            }
+        }
+        if m.types.inner(v.ty) is .HitObject { s.info.available_stages &= STAGE_RAY_GENERATION | STAGE_CLOSEST_HIT | STAGE_MISS }
+    }
+    for i in 0..f.arguments.len() {
+        let a = f.arguments[i]
+        let name = a.name ?? ""
+        if pointer_space(m.types.inner(a.ty)) is .Some(space) && !(space is .Private | .Function) {
+            fail invalid_type(m, a.ty, "Argument '$name' at index $i is a pointer of space ${debug("$space")}, which can't be passed into functions.")
+        }
+        if c.types[a.ty.ix.to_u64()].flags & TYPE_ARGUMENT == 0 {
+            fail invalid_type(m, a.ty, "Argument '$name' at index $i has a type that can't be passed into functions.")
+        }
+        if !entry && a.binding.is_some() {
+            fail invalid_type(
+                m, a.ty,
+                "Functions that are not entry points cannot have `@location` or `@builtin` attributes on their arguments: \"$name\" has attributes",
+            )
+        }
+    }
+    if f.result is .Some(r) {
+        if c.types[r.ty.ix.to_u64()].flags & TYPE_CONSTRUCTIBLE == 0 || m.types.inner(r.ty) is .HitObject {
+            fail invalid_type(m, r.ty, "The function's given return type cannot be returned from functions")
+        }
+        if !entry && r.binding.is_some() {
+            fail invalid_type(
+                m, r.ty, "Functions that are not entry points cannot have `@location` or `@builtin` attributes on their return value types",
+            )
+        }
+    }
+    let n = f.exprs.items.len()
+    c.in_scope.clear()
+    c.unset.clear()
+    c.emitted.clear()
+    let check_exprs = c.o.flags & CHECK_EXPRESSIONS != 0
+    for k in 0..n {
+        let x = f.exprs.items[k]
+        c.in_scope.push(x.needs_no_emit())
+        c.unset.push(check_exprs && x is .CallResult(_) | .AtomicResult { .. })
+        if !check_exprs { continue }
+        s.info.available_stages &= try { check_expr(c, m, f, s, x)? } catch {
+            e => fail because(invalid_expr(f.exprs, ExprId { ix: k.to_u32() }, "Expression [$k] is invalid"), e)
+        }
+    }
+    if c.o.flags & CHECK_BLOCKS != 0 {
+        let stages = check_block(mut c, m, f, s, f.body.root, Jumps { returns: true })?
+        s.info.available_stages &= stages
+        for k in 0..n {
+            if c.unset[k] { fail invalid_expr(f.exprs, ExprId { ix: k.to_u32() }, "Expression not visited by the appropriate statement") }
+        }
+    }
+    s.info
+}

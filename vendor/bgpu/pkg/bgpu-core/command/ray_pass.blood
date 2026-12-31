@@ -1,0 +1,213 @@
+/// Recording ray tracing passes.
+namespace bgpu_core
+
+@derive(Copy) enum RayCommand {
+    Clock(u64),
+    SetPipeline(Name),
+    /// `offsets` is how many of [[RayTape.offsets]] are its.
+    SetGroup { index: u32, offsets: u32, group: Name },
+    ClearGroup { index: u32, offsets: u32 },
+    /// `words` is how many of [[RayTape.words]] are its.
+    SetImmediates { offset: u32, words: u32 },
+    Trace { x: u32, y: u32, z: u32 },
+    TraceIndirect { buffer: Name, offset: u64 },
+    PushGroup(u32),
+    PopGroup,
+    Marker(u32),
+}
+
+@derive(std.Default) struct RayTape {
+    commands: Vec<RayCommand> = []
+    more: Tape = Tape {}
+    offsets: Vec<u32> = []
+    words: Vec<u32> = []
+}
+
+fn RayTape.clear(mut t: RayTape) {
+    t.commands.clear()
+    t.more.clear()
+    t.offsets.clear()
+    t.words.clear()
+}
+
+/// A ray tracing pass that has ended.
+struct RayRun {
+    label: str
+    tape: RayTape
+    /// The time when it began.
+    clock: u64
+    /// What was wrong with a command that is not on the tape. It and those after it do not count.
+    error: Option<RayTracingPassError>
+}
+
+/// Takes down the commands of a ray tracing pass. Its encoder takes nothing else until [[RayTracingPass.end]].
+///
+/// - Every pass is given to `close` after `end`. Closing one that was not ended leaves its encoder of no use.
+/// - Setting again what is set already costs nothing: the command is left out.
+pub linear struct RayTracingPass {
+    priv link: DeviceLink
+    priv label: str
+    /// The number of its encoder.
+    priv encoder: u64
+    /// Until it is ended.
+    priv is_open: bool = true
+    priv error: Option<RayTracingPassError> = .None
+    /// The time when it began, and of its last command.
+    priv start: u64
+    priv seen: u64
+    priv tape: RayTape
+    /// What was set last, to leave out what changes nothing.
+    priv pipeline: LastSet = LastSet {}
+    priv groups: [LastSet; 8] = [LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}]
+}
+
+/// The device needs the feature `EXPERIMENTAL_RAY_TRACING_PIPELINES`.
+pub fn CommandEncoder.begin_ray_tracing_pass(mut e: CommandEncoder, label: str) -> RayTracingPass {
+    let why: Option<EncoderStateError> = match e.state {
+        .Recording => .None,
+        .Locked => if e.fail_locked() { .Some(.Locked) } else { .Some(.Invalid) },
+        .Consumed => {
+            std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| { l.state[0].handle_error(.CommandEncoder(.State(.Ended)), label, "CommandEncoder::begin_ray_tracing_pass") })
+            .Some(.Ended)
+        }
+        .Error => .Some(.Invalid),
+    }
+    if why is .Some(state) {
+        let error: Option<RayTracingPassError> = .Some(RayTracingPassError { scope: .Pass, inner: .EncoderState(state) })
+        return RayTracingPass { link: e.link.share(), label: label.clone(), encoder: e.number, error: move error, start: e.seen, seen: e.seen, tape: RayTape {} }
+    }
+    e.state = .Locked
+    let _ = e.link.new_time(mut e.seen)
+    // The encoder says it again, as it did not take this down.
+    e.tape.commands.push(.Clock(e.seen))
+    let tape = e.tape.spare_rays.try_pop() ?? RayTape {}
+    RayTracingPass { link: e.link.share(), label: label.clone(), encoder: e.number, start: e.seen, seen: e.seen, tape: move tape }
+}
+
+pub fn RayTracingPass.close(move p: RayTracingPass) needs { bgpu_hal.Gpu, std.Log } {
+    let RayTracingPass { link, .. } = move p
+    DeviceLink.close(move link)
+}
+
+@cold
+priv fn RayTracingPass.report(p: RayTracingPass, move source: ErrorSource, fn_ident: str) {
+    let label = p.label.clone()
+    std.sync.Shared.with_mutex(p.link.locked, |mut l: Locked| { l.state[0].handle_error(move source, label, fn_ident) })
+}
+
+/// Whether commands are being taken down. If the pass was ended that is an error.
+@inline(always)
+priv fn RayTracingPass.takes(p: RayTracingPass, scope: PassErrorScope, fn_ident: str) -> bool {
+    if !p.is_open {
+        p.report(.PassState(PassStateError { scope, inner: .Ended }), fn_ident)
+        return false
+    }
+    p.error.is_none()
+}
+
+@inline(always)
+priv fn RayTracingPass.push(mut p: RayTracingPass, c: RayCommand) {
+    if p.link.new_time(mut p.seen) { p.tape.commands.push(.Clock(p.seen)) }
+    p.tape.commands.push(c)
+}
+
+@inline(always)
+pub fn RayTracingPass.set_pipeline(mut p: RayTracingPass, pipeline: RayTracingPipelineId) {
+    let is_set = p.pipeline.is_set(true, pipeline.at, false)
+    if !p.takes(.SetPipelineRayTracing, "RayTracingPass::set_pipeline") || is_set { return }
+    let name = p.tape.more.name(pipeline.at, p.link.tag)
+    p.push(.SetPipeline(name))
+}
+
+/// Without a group it takes away the one there is.
+@inline(always)
+pub fn RayTracingPass.set_bind_group(mut p: RayTracingPass, index: u32, group: Option<BindGroupId>, dynamic_offsets: [u32]) {
+    if !p.takes(.SetBindGroup, "RayTracingPass::set_bind_group") { return }
+    if index < 8 && p.groups[index.to_u64()].is_group_set(group, !dynamic_offsets.is_empty()) { return }
+    for o in dynamic_offsets { p.tape.offsets.push(o) }
+    let offsets = dynamic_offsets.len().to_u32()
+    if group is .Some(g) {
+        let name = p.tape.more.name(g.at, p.link.tag)
+        p.push(.SetGroup { index, offsets, group: name })
+    } else {
+        p.push(.ClearGroup { index, offsets })
+    }
+}
+
+/// `offset` and the length of `data` are in bytes, and multiples of 4.
+pub fn RayTracingPass.set_immediates(mut p: RayTracingPass, offset: u32, data: [u8]) {
+    if !p.takes(.SetImmediate, "RayTracingPass::set_immediates") { return }
+    let align = bgpu_types.IMMEDIATE_DATA_ALIGNMENT
+    if offset % align != 0 || data.len() % align.to_u64() != 0 {
+        let why: ImmediateUploadError = if offset % align != 0 { .StartOffsetUnaligned(offset) } else { .SizeUnaligned(data.len()) }
+        p.error = .Some(RayTracingPassError { scope: .SetImmediate, inner: .ImmediateData(why) })
+        return
+    }
+    let words = data.len() / 4
+    for w in 0..words {
+        let k = w * 4
+        p.tape.words.push(data[k].to_u32() | data[k + 1].to_u32() << 8 | data[k + 2].to_u32() << 16 | data[k + 3].to_u32() << 24)
+    }
+    p.push(.SetImmediates { offset, words: words.to_u32() })
+}
+
+/// Runs the ray generation shader once for each point of a grid of this size.
+@inline(always)
+pub fn RayTracingPass.trace_rays(mut p: RayTracingPass, x: u32, y: u32, z: u32) { if p.takes(.TraceRays { indirect: false }, "RayTracingPass::trace_rays") { p.push(.Trace { x, y, z }) } }
+
+/// Takes the three numbers from a buffer. The device needs the feature `EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT`.
+pub fn RayTracingPass.trace_rays_indirect(mut p: RayTracingPass, buffer: BufferId, offset: u64) {
+    if !p.takes(.TraceRays { indirect: true }, "RayTracingPass::trace_rays_indirect") { return }
+    let name = p.tape.more.name(buffer.at, p.link.tag)
+    p.push(.TraceIndirect { buffer: name, offset })
+}
+
+pub fn RayTracingPass.push_debug_group(mut p: RayTracingPass, label: str) {
+    if !p.takes(.PushDebugGroup, "RayTracingPass::push_debug_group") { return }
+    let n = p.tape.more.add_text(label)
+    p.push(.PushGroup(n))
+}
+
+pub fn RayTracingPass.pop_debug_group(mut p: RayTracingPass) { if p.takes(.PopDebugGroup, "RayTracingPass::pop_debug_group") { p.push(.PopGroup) } }
+
+pub fn RayTracingPass.insert_debug_marker(mut p: RayTracingPass, label: str) {
+    if !p.takes(.InsertDebugMarker, "RayTracingPass::insert_debug_marker") { return }
+    let n = p.tape.more.add_text(label)
+    p.push(.Marker(n))
+}
+
+/// Ends the pass, and lets its encoder, `e`, go on.
+pub fn RayTracingPass.end(mut p: RayTracingPass, mut e: CommandEncoder) {
+    if !p.is_open {
+        p.report(.EncoderState(.Ended), "RayTracingPass::end")
+        return
+    }
+    if p.encoder != e.number || p.link.tag != e.link.tag {
+        // Another encoder is not waiting for this pass.
+        p.report(.EncoderState(.Unlocked), "RayTracingPass::end")
+        return
+    }
+    p.is_open = false
+    match e.state {
+        .Locked => e.state = .Recording,
+        .Consumed => {
+            p.report(.EncoderState(.Ended), "RayTracingPass::end")
+            return
+        }
+        .Recording => {
+            e.invalidate(.State(.Unlocked))
+            p.report(.EncoderState(.Unlocked), "RayTracingPass::end")
+            return
+        }
+        .Error => (),
+    }
+    let error = std.mem.take(mut p.error)
+    if error is .Some(x) && x.inner is .EncoderState(state) && state is .Locked | .Ended {
+        p.report(.EncoderState(state), "RayTracingPass::end")
+        return
+    }
+    if !(e.state is .Recording) { return }
+    let tape = std.mem.take(mut p.tape)
+    e.tape.ray_passes.push(RayRun { label: p.label.clone(), tape: move tape, clock: p.start, error: move error })
+    e.tape.commands.push(.Rays((e.tape.ray_passes.len() - 1).to_u32()))
+}

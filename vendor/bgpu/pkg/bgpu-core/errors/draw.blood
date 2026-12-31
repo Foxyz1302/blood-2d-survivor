@@ -1,0 +1,150 @@
+/// Errors of the commands that render passes and bundles have in common.
+namespace bgpu_core
+
+/// Why a draw cannot be made as things are.
+pub enum DrawError {
+    MissingBlendConstant,
+    MissingPipeline,
+    MissingVertexBuffer { pipeline: ResourceIdent, index: u64 },
+    MissingIndexBuffer,
+    IncompatibleBindGroup(BinderError),
+    Limit(DrawLimitError),
+    UnmatchedStripIndexFormat { pipeline: ResourceIdent, strip_index_format: Option<bgpu_types.IndexFormat>, buffer_format: bgpu_types.IndexFormat },
+    WrongPipelineType { wanted_mesh_pipeline: bool },
+    InvalidGroupSize(InvalidWorkgroupSizeError),
+    MissingImmediateData { missing: ImmediateSlots },
+    TooManyBindGroupsPlusVertexBuffers { given: u32, limit: u32 },
+}
+
+pub fn DrawError.text(e: DrawError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn DrawError.report(e: DrawError, mut r: Report) {
+    match e {
+        .MissingBlendConstant => r.line("Blend constant needs to be set"),
+        .MissingPipeline => {
+            r.line("Render pipeline must be set")
+            r.enter()
+            r.line("Pipeline must be set")
+            r.leave()
+        }
+        .MissingVertexBuffer { pipeline, index } => r.line("Currently set ${pipeline.text()} requires vertex buffer $index to be set"),
+        .MissingIndexBuffer => r.line("Index buffer must be set"),
+        .IncompatibleBindGroup(x) => x.report(mut r),
+        .Limit(x) => r.line(x.text()),
+        .UnmatchedStripIndexFormat { pipeline, strip_index_format, buffer_format } => {
+            r.line("For indexed drawing with strip topology, ${pipeline.text()}'s strip index format ${rust_option_index_format(strip_index_format)} must match index buffer format ${bnaga.rust_debug("$buffer_format")}")
+        }
+        .WrongPipelineType { wanted_mesh_pipeline } => {
+            let (wanted, had) = if wanted_mesh_pipeline { ("mesh shader", "standard") } else { ("standard", "mesh shader") }
+            r.line("Wrong pipeline type for this draw command. Attempted to call $wanted draw command on $had pipeline")
+        }
+        .InvalidGroupSize(x) => r.line(x.text()),
+        .MissingImmediateData { missing } => r.line("Not all immediate data required by the pipeline has been set via set_immediates (missing byte ranges: ${missing.text()})"),
+        .TooManyBindGroupsPlusVertexBuffers { given, limit } => r.line("The number of bind groups + vertex buffers $given exceeds the limit $limit"),
+    }
+}
+
+pub fn DrawError.error_type(_: DrawError) -> bgpu_types.ErrorType { .Validation }
+
+/// Attachments that are not what a pipeline or a bundle is made for. `res` names it.
+pub enum PassCompatibilityError {
+    IncompatibleColorAttachment { indices: Vec<u32>, expected: Vec<Option<bgpu_types.TextureFormat>>, actual: Vec<Option<bgpu_types.TextureFormat>>, res: ResourceIdent },
+    IncompatibleDepthStencilAttachment { expected: Option<bgpu_types.TextureFormat>, actual: Option<bgpu_types.TextureFormat>, res: ResourceIdent },
+    IncompatibleSampleCount { expected: u32, actual: u32, res: ResourceIdent },
+    /// 0 for none.
+    IncompatibleMultiview { expected: u32, actual: u32, res: ResourceIdent },
+}
+
+fn rust_option_format(f: Option<bgpu_types.TextureFormat>) -> str { if f is .Some(x) { "Some(${format_debug(x)})" } else { "None" } }
+priv fn formats(all: Vec<Option<bgpu_types.TextureFormat>>) -> str { "[${std.text.join([rust_option_format(f) for f in all], ", ")}]" }
+priv fn multiview(m: u32) -> str { if m == 0 { "None" } else { "Some($m)" } }
+
+pub fn PassCompatibilityError.text(e: PassCompatibilityError) -> str {
+    match e {
+        .IncompatibleColorAttachment { indices, expected, actual, res } => {
+            "Incompatible color attachments at indices ${rust_list(indices)}: the RenderPass uses textures with formats ${formats(expected)} but the ${res.text()} uses attachments with formats ${formats(actual)}"
+        }
+        .IncompatibleDepthStencilAttachment { expected, actual, res } => {
+            "Incompatible depth-stencil attachment format: the RenderPass uses a texture with format ${rust_option_format(expected)} but the ${res.text()} uses an attachment with format ${rust_option_format(actual)}"
+        }
+        .IncompatibleSampleCount { expected, actual, res } => {
+            "Incompatible sample count: the RenderPass uses textures with sample count $expected but the ${res.text()} uses attachments with format $actual"
+        }
+        .IncompatibleMultiview { expected, actual, res } => {
+            "Incompatible multiview setting: the RenderPass uses setting ${multiview(expected)} but the ${res.text()} uses setting ${multiview(actual)}"
+        }
+    }
+}
+
+/// An error of a command that sets something.
+pub enum RenderCommandError {
+    BindGroupIndexOutOfRange(BindGroupIndexOutOfRange),
+    VertexBufferIndexOutOfRange { index: u32, max: u32 },
+    UnalignedVertexBuffer { slot: u32, offset: u64 },
+    UnalignedIndexBuffer { offset: u64, alignment: u32 },
+    IncompatiblePipelineTargets(PassCompatibilityError),
+    IncompatibleDepthAccess(ResourceIdent),
+    IncompatibleStencilAccess(ResourceIdent),
+    ResourceUsageCompatibility(ResourceUsage),
+    DestroyedResource(DestroyedResource),
+    InvalidResource(InvalidResource),
+    MissingBufferUsage(MissingBufferUsage),
+    MissingTextureUsage(MissingTextureUsage),
+    ImmediateData(ImmediateUploadError),
+    Binding(BufferBindingError),
+    InvalidViewportRectSize { w: f32, h: f32, max: u32 },
+    InvalidViewportRectPosition { rect: bgpu_hal.Rect<f32>, min: f32, max: f32 },
+    InvalidViewportDepth(f32, f32),
+    InvalidScissorRect(bgpu_hal.Rect<u32>, bgpu_types.Extent3d),
+    UnalignedIndirectBufferOffset(u64),
+    IndirectBufferOverrun { count: u32, offset: u64, args_size: u64, buffer_size: u64 },
+}
+
+pub fn RenderCommandError.text(e: RenderCommandError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn rust_extent(e: bgpu_types.Extent3d) -> str { "(${e.width}, ${e.height}, ${e.depth_or_array_layers})" }
+
+fn RenderCommandError.report(e: RenderCommandError, mut r: Report) {
+    match e {
+        .BindGroupIndexOutOfRange(x) => x.report(mut r),
+        .VertexBufferIndexOutOfRange { index, max } => r.line("Vertex buffer index $index is greater than the device's requested `max_vertex_buffers` limit $max"),
+        .UnalignedVertexBuffer { slot, offset } => r.line("Offset $offset for vertex buffer in slot $slot is not a multiple of `VERTEX_ALIGNMENT`"),
+        .UnalignedIndexBuffer { offset, alignment } => r.line("Offset $offset for index buffer is not a multiple of $alignment"),
+        .IncompatiblePipelineTargets(x) => {
+            r.line("Render pipeline targets are incompatible with render pass")
+            r.enter()
+            r.line(x.text())
+            r.leave()
+        }
+        .IncompatibleDepthAccess(x) => r.line("${x.text()} writes to depth, while the pass has read-only depth access"),
+        .IncompatibleStencilAccess(x) => r.line("${x.text()} writes to stencil, while the pass has read-only stencil access"),
+        .ResourceUsageCompatibility(x) => x.report(mut r),
+        .DestroyedResource(x) => x.report(mut r),
+        .InvalidResource(x) => x.report(mut r),
+        .MissingBufferUsage(x) => x.report(mut r),
+        .MissingTextureUsage(x) => x.report(mut r),
+        .ImmediateData(x) => x.report(mut r),
+        .Binding(x) => x.report(mut r),
+        .InvalidViewportRectSize { w, h, max } => r.line("Viewport size { w: ${rust_f32(w)}, h: ${rust_f32(h)} } greater than device's requested `max_texture_dimension_2d` limit $max, or less than zero"),
+        .InvalidViewportRectPosition { rect, min, max } => {
+            let shown = "Rect { x: ${bnaga.back.f32_debug(rect.x)}, y: ${bnaga.back.f32_debug(rect.y)}, w: ${bnaga.back.f32_debug(rect.w)}, h: ${bnaga.back.f32_debug(rect.h)} }"
+            r.line("Viewport has invalid rect $shown for device's requested `max_texture_dimension_2d` limit; Origin less than -2 * `max_texture_dimension_2d` (${rust_f32(min)}), or rect extends past 2 * `max_texture_dimension_2d` - 1 (${rust_f32(max)})")
+        }
+        .InvalidViewportDepth(a, b) => r.line("Viewport minDepth ${rust_f32(a)} and/or maxDepth ${rust_f32(b)} are not in [0, 1]"),
+        .InvalidScissorRect(x, target) => r.line("Scissor Rect { x: ${x.x}, y: ${x.y}, w: ${x.w}, h: ${x.h} } is not contained in the render target ${rust_extent(target)}"),
+        .UnalignedIndirectBufferOffset(x) => r.line("Indirect buffer offset $x is not a multiple of 4"),
+        .IndirectBufferOverrun { count, offset, args_size, buffer_size } => {
+            r.line("Indirect draw arguments of $args_size bytes (count = $count) starting at $offset would overrun buffer size of $buffer_size")
+        }
+    }
+}
+
+pub fn RenderCommandError.error_type(_: RenderCommandError) -> bgpu_types.ErrorType { .Validation }

@@ -1,0 +1,117 @@
+/// Acceleration structures and ray tracing. Nothing is built, but structures have sizes and addresses, so that the code
+/// above does all it would do for a back end that builds them.
+namespace bgpu_hal.noop
+
+/// What the shaders of a ray tracing pipeline take in a table, and how the tables are aligned.
+const GROUP_DATA_SIZE: u32 = 32
+const GROUP_DATA_ALIGNMENT: u32 = 64
+const TLAS_INSTANCE_SIZE: u32 = 64
+
+priv fn primitives(entries: bgpu_hal.AccelerationStructureEntries) -> u64 {
+    let n: u64 = 0
+    match entries {
+        .Instances(x) => n = x.count.to_u64(),
+        .Triangles(all) => for i in 0..all.len() { n += if all[i].indices is .Some(x) { x.count.to_u64() } else { all[i].vertex_count.to_u64() } },
+        .AABBs(all) => for i in 0..all.len() { n += all[i].count.to_u64() },
+    }
+    n
+}
+
+fn build_sizes(desc: bgpu_hal.GetAccelerationStructureBuildSizesDescriptor) -> bgpu_hal.AccelerationStructureBuildSizes {
+    let n = primitives(desc.entries)
+    bgpu_hal.AccelerationStructureBuildSizes { acceleration_structure_size: 256 + 32 * n, update_scratch_size: 64 + 8 * n, build_scratch_size: 128 + 16 * n }
+}
+
+fn Device.create_acceleration_structure(d: Device, desc: bgpu_hal.AccelerationStructureDescriptor) -> bgpu_hal.AccelerationStructure {
+    let n = d.note_new("a", |mut _j: Journal| -> str { "size=${desc.size} ${variant(desc.format)} compaction=${desc.allow_compaction}" })
+    bgpu_hal.AccelerationStructure { raw: n.to_u64(), size_query: desc.size }
+}
+
+/// Adds an instance to `out`, laid out as Vulkan does.
+fn Device.tlas_instance_to_bytes(d: Device, i: bgpu_hal.TlasInstance, mut out: Vec<u8>) {
+    bgpu_hal.vulkan.tlas_instance_to_bytes(i, mut out)
+    if !d.records { return }
+    std.sync.Shared.with_mutex(d.state, |mut s: State| {
+        let transform: Vec<u32> = []
+        for k in 0..12 { transform.push(i.transform[k].to_bits()) }
+        s.journal.note("instance ${s.journal.live("a", i.blas_address.to_u32())} ${numbers(transform)} ${i.custom_data} ${i.mask} ${i.pipeline_intersection_data_offset} ${i.flags}")
+    })
+}
+
+fn Device.set_acceleration_structure_dependencies(d: Device, command_buffers: [bgpu_hal.CommandBuffer], dependencies: [bgpu_hal.AccelerationStructure]) {
+    if !d.records { return }
+    std.sync.Shared.with_mutex(d.state, |mut s: State| {
+        let readers: Vec<str> = []
+        for i in 0..command_buffers.len() { readers.push("c${command_buffers[i].raw}") }
+        let read: Vec<str> = []
+        for i in 0..dependencies.len() { read.push(s.journal.live("a", dependencies[i].raw.to_u32())) }
+        s.journal.note("dependencies ${std.text.join(readers, ",")} ${std.text.join(read, ",")}")
+    })
+}
+
+fn Device.create_ray_tracing_pipeline(d: Device, desc: bgpu_hal.RayTracingPipelineDescriptor) -> bgpu_hal.RayTracingPipeline {
+    d.pass_gate()
+    let n = d.note_new("n", |mut j: Journal| -> str {
+        let hits: Vec<str> = []
+        for i in 0..desc.intersection.len() { hits.push("${j.stage(desc.intersection[i].closest_hit)}/${j.stage_or(desc.intersection[i].any_hit)}") }
+        "of ${j.live("y", desc.layout.entry)} ${j.stage(desc.ray_generation)} ${j.stage(desc.miss)} hits=${std.text.join(hits, ",")} depth=${desc.max_recursion_depth} cache=${j.cache(desc.cache)}"
+    })
+    bgpu_hal.RayTracingPipeline { raw: n.to_u64() }
+}
+
+fn CommandEncoder.copy_acceleration_structure(e: CommandEncoder, src: bgpu_hal.AccelerationStructure, dst: bgpu_hal.AccelerationStructure, copy: bgpu_types.AccelerationStructureCopy) {
+    e.note(|mut j: Journal| -> str { "copy ${j.live("a", src.raw.to_u32())}>${j.live("a", dst.raw.to_u32())} ${variant(copy)}" })
+}
+
+/// Half of what it takes now.
+fn CommandEncoder.read_compact_size(mut e: CommandEncoder, s: bgpu_hal.AccelerationStructure, buffer: bgpu_hal.Buffer) {
+    e.note(|mut j: Journal| -> str { "compact_size ${j.live("a", s.raw.to_u32())}>${j.buffer(buffer)}" })
+    e.commands.push(.WriteSize { buffer, size: s.size_query / 2 })
+}
+
+fn CommandEncoder.structure_barrier(e: CommandEncoder, b: bgpu_hal.AccelerationStructureBarrier) { e.note(|mut _j: Journal| -> str { "structures ${b.usage.from}>${b.usage.to}" }) }
+
+priv fn Journal.buffer_or(j: Journal, b: Option<bgpu_hal.Buffer>) -> str { if b is .Some(x) { j.buffer(x) } else { "-" } }
+
+priv fn Journal.entries(j: Journal, entries: bgpu_hal.AccelerationStructureEntries) -> str {
+    let out = ""
+    match entries {
+        .Instances(x) => out = "instances:${j.buffer_or(x.buffer)}+${x.offset}*${x.count}",
+        .Triangles(all) => {
+            out = "triangles"
+            for i in 0..all.len() {
+                let t = all[i]
+                let indices = if t.indices is .Some(x) { "${variant(x.format)}:${j.buffer_or(x.buffer)}+${x.offset}*${x.count}" } else { "-" }
+                let transform = if t.transform is .Some(x) { "${j.buffer(x.buffer)}+${x.offset}" } else { "-" }
+                out.push(":${j.buffer_or(t.vertex_buffer)}+${t.first_vertex}*${t.vertex_count}/${t.vertex_stride}/${variant(t.vertex_format)}/$indices/$transform/${t.flags}")
+            }
+        }
+        .AABBs(all) => {
+            out = "aabbs"
+            for i in 0..all.len() { out.push(":${j.buffer_or(all[i].buffer)}+${all[i].offset}*${all[i].count}/${all[i].stride}/${all[i].flags}") }
+        }
+    }
+    out
+}
+
+fn CommandEncoder.build_acceleration_structures(e: CommandEncoder, all: [bgpu_hal.BuildAccelerationStructureDescriptor]) {
+    e.note(|mut j: Journal| -> str {
+        let out = "build"
+        for i in 0..all.len() {
+            let b = all[i]
+            let from_ = if b.source_acceleration_structure is .Some(s) { j.live("a", s.raw.to_u32()) } else { "-" }
+            out.push(" $from_>${j.live("a", b.destination_acceleration_structure.raw.to_u32())}:${variant(b.mode)}:${b.flags}:${j.buffer(b.scratch_buffer)}+${b.scratch_buffer_offset}:${j.entries(b.entries)}")
+        }
+        out
+    })
+}
+
+priv fn Journal.table(j: Journal, t: bgpu_hal.PipelineGroupData) -> str { "${j.buffer(t.buffer)}+${t.offset}/${t.stride}*${t.count}" }
+
+fn CommandEncoder.trace_rays(e: CommandEncoder, count: [u32; 3], ray_generation: bgpu_hal.PipelineGroupData, miss: bgpu_hal.PipelineGroupData, intersection: bgpu_hal.PipelineGroupData) {
+    e.note(|mut j: Journal| -> str { "trace ${numbers(count)} ${j.table(ray_generation)} ${j.table(miss)} ${j.table(intersection)}" })
+}
+
+fn CommandEncoder.trace_rays_indirect(e: CommandEncoder, b: bgpu_hal.Buffer, offset: u64, ray_generation: bgpu_hal.PipelineGroupData, miss: bgpu_hal.PipelineGroupData, intersection: bgpu_hal.PipelineGroupData) {
+    e.note(|mut j: Journal| -> str { "trace ${j.buffer(b)}+$offset ${j.table(ray_generation)} ${j.table(miss)} ${j.table(intersection)}" })
+}

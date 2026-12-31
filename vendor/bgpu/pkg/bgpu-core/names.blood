@@ -1,0 +1,121 @@
+/// What `bgpu-native` needs of the core and Blood programs do not: other names for things that are there, errors that the caller found, and a count of
+/// everything.
+namespace bgpu_core
+
+/// Something that has a label.
+@derive(Copy) pub enum Named {
+    Device,
+    Queue,
+    Buffer(BufferId),
+    Texture(TextureId),
+    TextureView(TextureViewId),
+    Sampler(SamplerId),
+    QuerySet(QuerySetId),
+    ShaderModule(ShaderModuleId),
+    BindGroupLayout(BindGroupLayoutId),
+    PipelineLayout(PipelineLayoutId),
+    BindGroup(BindGroupId),
+    ComputePipeline(ComputePipelineId),
+    RenderPipeline(RenderPipelineId),
+    RenderBundle(RenderBundleId),
+    CommandBuffer(CommandBufferId),
+}
+
+/// Gives something another label, which errors tell from now on. The driver keeps the one it was made with.
+pub fn Device.set_label(d: Device, what: Named, label: str) {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { l.state[0].set_label(what, label) })
+}
+priv fn State.set_label(mut s: State, what: Named, label: str) {
+    match what {
+        .Device => s.facts.label = label.clone(),
+        .Queue => s.facts.queue_label = label.clone(),
+        .Buffer(id) => if s.buffer_at(id) is .Some(i) { s.buffers.items[i.to_u64()].label = label.clone() },
+        .Texture(id) => if s.texture_at(id) is .Some(i) { s.textures.items[i.to_u64()].desc.label = label.clone() },
+        .TextureView(id) => if s.view_at(id) is .Some(i) { s.views.items[i.to_u64()].label = label.clone() },
+        .Sampler(id) => if s.samplers.find(id.at, s.facts.tag, s.clock.now) is .Some(i) { s.samplers.items[i.to_u64()].label = label.clone() },
+        .QuerySet(id) => if s.query_set_at(id) is .Some(i) { s.query_sets.items[i.to_u64()].label = label.clone() },
+        .ShaderModule(id) => if s.shader_at(id) is .Some(i) { s.shaders.items[i.to_u64()].label = label.clone() },
+        .BindGroupLayout(id) => if s.layout_at(id) is .Some(i) { s.layouts.items[i.to_u64()].label = label.clone() },
+        .PipelineLayout(id) => if s.pipeline_layout_at(id) is .Some(i) { s.pipeline_layouts.items[i.to_u64()].label = label.clone() },
+        .BindGroup(id) => if s.group_at(id) is .Some(i) { s.groups.items[i.to_u64()].label = label.clone() },
+        .ComputePipeline(id) => if s.compute_pipeline_at(id) is .Some(i) { s.compute_pipelines.items[i.to_u64()].label = label.clone() },
+        .RenderPipeline(id) => if s.render_pipeline_at(id) is .Some(i) { s.render_pipelines.items[i.to_u64()].label = label.clone() },
+        .RenderBundle(id) => if s.bundles.find(id.at, s.facts.tag, s.clock.now) is .Some(i) { s.bundles.items[i.to_u64()].label = label.clone() },
+        .CommandBuffer(id) => if s.command_buffers.find(id.at, s.facts.tag, s.clock.now) is .Some(i) { s.command_buffers.items[i.to_u64()].label = label.clone() },
+    }
+}
+pub fn CommandEncoder.set_label(mut e: CommandEncoder, label: str) { e.label = label.clone() }
+pub fn ComputePass.set_label(mut p: ComputePass, label: str) { p.label = label.clone() }
+pub fn RenderPass.set_label(mut p: RenderPass, label: str) { p.label = label.clone() }
+pub fn RenderBundleEncoder.set_label(mut e: RenderBundleEncoder, label: str) { e.label = label.clone() }
+
+/// Takes what the caller found wrong for a validation error of `fn_ident`, which goes where the others go.
+pub fn Device.report_error(d: Device, message: str, label: str, fn_ident: str) {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { l.state[0].handle_error(.Caller(message.clone()), label, fn_ident) })
+}
+
+/// How many there are of a kind, how many of them the program still has, and how many only stay because something needs them.
+@derive(Copy, Eq) pub struct Count { pub allocated: u64 = 0, pub kept: u64 = 0, pub released: u64 = 0, pub element_size: u64 = 0 }
+pub fn Count.of(n: u64) -> Count { Count { allocated: n, kept: n } }
+priv fn Count.add(mut c: Count, x: Count) {
+    c.allocated += x.allocated
+    c.kept += x.kept
+    c.released += x.released
+    c.element_size = x.element_size
+}
+priv fn Table.report<T: std.Storable>(t: Table<T>) -> Count {
+    let c = Count { allocated: t.count(), element_size: std.mem.size_of<T>() }
+    for s in t.slots { if s.users > 0 { c.kept += 1 } }
+    c.released = c.allocated.saturating_sub(c.kept)
+    c
+}
+/// Of all devices of an instance.
+@derive(Copy) pub struct InstanceReport {
+    pub devices: u64 = 0
+    pub pipeline_layouts: Count = Count {}
+    pub shader_modules: Count = Count {}
+    pub bind_group_layouts: Count = Count {}
+    pub bind_groups: Count = Count {}
+    pub command_buffers: Count = Count {}
+    pub render_bundles: Count = Count {}
+    pub render_pipelines: Count = Count {}
+    pub compute_pipelines: Count = Count {}
+    pub pipeline_caches: Count = Count {}
+    pub query_sets: Count = Count {}
+    pub buffers: Count = Count {}
+    pub textures: Count = Count {}
+    pub texture_views: Count = Count {}
+    pub samplers: Count = Count {}
+}
+priv fn InstanceReport.add(mut r: InstanceReport, s: State) {
+    r.devices += 1
+    r.pipeline_layouts.add(s.pipeline_layouts.report())
+    r.shader_modules.add(s.shaders.report())
+    r.bind_group_layouts.add(s.layouts.report())
+    r.bind_groups.add(s.groups.report())
+    r.command_buffers.add(s.command_buffers.report())
+    r.render_bundles.add(s.bundles.report())
+    r.render_pipelines.add(s.render_pipelines.report())
+    r.compute_pipelines.add(s.compute_pipelines.report())
+    r.pipeline_caches.add(s.caches.report())
+    r.query_sets.add(s.query_sets.report())
+    r.buffers.add(s.buffers.report())
+    r.textures.add(s.textures.report())
+    r.texture_views.add(s.views.report())
+    r.samplers.add(s.samplers.report())
+}
+pub fn Instance.generate_report(i: Instance) -> InstanceReport needs { bgpu_hal.Gpu, std.Log } {
+    // The devices are not looked into with the instance locked: whoever has one locked may want the instance.
+    let all = std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> Vec<DeviceEntry> {
+        let out: Vec<DeviceEntry> = Vec.new_linear()
+        for n in 0..s.devices.len_linear() { out.push_linear(move DeviceEntry { tag: s.devices[n].tag, locked: s.devices[n].locked.share() }) }
+        out
+    })
+    let r = InstanceReport {}
+    all.drain_with(|move e: DeviceEntry| {
+        std.sync.Shared.with_mutex(e.locked, |mut l: Locked| { r.add(l.state[0]) })
+        let DeviceEntry { locked, tag } = move e
+        release_device(move locked, tag, i.link)
+    })
+    r
+}

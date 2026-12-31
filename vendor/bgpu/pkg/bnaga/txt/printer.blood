@@ -1,0 +1,155 @@
+/// What Rust's `{:#?}` does: each struct, tuple, list and map takes a line per item, indented by four.
+namespace bnaga.txt
+
+struct Open {
+    /// What goes before the first item, and after the last one.
+    first: str
+    close: str
+    /// What closes it when it has no items.
+    empty: str
+    items: u64 = 0
+}
+
+struct Printer {
+    out: str = ""
+    open: Vec<Open> = []
+}
+
+/// Starts `name { .. }`; with no field it is just `name`.
+fn Printer.record(mut p: Printer, name: str) {
+    p.out.push(name)
+    p.open.push(Open { first: " {\n", close: "}", empty: "" })
+}
+
+/// Starts `name( .. )`.
+fn Printer.tuple(mut p: Printer, name: str) {
+    p.out.push(name)
+    p.open.push(Open { first: "(\n", close: ")", empty: "" })
+}
+
+fn Printer.list(mut p: Printer) {
+    p.out.push("[")
+    p.open.push(Open { first: "\n", close: "]", empty: "]" })
+}
+
+/// A map or a set.
+fn Printer.map(mut p: Printer) {
+    p.out.push("{")
+    p.open.push(Open { first: "\n", close: "}", empty: "}" })
+}
+
+fn Printer.indent(mut p: Printer, depth: u64) {
+    for _ in 0..depth { p.out.push("    ") }
+}
+
+/// Goes before each item of what is open; its value follows.
+fn Printer.item(mut p: Printer) {
+    let top = p.open.len() - 1
+    if p.open[top].items == 0 { p.out.push(p.open[top].first) } else { p.out.push(",\n") }
+    p.open[top].items += 1
+    p.indent(p.open.len())
+}
+
+fn Printer.field(mut p: Printer, name: str) {
+    p.item()
+    p.out.push(name)
+    p.out.push(": ")
+}
+
+/// Goes between a map's key and its value.
+fn Printer.to(mut p: Printer) { p.out.push(": ") }
+
+fn Printer.end(mut p: Printer) {
+    let top = p.open.len() - 1
+    if p.open[top].items == 0 { p.out.push(p.open[top].empty) } else {
+        p.out.push(",\n")
+        p.indent(top)
+        p.out.push(p.open[top].close)
+    }
+    p.open.truncate(top)
+}
+
+fn Printer.atom(mut p: Printer, text: str) { p.out.push(text) }
+
+fn Printer.number(mut p: Printer, n: u64) { std.text.push_u64(mut p.out, n) }
+
+fn Printer.signed(mut p: Printer, n: i64) { std.text.push_i64(mut p.out, n) }
+
+fn Printer.boolean(mut p: Printer, b: bool) { p.out.push(if b { "true" } else { "false" }) }
+
+/// A handle, `[3]`.
+fn Printer.handle(mut p: Printer, ix: u32) {
+    p.out.push("[")
+    p.number(ix.to_u64())
+    p.out.push("]")
+}
+
+/// The name of a variant without fields, from what `Show` gives.
+fn Printer.variant(mut p: Printer, shown: str) {
+    let from = 0u64
+    for i in 0..shown.len() {
+        if shown.byte(i) == '.' { from = i + 1 }
+    }
+    let name: view str = shown[from..]
+    p.out.push(name)
+}
+
+priv fn escaped(c: u32) -> bool {
+    if c < 0x7F { return c < 0x20 }
+    let low = 0u64
+    let high = UNPRINTABLE.len() / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if UNPRINTABLE[2 * mid + 1] < c { low = mid + 1 } else if UNPRINTABLE[2 * mid] > c { high = mid } else { return true }
+    }
+    false
+}
+
+/// A string in quotes, as `{:?}` writes it.
+fn Printer.string(mut p: Printer, text: str) { p.out.push(debug_str(text)) }
+
+/// `text` in quotes, escaped as Rust's `{:?}` escapes a `str`.
+fn debug_str(text: view str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            '\0' => out.push("\\0")
+            _ => if escaped(c) {
+                let hex = std.bytes.Bytes.new()
+                hex.push_hex(c.to_u64(), 0, .Lower)
+                out.push("\\u{${hex.to_str() ?? ""}}")
+            } else {
+                std.text.push_char(mut out, c)
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// A set of flags as `bitflags` writes it, inside the struct that wraps it. `names` are by bit.
+fn Printer.flags(mut p: Printer, name: str, bits: u64, names: [str]) {
+    p.tuple(name)
+    p.item()
+    let rest = bits
+    let first = true
+    for bit in 0..names.len() {
+        if rest & 1 << bit == 0 || names[bit].is_empty() { continue }
+        if !first { p.out.push(" | ") }
+        p.out.push(names[bit])
+        rest &= ~(1u64 << bit)
+        first = false
+    }
+    if first || rest != 0 {
+        if !first { p.out.push(" | ") }
+        let hex = std.bytes.Bytes.new()
+        hex.push_hex(rest, 0, .Lower)
+        p.out.push("0x${hex.to_str() ?? ""}")
+    }
+    p.end()
+}

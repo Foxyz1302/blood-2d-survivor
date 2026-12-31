@@ -1,0 +1,142 @@
+/// Compute pipelines.
+namespace bgpu_core
+
+struct ComputePipeline {
+    raw: bgpu_hal.ComputePipeline = bgpu_hal.ComputePipeline {}
+    label: str = ""
+    /// The pipeline layout, which is held.
+    layout: u32 = 0
+    /// The shader modules, which are held.
+    modules: Vec<u32> = []
+    /// For each group, the least sizes of the buffers whose layout says none.
+    late_sizes: Vec<Vec<u64>> = []
+    /// The immediates that must be set.
+    immediates: ImmediateSlots = ImmediateSlots {}
+}
+
+fn State.compute_pipeline_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .ComputePipeline, label: s.compute_pipelines.items[i.to_u64()].label.clone() } }
+
+/// Makes a pipeline. The shader is checked and compiled on this thread, which can take long, and other threads can use the
+/// device meanwhile, also to make pipelines.
+pub fn Device.create_compute_pipeline(d: Device, desc: ComputePipelineDescriptor) -> ComputePipelineId needs { bgpu_hal.Gpu, std.Log } {
+    let c = StageCompiler {}
+    let (m, checked) = d.prepare_compute(desc, mut c)
+    let made: Result<MadeComputePipeline<bgpu_hal.ComputePipeline>, CreatePipelineError> = try {
+        (move checked)?
+        let built = std.sync.Shared.with(m.hal, |hal: bgpu_hal.Device| -> Result<MadeComputePipeline<bgpu_hal.ComputePipeline>, CreatePipelineError> {
+            try d.build_compute_pipeline(hal, m, mut c, desc,
+                |device: bgpu_hal.Device, x: bgpu_hal.ComputePipelineDescriptor| -> Result<bgpu_hal.ComputePipeline, bgpu_hal.PipelineError> { try device.create_compute_pipeline(x) })
+        })
+        (move built)?
+    }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> ComputePipelineId {
+        c.finish(l.gear[0])
+        let is_made = made is .Ok
+        let i = l.state[0].add_compute_pipeline(m, move made, desc)
+        if l.state[0].trace.is_on { l.state[0].trace_compute_pipeline(i, desc) }
+        m.finish(mut l.state[0], mut l.gear[0], is_made)
+        ComputePipelineId { at: l.state[0].compute_pipelines.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+/// Both creation and MSL export validate the same stages and settle the same layout.
+priv fn Device.prepare_compute(d: Device, desc: ComputePipelineDescriptor, mut c: StageCompiler) -> (Making, Result<(), CreatePipelineError>) {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> (Making, Result<(), CreatePipelineError>) {
+        let m = Making.new(l.state[0], l.gear[0])
+        let checked = try start_compute_pipeline(mut l.state[0], l.gear[0], mut m, mut c, desc)
+        (move m, move checked)
+    })
+}
+
+pub fn Device.compute_msl(d: Device, desc: ComputePipelineDescriptor) -> Vec<bgpu_hal.MetalSource> needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let c = StageCompiler {}
+    let (m, checked) = d.prepare_compute(desc, mut c)
+    let made: Result<MadeComputePipeline<Vec<bgpu_hal.MetalSource>>, CreatePipelineError> = try {
+        (move checked)?
+        let built = std.sync.Shared.with(m.hal, |hal: bgpu_hal.Device| -> Result<MadeComputePipeline<Vec<bgpu_hal.MetalSource>>, CreatePipelineError> {
+            try d.build_compute_pipeline(hal, m, mut c, desc,
+                |device: bgpu_hal.Device, x: bgpu_hal.ComputePipelineDescriptor| -> Result<Vec<bgpu_hal.MetalSource>, bgpu_hal.PipelineError> { try device.compute_msl(x) })
+        })
+        (move built)?
+    }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        c.finish(l.gear[0])
+        if made is .Ok(x) { release(mut l.state[0], mut l.gear[0], .PipelineLayout, x.settled.layout) }
+        m.finish(mut l.state[0], mut l.gear[0], false)
+    })
+    let MadeComputePipeline { raw, .. } = (move made)?
+    raw
+}
+
+/// What the hal made, and what is known of it. The layout is held.
+priv struct MadeComputePipeline<T> { raw: T, settled: Settled }
+
+priv fn State.add_compute_pipeline(mut s: State, m: Making, move made: Result<MadeComputePipeline<bgpu_hal.ComputePipeline>, CreatePipelineError>, desc: ComputePipelineDescriptor) -> u32 {
+    let p = match move made {
+        .Ok(p) => move p,
+        .Err(e) => {
+            s.handle_error(ErrorSource.CreatePipeline(move e), desc.label, "Device::create_compute_pipeline")
+            return s.compute_pipelines.insert(ComputePipeline { label: desc.label.to_owned() }, false)
+        }
+    }
+    let MadeComputePipeline { raw, settled } = move p
+    let i = s.compute_pipelines.insert(ComputePipeline {
+        raw, label: desc.label.to_owned(), layout: settled.layout, modules: m.modules.clone(), late_sizes: settled.late_sizes.clone(), immediates: settled.immediates,
+    }, true)
+    if m.layout.is_none() { s.mark_exclusive(settled.layout, .Compute(s.compute_pipelines.weak(i))) }
+    i
+}
+
+/// Checks all but the shader, and finds what the pipeline is made of.
+priv fn start_compute_pipeline(mut s: State, g: Gear, mut m: Making, mut c: StageCompiler, desc: ComputePipelineDescriptor) fails { CreatePipelineError } {
+    if !s.valid { fail CreatePipelineError.Device(.Lost) }
+    if s.lacks_downlevel(bgpu_types.DownlevelFlags.COMPUTE_SHADERS) is .Some(x) { fail CreatePipelineError.MissingDownlevelFlags(x) }
+    m.take_layout(mut s, g, desc.layout)?
+    if m.layout is .Some(i) { s.check_layout(i)? }
+    c.resources = s.pipeline_resources(m.layout)
+    m.take_stage(mut s, g, .Compute, desc.stage.module)
+    m.take_cache(mut s, g, desc.cache)
+}
+
+/// Compiles the shader and makes the pipeline. The device is only locked in between, to settle the layout.
+priv fn Device.build_compute_pipeline<T>(d: Device, hal: bgpu_hal.Device, m: Making, mut c: StageCompiler, desc: ComputePipelineDescriptor, f: |bgpu_hal.Device, bgpu_hal.ComputePipelineDescriptor| -> Result<T, bgpu_hal.PipelineError>) -> MadeComputePipeline<T> needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let stage = d.compile_stage(hal, m, mut c, desc.stage, .Compute, .None)?
+    let settled = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Settled {
+        let out = settle(mut l.state[0], mut l.gear[0], m, mut c)?
+        try { let _ = m.good_cache()? } catch { e => {
+            release(mut l.state[0], mut l.gear[0], .PipelineLayout, out.layout)
+            fail e
+        } }
+        out
+    })
+    let hal_desc = bgpu_hal.ComputePipelineDescriptor {
+        label: hal_label(m.flags, desc.label), layout: settled.raw, stage: stage.to_hal(), cache: m.raw_cache,
+        add_to_cache: desc.add_to_cache, fail_on_binary_archive_miss: desc.fail_on_binary_archive_miss,
+    }
+    let result = f(hal, hal_desc)
+    let raw = try { (move result)? } catch { e => fail d.pipeline_failed(settled.layout, e, desc.label) }
+    MadeComputePipeline { raw, settled: move settled }
+}
+
+fn State.compute_pipeline_at(s: State, id: ComputePipelineId) -> Option<u32> { s.compute_pipelines.find(id.at, s.facts.tag, s.clock.now) }
+
+/// How many invocations a subgroup has, if it is always the same and the device has `COMPUTE_PIPELINE_SUBGROUP_SIZE`.
+pub fn Device.compute_pipeline_subgroup_size(d: Device, id: ComputePipelineId) -> Option<u32> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<u32> {
+        if l.state[0].lacks(bgpu_types.Features.COMPUTE_PIPELINE_SUBGROUP_SIZE).is_some() { return .None }
+        let .Some(i) = l.state[0].compute_pipeline_at(id) else { return .None }
+        if !l.state[0].compute_pipelines.is_valid(i) { return .None }
+        l.state[0].compute_pipelines.items[i.to_u64()].raw.get_subgroup_size()
+    })
+}
+
+pub fn Device.drop_compute_pipeline(d: Device, id: ComputePipelineId) needs { bgpu_hal.Gpu } { d.drop_resource(.ComputePipeline, id.at) }
+
+fn free_compute_pipeline(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.compute_pipelines.is_valid(i)
+    let p = s.compute_pipelines.remove(i, ComputePipeline {})
+    if !was_valid { return }
+    g.hal.destroy_compute_pipeline(p.raw)
+    release(mut s, mut g, .PipelineLayout, p.layout)
+    for m in p.modules { release(mut s, mut g, .ShaderModule, m) }
+}

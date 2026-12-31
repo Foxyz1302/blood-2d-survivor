@@ -1,0 +1,169 @@
+/// A module under construction: where expressions go, what is known about each, and when they run.
+namespace bnaga
+
+/// When an expression's value is known.
+@derive(Copy, Eq, Show)
+priv enum Known {
+    /// While compiling.
+    Const
+    /// Once the pipeline is created.
+    Override
+    /// While running.
+    Runtime
+}
+
+/// What an expression being added may depend on, and which arena it goes to.
+@derive(Copy, Eq, Show)
+priv enum Mode {
+    /// A function's code.
+    Runtime
+    /// A constant expression inside a function.
+    Const
+    /// A constant expression at module scope.
+    Global
+    /// An expression at module scope that may use overrides.
+    Override
+}
+
+/// What is known about each expression of an arena.
+priv struct Facts {
+    known: Vec<Known> = []
+    /// Filled in when first asked for, so it may lag behind the arena.
+    types: Vec<Resolution> = []
+}
+
+priv struct Builder {
+    m: Module = Module {}
+    layouts: Vec<Layout> = []
+    global: Facts = Facts {}
+    /// The function under construction.
+    f: Function = Function {}
+    local: Facts = Facts {}
+    mode: Mode = .Global
+    /// The first expression the next `Emit` covers, while expressions are being collected.
+    emit_from: Option<u32> = .None
+    /// The statements of each block under construction, innermost last.
+    scratch: Vec<u32> = []
+}
+
+/// Whether expressions go to the function rather than to module scope.
+priv fn in_function(b: Builder) -> bool { b.mode is .Runtime | .Const }
+
+priv fn expr_at(b: Builder, id: ExprId) -> Expr {
+    if in_function(b) { b.f.exprs.get(id) } else { b.m.global_exprs.get(id) }
+}
+
+priv fn expr_span(b: Builder, id: ExprId) -> Span {
+    if in_function(b) { b.f.exprs.span(id) } else { b.m.global_exprs.span(id) }
+}
+
+priv fn known(b: Builder, id: ExprId) -> Known {
+    if in_function(b) { b.local.known[id.ix.to_u64()] } else { b.global.known[id.ix.to_u64()] }
+}
+
+/// The components `run` lists.
+priv fn parts(b: Builder, run: Run) -> Vec<ExprId> {
+    let from = run.start.to_u64()
+    let all: [ExprId] = if in_function(b) { b.f.exprs.lists } else { b.m.global_exprs.lists }
+    all[from..from + run.len.to_u64()].to_vec()
+}
+
+/// A `Compose` of `components`.
+priv fn compose(mut b: Builder, ty: TypeId, components: Vec<ExprId>) -> Expr {
+    let run = if in_function(b) { b.f.exprs.list(components) } else { b.m.global_exprs.list(components) }
+    .Compose { ty, components: run }
+}
+
+priv fn intern_type(mut b: Builder, inner: TypeInner, span: Span) -> TypeId { b.m.types.insert(.None, inner, span) }
+
+// ---------------------------------------------------------------- statements
+
+priv fn push_stmt(mut b: Builder, s: Stmt, span: Span) {
+    b.f.body.stmts.push(s)
+    b.f.body.spans.push(span)
+    b.scratch.push((b.f.body.stmts.len() - 1).to_u32())
+}
+
+/// Moves the statements past `base` into a block of their own.
+priv fn close_block(mut b: Builder, base: u64) -> Run {
+    let start = b.f.body.lists.len()
+    for i in base..b.scratch.len() { b.f.body.lists.push(b.scratch[i]) }
+    b.scratch.truncate(base)
+    Run { start: start.to_u32(), len: (b.f.body.lists.len() - start).to_u32() }
+}
+
+priv fn start_emit(mut b: Builder) { b.emit_from = .Some(b.f.exprs.items.len().to_u32()) }
+
+/// Evaluates everything added since [[start_emit]].
+priv fn finish_emit(mut b: Builder) {
+    let .Some(start) = b.emit_from else { return }
+    b.emit_from = .None
+    let end = b.f.exprs.items.len().to_u32()
+    if start == end { return }
+    let span = b.f.exprs.spans[start.to_u64()]
+    for i in start..end { span = cover(span, b.f.exprs.spans[i.to_u64()]) }
+    push_stmt(mut b, .Emit { start, end }, span)
+}
+
+/// The span from the start of one to the end of the other.
+priv fn cover(a: Span, c: Span) -> Span {
+    if a == (Span {}) { return c }
+    if c == (Span {}) { return a }
+    Span { start: std.num.min(a.start, c.start), end: std.num.max(a.end, c.end) }
+}
+
+// ---------------------------------------------------------------- expressions
+
+/// Expressions that have a value without being evaluated, so no `Emit` may cover them.
+@inline
+pub fn Expr.needs_no_emit(x: Expr) -> bool {
+    x is .Literal(_) | .Constant(_) | .Override(_) | .ZeroValue(_) | .FunctionArgument(_) | .GlobalVariable(_) | .LocalVariable(_)
+}
+
+/// Adds `x` as it is.
+priv fn append(mut b: Builder, x: Expr, span: Span, k: Known) -> ExprId {
+    if !in_function(b) {
+        b.global.known.push(k)
+        return b.m.global_exprs.push(x, span)
+    }
+    let pause = b.emit_from.is_some() && x.needs_no_emit()
+    if pause { finish_emit(mut b) }
+    b.local.known.push(k)
+    let id = b.f.exprs.push(x, span)
+    if pause { start_emit(mut b) }
+    id
+}
+
+/// The type of `id`. Types are worked out for every expression added so far.
+priv fn type_of(mut b: Builder, id: ExprId) -> Resolution fails { ResolveError } {
+    if in_function(b) {
+        if b.local.types.len() <= id.ix {
+            for i in b.local.types.len()..b.f.exprs.items.len() {
+                let r = resolve_expr(b.m, b.f, b.local.types, b.f.exprs.items[i])?
+                b.local.types.push(r)
+            }
+        }
+        return b.local.types[id.ix.to_u64()]
+    }
+    if b.global.types.len() <= id.ix {
+        let none = Function {}
+        for i in b.global.types.len()..b.m.global_exprs.items.len() {
+            let r = resolve_expr(b.m, none, b.global.types, b.m.global_exprs.items[i])?
+            b.global.types.push(r)
+        }
+    }
+    b.global.types[id.ix.to_u64()]
+}
+
+priv fn inner_of(mut b: Builder, id: ExprId) -> TypeInner fails { ResolveError } {
+    let r = type_of(mut b, id)?
+    b.m.types.resolve(r)
+}
+
+/// The type of `id` as one the module stores.
+priv fn stored_type(mut b: Builder, id: ExprId) -> TypeId fails { ResolveError } {
+    match type_of(mut b, id)? {
+        .Stored(ty) => ty
+        .Value(inner) => intern_type(mut b, inner, Span {})
+    }
+}

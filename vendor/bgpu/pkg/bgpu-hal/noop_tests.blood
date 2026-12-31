@@ -1,0 +1,127 @@
+/// The interface, through the back end that does nothing.
+namespace bgpu_hal
+
+priv fn noop_options(enable: bool) -> bgpu_types.BackendOptions {
+    let options = bgpu_types.BackendOptions {}
+    options.noop.enable = enable
+    options
+}
+
+priv fn noop_instance(options: bgpu_types.BackendOptions) -> Instance needs { Gpu, std.Log } fails { InstanceError } {
+    Instance.init(.Noop, InstanceDescriptor { name: "test", flags: 0, memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds {}, backend_options: options })?
+}
+
+test "the no-op back end must be asked for" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let options = noop_options(false)
+        let why = try { let _ = noop_instance(options)?; "" } catch { InstanceError { message } => message }
+        assert why == "noop backend disabled because NoopBackendOptions::enable is false"
+    } }
+}
+
+test "the options of the no-op back end decide what its adapter says" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let options = noop_options(true)
+        options.noop.subgroup_min_size = .Some(8)
+        options.noop.device_type = .Some(.VirtualGpu)
+        options.noop.limits = .Some(bgpu_types.Limits { max_bind_groups: 3 })
+        let instance = noop_instance(options)?
+        let adapters = instance.enumerate_adapters(.None)
+        assert adapters.len() == 1
+        assert adapters[0].info.name == "noop wgpu backend" && adapters[0].info.backend == bgpu_types.Backend.Noop
+        assert adapters[0].info.subgroup_min_size == 8 && adapters[0].info.subgroup_max_size == 128
+        assert adapters[0].info.device_type == bgpu_types.DeviceType.VirtualGpu
+        assert adapters[0].features == bgpu_types.Features.all() && adapters[0].capabilities.limits.max_bind_groups == 3
+        assert adapters[0].capabilities.cooperative_matrix_properties.len() == 13
+        Instance.close(move instance)
+    } }
+}
+
+/// Copies through command buffers and answers the last eight bytes of the copy.
+priv fn copy_and_clear(device: Device, queue: Queue) -> [u8; 8] needs { Gpu, std.Log } fails { DeviceError } {
+    let usage: u16 = bgpu_types.BufferUses.MAP_READ | bgpu_types.BufferUses.MAP_WRITE
+    let (from_, size) = device.create_buffer(BufferDescriptor { size: 16, usage })?
+    let (to, _) = device.create_buffer(BufferDescriptor { size: 32, usage })?
+    let whole = device.map_buffer(from_, MemoryRange { start: 0, end: size })?
+    let bytes: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    whole.write(0, bytes)
+    device.unmap_buffer(from_)
+
+    let encoder = device.create_command_encoder(.Some("copy"))?
+    defer CommandEncoder.close(move encoder)
+    encoder.begin_encoding(.None)?
+    encoder.copy_buffer_to_buffer(from_, to, [BufferCopy { src_offset: 0, dst_offset: 16, size: 16 }])
+    encoder.clear_buffer(to, MemoryRange { start: 28, end: 32 })
+    let commands = encoder.end_encoding()?
+    let fence = device.create_fence()?
+    queue.submit([commands], [], fence, 1)?
+    let done = device.wait(fence, 1, .None)?
+    encoder.reset_all([commands])
+
+    let out: [u8; 8] = [0; 8]
+    let end = device.map_buffer(to, MemoryRange { start: 24, end: 32 })?
+    end.read(0, mut out)
+    if !done || device.get_fence_value(fence)? != 1 { out[0] = 0 }
+    device.destroy_fence(fence)
+    device.destroy_buffer(from_)
+    device.destroy_buffer(to)
+    out
+}
+
+test "copies and clears happen in memory when they are submitted" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let options = noop_options(true)
+        let instance = noop_instance(options)?
+        let adapters = instance.enumerate_adapters(.None)
+        let open = adapters[0].adapter.open(bgpu_types.Features {}, bgpu_types.Limits {}, .Performance, 0)?
+        let OpenDevice { device, queue } = move open
+        let bytes = copy_and_clear(device, queue) ?? [0; 8]
+        // The device and its queue may be closed in any order.
+        Device.close(move device)
+        Queue.close(move queue)
+        Instance.close(move instance)
+        assert bytes[0] == 9 && bytes[3] == 12 && bytes[4] == 0 && bytes[7] == 0
+    } }
+}
+
+test "a buffer too large for the machine is out of memory" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let options = noop_options(true)
+        let instance = noop_instance(options)?
+        let adapters = instance.enumerate_adapters(.None)
+        let OpenDevice { device, queue } = adapters[0].adapter.open(bgpu_types.Features {}, bgpu_types.Limits {}, .Performance, 0)?
+        let why = try { let _ = device.create_buffer(BufferDescriptor { size: 1u64 << 62, usage: 0 })?; Option<DeviceError>.None } catch { e => Option<DeviceError>.Some(e) }
+        Queue.close(move queue)
+        Device.close(move device)
+        Instance.close(move instance)
+        assert why == .Some(DeviceError.OutOfMemory)
+    } }
+}
+
+test "aspects of formats" {
+    assert FormatAspects.new(.Depth24PlusStencil8, .All) == FormatAspects.DEPTH_STENCIL
+    assert FormatAspects.new(.Depth24PlusStencil8, .StencilOnly) == FormatAspects.STENCIL
+    assert FormatAspects.new(.Rgba8Unorm, .DepthOnly) == 0
+    assert FormatAspects.is_one(FormatAspects.PLANE_1) && !FormatAspects.is_one(FormatAspects.DEPTH_STENCIL) && !FormatAspects.is_one(0)
+    assert FormatAspects.map(FormatAspects.COLOR) == bgpu_types.TextureAspect.All
+    assert FormatAspects.map(FormatAspects.of(.NV12) & FormatAspects.PLANE_1) == bgpu_types.TextureAspect.Plane1
+}
+
+test "sizes of mips, and of textures without their layers" {
+    let layers = bgpu_types.Extent3d { width: 20, height: 5, depth_or_array_layers: 6 }
+    assert CopyExtent.of_texture(layers, .D2) == CopyExtent { width: 20, height: 5, depth: 1 }
+    let volume = CopyExtent.of_texture(layers, .D3)
+    assert volume.at_mip_level(2) == CopyExtent { width: 5, height: 1, depth: 1 }
+    assert volume.min(CopyExtent { width: 3, height: 9, depth: 2 }) == CopyExtent { width: 3, height: 5, depth: 2 }
+    let cube = TextureDescriptor { size: bgpu_types.Extent3d { width: 4, height: 4, depth_or_array_layers: 6 }, format: .R8Unorm, usage: 0, view_formats: [] }
+    assert cube.is_cube_compatible() && cube.array_layer_count() == 6 && !TextureDescriptor { sample_count: 4, ..cube }.is_cube_compatible()
+}
+
+test "a slab gives freed places again" {
+    let s = Slab.new<str>()
+    let a = s.insert("a")
+    let b = s.insert("b")
+    assert a == 1 && b == 2 && s.len() == 2
+    assert s.remove(a) == .Some("a") && s.remove(a) == .None && s.remove(0) == .None && s.remove(9) == .None
+    assert s.insert("c") == 1 && s.insert("d") == 3 && s.len() == 3
+}

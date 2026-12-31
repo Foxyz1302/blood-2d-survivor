@@ -1,0 +1,189 @@
+/// Windows of X11, which Wayland systems show too. The library is loaded at run time, so that programs link without it.
+namespace bgpu_window
+
+/// What the windows of X11 and Wayland need. The functions without a name are found at run time.
+pub extern service Unix {
+    @target(os: "linux") fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux") fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn call(f: u64, a: u64) -> u64
+    @indirect fn call2(f: u64, a: u64, b: u64) -> u64
+    @indirect fn store_name(f: u64, display: u64, window: u64, @ptr name: [u8]) -> i32
+    @indirect fn resize(f: u64, display: u64, window: u64, w: u32, h: u32) -> i32
+    @indirect fn select(f: u64, display: u64, window: u64, mask: i64) -> i32
+    @indirect fn create_window(f: u64, display: u64, parent: u64, x: i32, y: i32, w: u32, h: u32, border_width: u32, border: u64, background: u64) -> u64
+    @indirect fn atom(f: u64, display: u64, name: std.ffi.CStr, only_if_exists: i32) -> u64
+    @indirect fn set_protocols(f: u64, display: u64, window: u64, @ptr mut atoms: [u64], count: i32) -> i32
+    @indirect fn next(f: u64, display: u64, window: u64, mask: i64, @ptr mut event: [u32]) -> i32
+    @indirect fn next_typed(f: u64, display: u64, window: u64, kind: i32, @ptr mut event: [u32]) -> i32
+    @indirect fn keysym(f: u64, @ptr mut event: [u32], index: i32) -> u64
+    @indirect fn bitmap(f: u64, display: u64, window: u64, @ptr bits: [u8], w: u32, h: u32) -> u64
+    @indirect fn cursor(f: u64, display: u64, source: u64, mask: u64, @ptr mut front: [u64], @ptr mut back: [u64], x: u32, y: u32) -> u64
+    @indirect fn grab_pointer(f: u64, display: u64, window: u64, also_ours: i32, mask: u32, pointer_mode: i32, keyboard_mode: i32, confine_to: u64, cursor: u64, time: u64) -> i32
+    @indirect fn warp_pointer(f: u64, display: u64, from: u64, to: u64, from_x: i32, from_y: i32, from_w: u32, from_h: u32, x: i32, y: i32) -> i32
+    // For Wayland.
+    @indirect fn status(f: u64, display: u64) -> i32
+    @indirect fn marshal(f: u64, object: u64, opcode: u32, @ptr args: [u64]) -> u64
+    @indirect fn marshal_new(f: u64, object: u64, opcode: u32, @ptr args: [u64], interface: u64, version: u32) -> u64
+    @indirect fn add_dispatcher(f: u64, object: u64, dispatcher: u64, implementation: u64, data: u64) -> i32
+    @indirect fn keymap(f: u64, context: u64, text: u64, format: u32, flags: u32) -> u64
+    @indirect fn key_symbols(f: u64, keymap: u64, code: u32, layout: u32, level: u32, @ptr mut found: [u64]) -> i32
+}
+
+/// The functions that are called again and again.
+@derive(Copy) struct X11 { grab: u64 = 0, library: u64 = 0, next: u64 = 0, next_typed: u64 = 0, keysym: u64 = 0, delete_atom: u64 = 0 }
+
+fn symbol(library: u64, name: std.ffi.CStr) -> u64 needs { Unix } {
+    if std.os.target() is std.os.Os.Linux { return Unix.dlsym(library, name) }
+    0
+}
+
+/// Keys, buttons and moves of the mouse, and changes of the window and of who has the keyboard.
+priv const X11_EVENTS: i64 = 0x22004F
+/// Buttons and moves of the mouse.
+priv const X11_MOUSE_EVENTS: u32 = 0x4C
+
+fn connect_x11() -> Display needs { Unix, Memory } fails { Error } {
+    let library: u64 = 0
+    if std.os.target() is std.os.Os.Linux { library = Unix.dlopen(c"libX11.so.6", 2) }
+    if library == 0 { fail Error { message: "libX11.so.6 is not on this system" } }
+    let display = Unix.call(symbol(library, c"XOpenDisplay"), 0)
+    if display == 0 { fail Error { message: "there is no X11 display" } }
+    // A grab belongs to the connection. Two of its windows must never ungrab each other.
+    let grab: u64 = 0
+    if std.os.target() is .Linux { grab = Memory.calloc(1, 8) }
+    Display { kind: .X11, library, id: display, grab }
+}
+
+fn open_x11(library: u64, display: u64, grab: u64, o: WindowOptions) -> Window needs { Unix } fails { Error } {
+    let root = Unix.call(symbol(library, c"XDefaultRootWindow"), display)
+    let id = Unix.create_window(symbol(library, c"XCreateSimpleWindow"), display, root, 80, 80, o.width, o.height, 0, 0, 0)
+    if id == 0 { fail Error { message: "X11 did not open a window" } }
+    let title = ended(o.title)
+    let _ = Unix.store_name(symbol(library, c"XStoreName"), display, id, title)
+    let _ = Unix.select(symbol(library, c"XSelectInput"), display, id, X11_EVENTS)
+    // Without this, whoever closes the window ends the connection.
+    let atoms: [u64; 1] = [Unix.atom(symbol(library, c"XInternAtom"), display, c"WM_DELETE_WINDOW", 0)]
+    let _ = Unix.set_protocols(symbol(library, c"XSetWMProtocols"), display, id, mut atoms, 1)
+    let _ = Unix.call2(symbol(library, c"XMapWindow"), display, id)
+    let _ = Unix.call(symbol(library, c"XFlush"), display)
+    let x11 = X11 { grab, library, next: symbol(library, c"XCheckWindowEvent"), next_typed: symbol(library, c"XCheckTypedWindowEvent"), keysym: symbol(library, c"XLookupKeysym"), delete_atom: atoms[0] }
+    Window { kind: .X11, id, display, x11, width: o.width, height: o.height }
+}
+
+fn X11.close(x: X11, display: u64, id: u64) needs { Unix } {
+    let _ = Unix.call2(symbol(x.library, c"XDestroyWindow"), display, id)
+    let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+}
+
+fn X11.resize(x: X11, display: u64, id: u64, width: u32, height: u32) needs { Unix } {
+    let _ = Unix.resize(symbol(x.library, c"XResizeWindow"), display, id, width, height)
+    let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+}
+
+fn X11.set_title(x: X11, display: u64, id: u64, title: str) needs { Unix } {
+    let text = ended(title)
+    let _ = Unix.store_name(symbol(x.library, c"XStoreName"), display, id, text)
+    let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+}
+
+/// The pointer is grabbed and brought back to the center whenever it left it.
+fn X11.settle_mouse(x: X11, display: u64, id: u64, width: u32, height: u32, mut m: Mouse) -> bool needs { Unix, Memory } {
+    let on = m.is_wanted && m.has_keyboard && width > 0 && height > 0
+    let (cx, cy) = ((width / 2).to_i32(), (height / 2).to_i32())
+    if on && !m.is_held {
+        if x.grab == 0 { return false }
+        let owner = [0u64]
+        if std.os.target() is .Linux { let _ = Memory.read(mut owner, x.grab, 8) }
+        if owner[0] != 0 { return false }
+        if m.cursor == 0 {
+            // One pixel that the mask leaves out. A color has 16 bytes.
+            let empty = Unix.bitmap(symbol(x.library, c"XCreateBitmapFromData"), display, id, [0u8], 1, 1)
+            if empty == 0 { return false }
+            let (front, back): ([u64; 2], [u64; 2]) = ([0; 2], [0; 2])
+            m.cursor = Unix.cursor(symbol(x.library, c"XCreatePixmapCursor"), display, empty, empty, mut front, mut back, 0, 0)
+            let _ = Unix.call2(symbol(x.library, c"XFreePixmap"), display, empty)
+            if m.cursor == 0 { return false }
+        }
+        // It is refused until the window is on the screen, and then it is asked again.
+        if Unix.grab_pointer(symbol(x.library, c"XGrabPointer"), display, id, 1, X11_MOUSE_EVENTS, 1, 1, id, m.cursor, 0) != 0 { return false }
+        if std.os.target() is .Linux { let _ = Memory.write(x.grab, [id], 8) }
+        m.is_held = true
+        m.x = cx
+        m.y = cy
+        x.warp(display, id, cx, cy)
+    } else if !on && m.is_held {
+        if std.os.target() is .Linux { let _ = Memory.write(x.grab, [0u64], 8) }
+        m.is_held = false
+        let _ = Unix.call2(symbol(x.library, c"XUngrabPointer"), display, 0)
+        let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+    }
+    if !m.is_wanted && m.cursor != 0 {
+        let _ = Unix.call2(symbol(x.library, c"XFreeCursor"), display, m.cursor)
+        m.cursor = 0
+    }
+    true
+}
+
+priv fn X11.warp(x: X11, display: u64, id: u64, to_x: i32, to_y: i32) needs { Unix } {
+    let _ = Unix.warp_pointer(symbol(x.library, c"XWarpPointer"), display, 0, id, 0, 0, 0, 0, to_x, to_y)
+    let _ = Unix.call(symbol(x.library, c"XFlush"), display)
+}
+
+/// `width` and `height` are the last ones known, for X11 also tells when the window only moves. What came for other windows of
+/// the connection is left for them.
+fn X11.next_event(x: X11, display: u64, id: u64, width: u32, height: u32, mut m: Mouse) -> Option<Event> needs { Unix, Memory } {
+    if m.is_wanted { let _ = x.settle_mouse(display, id, width, height, mut m) }
+    let center = ((width / 2).to_i32(), (height / 2).to_i32())
+    // `XEvent`, by its places in words on 64 bits.
+    let e: [u32; 48] = [0; 48]
+    // Messages, such as that of who closes it, are of no group of events: `ClientMessage`.
+    while Unix.next(x.next, display, id, X11_EVENTS, mut e) != 0 || Unix.next_typed(x.next_typed, display, id, 33, mut e) != 0 {
+        let found: Option<Event> = match e[0] {
+            2 | 3 => .Some(.Key { key: x11_key(Unix.keysym(x.keysym, mut e, 0).to_u32()), pressed: e[0] == 2 }),
+            4 | 5 => match e[21] {
+                1 => .Some(.MouseButton { button: .Left, pressed: e[0] == 4 }),
+                2 => .Some(.MouseButton { button: .Middle, pressed: e[0] == 4 }),
+                3 => .Some(.MouseButton { button: .Right, pressed: e[0] == 4 }),
+                // The wheel is two buttons.
+                4 => if e[0] == 4 { .Some(.Scrolled(1.0)) } else { .None },
+                5 => if e[0] == 4 { .Some(.Scrolled(-1.0)) } else { .None },
+                _ => .None,
+            },
+            6 => if m.is_held { m.motion_to(e[16].to_i32(), e[17].to_i32(), center) } else { .Some(.MouseMoved { x: e[16].to_i32().to_f32(), y: e[17].to_i32().to_f32() }) },
+            // Grabs tell of it too, but take no keyboard: the mode is `NotifyNormal`.
+            9 | 10 => {
+                if e[10] == 0 || e[10] == 3 {
+                    m.has_keyboard = e[0] == 9
+                    if m.is_wanted { let _ = x.settle_mouse(display, id, width, height, mut m) }
+                }
+                .None
+            }
+            22 => if e[14] != width || e[15] != height { .Some(.Resized { width: e[14], height: e[15] }) } else { .None },
+            33 => if e[14].to_u64() == x.delete_atom { .Some(.CloseRequested) } else { .None },
+            _ => .None,
+        }
+        if found is .Some { return found }
+    }
+    if m.is_held && (m.x, m.y) != center { x.warp(display, id, center.0, center.1) }
+    .None
+}
+
+fn x11_key(sym: u32) -> Key {
+    if sym >= 0x61 && sym <= 0x7A { return .Char((sym - 0x20).to_u8()) }
+    if sym >= 0x30 && sym <= 0x39 { return .Char(sym.to_u8()) }
+    match sym {
+        0xFF1B => .Escape,
+        0xFF0D => .Enter,
+        0x20 => .Space,
+        0xFF09 => .Tab,
+        0xFF08 => .Backspace,
+        0xFF51 => .Left,
+        0xFF52 => .Up,
+        0xFF53 => .Right,
+        0xFF54 => .Down,
+        0xFFE1 | 0xFFE2 => .Shift,
+        0xFFE3 | 0xFFE4 => .Control,
+        0xFFE9 | 0xFFEA => .Alt,
+        _ => .Other(sym),
+    }
+}

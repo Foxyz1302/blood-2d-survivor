@@ -1,0 +1,121 @@
+/// SPIR-V output: https://registry.khronos.org/SPIR-V/
+///
+/// The writer hands out ids in the order naga does, so both give the same words.
+namespace bnaga.spv
+
+/// How workgroup memory gets its initial zeros.
+@derive(Copy, Eq, Show)
+pub enum ZeroInitialize {
+    /// Needs `VK_KHR_zero_initialize_workgroup_memory`.
+    Native
+    /// One invocation stores them while the others wait.
+    Polyfill
+    None
+}
+
+/// Where a WGSL binding goes.
+@derive(Copy, Eq, Show)
+pub struct BindingTarget {
+    pub descriptor_set: u32
+    pub binding: u32
+    /// The length of a binding array that does not say its own.
+    pub array_size: Option<u32> = .None
+    pub external_texture: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Remapping { pub from: bnaga.ResourceBinding, pub to: BindingTarget }
+
+/// Names, for debuggers.
+pub const DEBUG: u32 = 0x1
+/// Turns WebGPU's coordinate space into Vulkan's.
+pub const ADJUST_COORDINATE_SPACE: u32 = 0x2
+/// Names on inputs and outputs too.
+pub const LABEL_VARYINGS: u32 = 0x4
+/// Writes a point size of 1 from every vertex shader that writes none.
+pub const FORCE_POINT_SIZE: u32 = 0x8
+/// Clamps depth outputs to 0..1.
+pub const CLAMP_FRAG_DEPTH: u32 = 0x10
+pub const PRINT_ON_RAY_QUERY_INITIALIZATION_FAIL: u32 = 0x20
+pub const PRINT_ON_TRACE_RAYS_FAIL: u32 = 0x40
+/// Copies matrix parameters before passing them on, which some drivers need.
+pub const COPY_MATRIX_PARAMETERS: u32 = 0x100
+
+/// Coordinates turned to Vulkan's, names on inputs and outputs, and depth clamped.
+pub const DEFAULT_FLAGS: u32 = 0x16
+
+pub struct Options {
+    /// The version of SPIR-V, 1.`minor`.
+    pub minor: u8 = 0
+    pub flags: u32 = DEFAULT_FLAGS
+    /// Resources without a [[Remapping]] keep their WGSL group and binding instead of being an error.
+    pub fake_missing_bindings: bool = true
+    pub bindings: Vec<Remapping> = []
+    /// `CAP_*` values the module may use. `None` is any.
+    pub capabilities: Option<Vec<u32>> = .None
+    pub bounds: bnaga.back.BoundsChecks = bnaga.back.BoundsChecks {}
+    pub zero_initialize: ZeroInitialize = .Polyfill
+    /// Makes every loop end, by counting.
+    pub force_loop_bounding: bool = true
+    pub ray_query_initialization_tracking: bool = true
+    pub trace_ray_argument_validation: bool = true
+    /// `f16` inputs and outputs stay as they are instead of going through `f32`.
+    pub storage_input_output_16: bool = true
+    pub task_dispatch_limits: Option<bnaga.back.TaskDispatchLimits> = .None
+    /// Integer division by zero gives the dividend, as WGSL asks.
+    pub int_div_checks: bool = true
+    /// The shader's text, for debuggers.
+    pub source: Option<Source> = .None
+}
+
+/// What this back end can write.
+pub const SUPPORTED_CAPABILITIES: u64 = bnaga.CAP_IMMEDIATES | bnaga.CAP_FLOAT64 | bnaga.CAP_PRIMITIVE_INDEX
+    | bnaga.CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY | bnaga.CAP_BUFFER_BINDING_ARRAY | bnaga.CAP_STORAGE_TEXTURE_BINDING_ARRAY
+    | bnaga.CAP_STORAGE_BUFFER_BINDING_ARRAY | bnaga.CAP_ACCELERATION_STRUCTURE_BINDING_ARRAY | bnaga.CAP_CLIP_DISTANCES
+    | bnaga.CAP_STORAGE_TEXTURE_16BIT_NORM_FORMATS | bnaga.CAP_MULTIVIEW | bnaga.CAP_EARLY_DEPTH_TEST
+    | bnaga.CAP_MULTISAMPLED_SHADING | bnaga.CAP_RAY_QUERY | bnaga.CAP_DUAL_SOURCE_BLENDING | bnaga.CAP_CUBE_ARRAY_TEXTURES
+    | bnaga.CAP_SHADER_INT64 | bnaga.CAP_SUBGROUP | bnaga.CAP_SUBGROUP_BARRIER | bnaga.CAP_SUBGROUP_VERTEX_STAGE
+    | bnaga.CAP_SHADER_INT64_ATOMIC_MIN_MAX | bnaga.CAP_SHADER_INT64_ATOMIC_ALL_OPS | bnaga.CAP_SHADER_FLOAT32_ATOMIC
+    | bnaga.CAP_TEXTURE_ATOMIC | bnaga.CAP_TEXTURE_INT64_ATOMIC | bnaga.CAP_RAY_HIT_VERTEX_POSITION
+    | bnaga.CAP_SHADER_FLOAT16 | bnaga.CAP_SHADER_INT16 | bnaga.CAP_SHADER_BARYCENTRICS | bnaga.CAP_MESH_SHADER
+    | bnaga.CAP_MESH_SHADER_POINT_TOPOLOGY | bnaga.CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING
+    | bnaga.CAP_STORAGE_TEXTURE_BINDING_ARRAY_NON_UNIFORM_INDEXING
+    | bnaga.CAP_STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING | bnaga.CAP_COOPERATIVE_MATRIX | bnaga.CAP_PER_VERTEX
+    | bnaga.CAP_RAY_TRACING_PIPELINE | bnaga.CAP_RAY_TRACING_INVOCATION_REORDER | bnaga.CAP_DRAW_INDEX
+    | bnaga.CAP_MEMORY_DECORATION_COHERENT | bnaga.CAP_MEMORY_DECORATION_VOLATILE | bnaga.CAP_LINEAR_INTERPOLATION
+    | bnaga.CAP_DEBUG_PRINTF
+
+pub enum Error {
+    EntryPointNotFound
+    MissingCapabilities { what: str, any_of: Vec<u32> }
+    Unimplemented(str)
+    /// The module was not validated.
+    Invalid(str)
+    /// An override still has no value.
+    Override
+    ArraySize
+    VersionTooLow { major: u8, minor: u8 }
+    MissingBinding(bnaga.ResourceBinding)
+    UnsupportedFakeBinding(bnaga.ResourceBinding)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .EntryPointNotFound => "The requested entry point couldn't be found"
+        .MissingCapabilities { what, any_of } => {
+            let names = std.text.join([capability_name(c) for c in any_of], ", ")
+            "using $what requires at least one of the capabilities [$names], but none are available"
+        }
+        .Unimplemented(what) => "unimplemented $what"
+        .Invalid(why) => "module is not validated properly: $why"
+        .Override => "overrides should not be present at this stage"
+        .ArraySize => "array element count must be positive (> 0)"
+        .VersionTooLow { major, minor } => "module requires SPIRV-$major.$minor, which isn't supported"
+        .MissingBinding(b) => "mapping of ResourceBinding { group: ${b.group}, binding: ${b.binding} } is missing"
+        .UnsupportedFakeBinding(b) => {
+            "external texture binding ResourceBinding { group: ${b.group}, binding: ${b.binding} } is not supported with fake_missing_bindings"
+        }
+    }
+}
+
+@cold priv fn bad_module(why: str) -> Error { .Invalid(why.clone()) }

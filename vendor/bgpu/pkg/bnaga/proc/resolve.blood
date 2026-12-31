@@ -1,0 +1,229 @@
+/// The type of each expression, from the types of its operands.
+namespace bnaga
+
+/// An expression no rule gives a type.
+@derive(Eq, Show)
+pub struct ResolveError { pub text: str }
+
+@cold priv fn untyped(text: str) -> ResolveError { ResolveError { text: text.clone() } }
+
+/// The type of `x`, an expression of `f` or of module scope. `past` holds the types of every
+/// expression before it.
+priv fn resolve_expr(m: Module, f: Function, past: Vec<Resolution>, x: Expr) -> Resolution fails { ResolveError } {
+    let t = m.types
+    match x {
+        .Literal(l) => scalar_type(l.scalar())
+        .Constant(c) => .Stored(m.constants[c.ix.to_u64()].ty)
+        .Override(o) => .Stored(m.overrides[o.ix.to_u64()].ty)
+        .ZeroValue(ty) => .Stored(ty)
+        .Compose { ty, .. } => .Stored(ty)
+        .Access { base, .. } => element_type(t, base, t.resolve(past[base.ix.to_u64()]))?
+        .AccessIndex { base, index } => member_type(t, base, t.resolve(past[base.ix.to_u64()]), index)?
+        .Splat { size, value } => {
+            let .Scalar(s) = t.resolve(past[value.ix.to_u64()]) else { fail untyped("Invalid scalar [${value.ix}]") }
+            vector_type(size, s)
+        }
+        .Swizzle { size, vector, .. } => {
+            let .Vector { scalar, .. } = t.resolve(past[vector.ix.to_u64()]) else { fail untyped("Invalid vector [${vector.ix}]") }
+            vector_type(size, scalar)
+        }
+        .FunctionArgument(i) => .Stored(f.arguments[i.to_u64()].ty)
+        .GlobalVariable(g) => {
+            let v = m.globals[g.ix.to_u64()]
+            if v.space is .Handle { .Stored(v.ty) } else { .Value(.Pointer { base: v.ty, space: v.space }) }
+        }
+        .LocalVariable(l) => .Value(.Pointer { base: f.locals[l.ix.to_u64()].ty, space: .Function })
+        .Load { pointer } => match t.resolve(past[pointer.ix.to_u64()]) {
+            .Pointer { base, .. } => if t.inner(base) is .Atomic(s) { scalar_type(s) } else { .Stored(base) }
+            .ValuePointer { size: .Some(size), scalar, .. } => vector_type(size, scalar)
+            .ValuePointer { size: .None, scalar, .. } => scalar_type(scalar)
+            _ => fail untyped("Invalid pointer [${pointer.ix}]")
+        }
+        .ImageSample { image, gather, .. } => {
+            let class = image_class(t, image, past)?
+            if gather.is_some() {
+                let kind: ScalarKind = if class is .Sampled { kind, .. } { kind } else { .Float }
+                vector_type(.Quad, Scalar { kind, width: 4 })
+            } else {
+                texel_type(class)
+            }
+        }
+        .ImageLoad { image, .. } => texel_type(image_class(t, image, past)?)
+        .ImageQuery { image, query } => {
+            if !(query is .Size { .. }) { return scalar_type(U32) }
+            let .Image { dim, .. } = t.resolve(past[image.ix.to_u64()]) else { fail untyped("Invalid image [${image.ix}]") }
+            match dim {
+                .D1 => scalar_type(U32)
+                .D2 | .Cube => vector_type(.Bi, U32)
+                .D3 => vector_type(.Tri, U32)
+            }
+        }
+        .Unary { expr, .. } => past[expr.ix.to_u64()]
+        .Binary { op, left, right } => binary_type(m, op, past[left.ix.to_u64()], past[right.ix.to_u64()])?
+        .Select { accept, .. } => past[accept.ix.to_u64()]
+        .Derivative { expr, .. } => past[expr.ix.to_u64()]
+        .Relational { fun, argument } => {
+            if fun is .All | .Any { return scalar_type(BOOL) }
+            match t.resolve(past[argument.ix.to_u64()]) {
+                .Vector { size, .. } => vector_type(size, BOOL)
+                _ => scalar_type(BOOL)
+            }
+        }
+        .Math { fun, arg, arg1, .. } => {
+            let o = overloads_of(fun)
+            narrow(mut o, 0, t.resolve(past[arg.ix.to_u64()]), t)
+            if arg1 is .Some(a) { narrow(mut o, 1, t.resolve(past[a.ix.to_u64()]), t) }
+            if none_left(o) { fail untyped("Call to builtin ${bare_name("$fun")} has incorrect or ambiguous arguments") }
+            match preferred(o).conclusion {
+                .Value(inner) => .Value(inner)
+                .Predeclared(kind) => .Stored(predeclared(m, kind)?)
+            }
+        }
+        .As { expr, target } => match t.resolve(past[expr.ix.to_u64()]) {
+            .Scalar(_) => scalar_type(target)
+            .Vector { size, .. } => vector_type(size, target)
+            .Matrix { columns, rows, .. } => .Value(.Matrix { columns, rows, scalar: target })
+            other => fail untyped("Incompatible operands: ${debug_inner(m, other)} as ${debug("$target")}")
+        }
+        .Bitcast { ty, .. } => .Stored(ty)
+        .CallResult(id) => {
+            let .Some(r) = m.functions[id.ix.to_u64()].result else { fail untyped("Function without return type") }
+            .Stored(r.ty)
+        }
+        .AtomicResult { ty, .. } => .Stored(ty)
+        .WorkGroupUniformLoadResult { ty } => .Stored(ty)
+        .SubgroupOperationResult { ty } => .Stored(ty)
+        .ArrayLength(_) => scalar_type(U32)
+        .RayQueryProceedResult => scalar_type(BOOL)
+        .RayQueryGetIntersection { .. } => .Stored(special(m.special.ray_intersection)?)
+        .RayQueryGetCurrentTMax { .. } => scalar_type(F32)
+        .RayQueryVertexPositions { .. } => .Stored(special(m.special.ray_vertex_return)?)
+        .HitObjectQuery { query: .Intersection, .. } => .Stored(special(m.special.ray_intersection)?)
+        .HitObjectQuery { .. } => scalar_type(BOOL)
+        .SubgroupBallotResult => vector_type(.Quad, U32)
+        .CooperativeLoad { columns, rows, role, data } => {
+            let .Some(r) = t.resolve(past[data.pointer.ix.to_u64()]).pointee() else { fail untyped("Invalid pointer [${data.pointer.ix}]") }
+            let .Some(scalar) = t.resolve(r).scalar() else { fail untyped("Invalid pointer [${data.pointer.ix}]") }
+            .Value(.CooperativeMatrix { columns, rows, scalar, role })
+        }
+        .CooperativeMultiplyAdd { c, .. } => past[c.ix.to_u64()]
+    }
+}
+
+priv fn special(id: Option<TypeId>) -> TypeId fails { ResolveError } {
+    let .Some(ty) = id else { fail untyped("Special type is not registered within the module") }
+    ty
+}
+
+priv fn predeclared(m: Module, kind: PredeclaredType) -> TypeId fails { ResolveError } {
+    for p in m.special.predeclared {
+        if p.kind == kind { return p.ty }
+    }
+    fail untyped("Special type is not registered within the module")
+}
+
+/// What `base[i]` is, for an `i` only known at run time.
+priv fn element_type(t: Types, base: ExprId, inner: TypeInner) -> Resolution fails { ResolveError } {
+    match inner {
+        .Array { base: b, .. } => .Stored(b)
+        .BindingArray { base: b, .. } => .Stored(b)
+        .Matrix { rows, scalar, .. } => vector_type(rows, scalar)
+        .Vector { scalar, .. } => scalar_type(scalar)
+        .ValuePointer { size: .Some(_), scalar, space } => .Value(.ValuePointer { size: .None, scalar, space })
+        .Pointer { base: b, space } => match t.inner(b) {
+            .Array { base: e, .. } => .Value(.Pointer { base: e, space })
+            .BindingArray { base: e, .. } => .Value(.Pointer { base: e, space })
+            .Vector { scalar, .. } => .Value(.ValuePointer { size: .None, scalar, space })
+            .Matrix { rows, scalar, .. } => .Value(.ValuePointer { size: .Some(rows), scalar, space })
+            _ => fail untyped("Invalid sub-access into type [${b.ix}], indexed: false")
+        }
+        _ => fail untyped("Invalid access into expression [${base.ix}], indexed: false")
+    }
+}
+
+/// What member or element `index` of `base` is.
+priv fn member_type(t: Types, base: ExprId, inner: TypeInner, index: u32) -> Resolution fails { ResolveError } {
+    // Only these have a length to check; arrays are left to validation.
+    let limit: Option<u32> = match inner {
+        .Vector { size, .. } => .Some(size.count())
+        .Matrix { columns, .. } => .Some(columns.count())
+        .Struct { members, .. } => .Some(members.len)
+        .ValuePointer { size: .Some(size), .. } => .Some(size.count())
+        .Pointer { base: b, .. } => match t.inner(b) {
+            .Vector { size, .. } => .Some(size.count())
+            .Matrix { columns, .. } => .Some(columns.count())
+            .Struct { members, .. } => .Some(members.len)
+            _ => .None
+        }
+        _ => .None
+    }
+    if limit is .Some(n) && index >= n { fail untyped("Index $index is out of bounds for expression [${base.ix}]") }
+    match inner {
+        .Struct { members, .. } => .Stored(t.member(members, index).ty)
+        .Pointer { base: b, space } => match t.inner(b) {
+            .Struct { members, .. } => .Value(.Pointer { base: t.member(members, index).ty, space })
+            .Array { .. } | .BindingArray { .. } | .Vector { .. } | .Matrix { .. } => element_type(t, base, inner)?
+            _ => fail untyped("Invalid sub-access into type [${b.ix}], indexed: true")
+        }
+        .Array { .. } | .BindingArray { .. } | .Vector { .. } | .Matrix { .. } | .ValuePointer { size: .Some(_), .. } =>
+            element_type(t, base, inner)?
+        _ => fail untyped("Invalid access into expression [${base.ix}], indexed: true")
+    }
+}
+
+priv fn image_class(t: Types, image: ExprId, past: Vec<Resolution>) -> ImageClass fails { ResolveError } {
+    let .Image { class, .. } = t.resolve(past[image.ix.to_u64()]) else { fail untyped("Invalid image [${image.ix}]") }
+    class
+}
+
+/// What reading one texel gives.
+priv fn texel_type(class: ImageClass) -> Resolution {
+    match class {
+        .Depth { .. } => scalar_type(F32)
+        .Sampled { kind, .. } => vector_type(.Quad, Scalar { kind, width: 4 })
+        .Storage { format, .. } => vector_type(.Quad, format_scalar(format))
+        .External => vector_type(.Quad, F32)
+    }
+}
+
+/// The scalar a shader reads or writes for a texel format.
+priv fn format_scalar(f: StorageFormat) -> Scalar {
+    match f {
+        .R64Uint => U64
+        .R8Uint | .R16Uint | .Rg8Uint | .R32Uint | .Rg16Uint | .Rgba8Uint | .Rgb10a2Uint | .Rg32Uint | .Rgba16Uint | .Rgba32Uint => U32
+        .R8Sint | .R16Sint | .Rg8Sint | .R32Sint | .Rg16Sint | .Rgba8Sint | .Rg32Sint | .Rgba16Sint | .Rgba32Sint => I32
+        _ => F32
+    }
+}
+
+priv fn binary_type(m: Module, op: BinaryOp, left: Resolution, right: Resolution) -> Resolution fails { ResolveError } {
+    let t = m.types
+    let a = t.resolve(left)
+    match op {
+        .Add | .Subtract | .Divide | .Modulo | .And | .ExclusiveOr | .InclusiveOr | .ShiftLeft | .ShiftRight => left
+        .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => match a {
+            .Scalar(_) => scalar_type(BOOL)
+            .Vector { size, .. } => vector_type(size, BOOL)
+            _ => fail untyped("Incompatible operands: ${bare_name("$op")}(${debug_inner(m, a)}, _)")
+        }
+        .LogicalAnd | .LogicalOr => {
+            if a != TypeInner.Scalar(BOOL) { fail untyped("Incompatible operands: ${bare_name("$op")}(${inner_name(m, a)}, _)") }
+            scalar_type(BOOL)
+        }
+        .Multiply => {
+            let b = t.resolve(right)
+            if a is .Matrix { rows, scalar, .. } {
+                if b is .Matrix { columns, .. } { return .Value(.Matrix { columns, rows, scalar }) }
+                if b is .Vector { .. } { return vector_type(rows, scalar) }
+            }
+            if a is .Vector { .. } && b is .Matrix { columns, scalar, .. } { return vector_type(columns, scalar) }
+            if a is .Scalar(_) { return right }
+            if b is .Scalar(_) { return left }
+            if a is .Vector { .. } && b is .Vector { .. } { return left }
+            if a is .CooperativeMatrix { rows, scalar, role, .. } && b is .CooperativeMatrix { columns, .. } {
+                return .Value(.CooperativeMatrix { columns, rows, scalar, role })
+            }
+            fail untyped("Incompatible operands: ${debug_inner(m, a)} * ${debug_inner(m, b)}")
+        }
+    }
+}

@@ -1,0 +1,102 @@
+/// Traces that are kept in memory: wgpu's `tests/tests/wgpu_trace.rs`. `core-oracle` compares whole traces with wgpu's.
+namespace bgpu_core
+
+/// What a device writes down of clearing a buffer of 1024 bytes. The first action is `Init`.
+fn trace_clear(size: Option<u64>, is_destroyed: bool) -> Vec<str> needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
+    let (i, d) = open_noop(bgpu_types.DeviceDescriptor { trace: .Memory })?
+    d.keep_uncaptured_errors(true)
+    let b = d.create_buffer(bgpu_types.BufferDescriptor { size: 1024, usage: bgpu_types.BufferUsages.COPY_DST })
+    let e = d.create_command_encoder("")
+    e.clear_buffer(b, 0, size)
+    let commands = e.finish("")
+    CommandEncoder.close(move e)
+    if is_destroyed { d.destroy_buffer(b) }
+    if size is .None { let _ = d.submit([commands]) }
+    let trace = d.take_trace() ?? MemoryTrace {}
+    let again = d.take_trace()
+    Device.close(move d)
+    Instance.close(move i)
+    assert again is .None
+    assert trace.actions.starts_with("[\nInit(\n    desc: (\n        label: None,\n") && trace.actions.ends_with("]")
+    // An action ends on a line that is not indented.
+    let out: Vec<str> = []
+    let one = ""
+    for l in trace.actions.lines() {
+        one.push(l)
+        one.push("\n")
+        if l.is_empty() || l.starts_with(" ") || !l.ends_with(",") { continue }
+        out.push(std.mem.replace(mut one, ""))
+    }
+    out
+}
+
+const CLEAR_ALL: str = "        ClearBuffer(\n            dst: PointerId(4294967297),\n            offset: 0,\n            size: None,\n        ),\n"
+
+test "a trace has what was submitted" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let a = trace_clear(.None, false)?
+        assert a[1] == "CreateBuffer(PointerId(4294967297), (\n    label: None,\n    size: 1024,\n    usage: \"COPY_DST\",\n    mapped_at_creation: false,\n)),\n"
+        assert a[2] == "Submit(1, [\n    ClearBuffer(\n        dst: PointerId(4294967297),\n        offset: 0,\n        size: None,\n    ),\n]),\n"
+        assert a.len() == 3
+    } }
+}
+
+test "a trace has commands that could not be finished" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let a = trace_clear(.Some(2048), false)?
+        let all = CLEAR_ALL.replace("size: None", "size: Some(2048)")
+        assert a.len() == 3
+        assert a[2] == "FailedCommands(\n    commands: Some([\n$all    ]),\n    failed_at_submit: None,\n    error: \"Clear of 0..2048 would end up overrunning the bounds of the buffer of size 1024\",\n),\n"
+    } }
+}
+
+test "a trace has commands that could not be submitted" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let a = trace_clear(.None, true)?
+        assert a.len() == 4 && a[2] == "DestroyBuffer(PointerId(4294967297)),\n"
+        assert a[3] == "FailedCommands(\n    commands: Some([\n$CLEAR_ALL    ]),\n    failed_at_submit: Some(1),\n    error: \"Buffer with \\'\\' label has been destroyed\",\n),\n"
+    } }
+}
+
+test "a trace names what is dropped as when it was made, and has the data of writes" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor { trace: .Memory })?
+        let desc = bgpu_types.BufferDescriptor { size: 4, usage: bgpu_types.BufferUsages.COPY_DST }
+        let first = d.create_buffer(desc)
+        d.write_buffer(first, 0, [1, 2, 3, 4])
+        let _ = d.submit([])
+        let _ = d.poll(bgpu_types.PollType.wait_indefinitely()) ?? bgpu_types.PollStatus.Poll
+        d.drop_buffer(first)
+        // It takes the same place, under another name.
+        let second = d.create_buffer(desc)
+        d.drop_buffer(second)
+        let trace = d.take_trace() ?? MemoryTrace {}
+        Device.close(move d)
+        Instance.close(move i)
+        assert trace.files.len() == 1 && trace.files[0].0 == "data1.bin" && trace.files[0].1 == [1u8, 2, 3, 4]
+        assert trace.actions.contains("    data: File(\"data1.bin\"),\n    offset: 0,\n    size: 4,\n    queued: true,\n")
+        assert trace.actions.ends_with("DropBuffer(PointerId(4294967297)),\nCreateBuffer(PointerId(8589934593), (\n    label: None,\n    size: 4,\n    usage: \"COPY_DST\",\n    mapped_at_creation: false,\n)),\nDropBuffer(PointerId(8589934593)),\n]")
+    } }
+}
+
+/// The trace of making a shader of what is good GLSL and of what is not.
+fn trace_glsl() -> MemoryTrace needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
+    let (i, d) = open_noop(bgpu_types.DeviceDescriptor { trace: .Memory })?
+    d.keep_uncaptured_errors(true)
+    let desc = ShaderModuleDescriptor { label: "" }
+    let _ = d.create_shader_module(desc, .Glsl("#version 450\nlayout(local_size_x = 7) in;\nvoid main() {}\n", bnaga.glsl_in.Options { stage: .Compute }))
+    let _ = d.create_shader_module(desc, .Glsl("nothing", bnaga.glsl_in.Options { stage: .Compute }))
+    let trace = d.take_trace() ?? MemoryTrace {}
+    Device.close(move d)
+    Instance.close(move i)
+    trace
+}
+
+test "a trace has shaders in GLSL as WGSL, which needs no stage beside it, unless they are wrong" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let trace = trace_glsl()?
+        assert trace.files.len() == 2
+        assert trace.files[0].0 == "data1.wgsl" && trace.files[1].0 == "data2.glsl"
+        assert trace.actions.contains("File(\"data1.wgsl\")")
+    } }
+}

@@ -1,0 +1,55 @@
+/// Tests of the bindings. On a system without Metal, that it says so.
+namespace bgpu_metal
+
+test "structs are as large as C has them" {
+    assert std.mem.size_of<NSRange>() == 16
+    assert std.mem.size_of<MTLSize>() == 24
+    assert std.mem.size_of<MTLViewport>() == 48
+    assert std.mem.size_of<MTLTextureSwizzleChannels>() == 4
+    assert std.mem.size_of<MTLVertexAmplificationViewMapping>() == 8
+    assert std.mem.size_of<MTLIndirectAccelerationStructureInstanceDescriptor>() == 72
+    assert std.mem.size_of<CGRect>() == 32
+}
+
+test "strings, pools, errors and what a call passes and gives" {
+    provide { std.Unsafe } {
+        provide { Driver } {
+            let loaded: Option<Objc> = try { .Some(Objc.load()?) } catch { LoadError { .. } => .None }
+            let .Some(c) = loaded else {
+                assert !(std.os.target() is std.os.Os.MacOs)
+                return
+            }
+            let pool = c.open_pool()
+            let s = NSString.of(c, "una pregunta: ¿qué?")
+            assert s.to_str(c) == "una pregunta: ¿qué?"
+            assert NSString.of(c, "").to_str(c) == ""
+            assert c.responds(s.raw, c"UTF8String") && !c.responds(s.raw, c"nothing")
+            assert c.is_kind(s.raw, NSString.class_(c)) && !c.is_kind(s.raw, CAMetalLayer.class_(c))
+            let version = NSProcessInfo.process_info(c).operating_system_version(c)
+            assert version.major_version >= 11
+            let layer_ = CAMetalLayer.new(c)
+            layer_.set_frame(c, CGRect { origin: CGPoint { x: 1.0, y: 2.0 }, size: CGSize { width: 30.0, height: 40.0 } })
+            assert layer_.bounds(c).size.height == 40.0
+            c.release(layer_.raw)
+            let device = MTLDevice.system_default()
+            if !device.is_null() {
+                let error_ = NSError {}
+                let source = NSString.of(c, "nonsense")
+                let library = device.new_library(c, source, MTLCompileOptions {}, mut error_)
+                assert library.is_null() && error_.text(c).contains("error")
+                let buffer = device.new_buffer_with_length_options(c, 16, MTLResourceOptions.StorageModeShared)
+                buffer.contents(c).write_words([1, 2])
+                let back: [u64; 2] = [0; 2]
+                buffer.contents(c).read_words(mut back)
+                assert back[1] == 2 && buffer.length(c) == 16
+                c.release(source.raw)
+                c.release(buffer.raw)
+                c.release(device.raw)
+            }
+            let a = Clock.new()
+            assert a.read() != 0 && a.read() >= 1
+            c.release(s.raw)
+            c.close_pool(move pool)
+        }
+    }
+}

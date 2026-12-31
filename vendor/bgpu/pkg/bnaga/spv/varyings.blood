@@ -1,0 +1,269 @@
+/// Inputs and outputs of entry points.
+namespace bnaga.spv
+
+/// How a varying is decorated.
+priv struct Decorations {
+    built_in: Option<u32> = .None
+    location: Option<u32> = .None
+    /// Decorations without operands.
+    others: Vec<u32> = []
+    blend_src: Option<u32> = .None
+}
+
+/// Loads an argument of an entry point from its variables.
+priv fn write_input(mut w: Writer, m: bnaga.Module, mut c: Code, mut prelude: Block, mut face: Interface, a: bnaga.FunctionArgument, mut index_ids: [u32; 2]) fails { Error } {
+    let ty = if is_handle(m.types.inner(a.ty)) { stored_pointer_type(mut w, a.ty, CLASS_UNIFORM_CONSTANT) } else { stored_type(w, a.ty) }
+    if a.binding is .Some(b) {
+        let id = load_varying(mut w, m, mut prelude, mut face, a.name, a.ty, ty, b, mut index_ids)?
+        c.arguments.push(id)
+        return
+    }
+    let .Struct { members, .. } = m.types.inner(a.ty) else { fail bad_module("entry point argument without a binding") }
+    let id = new_id(mut w)
+    let parts: Vec<u32> = []
+    for k in 0..members.len {
+        let f = m.types.members[(members.start + k).to_u64()].clone()
+        let .Some(b) = f.binding else { fail bad_module("entry point argument without a binding") }
+        parts.push(load_varying(mut w, m, mut prelude, mut face, f.name, f.ty, stored_type(w, f.ty), b, mut index_ids)?)
+    }
+    put2(mut prelude.body, OP_COMPOSITE_CONSTRUCT, [ty, id], parts)
+    c.arguments.push(id)
+}
+
+priv fn load_varying(mut w: Writer, m: bnaga.Module, mut prelude: Block, mut face: Interface, name: Option<str>, ty: bnaga.TypeId, target: u32, b: bnaga.Binding, mut index_ids: [u32; 2]) -> u32 fails { Error } {
+    let v = write_varying(mut w, m, face.stage, CLASS_INPUT, name, ty, b)?
+    face.varyings.push(v)
+    let id = load_io(mut w, mut prelude.body, v, target)
+    if b is .BuiltIn(.LocalInvocationIndex) { index_ids = [v, id] }
+    id
+}
+
+/// Declares where the result of an entry point goes.
+priv fn write_outputs(mut w: Writer, m: bnaga.Module, mut c: Code, mut prelude: Block, mut face: Interface, r: bnaga.FunctionResult) fails { Error } {
+    let sized = false
+    if r.binding is .Some(b) { sized = write_output(mut w, m, mut c, mut face, .None, r.ty, b)? } else {
+        let .Struct { members, .. } = m.types.inner(r.ty) else { fail bad_module("entry point result without a binding") }
+        for k in 0..members.len {
+            let f = m.types.members[(members.start + k).to_u64()].clone()
+            let .Some(b) = f.binding else { fail bad_module("entry point result without a binding") }
+            if write_output(mut w, m, mut c, mut face, f.name, f.ty, b)? { sized = true }
+        }
+    }
+    if w.o.flags & FORCE_POINT_SIZE != 0 && face.stage is .Vertex && !sized {
+        let v = new_id(mut w)
+        let t = f32_type(mut w)
+        let p = pointer_type(mut w, t, CLASS_OUTPUT)
+        built_in_variable(mut w, p, v, CLASS_OUTPUT, BUILTIN_POINT_SIZE)
+        face.varyings.push(v)
+        let one = scalar_constant(mut w, .F32(1.0))
+        put(mut prelude.body, OP_STORE, [v, one])
+    }
+}
+
+/// Answers whether it is the point size.
+priv fn write_output(mut w: Writer, m: bnaga.Module, mut c: Code, mut face: Interface, name: Option<str>, ty: bnaga.TypeId, b: bnaga.Binding) -> bool fails { Error } {
+    let built_in: Option<bnaga.BuiltIn> = if b is .BuiltIn(x) { .Some(x) } else { .None }
+    let id: u32 = 0
+    if !(built_in is .Some(.MeshTaskSize)) {
+        id = write_varying(mut w, m, face.stage, CLASS_OUTPUT, name, ty, b)?
+        face.varyings.push(id)
+    }
+    c.outputs.push(Output { id, ty: stored_type(w, ty), built_in })
+    built_in is .Some(.PointSize)
+}
+
+priv fn half_as_float(i: bnaga.TypeInner) -> Option<Numeric> {
+    match i {
+        .Scalar(s) => if s == bnaga.F16 { .Some(.Scalar(bnaga.F32)) } else { .None }
+        .Vector { size, scalar } => if scalar == bnaga.F16 { .Some(.Vector { size, scalar: bnaga.F32 }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn write_varying(mut w: Writer, m: bnaga.Module, stage: bnaga.ShaderStage, class: u32, name: Option<str>, ty: bnaga.TypeId, b: bnaga.Binding) -> u32 fails { Error } {
+    let where_ = if b is .BuiltIn(.HitBarycentrics) { CLASS_HIT_ATTRIBUTE_KHR } else { class }
+    let id = new_id(mut w)
+    let wide: Option<Numeric> = if w.o.storage_input_output_16 { .None } else { half_as_float(m.types.inner(ty)) }
+    let pointer = if wide is .Some(n) {
+        let t = numeric_type(mut w, n)
+        let _ = w.half_varyings.insert(id, t)
+        pointer_type(mut w, t, where_)
+    } else { stored_pointer_type(mut w, ty, where_) }
+    declare_variable(mut w, pointer, id, where_, 0)
+    if w.o.flags & LABEL_VARYINGS != 0 && name is .Some(n) { name_id(mut w, id, n) }
+    let d = decorations(mut w, m, stage, where_, ty, b)?
+    if d.built_in is .Some(x) { decorate(mut w, id, DECO_BUILT_IN, [x]) }
+    if d.location is .Some(l) { decorate(mut w, id, DECO_LOCATION, [l]) }
+    for o in d.others { decorate(mut w, id, o, []) }
+    if d.blend_src is .Some(s) { decorate(mut w, id, DECO_INDEX, [s]) }
+    id
+}
+
+/// Decorates a member of a block of outputs.
+priv fn decorate_member_varying(mut out: Vec<u32>, id: u32, index: u32, d: Decorations) {
+    if d.built_in is .Some(x) { put(mut out, OP_MEMBER_DECORATE, [id, index, DECO_BUILT_IN, x]) }
+    if d.location is .Some(l) { put(mut out, OP_MEMBER_DECORATE, [id, index, DECO_LOCATION, l]) }
+    for o in d.others { put(mut out, OP_MEMBER_DECORATE, [id, index, o]) }
+    if d.blend_src is .Some(s) { put(mut out, OP_MEMBER_DECORATE, [id, index, DECO_INDEX, s]) }
+}
+
+priv fn decorations(mut w: Writer, m: bnaga.Module, stage: bnaga.ShaderStage, class: u32, ty: bnaga.TypeId, b: bnaga.Binding) -> Decorations fails { Error } {
+    let d = Decorations {}
+    match b {
+        .Location { location, interpolation, sampling, blend_src, per_primitive } => {
+            d.location = .Some(location)
+            d.blend_src = blend_src
+            // Vertex buffers and render targets are not interpolated.
+            if !(class == CLASS_INPUT && stage is .Vertex) && !(class == CLASS_OUTPUT && stage is .Fragment) {
+                match interpolation {
+                    .None | .Some(.Perspective) => {}
+                    .Some(.Flat) => d.others.push(DECO_FLAT)
+                    .Some(.Linear) => d.others.push(DECO_NO_PERSPECTIVE)
+                    .Some(.PerVertex) => {
+                        d.others.push(DECO_PER_VERTEX_KHR)
+                        require(mut w, "`per_vertex` interpolation", CAP_FRAGMENT_BARYCENTRIC_KHR)?
+                        use_extension(mut w, "SPV_KHR_fragment_shader_barycentric")
+                    }
+                }
+                if sampling is .Some(.Centroid) { d.others.push(DECO_CENTROID) }
+                if sampling is .Some(.Sample) {
+                    require(mut w, "per-sample interpolation", CAP_SAMPLE_RATE_SHADING)?
+                    d.others.push(DECO_SAMPLE)
+                }
+            }
+            if per_primitive && stage is .Fragment { d.others.push(DECO_PER_PRIMITIVE_EXT) }
+        }
+        .BuiltIn(x) => {
+            d.built_in = built_in_number(mut w, stage, class, x, mut d.others)?
+            if d.built_in.is_some() && class == CLASS_INPUT && stage is .Fragment {
+                let s: Option<bnaga.Scalar> = match m.types.inner(ty) {
+                    .Scalar(k) => .Some(k)
+                    .Vector { scalar, .. } => .Some(scalar)
+                    _ => .None
+                }
+                if s is .Some(k) && !(k.kind is .Float) { d.others.push(DECO_FLAT) }
+            }
+        }
+    }
+    d
+}
+
+/// `None` for a builtin that needs no decoration.
+priv fn built_in_number(mut w: Writer, stage: bnaga.ShaderStage, class: u32, b: bnaga.BuiltIn, mut others: Vec<u32>) -> Option<u32> fails { Error } {
+    .Some(match b {
+        .Position { invariant } => {
+            if invariant { others.push(DECO_INVARIANT) }
+            if class == CLASS_OUTPUT { BUILTIN_POSITION } else { BUILTIN_FRAG_COORD }
+        }
+        .ViewIndex => {
+            require(mut w, "`view_index` built-in", CAP_MULTI_VIEW)?
+            BUILTIN_VIEW_INDEX
+        }
+        .BaseInstance => BUILTIN_BASE_INSTANCE
+        .BaseVertex => BUILTIN_BASE_VERTEX
+        .ClipDistances => {
+            require(mut w, "`clip_distances` built-in", CAP_CLIP_DISTANCE)?
+            BUILTIN_CLIP_DISTANCE
+        }
+        .CullDistance => {
+            require(mut w, "`cull_distance` built-in", CAP_CULL_DISTANCE)?
+            BUILTIN_CULL_DISTANCE
+        }
+        .InstanceIndex => if stage is .AnyHit | .ClosestHit { BUILTIN_INSTANCE_ID } else { BUILTIN_INSTANCE_INDEX }
+        .PointSize => BUILTIN_POINT_SIZE
+        .VertexIndex => BUILTIN_VERTEX_INDEX
+        .DrawIndex => {
+            use_extension(mut w, "SPV_KHR_shader_draw_parameters")
+            require(mut w, "`draw_index built-in", CAP_DRAW_PARAMETERS)?
+            BUILTIN_DRAW_INDEX
+        }
+        .FragDepth => BUILTIN_FRAG_DEPTH
+        .PointCoord => BUILTIN_POINT_COORD
+        .FrontFacing => BUILTIN_FRONT_FACING
+        .PrimitiveIndex => {
+            match stage {
+                .AnyHit | .ClosestHit => {}
+                .Mesh => others.push(DECO_PER_PRIMITIVE_EXT)
+                .Fragment => require_any(mut w, "`primitive_index` built-in", [CAP_GEOMETRY, CAP_TESSELLATION, CAP_MESH_SHADING_EXT])?
+                _ => fail bad_module("`primitive_index` built-in is not allowed in this shader stage")
+            }
+            BUILTIN_PRIMITIVE_ID
+        }
+        .Barycentric { perspective } => {
+            require(mut w, "`barycentric` built-in", CAP_FRAGMENT_BARYCENTRIC_KHR)?
+            use_extension(mut w, "SPV_KHR_fragment_shader_barycentric")
+            if perspective { BUILTIN_BARY_COORD_KHR } else { BUILTIN_BARY_COORD_NO_PERSP_KHR }
+        }
+        .SampleIndex => {
+            require(mut w, "`sample_index` built-in", CAP_SAMPLE_RATE_SHADING)?
+            BUILTIN_SAMPLE_ID
+        }
+        .SampleMask => BUILTIN_SAMPLE_MASK
+        .GlobalInvocationId => BUILTIN_GLOBAL_INVOCATION_ID
+        .LocalInvocationId => BUILTIN_LOCAL_INVOCATION_ID
+        .LocalInvocationIndex => BUILTIN_LOCAL_INVOCATION_INDEX
+        .WorkGroupId => BUILTIN_WORKGROUP_ID
+        .WorkGroupSize => BUILTIN_WORKGROUP_SIZE
+        .NumWorkGroups => BUILTIN_NUM_WORKGROUPS
+        .NumSubgroups => {
+            require(mut w, "`num_subgroups` built-in", CAP_GROUP_NON_UNIFORM)?
+            BUILTIN_NUM_SUBGROUPS
+        }
+        .SubgroupId => {
+            require(mut w, "`subgroup_id` built-in", CAP_GROUP_NON_UNIFORM)?
+            BUILTIN_SUBGROUP_ID
+        }
+        .SubgroupSize => {
+            require_any(mut w, "`subgroup_size` built-in", [CAP_GROUP_NON_UNIFORM, CAP_SUBGROUP_BALLOT_KHR])?
+            BUILTIN_SUBGROUP_SIZE
+        }
+        .SubgroupInvocationId => {
+            require_any(mut w, "`subgroup_invocation_id` built-in", [CAP_GROUP_NON_UNIFORM, CAP_SUBGROUP_BALLOT_KHR])?
+            BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID
+        }
+        .CullPrimitive => {
+            others.push(DECO_PER_PRIMITIVE_EXT)
+            BUILTIN_CULL_PRIMITIVE_EXT
+        }
+        .PointIndex => BUILTIN_PRIMITIVE_POINT_INDICES_EXT
+        .LineIndices => BUILTIN_PRIMITIVE_LINE_INDICES_EXT
+        .TriangleIndices => BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT
+        .RayInvocationId => BUILTIN_LAUNCH_ID_KHR
+        .NumRayInvocations => BUILTIN_LAUNCH_SIZE_KHR
+        .InstanceCustomData => BUILTIN_INSTANCE_CUSTOM_INDEX_KHR
+        .GeometryIndex => BUILTIN_RAY_GEOMETRY_INDEX_KHR
+        .WorldRayOrigin => BUILTIN_WORLD_RAY_ORIGIN_KHR
+        .WorldRayDirection => BUILTIN_WORLD_RAY_DIRECTION_KHR
+        .ObjectRayOrigin => BUILTIN_OBJECT_RAY_ORIGIN_KHR
+        .ObjectRayDirection => BUILTIN_OBJECT_RAY_DIRECTION_KHR
+        .RayTmin => BUILTIN_RAY_TMIN_KHR
+        .RayTCurrentMax => BUILTIN_RAY_TMAX_KHR
+        .ObjectToWorld => BUILTIN_OBJECT_TO_WORLD_KHR
+        .WorldToObject => BUILTIN_WORLD_TO_OBJECT_KHR
+        .HitKind => BUILTIN_HIT_KIND_KHR
+        .MeshTaskSize | .HitBarycentrics => return .None
+        .VertexCount | .Vertices | .PrimitiveCount | .Primitives => fail bad_module("mesh output built-in used as a varying")
+    })
+}
+
+/// Reads an input, turning an `f32` that stands for an `f16` back.
+priv fn load_io(mut w: Writer, mut body: Vec<u32>, variable: u32, target: u32) -> u32 {
+    let raw = new_id(mut w)
+    let .Some(wide) = w.half_varyings.lookup(variable) else {
+        put(mut body, OP_LOAD, [target, raw, variable])
+        return raw
+    }
+    put(mut body, OP_LOAD, [wide, raw, variable])
+    let id = new_id(mut w)
+    put(mut body, OP_F_CONVERT, [target, id, raw])
+    id
+}
+
+priv fn store_io(mut w: Writer, mut body: Vec<u32>, variable: u32, value: u32) {
+    let stored = value
+    if w.half_varyings.lookup(variable) is .Some(wide) {
+        stored = new_id(mut w)
+        put(mut body, OP_F_CONVERT, [wide, stored, value])
+    }
+    put(mut body, OP_STORE, [variable, stored])
+}

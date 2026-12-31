@@ -1,0 +1,88 @@
+/// How values look in a trace.
+namespace bgpu_core
+
+/// A number that nothing else of its kind has, before or after.
+fn trace_id(at: Ref) -> str { "PointerId(${(at.epoch.to_u64() << 32) + at.index.to_u64() + 1})" }
+fn ron_option_id(at: Option<Ref>) -> str { if at is .Some(x) { "Some(${trace_id(x)})" } else { "None" } }
+
+/// Text in quotes. The `ron` crate marks `'` as well.
+fn ron_str(s: str) -> str { rust_str(s).replace("'", "\\'") }
+fn ron_label(label: view str) -> str { if label.is_empty() { "None" } else { "Some(${ron_str(label.clone())})" } }
+fn ron_option_str(text: Option<view str>) -> str { if text is .Some(t) { "Some(${ron_str(t.clone())})" } else { "None" } }
+fn ron_f32(v: f32) -> str { bnaga.back.f32_debug(v) }
+
+/// `Some(x)` for what is in `x`, as text.
+fn ron_some<T: std.Show>(v: Option<T>) -> str { if v is .Some(x) { "Some($x)" } else { "None" } }
+fn ron_option<T: std.Show + std.Copy>(v: Option<T>) -> str { if v is .Some(x) { "Some(${ron_kebab(x)})" } else { "None" } }
+
+/// `BufferUsages` and `ShaderStages` bits, with those that have no name.
+fn ron_buffer_usages(v: u64) -> str { "\"${with_unknown(bgpu_types.BufferUsages.text(v), v & ~bgpu_types.BufferUsages.ALL_BITS)}\"" }
+fn ron_stages(v: u64) -> str { "\"${with_unknown(bgpu_types.ShaderStages.text(v), v & ~bgpu_types.ShaderStages.ALL_BITS)}\"" }
+fn ron_texture_usages(v: u32) -> str { "\"${with_unknown(bgpu_types.TextureUsages.text(v), (v & ~bgpu_types.TextureUsages.ALL_BITS).to_u64())}\"" }
+
+/// A name, which RON wants marked if it would not do for a variable.
+fn ron_ident(name: str) -> str { if name.contains("-") || (name.byte(0) >= '0' && name.byte(0) <= '9') { "r#$name" } else { name.clone() } }
+
+/// `one-minus-src` for a variant `OneMinusSrc`.
+pub fn kebab_name(variant: str) -> str {
+    let out = ""
+    for i in 0..variant.len() {
+        let b = variant.byte(i)
+        let is_upper = b >= 'A' && b <= 'Z'
+        if is_upper && i > 0 { out.push("-") }
+        std.text.push_char(mut out, std.text.Char((if is_upper { b + 32 } else { b }).to_u32()))
+    }
+    out
+}
+/// `premultiplied` for a variant `PreMultiplied`.
+pub fn lower_name(variant: str) -> str { kebab_name(variant).replace("-", "") }
+fn ron_kebab<T: std.Show>(x: T) -> str { ron_ident(kebab_name(bnaga.rust_debug(std.text.show(x)))) }
+
+/// The WebGPU names of dimensions.
+pub fn dimension_name(d: bgpu_types.TextureDimension) -> str { match d { .D1 => "1d", .D2 => "2d", .D3 => "3d" } }
+pub fn view_dimension_name(d: bgpu_types.TextureViewDimension) -> str {
+    match d { .D1 => "1d", .D2 => "2d", .D2Array => "2d-array", .Cube => "cube", .CubeArray => "cube-array", .D3 => "3d" }
+}
+fn ron_view_dimension(d: bgpu_types.TextureViewDimension) -> str { ron_ident(view_dimension_name(d)) }
+fn ron_format(f: bgpu_types.TextureFormat) -> str { "\"${f.name()}\"" }
+
+fn Ron.extent(mut r: Ron, e: bgpu_types.Extent3d) {
+    r.open("size: (")
+    r.line("width: ${e.width}")
+    r.line("height: ${e.height}")
+    r.line("depthOrArrayLayers: ${e.depth_or_array_layers}")
+    r.close(")")
+}
+
+fn Ron.range(mut r: Ron, name: str, x: bgpu_types.ImageSubresourceRange) {
+    r.open("$name: (")
+    r.line("aspect: ${ron_kebab(x.aspect)}")
+    r.line("baseMipLevel: ${x.base_mip_level}")
+    r.line("mipLevelCount: ${ron_some(x.mip_level_count)}")
+    r.line("baseArrayLayer: ${x.base_array_layer}")
+    r.line("arrayLayerCount: ${ron_some(x.array_layer_count)}")
+    r.close(")")
+}
+
+fn Ron.numbers(mut r: Ron, name: str, all: [u32]) {
+    if !r.open_list("$name: ", all.len()) { return }
+    for n in all { r.line("$n") }
+    r.close("]")
+}
+
+fn Ron.bytes(mut r: Ron, name: str, all: [u8]) {
+    if !r.open_list("$name: ", all.len()) { return }
+    for n in all { r.line("$n") }
+    r.close("]")
+}
+
+/// `(1.0, 0.0)`.
+fn ron_floats(all: [f32]) -> str {
+    let out = "("
+    for i in 0..all.len() {
+        if i > 0 { out.push(", ") }
+        out.push(ron_f32(all[i]))
+    }
+    out.push(")")
+    out
+}

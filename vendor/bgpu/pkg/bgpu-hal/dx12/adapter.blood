@@ -1,0 +1,227 @@
+/// An adapter: what it can do, and how it is opened.
+namespace bgpu_hal.dx12
+
+/// The instance owns its objects.
+@derive(Copy) struct Adapter {
+    libraries: Libraries
+    raw: bgpu_d3d12.IDXGIAdapter3
+    /// Made to ask what it can do, and used when it is opened.
+    device: bgpu_d3d12.ID3D12Device
+    private_caps: PrivateCapabilities
+    memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds
+    compiler: Compiler
+    options: Options
+    /// Of the clock that presentation statistics use, in ticks a second.
+    clock_frequency: u64
+}
+
+/// Asks a device about one of its features. `data` is the struct of that feature, and is left alone if the system does
+/// not know it.
+fn supports(device: bgpu_d3d12.ID3D12Device, feature: bgpu_d3d12.D3D12_FEATURE, data: bgpu_d3d12.Ptr, bytes: u64) -> bool needs { bgpu_hal.Gpu } {
+    try {
+        device.check_feature_support(feature, data, bytes.to_u32())?
+        true
+    } catch { bgpu_d3d12.Error { .. } => false }
+}
+
+/// The version of the driver, as four numbers. All zero if it does not say.
+fn driver_version(a: bgpu_d3d12.IDXGIAdapter3) -> Option<[u64; 4]> needs { bgpu_hal.Gpu } {
+    let v = try { a.as_adapter().check_interface_support(bgpu_d3d12.IDXGIDevice.IID)? } catch { bgpu_d3d12.Error { .. } => return .None }
+    let u = v.to_u64()
+    .Some([u >> 48, (u >> 32) & 0xFFFF, (u >> 16) & 0xFFFF, u & 0xFFFF])
+}
+
+priv fn feature_level(device: bgpu_d3d12.ID3D12Device) -> bgpu_d3d12.D3D_FEATURE_LEVEL needs { bgpu_hal.Gpu } {
+    let levels: [bgpu_d3d12.D3D_FEATURE_LEVEL; 5] = [
+        bgpu_d3d12.D3D_FEATURE_LEVEL_12_2, bgpu_d3d12.D3D_FEATURE_LEVEL_12_1, bgpu_d3d12.D3D_FEATURE_LEVEL_12_0, bgpu_d3d12.D3D_FEATURE_LEVEL_11_1,
+        bgpu_d3d12.D3D_FEATURE_LEVEL_11_0,
+    ]
+    let d = bgpu_d3d12.D3D12_FEATURE_DATA_FEATURE_LEVELS { num_feature_levels: 5, p_feature_levels_requested: bgpu_d3d12.At.d3d_feature_level_slice(levels) }
+    let _ = supports(device, bgpu_d3d12.D3D12_FEATURE_FEATURE_LEVELS, bgpu_d3d12.At.d3d12_feature_data_feature_levels_mut(mut d), std.mem.size_of<bgpu_d3d12.D3D12_FEATURE_DATA_FEATURE_LEVELS>())
+    d.max_supported_feature_level
+}
+
+/// The highest shader model the device runs, or 5.1. Asking for one the system does not know fails, so it is asked from
+/// the top down.
+priv fn device_shader_model(device: bgpu_d3d12.ID3D12Device) -> bnaga.hlsl.ShaderModel needs { bgpu_hal.Gpu } {
+    let models: [(bgpu_d3d12.D3D_SHADER_MODEL, bnaga.hlsl.ShaderModel); 10] = [
+        (bgpu_d3d12.D3D_SHADER_MODEL_6_9, .V6_9), (bgpu_d3d12.D3D_SHADER_MODEL_6_8, .V6_8), (bgpu_d3d12.D3D_SHADER_MODEL_6_7, .V6_7),
+        (bgpu_d3d12.D3D_SHADER_MODEL_6_6, .V6_6), (bgpu_d3d12.D3D_SHADER_MODEL_6_5, .V6_5), (bgpu_d3d12.D3D_SHADER_MODEL_6_4, .V6_4),
+        (bgpu_d3d12.D3D_SHADER_MODEL_6_3, .V6_3), (bgpu_d3d12.D3D_SHADER_MODEL_6_2, .V6_2), (bgpu_d3d12.D3D_SHADER_MODEL_6_1, .V6_1),
+        (bgpu_d3d12.D3D_SHADER_MODEL_6_0, .V6_0),
+    ]
+    for i in 0..models.len() {
+        let d = bgpu_d3d12.D3D12_FEATURE_DATA_SHADER_MODEL { highest_shader_model: models[i].0 }
+        if !supports(device, bgpu_d3d12.D3D12_FEATURE_SHADER_MODEL, bgpu_d3d12.At.d3d12_feature_data_shader_model_mut(mut d), 4) { continue }
+        for k in i..models.len() { if models[k].0 == d.highest_shader_model { return models[k].1 } }
+        return .V5_1
+    }
+    .V5_1
+}
+
+priv fn dxc_shader_model(m: bgpu_types.DxcShaderModel) -> bnaga.hlsl.ShaderModel {
+    match m {
+        .V6_0 => .V6_0,
+        .V6_1 => .V6_1,
+        .V6_2 => .V6_2,
+        .V6_3 => .V6_3,
+        .V6_4 => .V6_4,
+        .V6_5 => .V6_5,
+        .V6_6 => .V6_6,
+        .V6_7 => .V6_7,
+        .V6_8 => .V6_8,
+        .V6_9 => .V6_9,
+    }
+}
+
+/// Opens a device on the adapter and asks what it can do. `.None` if it cannot do what WebGPU needs: `outcome` says why.
+fn Instance.expose(i: Instance, raw: bgpu_d3d12.IDXGIAdapter3, mut outcome: AdapterOutcome) -> Option<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu } {
+    let desc = raw.as_adapter2().get_desc2() ?? bgpu_d3d12.DXGI_ADAPTER_DESC2 {}
+    let l = i.libraries
+    let device: bgpu_d3d12.ID3D12Device = try {
+        if i.device_factory.is_null() {
+            l.d3d12.d3d12_create_device(bgpu_d3d12.Ptr { addr: raw.raw }, bgpu_d3d12.D3D_FEATURE_LEVEL_11_0)?
+        } else {
+            i.device_factory.create_device(raw.as_unknown(), bgpu_d3d12.D3D_FEATURE_LEVEL_11_0)?
+        }
+    } catch { bgpu_d3d12.Error { result } => {
+        outcome = .CreateDeviceError(result)
+        return .None
+    } }
+    i.own(device.raw)
+    let level = feature_level(device)
+    if level.raw < bgpu_d3d12.D3D_FEATURE_LEVEL_11_0.raw || level.raw > bgpu_d3d12.D3D_FEATURE_LEVEL_12_2.raw {
+        outcome = .UnknownFeatureLevel(level.raw)
+        return .None
+    }
+    let f = DeviceFeatures.query(device)
+    // Unbounded arrays of samplers need the second tier.
+    if f.binding_tier < 2 {
+        outcome = .ResourceBindingTier2Requirement
+        return .None
+    }
+
+    let name = bgpu_d3d12.wide_text(desc.description)
+    let version = driver_version(raw)
+    let v = version ?? [0, 0, 0, 0]
+    let model = device_shader_model(device)
+    let compiled: Option<bnaga.hlsl.ShaderModel> = match if i.options.force_shader_model is .Some { i.options.force_shader_model } else { i.compiler.max_shader_model() } {
+        .Some(m) => {
+            let most = dxc_shader_model(m)
+            .Some(if model < most { model } else { most })
+        }
+        // FXC knows none later.
+        .None => .None,
+    }
+    // DXC writes no code for the models before 6.
+    let too_old = if compiled is .Some(m) { m < bnaga.hlsl.ShaderModel.V6_0 } else { false }
+    if too_old {
+        outcome = .ShaderModel6Requirement
+        return .None
+    }
+    outcome = .Success { feature_level: level, shader_model: model }
+    let is_warp = name.contains("Microsoft Basic Render Driver")
+    let caps = PrivateCapabilities {
+        instance_flags: i.flags,
+        avoid_shader_debug_info: is_warp && version is .Some && v[0] < 10 && (v[0] > 1 || (v[0] == 1 && (v[1] > 0 || v[2] >= 13))),
+        heterogeneous_resource_heaps: f.options.resource_heap_tier != bgpu_d3d12.D3D12_RESOURCE_HEAP_TIER_1,
+        memory_architecture: if f.architecture.uma != 0 { .Unified { cache_coherent: f.architecture.cache_coherent_uma != 0 } } else { .NonUnified },
+        heap_create_not_zeroed: f.has7,
+        casting_fully_typed_format_supported: f.has3 && f.options3.casting_fully_typed_format_supported != 0,
+        suballocation_supported: !name.contains("Iris(R) Xe"),
+        shader_model: compiled ?? bnaga.hlsl.ShaderModel.V5_1,
+        max_sampler_descriptor_heap_size: std.num.max(if f.has19 { f.options19.max_sampler_descriptor_heap_size } else { 0 }, bgpu_d3d12.D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE),
+        unrestricted_buffer_texture_copy_pitch_supported: f.has13 && f.options13.unrestricted_buffer_texture_copy_pitch_supported != 0,
+    }
+    let device_type: bgpu_types.DeviceType = if is_software(desc.flags) { .Cpu } else if f.architecture.uma != 0 { .IntegratedGpu } else { .DiscreteGpu }
+    let info = bgpu_types.AdapterInfo.new(device_type, .Dx12)
+    info.name = move name
+    info.vendor = desc.vendor_id
+    info.device = desc.device_id
+    info.device_pci_bus_id = pci_bus_id(desc.vendor_id, desc.device_id)
+    info.driver = "${v[0]}.${v[1]}.${v[2]}.${v[3]}"
+    info.subgroup_min_size = f.options1.wave_lane_count_min
+    info.subgroup_max_size = f.options1.wave_lane_count_max
+    info.transient_saves_memory = .Some(false)
+    info.queue_families = [bgpu_types.QueueFamilyInfo { capabilities: bgpu_types.QueueFlags.ALL_BITS, num_queues: 1 }]
+
+    let features = f.to_wgpu(device, caps, level)
+    let capabilities = f.capabilities(caps)
+    features.set(bgpu_types.Features.CORE_FEATURES_AND_LIMITS, bgpu_hal.supports_core_features_and_limits(capabilities.limits, capabilities.downlevel))
+    let frequency: i64 = 0
+    let _ = l.kernel.query_performance_frequency(mut frequency)
+    let adapter = Adapter {
+        libraries: l, raw, device, private_caps: caps, memory_budget_thresholds: i.memory_budget_thresholds, compiler: i.compiler, options: i.options,
+        clock_frequency: std.num.max(frequency, 1).to_u64(),
+    }
+    .Some(bgpu_hal.ExposedAdapter { adapter: .Dx12(adapter), info: move info, features, capabilities: move capabilities })
+}
+
+fn Adapter.get_presentation_timestamp(a: Adapter) -> bgpu_types.PresentationTimestamp needs { bgpu_hal.Gpu } {
+    let now: i64 = 0
+    let _ = a.libraries.kernel.query_performance_counter(mut now)
+    // In two parts, so that the product fits.
+    let ticks = now.to_u64()
+    let whole = ticks / a.clock_frequency * 1_000_000_000
+    bgpu_types.PresentationTimestamp { high: 0, low: whole + ticks % a.clock_frequency * 1_000_000_000 / a.clock_frequency }
+}
+
+priv fn format_support(device: bgpu_d3d12.ID3D12Device, format: bgpu_d3d12.DXGI_FORMAT) -> bgpu_d3d12.D3D12_FEATURE_DATA_FORMAT_SUPPORT needs { bgpu_hal.Gpu } {
+    let d = bgpu_d3d12.D3D12_FEATURE_DATA_FORMAT_SUPPORT { format }
+    let known = supports(device, bgpu_d3d12.D3D12_FEATURE_FORMAT_SUPPORT, bgpu_d3d12.At.d3d12_feature_data_format_support_mut(mut d), std.mem.size_of<bgpu_d3d12.D3D12_FEATURE_DATA_FORMAT_SUPPORT>())
+    if known { d } else { bgpu_d3d12.D3D12_FEATURE_DATA_FORMAT_SUPPORT { format } }
+}
+
+fn supports_bgra8unorm_storage(device: bgpu_d3d12.ID3D12Device) -> bool needs { bgpu_hal.Gpu } {
+    format_support(device, bgpu_d3d12.DXGI_FORMAT_B8G8R8A8_UNORM).support2.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+}
+
+fn supports_p010(device: bgpu_d3d12.ID3D12Device) -> bool needs { bgpu_hal.Gpu } {
+    let wanted = bgpu_d3d12.D3D12_FORMAT_SUPPORT1_TEXTURE2D.or(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_SHADER_LOAD).or(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)
+    format_support(device, bgpu_d3d12.DXGI_FORMAT_P010).support1.contains(wanted)
+}
+
+/// `TextureFormatCapabilities` bits.
+fn Adapter.texture_format_capabilities(a: Adapter, format: bgpu_types.TextureFormat) -> u32 needs { bgpu_hal.Gpu } {
+    let .Some(raw) = map_texture_format_failable(format) else { return 0 }
+    let aspect = if format.is_combined_depth_stencil_format() { bgpu_hal.FormatAspects.DEPTH } else { bgpu_hal.FormatAspects.of(format) }
+    let viewed_as = map_texture_format_for_srv_uav(format, aspect) ?? raw
+    let data = format_support(a.device, raw)
+    // Shaders see depth as another format.
+    let viewed = if viewed_as == raw { data } else { format_support(a.device, viewed_as) }
+
+    let is_texture = data.support1.and(
+        bgpu_d3d12.D3D12_FORMAT_SUPPORT1_TEXTURE1D.or(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_TEXTURE2D).or(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_TEXTURE3D).or(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_TEXTURECUBE),
+    ).raw != 0
+    let sampled = is_texture && viewed.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_SHADER_LOAD)
+    let loads = viewed.support2.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)
+    let stores = viewed.support2.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+    let caps = bgpu_hal.TextureFormatCapabilities.COPY_SRC | bgpu_hal.TextureFormatCapabilities.COPY_DST
+    if sampled { caps |= bgpu_hal.TextureFormatCapabilities.SAMPLED }
+    if viewed.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) { caps |= bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR }
+    if data.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_RENDER_TARGET) { caps |= bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT }
+    if data.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_BLENDABLE) { caps |= bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT_BLEND }
+    if data.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL) { caps |= bgpu_hal.TextureFormatCapabilities.DEPTH_STENCIL_ATTACHMENT }
+    if loads { caps |= bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY }
+    if viewed.support2.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX) { caps |= bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC }
+    if stores { caps |= bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY }
+    if loads && stores { caps |= bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE }
+    if data.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) { caps |= bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_RESOLVE }
+
+    // More than one sample is of use only if shaders can load them, and they can be drawn.
+    let no_load = sampled && !viewed.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD)
+    let is_target = data.support1.and(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_RENDER_TARGET.or(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)).raw != 0
+    let no_target = is_target && !data.support1.contains(bgpu_d3d12.D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET)
+    if no_load || no_target { return caps }
+    let counts: [(u32, u32); 4] = [
+        (2, bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X2), (4, bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X4),
+        (8, bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X8), (16, bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X16),
+    ]
+    for i in 0..counts.len() {
+        let (sample_count, bit) = counts[i]
+        let d = bgpu_d3d12.D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS { format: raw, sample_count }
+        let known = supports(a.device, bgpu_d3d12.D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, bgpu_d3d12.At.d3d12_feature_data_multisample_quality_levels_mut(mut d), std.mem.size_of<bgpu_d3d12.D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS>())
+        if known && d.num_quality_levels != 0 { caps |= bit }
+    }
+    caps
+}

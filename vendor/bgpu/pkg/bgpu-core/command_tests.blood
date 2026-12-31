@@ -1,0 +1,360 @@
+/// Tests of what a comparison with wgpu cannot show: ids that are no longer good, and drops while encoders record.
+namespace bgpu_core
+
+priv const COPY_BOTH: u64 = bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.COPY_DST
+
+priv fn small_buffer(d: Device, label: str) -> BufferId needs { bgpu_hal.Gpu, std.Log } {
+    d.create_buffer(bgpu_types.BufferDescriptor { label: label.clone(), size: 16, usage: COPY_BOTH, mapped_at_creation: false })
+}
+
+/// The texts of the errors that no scope wanted.
+priv fn all_errors(d: Device) -> str {
+    let out = ""
+    for e in d.take_uncaptured_errors() { out.push(e.text().replace("Validation Error\n\nCaused by:\n", "")) }
+    out
+}
+
+test "a buffer may be dropped after it is named, but not before" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let a = small_buffer(d, "a")
+        let b = small_buffer(d, "b")
+        let e = d.create_command_encoder("e")
+        e.copy_buffer_to_buffer(a, 0, b, 0, .Some(16))
+        d.drop_buffer(b)
+        // Its place is not given to another while the encoder may name it.
+        let c = small_buffer(d, "c")
+        let good = e.finish("")
+        CommandEncoder.close(move e)
+        let first = d.submit([good])
+        let fine = all_errors(d)
+        let late = d.create_command_encoder("late")
+        late.copy_buffer_to_buffer(a, 0, b, 0, .Some(16))
+        let bad = late.finish("")
+        CommandEncoder.close(move late)
+        let second = d.submit([bad])
+        let why = all_errors(d)
+        d.drop_command_buffer(good)
+        d.drop_command_buffer(bad)
+        Device.close(move d)
+        Instance.close(move i)
+        assert c.at.index != b.at.index && first.is_some() && second.is_none() && fine == ""
+        assert why.starts_with("  In CommandEncoder::finish, label = 'late'\n    Buffer with '' label is invalid\n")
+    } }
+}
+
+test "an old id does not reach what has its place now" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let a = small_buffer(d, "a")
+        d.drop_buffer(a)
+        let b = small_buffer(d, "b")
+        let same_place = a.at.index == b.at.index
+        d.write_buffer(a, 0, [1, 2, 3, 4])
+        d.destroy_buffer(a)
+        d.drop_buffer(a)
+        let n = d.take_uncaptured_errors().len()
+        let size = d.buffer_size(a)
+        d.write_buffer(b, 0, [1, 2, 3, 4])
+        let after = all_errors(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert same_place && n == 3 && size == 0 && after == ""
+    } }
+}
+
+test "the ids of a device that is gone are not good" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (j, gone) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let a = small_buffer(gone, "a")
+        Device.close(move gone)
+        Instance.close(move j)
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let b = small_buffer(d, "b")
+        let e = d.create_command_encoder("e")
+        e.copy_buffer_to_buffer(a, 0, b, 0, .Some(16))
+        let _ = e.finish("")
+        CommandEncoder.close(move e)
+        let why = all_errors(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert why == "  In CommandEncoder::finish, label = 'e'\n    Buffer with '' label is invalid\n"
+    } }
+}
+
+test "a clear cannot begin after the last mip level" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor { required_features: bgpu_types.Features.CLEAR_TEXTURE })?
+        let size = bgpu_types.Extent3d { width: 4, height: 4 }
+        let t = d.create_texture(bgpu_types.TextureDescriptor { size, mip_level_count: 1, sample_count: 1, dimension: .D2, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.COPY_DST })
+        let e = d.create_command_encoder("e")
+        e.clear_texture(t, bgpu_types.ImageSubresourceRange { base_mip_level: 4 })
+        let _ = e.finish("")
+        CommandEncoder.close(move e)
+        let why = all_errors(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert why.contains("texture range is 0..1") && why.contains("specified start 4 and count None")
+    } }
+}
+
+/// A number that looks random, below `n`.
+fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % n
+}
+
+/// Everything that was ever made, good or not.
+priv struct Pile {
+    buffers: Vec<BufferId> = []
+    textures: Vec<TextureId> = []
+    views: Vec<TextureViewId> = []
+    layouts: Vec<BindGroupLayoutId> = []
+    groups: Vec<BindGroupId> = []
+    commands: Vec<CommandBufferId> = []
+}
+
+/// The back end writes its calls down here, and stops if one names what is not there, or if something is left at the end.
+test "whatever is called with whatever id, the back end only gets what it allows" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, first) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let devices: Vec<Device> = Vec.new_linear()
+        devices.push_linear(move first)
+        match move try { i.request_adapter(AdapterRequest {}, bgpu_types.Backends.ALL_BITS)? } {
+            .Ok(a) => {
+                match move try { a.request_device(bgpu_types.DeviceDescriptor {})? } { .Ok(d) => devices.push_linear(move d), .Err(_) => () }
+                Adapter.close(move a)
+            }
+            .Err(_) => (),
+        }
+        let has_two = devices.len_linear() == 2
+        let encoders: Vec<CommandEncoder> = Vec.new_linear()
+        let seed: u64 = 20261223
+        let p = Pile {}
+        let errors: u64 = 0
+        for _ in 0..4000 {
+            // Most of the time the same device, so that enough goes well.
+            let n = if roll(mut seed, 10) == 0 { devices.len_linear() - 1 } else { 0 }
+            step_at_random(devices[n], mut encoders, mut p, mut seed)
+            errors += devices[n].take_uncaptured_errors().len()
+            let _ = devices[n].take_hal_calls()
+        }
+        encoders.drain_with(|move e: CommandEncoder| { CommandEncoder.close(move e) })
+        devices.drain_with(|move d: Device| { Device.close(move d) })
+        Instance.close(move i)
+        assert has_two && errors > 100 && p.commands.len() > 100
+    } }
+}
+
+priv fn step_at_random(d: Device, mut encoders: Vec<CommandEncoder>, mut p: Pile, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    match roll(mut seed, 4) {
+        0 => make_at_random(d, mut p, mut seed),
+        1 => drop_at_random(d, p, mut seed),
+        2 => use_at_random(d, p, mut seed),
+        _ => record_at_random(d, mut encoders, mut p, mut seed),
+    }
+}
+
+priv fn random_buffer(p: Pile, mut seed: u64) -> BufferId { if p.buffers.is_empty() { BufferId {} } else { p.buffers[roll(mut seed, p.buffers.len())] } }
+priv fn random_texture(p: Pile, mut seed: u64) -> TextureId { if p.textures.is_empty() { TextureId {} } else { p.textures[roll(mut seed, p.textures.len())] } }
+priv fn random_view(p: Pile, mut seed: u64) -> TextureViewId { if p.views.is_empty() { TextureViewId {} } else { p.views[roll(mut seed, p.views.len())] } }
+priv fn random_layout(p: Pile, mut seed: u64) -> BindGroupLayoutId { if p.layouts.is_empty() { BindGroupLayoutId {} } else { p.layouts[roll(mut seed, p.layouts.len())] } }
+priv fn random_group(p: Pile, mut seed: u64) -> BindGroupId { if p.groups.is_empty() { BindGroupId {} } else { p.groups[roll(mut seed, p.groups.len())] } }
+priv fn random_command(p: Pile, mut seed: u64) -> CommandBufferId { if p.commands.is_empty() { CommandBufferId {} } else { p.commands[roll(mut seed, p.commands.len())] } }
+
+priv fn make_at_random(d: Device, mut p: Pile, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    match roll(mut seed, 8) {
+        0 | 1 | 2 => {
+            let mapped_at_creation = roll(mut seed, 8) == 0
+            p.buffers.push(d.create_buffer(bgpu_types.BufferDescriptor { size: 256, usage: COPY_BOTH | bgpu_types.BufferUsages.UNIFORM, mapped_at_creation }))
+        }
+        3 => {
+            let usage = bgpu_types.TextureUsages.COPY_SRC | bgpu_types.TextureUsages.COPY_DST | bgpu_types.TextureUsages.TEXTURE_BINDING
+            let size = bgpu_types.Extent3d { width: 4, height: 4 }
+            p.textures.push(d.create_texture(bgpu_types.TextureDescriptor { size, mip_level_count: 1, sample_count: 1, dimension: .D2, format: .Rgba8Unorm, usage }))
+        }
+        4 => p.views.push(d.create_view(random_texture(p, mut seed), bgpu_types.TextureViewDescriptor {})),
+        5 => {
+            let a = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
+            let b = bgpu_types.BindingType.Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false }
+            let visibility = bgpu_types.ShaderStages.COMPUTE
+            let entries: Vec<bgpu_types.BindGroupLayoutEntry> = [bgpu_types.BindGroupLayoutEntry { binding: 0, visibility, ty: a }, bgpu_types.BindGroupLayoutEntry { binding: 1, visibility, ty: b }]
+            p.layouts.push(d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries }))
+        }
+        _ => {
+            let layout = random_layout(p, mut seed)
+            let buffer = random_buffer(p, mut seed)
+            let view_ = random_view(p, mut seed)
+            let entries: Vec<BindGroupEntry> = []
+            entries.push(BindGroupEntry { binding: 0, resource: .Buffer(BufferBinding { buffer }) })
+            entries.push(BindGroupEntry { binding: 1, resource: .TextureView(view_) })
+            p.groups.push(d.create_bind_group(BindGroupDescriptor { label: "", layout, entries }))
+        }
+    }
+}
+
+priv fn drop_at_random(d: Device, p: Pile, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    match roll(mut seed, 8) {
+        0 => d.drop_buffer(random_buffer(p, mut seed)),
+        1 => d.drop_texture(random_texture(p, mut seed)),
+        2 => d.drop_view(random_view(p, mut seed)),
+        3 => d.drop_bind_group(random_group(p, mut seed)),
+        4 => d.drop_bind_group_layout(random_layout(p, mut seed)),
+        5 => d.drop_command_buffer(random_command(p, mut seed)),
+        6 => d.destroy_buffer(random_buffer(p, mut seed)),
+        _ => d.destroy_texture(random_texture(p, mut seed)),
+    }
+}
+
+priv fn use_at_random(d: Device, p: Pile, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    match roll(mut seed, 6) {
+        0 => {
+            let b = random_buffer(p, mut seed)
+            d.write_buffer(b, roll(mut seed, 70) * 4, [1, 2, 3, 4])
+        }
+        1 => d.unmap_buffer(random_buffer(p, mut seed)),
+        2 => { let _ = d.map_async(random_buffer(p, mut seed), 1, 0, .None) }
+        3 => { let _ = d.poll(.Poll) ?? bgpu_types.PollStatus.Poll }
+        _ => {
+            let commands: Vec<CommandBufferId> = [random_command(p, mut seed)]
+            if roll(mut seed, 2) == 0 { commands.push(random_command(p, mut seed)) }
+            let _ = d.submit(commands)
+        }
+    }
+}
+
+priv fn record_at_random(d: Device, mut encoders: Vec<CommandEncoder>, mut p: Pile, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    let count = encoders.len_linear()
+    let what = roll(mut seed, 8)
+    if count == 0 || (what == 0 && count < 6) {
+        encoders.push_linear(move d.create_command_encoder(""))
+        return
+    }
+    let at = roll(mut seed, count)
+    if what == 1 {
+        p.commands.push(encoders[at].finish(""))
+        encoders.swap(at, count - 1)
+        if try { encoders.pop_linear()? } is .Ok(e) { CommandEncoder.close(move e) }
+        return
+    }
+    let from_ = random_buffer(p, mut seed)
+    let to = random_buffer(p, mut seed)
+    encoders[at].copy_buffer_to_buffer(from_, 0, to, 0, .Some(roll(mut seed, 4) * 64))
+    if what == 2 { encoders[at].clear_buffer(from_, 0, .None) }
+    if what == 3 {
+        let c = encoders[at].begin_compute_pass(ComputePassDescriptor { label: "" })
+        c.set_bind_group(0, .Some(random_group(p, mut seed)), [])
+        if roll(mut seed, 8) != 0 { c.end(mut encoders[at]) }
+        ComputePass.close(move c)
+    }
+}
+
+/// Makes, records and submits, `rounds` times, and answers how often a submission failed.
+priv fn work_alone(d: Device, rounds: u64) -> u64 needs { bgpu_hal.Gpu, std.Log } {
+    let failed: u64 = 0
+    for _ in 0..rounds {
+        let a = small_buffer(d, "a")
+        let b = small_buffer(d, "b")
+        d.write_buffer(a, 0, [1, 2, 3, 4])
+        let e = d.create_command_encoder("")
+        e.copy_buffer_to_buffer(a, 0, b, 0, .Some(16))
+        d.drop_buffer(a)
+        d.drop_buffer(b)
+        let c = e.finish("")
+        CommandEncoder.close(move e)
+        if d.submit([c]).is_none() { failed += 1 }
+        d.drop_command_buffer(c)
+    }
+    failed
+}
+
+test "several threads can use a device at once" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let rounds: Vec<u64> = [200, 200, 200, 200]
+        let failed = std.tasks.par_map(rounds, { (n: u64) -> u64 => work_alone(d, n) })
+        let errors = d.take_uncaptured_errors().len()
+        let status = d.poll(bgpu_types.PollType.wait_indefinitely()) ?? bgpu_types.PollStatus.Poll
+        let left = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u32 { l.state[0].buffers.size() - l.state[0].buffers.free.len().to_u32() })
+        Device.close(move d)
+        Instance.close(move i)
+        assert failed == [0u64, 0, 0, 0] && errors == 0 && status == bgpu_types.PollStatus.QueueEmpty && left == 0
+    } }
+}
+
+/// Whether part of a texture of two levels and two layers was never written, from this level and layer on.
+priv fn is_unwritten(d: Device, t: TextureId, from: u32) -> bool {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bool {
+        let i = l.state[0].texture_at(t) ?? 0
+        let rest = bgpu_hal.IndexRange { start: from, end: 2 }
+        l.state[0].textures.items[i.to_u64()].init.check(TextureInitRange { mips: rest, layers: rest }).is_some()
+    })
+}
+
+test "a texture that is marked as never written is not taken for written" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let t = d.create_texture(bgpu_types.TextureDescriptor { size: .{ width: 4, height: 4, depth_or_array_layers: 2 }, mip_level_count: 2, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.COPY_DST })
+        let is_new = is_unwritten(d, t, 0)
+        for mip in 0u32..2 {
+            let side = 4u32 >> mip
+            d.write_texture(bgpu_types.TexelCopyTextureInfo { texture: t, mip_level: mip }, Vec.filled((side * side * 8).to_u64(), 1u8), bgpu_types.TexelCopyBufferLayout { bytes_per_row: .Some(side * 4), rows_per_image: .Some(side) }, .{ width: side, height: side, depth_or_array_layers: 2 })
+        }
+        let is_still_new = is_unwritten(d, t, 0)
+        d.mark_texture_uninitialized(t)
+        let is_new_again = is_unwritten(d, t, 1)
+        Device.close(move d)
+        Instance.close(move i)
+        assert is_new
+        assert !is_still_new
+        assert is_new_again
+    } }
+}
+
+/// How many lists are kept to be used again.
+priv fn spares(d: Device) -> u64 needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u64 { l.state[0].spare_helds.len() + l.state[0].spare_works.len() + l.state[0].spare_tapes.len() })
+}
+
+// From issue 2, by ZainW.
+test "submissions leave no more behind the longer a program runs" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let a = small_buffer(d, "a")
+        // Only the queue's own writes, then with a command buffer, and then one that is made and dropped.
+        let kept: Vec<Vec<u64>> = []
+        for kind in 0..3 {
+            let counts: Vec<u64> = []
+            for n in 0..200 {
+                d.write_buffer(a, 0, [1, 2, 3, 4])
+                if kind == 0 { let _ = d.submit([]) } else {
+                    let e = d.create_command_encoder("")
+                    e.clear_buffer(a, 0, .None)
+                    let c = e.finish("")
+                    CommandEncoder.close(move e)
+                    if kind == 1 { let _ = d.submit([c]) } else {
+                        d.drop_command_buffer(c)
+                        let _ = d.submit([])
+                    }
+                }
+                let _ = try d.poll(.Wait { submission_index: .None, timeout: .None })
+                if n % 100 == 99 { counts.push(spares(d)) }
+            }
+            kept.push(move counts)
+        }
+        let why = errors_of(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert why == ""
+        for counts in kept { assert counts[0] == counts[1] }
+    } }
+}
+
+test "what a group has is sorted by index, and what has the same one stays in order" {
+    for n in [0u64, 1, 24, 25, 1000] {
+        let list: Vec<(u32, u32)> = [((i * 7919 % 131).to_u32(), i.to_u32()) for i in 0..n]
+        sort_by_key(mut list, |x: (u32, u32)| -> u32 { x.0 })
+        assert list.len() == n
+        for i in 1..n { assert list[i - 1].0 < list[i].0 || (list[i - 1].0 == list[i].0 && list[i - 1].1 < list[i].1) }
+    }
+}

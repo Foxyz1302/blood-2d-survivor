@@ -1,0 +1,112 @@
+/// What `bgpu.js` gives to a program in a browser. It is only there on wasm, and nothing else may call it.
+///
+/// Things that JavaScript holds are numbers here, from 1. Descriptors go as JSON, because they are few and WebGPU takes them as
+/// they are. Commands go as words, a whole command buffer at a time: see [[CommandEncoder]].
+namespace bgpu_hal.web
+
+pub shareable extern service Js {
+    /// Waits for the adapter. Fills `limits` in the order of the names, which are separated by commas, sets `has` to 1 for
+    /// each of the features there is, and writes what the adapter says of itself. Gives 0 if there is none.
+    @target(os: "wasm") fn adapter(options: u32, limit_names: [u8], mut limits: [f64], feature_names: [u8], mut has: [u8], mut text: [u8]) -> u32 = "bgpu_web_adapter"
+    /// Waits for the device.
+    @target(os: "wasm") fn device(adapter: u32, json: [u8]) -> u32 = "bgpu_web_device"
+    /// `kind` is one of [[Kind]].
+    @target(os: "wasm") fn make(device: u32, kind: u32, json: [u8]) -> u32 = "bgpu_web_make"
+    @target(os: "wasm") fn shader(device: u32, label: [u8], code: [u8]) -> u32 = "bgpu_web_shader"
+    /// Forgets a thing, and frees what it holds if it can be freed.
+    @target(os: "wasm") fn drop(thing: u32) = "bgpu_web_drop"
+    /// Puts memory of the program in a buffer, from the next submission on.
+    @target(os: "wasm") fn write_buffer(device: u32, buffer: u32, offset: f64, from_: u32, size: u32) = "bgpu_web_write_buffer"
+    /// The same call with the address and length of a borrowed slice.
+    @target(os: "wasm") fn upload(device: u32, buffer: u32, offset: f64, data: [u8]) = "bgpu_web_write_buffer"
+    /// Ask for the mapping without waiting for it. A zero size cancels the request.
+    @target(os: "wasm") fn prepare_read(buffer: u32, offset: f64, size: u32) = "bgpu_web_prepare_read"
+    /// Waits for the GPU, and copies part of a buffer to memory of the program. Gives 0 if it cannot be.
+    @target(os: "wasm") fn read_buffer(buffer: u32, offset: f64, to: u32, size: u32) -> u32 = "bgpu_web_read_buffer"
+    /// Makes a command buffer of what an encoder wrote down.
+    @target(os: "wasm") fn record(device: u32, words: [u32]) -> u32 = "bgpu_web_record"
+    @target(os: "wasm") fn submit(device: u32, commands: [u32], fence: u32, value: f64) = "bgpu_web_submit"
+    @target(os: "wasm") fn fence() -> u32 = "bgpu_web_fence"
+    @target(os: "wasm") fn fence_value(fence: u32) -> f64 = "bgpu_web_fence_value"
+    /// Waits until the fence has a value, or for some milliseconds. Gives 0 if the time was over first.
+    @target(os: "wasm") fn wait(fence: u32, value: f64, milliseconds: f64) -> u32 = "bgpu_web_wait"
+    @target(os: "wasm") fn wait_for_idle(device: u32) = "bgpu_web_wait_for_idle"
+    /// The canvas with a number, or 0 if there is none.
+    @target(os: "wasm") fn canvas(id: u32) -> u32 = "bgpu_web_canvas"
+    /// Whether browsers here like `bgra8unorm` best.
+    @target(os: "wasm") fn likes_bgra() -> u32 = "bgpu_web_likes_bgra"
+    @target(os: "wasm") fn configure(canvas: u32, json: [u8]) = "bgpu_web_configure"
+    @target(os: "wasm") fn unconfigure(canvas: u32) = "bgpu_web_unconfigure"
+    /// The texture of the next frame, or 0.
+    @target(os: "wasm") fn frame(canvas: u32) -> u32 = "bgpu_web_frame"
+    /// Lets the browser show the frame, and waits until it wants another.
+    @target(os: "wasm") fn next_frame() = "bgpu_web_next_frame"
+}
+
+/// What [[Js.make]] makes. The numbers are those of `bgpu.js`.
+@derive(Copy) enum Kind { Buffer, Texture, View, Sampler, BindGroupLayout, PipelineLayout, BindGroup, RenderPipeline, ComputePipeline, QuerySet }
+fn Kind.number(k: Kind) -> u32 {
+    match k { .Buffer => 0, .Texture => 1, .View => 2, .Sampler => 3, .BindGroupLayout => 4, .PipelineLayout => 5, .BindGroup => 6, .RenderPipeline => 7, .ComputePipeline => 8, .QuerySet => 9 }
+}
+
+/// An object of JSON, field by field.
+struct Json { out: str = "{" }
+
+fn Json.new(label: Option<view str> = .None) -> Json {
+    let j = Json {}
+    if label is .Some(l) { j.text("label", l) }
+    j
+}
+
+/// A field whose value is JSON already.
+fn Json.raw(mut j: Json, name: view str, value: view str) {
+    if j.out.len() > 1 { j.out.push(",") }
+    j.out.push("\"$name\":$value")
+}
+fn Json.number(mut j: Json, name: view str, value: u64) { j.raw(name, "$value") }
+fn Json.float(mut j: Json, name: view str, value: f64) { j.raw(name, "$value") }
+fn Json.flag(mut j: Json, name: view str, value: bool) { j.raw(name, "$value") }
+/// One of WebGPU's names, which have nothing to escape.
+fn Json.word(mut j: Json, name: view str, value: view str) { j.raw(name, "\"$value\"") }
+fn Json.text(mut j: Json, name: view str, value: view str) { j.raw(name, quoted(value)) }
+/// Something that JavaScript holds.
+fn Json.thing(mut j: Json, name: view str, id: u64) { j.raw(name, thing(id)) }
+fn Json.list(mut j: Json, name: view str, items: Vec<str>) { j.raw(name, "[${std.text.join(items, ",")}]") }
+fn Json.done(j: Json) -> str { "${j.out}}" }
+
+fn thing(id: u64) -> str { "{\"$$\":$id}" }
+
+fn quoted(s: view str) -> str {
+    let out: Vec<u8> = ['"']
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' { out.push('\\') }
+        out.push(if c < 32 { ' ' } else { c })
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// The name that WebGPU has for what an enum shows: `OneMinusSrcAlpha` is `one-minus-src-alpha`.
+fn kebab(shown: view str) -> str {
+    let out: Vec<u8> = []
+    let before: u8 = 0
+    for i in 0..shown.len() {
+        let c = shown.byte(i)
+        if c == '.' {
+            out.clear()
+            before = 0
+            continue
+        }
+        let is_capital = c >= 'A' && c <= 'Z'
+        if is_capital && before != 0 { out.push('-') }
+        out.push(if is_capital { c + 32 } else if c == '_' { '-' } else { c })
+        before = c
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn dimension_name(d: bgpu_types.TextureDimension) -> str { match d { .D1 => "1d", .D2 => "2d", .D3 => "3d" } }
+fn view_name(d: bgpu_types.TextureViewDimension) -> str {
+    match d { .D1 => "1d", .D2 => "2d", .D2Array => "2d-array", .Cube => "cube", .CubeArray => "cube-array", .D3 => "3d" }
+}

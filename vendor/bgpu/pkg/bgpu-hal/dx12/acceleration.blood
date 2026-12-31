@@ -1,0 +1,159 @@
+/// Acceleration structures: how large they are, making them and building them. Direct3D 12 has no ray tracing pipelines here,
+/// as wgpu-hal has none.
+namespace bgpu_hal.dx12
+
+/// The geometries of a structure, and what they add up to.
+struct BuildInputs { geometries: Vec<bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC> = [], raw: bgpu_d3d12.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS }
+
+/// Where a buffer is, which only a build needs to know.
+priv fn data_at(buffer: Option<bgpu_hal.Buffer>, offset: u64, builds: bool) -> u64 needs { bgpu_hal.Gpu } {
+    if !builds { return 0 }
+    // Buffers are required to build acceleration structures.
+    let .Some(b) = buffer else {
+        assert false
+        return 0
+    }
+    resource(b.raw).get_gpu_virtual_address() + offset
+}
+
+priv fn triangles(t: bgpu_hal.AccelerationStructureTriangles, builds: bool, uses_transform: bool) -> bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC needs { bgpu_hal.Gpu } {
+    let x = bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+        vertex_format: map_vertex_format(t.vertex_format), vertex_count: t.vertex_count,
+        vertex_buffer: bgpu_d3d12.D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { start_address: data_at(t.vertex_buffer, t.first_vertex.to_u64() * t.vertex_stride, builds), stride_in_bytes: t.vertex_stride },
+    }
+    if t.indices is .Some(i) {
+        x.index_format = map_index_format(i.format)
+        x.index_count = i.count
+        x.index_buffer = data_at(i.buffer, i.offset.to_u64(), builds)
+    }
+    // Asked for sizes, Direct3D only looks whether there is a transform, but it is safer to say where.
+    if t.transform is .Some(m) { if builds || uses_transform { x.transform3x4 = data_at(.Some(m.buffer), if builds { m.offset.to_u64() } else { 0 }, true) } }
+    bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC {
+        r#type: bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, flags: map_acceleration_structure_geometry_flags(t.flags),
+        anonymous: bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC_0 { triangles: x },
+    }
+}
+
+priv fn boxes(b: bgpu_hal.AccelerationStructureAABBs, builds: bool) -> bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC needs { bgpu_hal.Gpu } {
+    let x = bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+        aabb_count: b.count.to_u64(), aab_bs: bgpu_d3d12.D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { start_address: data_at(b.buffer, b.offset.to_u64() * b.stride, builds), stride_in_bytes: b.stride },
+    }
+    bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC {
+        r#type: bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS, flags: map_acceleration_structure_geometry_flags(b.flags),
+        anonymous: bgpu_d3d12.D3D12_RAYTRACING_GEOMETRY_DESC_0 { aab_bs: x },
+    }
+}
+
+/// Describes a structure for Direct3D. Its geometries must be kept as long as `raw` is used.
+priv fn BuildInputs.new(entries: bgpu_hal.AccelerationStructureEntries, flags: u8, updates: bool, builds: bool) -> BuildInputs needs { bgpu_hal.Gpu } {
+    let uses_transform = flags & bgpu_types.AccelerationStructureFlags.USE_TRANSFORM != 0
+    let b = BuildInputs {
+        raw: bgpu_d3d12.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            r#type: bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, flags: map_acceleration_structure_build_flags(flags, updates),
+            descs_layout: bgpu_d3d12.D3D12_ELEMENTS_LAYOUT_ARRAY,
+        },
+    }
+    match entries {
+        .Instances(i) => {
+            b.raw.r#type = bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
+            b.raw.num_descs = i.count
+            b.raw.anonymous = bgpu_d3d12.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { instance_descs: data_at(i.buffer, i.offset.to_u64(), builds) }
+            return b
+        }
+        .Triangles(all) => for i in 0..all.len() { b.geometries.push(triangles(all[i], builds, uses_transform)) },
+        .AABBs(all) => for i in 0..all.len() { b.geometries.push(boxes(all[i], builds)) },
+    }
+    b.raw.num_descs = b.geometries.len().to_u32()
+    b.raw.anonymous = bgpu_d3d12.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { p_geometry_descs: bgpu_d3d12.At.d3d12_raytracing_geometry_desc_slice(b.geometries) }
+    b
+}
+
+fn Device.get_acceleration_structure_build_sizes(d: Device, desc: bgpu_hal.GetAccelerationStructureBuildSizesDescriptor) -> bgpu_hal.AccelerationStructureBuildSizes needs { bgpu_hal.Gpu } {
+    let device5: bgpu_d3d12.ID3D12Device5 = d.c.raw.cast() ?? bgpu_d3d12.ID3D12Device5 {}
+    // Ray tracing features are only there if this interface is.
+    assert !device5.is_null()
+    let b = BuildInputs.new(desc.entries, desc.flags, false, false)
+    let info = bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {}
+    device5.get_raytracing_acceleration_structure_prebuild_info(b.raw, mut info)
+    bgpu_d3d12.keep(b)
+    release(device5.raw)
+    bgpu_hal.AccelerationStructureBuildSizes {
+        acceleration_structure_size: info.result_data_max_size_in_bytes, update_scratch_size: info.update_scratch_data_size_in_bytes, build_scratch_size: info.scratch_data_size_in_bytes,
+    }
+}
+
+fn Device.create_acceleration_structure(d: Device, desc: bgpu_hal.AccelerationStructureDescriptor) -> bgpu_hal.AccelerationStructure needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw = buffer_desc(desc.size, bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    let name = bgpu_hal.vulkan.name_or(desc.label, "Unlabeled acceleration structure")
+    let made = try { d.c.create_resource(d.refs, raw, .GpuOnly, bgpu_d3d12.D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, name)? } catch { e => fail d.c.refused(e) }
+    d.c.set_name(made.resource.raw, desc.label)?
+    bgpu_hal.AccelerationStructure { raw: made.resource.raw, buffer: made.resource.raw, memory: made.memory }
+}
+
+fn Device.destroy_acceleration_structure(d: Device, s: bgpu_hal.AccelerationStructure) needs { bgpu_hal.Gpu } { d.c.free_resource(d.refs, s.raw, s.memory) }
+
+fn Device.get_acceleration_structure_device_address(_d: Device, s: bgpu_hal.AccelerationStructure) -> u64 needs { bgpu_hal.Gpu } { resource(s.raw).get_gpu_virtual_address() }
+
+/// `D3D12_RAYTRACING_INSTANCE_DESC`.
+fn tlas_instance_to_bytes(i: bgpu_hal.TlasInstance, mut out: Vec<u8>) {
+    // Two words at a time, because there can be very many instances.
+    for k in 0..6 { out.push_u64_le(i.transform[k * 2].to_bits().to_u64() | i.transform[k * 2 + 1].to_bits().to_u64() << 32) }
+    let custom = (i.custom_data & 0x00FF_FFFF) | (i.mask.to_u32() << 24)
+    let table = (i.pipeline_intersection_data_offset & 0x00FF_FFFF) | (map_acceleration_structure_instance_flags(i.flags).raw.to_u32() << 24)
+    out.push_u64_le(custom.to_u64() | table.to_u64() << 32)
+    out.push_u64_le(i.blas_address)
+}
+
+/// The command list as the interface that traces rays. It is one more reference to release.
+priv fn CommandEncoder.list4(e: CommandEncoder) -> bgpu_d3d12.ID3D12GraphicsCommandList4 needs { bgpu_hal.Gpu } {
+    let list: bgpu_d3d12.ID3D12GraphicsCommandList4 = e.list.cast() ?? bgpu_d3d12.ID3D12GraphicsCommandList4 {}
+    assert !list.is_null()
+    list
+}
+
+fn CommandEncoder.build_acceleration_structures(e: CommandEncoder, descriptors: [bgpu_hal.BuildAccelerationStructureDescriptor]) needs { bgpu_hal.Gpu } {
+    let list = e.list4()
+    for i in 0..descriptors.len() {
+        let x = descriptors[i]
+        let b = BuildInputs.new(x.entries, x.flags, x.mode is .Update, true)
+        let source = match x.source_acceleration_structure {
+            .Some(s) => resource(s.raw).get_gpu_virtual_address(),
+            // In place, which takes the same address twice.
+            .None => if x.mode is .Update { resource(x.destination_acceleration_structure.raw).get_gpu_virtual_address() } else { 0u64 },
+        }
+        let desc = bgpu_d3d12.D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            dest_acceleration_structure_data: resource(x.destination_acceleration_structure.raw).get_gpu_virtual_address(), inputs: b.raw, source_acceleration_structure_data: source,
+            scratch_acceleration_structure_data: resource(x.scratch_buffer.raw).get_gpu_virtual_address() + x.scratch_buffer_offset,
+        }
+        list.build_raytracing_acceleration_structure(desc, [])
+        bgpu_d3d12.keep(b)
+    }
+    release(list.raw)
+}
+
+/// Waits for every write by a shader or a build, whatever it was to.
+fn CommandEncoder.place_acceleration_structure_barrier(e: CommandEncoder, b: bgpu_hal.AccelerationStructureBarrier) needs { bgpu_hal.Gpu } {
+    // Any stage may trace rays in it: the second barrier makes all of them wait.
+    let everything = bgpu_d3d12.D3D12_RESOURCE_BARRIER { r#type: bgpu_d3d12.D3D12_RESOURCE_BARRIER_TYPE_ALIASING }
+    if b.usage.to & bgpu_hal.AccelerationStructureUses.SHADER_INPUT != 0 { e.list.resource_barrier([uav_barrier(0), everything]) } else { e.list.resource_barrier([uav_barrier(0)]) }
+}
+
+fn CommandEncoder.copy_acceleration_structure(e: CommandEncoder, src: bgpu_hal.AccelerationStructure, dst: bgpu_hal.AccelerationStructure, copy: bgpu_types.AccelerationStructureCopy) needs { bgpu_hal.Gpu } {
+    let list = e.list4()
+    let mode = match copy {
+        .Clone => bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+        .Compact => bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+    }
+    list.copy_raytracing_acceleration_structure(resource(dst.raw).get_gpu_virtual_address(), resource(src.raw).get_gpu_virtual_address(), mode)
+    release(list.raw)
+}
+
+fn CommandEncoder.read_acceleration_structure_compact_size(e: CommandEncoder, s: bgpu_hal.AccelerationStructure, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    let list = e.list4()
+    let desc = bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+        dest_buffer: resource(buffer.raw).get_gpu_virtual_address(), info_type: bgpu_d3d12.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+    }
+    let which: [u64; 1] = [resource(s.raw).get_gpu_virtual_address()]
+    list.emit_raytracing_acceleration_structure_postbuild_info(desc, which)
+    release(list.raw)
+}

@@ -1,0 +1,103 @@
+/// Ids that point nowhere. `naga-oracle handles` compares those naga can hold; these are about the rest.
+namespace bnaga
+
+/// A module with one function, `body`.
+priv fn with_function(body: str) -> Module fails { bnaga.wgsl.Error } {
+    lower(bnaga.wgsl.parse("fn f(a: u32) -> u32 { $body }", bnaga.wgsl.Options {})?)?
+}
+
+priv fn verdict(m: Module) -> str {
+    try {
+        let _ = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+        "valid"
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+test "an id past the end of its arena is reported as naga reports it" {
+    let m = with_function("return a;")?
+    m.functions[0].arguments[0].ty = TypeId { ix: 7 }
+    assert verdict(m) == "Handle 7 of naga::ir::Type is either not present, or inaccessible yet"
+}
+
+test "an expression may only use earlier ones" {
+    let m = with_function("let b = a + 1u; return b;")?
+    let at = m.functions[0].exprs.items.len() - 1
+    m.functions[0].exprs.items[at] = .Unary { op: .Negate, expr: ExprId { ix: at.to_u32() } }
+    let said = verdict(m)
+    assert said.starts_with("[$at] of kind \"naga::ir::Expression\" depends on [$at] of kind naga::ir::Expression")
+}
+
+test "a run of a shared list must lie inside it" {
+    let m = with_function("return a;")?
+    m.functions[0].body.root = Run { start: 0, len: 100 }
+    assert verdict(m).starts_with("Handle range [0..100] of naga::ir::Statement")
+}
+
+test "a block that holds itself is refused" {
+    let m = with_function("{ return a; }")?
+    let root = m.functions[0].body.root
+    let inside = m.functions[0].body.lists[root.start.to_u64()].to_u64()
+    m.functions[0].body.stmts[inside] = .Block(root)
+    assert verdict(m).contains("of naga::ir::Statement is either not present, or inaccessible yet")
+}
+
+test "a call must name an earlier function" {
+    let m = lower(bnaga.wgsl.parse("fn g() {} fn f() { g(); }", bnaga.wgsl.Options {})?)?
+    let root = m.functions[1].body.root
+    for k in root.start..root.start + root.len {
+        let at = m.functions[1].body.lists[k.to_u64()].to_u64()
+        if m.functions[1].body.stmts[at] is .Call { arguments, result, .. } {
+            m.functions[1].body.stmts[at] = .Call { function: FnId { ix: 1 }, arguments, result }
+        }
+    }
+    assert verdict(m).starts_with("[1] of kind \"naga::ir::Function\" depends on [1]")
+}
+
+// naga's tests in `src/valid/handles.rs`: what depends on itself through a roundabout way.
+
+/// A module whose array `bad_array` has the length of an override that is `ZeroValue(u32)`.
+priv fn naga_sized_array(move name: Option<str>) -> Module {
+    let m = Module {}
+    let word = m.types.insert(.Some("u32"), .Scalar(U32), Span {})
+    let zero = m.global_exprs.push(.ZeroValue(word), Span {})
+    m.overrides.push(Override { name: move name, id: .None, ty: word, init: .Some(zero) })
+    let _ = m.types.insert(.Some("bad_array"), .Array { base: word, size: .Pending(OverrideId { ix: 0 }), stride: 4 }, Span {})
+    m
+}
+
+test "a constant may not be its own initializer" {
+    let m = Module {}
+    let int = m.types.insert(.None, .Scalar(I32), Span {})
+    let itself = m.global_exprs.push(.Constant(ConstId { ix: 0 }), Span {})
+    m.constants.push(Constant { name: .None, ty: int, init: itself })
+    assert verdict(m).contains("depends on")
+}
+
+test "an override's initializer may not be of the array it sizes" {
+    let m = naga_sized_array(.None)
+    assert !verdict(m).contains("depends on")
+    m.global_exprs.items[0] = .ZeroValue(TypeId { ix: 1 })
+    assert verdict(m).contains("depends on")
+    let named = naga_sized_array(.Some("bad_override"))
+    assert !verdict(named).contains("depends on")
+    let of_array = named.global_exprs.push(.ZeroValue(TypeId { ix: 1 }), Span {})
+    named.overrides[0].init = .Some(of_array)
+    assert verdict(named).contains("depends on")
+}
+
+test "an array's length must be an override there is" {
+    let m = Module {}
+    let word = m.types.insert(.Some("u32"), .Scalar(U32), Span {})
+    let _ = m.types.insert(.Some("bad_array"), .Array { base: word, size: .Pending(OverrideId { ix: 1000 }), stride: 4 }, Span {})
+    assert verdict(m).contains("either not present")
+}
+
+test "a bad id in a later function comes before what is wrong in an earlier one" {
+    let m = lower(bnaga.wgsl.parse("fn f() -> u32 { return 1u; } fn g(a: u32) -> u32 { return a + 1u; }", bnaga.wgsl.Options {})?)?
+    // `f` returns what it says it does not.
+    m.functions[0].result = .None
+    assert !verdict(m).starts_with("[")
+    let at = m.functions[1].exprs.items.len() - 1
+    m.functions[1].exprs.items[at] = .Unary { op: .Negate, expr: ExprId { ix: at.to_u32() } }
+    assert verdict(m).starts_with("[$at] of kind \"naga::ir::Expression\" depends on [$at]")
+}

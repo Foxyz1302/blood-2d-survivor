@@ -1,0 +1,455 @@
+/// Statements, and the control flow SPIR-V wants spelled out.
+namespace bnaga.spv
+
+/// How a block ends when it runs to its end.
+@derive(Copy)
+priv enum Exit {
+    Return
+    Branch(u32)
+    /// Leaves the loop if the condition holds, and starts it again otherwise.
+    BreakIf { condition: bnaga.ExprId, start: u32 }
+}
+
+/// Where `break` and `continue` go, or 0.
+@derive(Copy)
+priv struct Targets { breaks: u32 = 0, continues: u32 = 0 }
+
+priv fn write_statements(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, start: u32) fails { Error } {
+    let _ = write_block(mut w, m, f, i, mut c, start, f.body.root, .Return, Targets {})?
+}
+
+/// Writes `statements` as the block `label` and those after it. Answers whether the end was reached.
+priv fn write_block(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, label: u32, statements: bnaga.Run, exit: Exit, to: Targets) -> bool fails { Error } {
+    let b = Block { label }
+    for k in statements.start.to_u64()..(statements.start + statements.len).to_u64() {
+        let at = f.body.lists[k].to_u64()
+        let s = f.body.stmts[at]
+        if w.source_file != 0 && !(s is .Block(_) | .Break | .Continue | .Kill | .Return { .. } | .Loop { .. }) { write_line(w, mut b, f.body.spans[at]) }
+        match s {
+            .Emit { start, end } => for e in start..end {
+                if !c.constant[e.to_u64()] { write_expr(mut w, m, f, i, mut c, mut b, bnaga.ExprId { ix: e })? }
+            }
+            .Block(inner) => {
+                let scope = new_id(mut w)
+                end_block(mut c, mut b, 0, OP_BRANCH, [scope])
+                let merge = new_id(mut w)
+                if !write_block(mut w, m, f, i, mut c, scope, inner, .Branch(merge), to)? { return false }
+                b.label = merge
+            }
+            .If { condition, accept, reject } => {
+                if accept.len == 0 && reject.len == 0 { continue }
+                let when = value_id(w, condition)
+                let merge = new_id(mut w)
+                put(mut b.body, OP_SELECTION_MERGE, [merge, 0])
+                let yes = if accept.len == 0 { merge } else { new_id(mut w) }
+                let no = if reject.len == 0 { merge } else { new_id(mut w) }
+                end_block(mut c, mut b, merge, OP_BRANCH_CONDITIONAL, [when, yes, no])
+                if accept.len != 0 { let _ = write_block(mut w, m, f, i, mut c, yes, accept, .Branch(merge), to)? }
+                if reject.len != 0 { let _ = write_block(mut w, m, f, i, mut c, no, reject, .Branch(merge), to)? }
+            }
+            .Switch { selector, cases } => {
+                let merge = write_switch(mut w, m, f, i, mut c, mut b, selector, cases, to)?
+                b.label = merge
+            }
+            .Loop { body, continuing, break_if } => {
+                let preamble = new_id(mut w)
+                end_block(mut c, mut b, preamble, OP_BRANCH, [preamble])
+                let merge = new_id(mut w)
+                let body_ = new_id(mut w)
+                let next = new_id(mut w)
+                if w.source_file != 0 { write_line(w, mut b, f.body.spans[at]) }
+                put(mut b.body, OP_LOOP_MERGE, [merge, next, 0])
+                if w.o.force_loop_bounding { bound_loop(mut w, mut c, mut b, merge) }
+                end_block(mut c, mut b, merge, OP_BRANCH, [body_])
+                let _ = write_block(mut w, m, f, i, mut c, body_, body, .Branch(next), Targets { breaks: merge, continues: next })?
+                let end: Exit = if break_if is .Some(e) { .BreakIf { condition: e, start: preamble } } else { .Branch(preamble) }
+                let _ = write_block(mut w, m, f, i, mut c, next, continuing, end, Targets { breaks: merge })?
+            }
+            .Break => {
+                end_block(mut c, mut b, 0, OP_BRANCH, [to.breaks])
+                return false
+            }
+            .Continue => {
+                end_block(mut c, mut b, 0, OP_BRANCH, [to.continues])
+                return false
+            }
+            .Return { value } => {
+                let v: u32 = if value is .Some(e) { value_id(w, e) } else { 0 }
+                if v == 0 { end_block(mut c, mut b, 0, OP_RETURN, []) } else if !c.is_entry { end_block(mut c, mut b, 0, OP_RETURN_VALUE, [v]) } else {
+                    write_entry_return(mut w, f, mut c, mut b, v)
+                }
+                return false
+            }
+            .Kill => {
+                end_block(mut c, mut b, 0, OP_KILL, [])
+                return false
+            }
+            _ => write_statement(mut w, m, f, i, mut c, mut b, s)?
+        }
+    }
+    match exit {
+        .Return => {
+            if f.result is .Some(r) && !c.is_entry {
+                let zero = null_constant(mut w, stored_type(w, r.ty))
+                end_block(mut c, mut b, 0, OP_RETURN_VALUE, [zero])
+            } else { end_block(mut c, mut b, 0, OP_RETURN, []) }
+        }
+        .Branch(target) => end_block(mut c, mut b, 0, OP_BRANCH, [target])
+        .BreakIf { condition, start } => end_block(mut c, mut b, 0, OP_BRANCH_CONDITIONAL, [value_id(w, condition), to.breaks, start])
+    }
+    true
+}
+
+/// Answers the label of the block after it.
+priv fn write_switch(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, selector: bnaga.ExprId, cases: bnaga.Run, to: Targets) -> u32 fails { Error } {
+    let on = value_id(w, selector)
+    let merge = new_id(mut w)
+    put(mut b.body, OP_SELECTION_MERGE, [merge, 0])
+    let words: Vec<u32> = [on, merge]
+    let labels: Vec<u32> = []
+    // An empty case that falls through shares the label of the next.
+    let shared: u32 = 0
+    for k in cases.start.to_u64()..(cases.start + cases.len).to_u64() {
+        let one = f.body.cases[k]
+        let label = if shared != 0 { shared } else { new_id(mut w) }
+        shared = if one.fall_through && one.body.len == 0 { label } else { 0 }
+        labels.push(label)
+        match one.value {
+            .Default => words[1] = label
+            .I32(v) => {
+                words.push(v.to_i64().to_u64().to_u32())
+                words.push(label)
+            }
+            .U32(v) => {
+                words.push(v)
+                words.push(label)
+            }
+        }
+    }
+    end_block(mut c, mut b, 0, OP_SWITCH, words)
+    let inner = Targets { breaks: merge, continues: to.continues }
+    // naga counts only the cases it writes when it looks for the one to fall into.
+    let written: u64 = 0
+    for k in 0..labels.len() {
+        let one = f.body.cases[cases.start.to_u64() + k]
+        if one.fall_through && one.body.len == 0 { continue }
+        let next = if one.fall_through { labels[written + 1] } else { merge }
+        let _ = write_block(mut w, m, f, i, mut c, labels[k], one.body, .Branch(next), inner)?
+        written += 1
+    }
+    merge
+}
+
+/// Leaves a loop after 2^64 rounds, so that no driver can assume it ends and remove it.
+priv fn bound_loop(mut w: Writer, mut c: Code, mut b: Block, merge: u32) {
+    let u = u32_type(mut w)
+    let shape: Numeric = .Vector { size: .Bi, scalar: bnaga.U32 }
+    let pair = numeric_type(mut w, shape)
+    let pointer = pointer_type(mut w, pair, CLASS_FUNCTION)
+    let boolean = bool_type(mut w)
+    let bools = vector_type(mut w, .Bi, bnaga.BOOL)
+    let zero = index_constant(mut w, 0)
+    let zeros = splat_constant(mut w, shape, zero)
+    let one = index_constant(mut w, 1)
+    let most = index_constant(mut w, 0xFFFF_FFFF)
+    let mosts = splat_constant(mut w, shape, most)
+    let counter = new_id(mut w)
+    name_id(mut w, counter, "loop_bound")
+    put(mut c.loop_counters, OP_VARIABLE, [pointer, counter, CLASS_FUNCTION, mosts])
+    let check = new_id(mut w)
+    end_block(mut c, mut b, check, OP_BRANCH, [check])
+    let count = new_id(mut w)
+    put(mut b.body, OP_LOAD, [pair, count, counter])
+    let zero_parts = new_id(mut w)
+    put(mut b.body, OP_I_EQUAL, [bools, zero_parts, zeros, count])
+    let done = new_id(mut w)
+    put(mut b.body, OP_ALL, [boolean, done, zero_parts])
+    let step = new_id(mut w)
+    put(mut b.body, OP_SELECTION_MERGE, [step, 0])
+    end_block(mut c, mut b, step, OP_BRANCH_CONDITIONAL, [done, merge, step])
+    // A 64-bit decrement, carrying from the second word to the first.
+    let low = new_id(mut w)
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [u, low, count, 1])
+    let empty = new_id(mut w)
+    put(mut b.body, OP_I_EQUAL, [boolean, empty, low, zero])
+    let carry = new_id(mut w)
+    put(mut b.body, OP_SELECT, [u, carry, empty, one, zero])
+    let by = new_id(mut w)
+    put(mut b.body, OP_COMPOSITE_CONSTRUCT, [pair, by, carry, one])
+    let next = new_id(mut w)
+    put(mut b.body, OP_I_SUB, [pair, next, count, by])
+    put(mut b.body, OP_STORE, [counter, next])
+}
+
+/// Stores the result `v` of an entry point in its outputs.
+priv fn write_entry_return(mut w: Writer, f: bnaga.Function, mut c: Code, mut b: Block, v: u32) {
+    let whole = f.result is .Some(r) && r.binding.is_some()
+    for k in 0..c.outputs.len() {
+        let o = c.outputs[k]
+        if o.built_in is .Some(.MeshTaskSize) { return end_block(mut c, mut b, 0, OP_RETURN_VALUE, [v]) }
+        let part = v
+        if !whole {
+            part = new_id(mut w)
+            put(mut b.body, OP_COMPOSITE_EXTRACT, [o.ty, part, v, k.to_u32()])
+        }
+        store_io(mut w, mut b.body, o.id, part)
+        if o.built_in is .Some(.Position { .. }) && w.o.flags & ADJUST_COORDINATE_SPACE != 0 { flip_y(mut w, mut b.body, o.id) }
+        if o.built_in is .Some(.FragDepth) && w.o.flags & CLAMP_FRAG_DEPTH != 0 {
+            let t = f32_type(mut w)
+            let zero = scalar_constant(mut w, .F32(0.0))
+            let one = scalar_constant(mut w, .F32(1.0))
+            let depth = new_id(mut w)
+            put(mut b.body, OP_LOAD, [t, depth, o.id])
+            let clamped = new_id(mut w)
+            put(mut b.body, OP_EXT_INST, [t, clamped, w.gl, GL_F_CLAMP, depth, zero, one])
+            put(mut b.body, OP_STORE, [o.id, clamped])
+        }
+    }
+    end_block(mut c, mut b, 0, OP_RETURN, [])
+}
+
+/// Vulkan's clip space points down.
+priv fn flip_y(mut w: Writer, mut body: Vec<u32>, position: u32) {
+    let float = f32_type(mut w)
+    let pointer = pointer_type(mut w, float, CLASS_OUTPUT)
+    let one = index_constant(mut w, 1)
+    let at = new_id(mut w)
+    put(mut body, OP_ACCESS_CHAIN, [pointer, at, position, one])
+    let y = new_id(mut w)
+    put(mut body, OP_LOAD, [float, y, at])
+    let flipped = new_id(mut w)
+    put(mut body, OP_F_NEGATE, [float, flipped, y])
+    put(mut body, OP_STORE, [at, flipped])
+}
+
+/// Writes a statement that does not change where control goes.
+priv fn write_statement(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, s: bnaga.Stmt) fails { Error } {
+    match s {
+        .ControlBarrier(flags) => write_barrier(mut w, mut b, flags, true)
+        .MemoryBarrier(flags) => write_barrier(mut w, mut b, flags, false)
+        .Store { pointer, value } => {
+            let v = value_id(w, value)
+            let p = pointer_to(mut w, m, f, i, mut c, mut b, pointer, .None)?
+            if p.condition == 0 {
+                if atomic_space(m, inner_of(m, i, pointer)) is .Some(space) {
+                    let (scope, semantics) = atomic_scope(mut w, space)
+                    return put(mut b.body, OP_ATOMIC_STORE, [p.id, scope, semantics, v])
+                }
+                return put(mut b.body, OP_STORE, [p.id, v])
+            }
+            let sel = Selection {}
+            only_if(mut w, mut c, mut b, mut sel, p.condition, 0)
+            b.body.append_copy(p.access)
+            put(mut b.body, OP_STORE, [p.id, v])
+            let _ = end_selection(mut w, mut c, mut b, move sel, 0)
+        }
+        .ImageStore { image, coordinate, array_index, value } => write_image_store(mut w, m, f, i, c, mut b, image, coordinate, array_index, value)?
+        .Call { function, arguments, result } => {
+            let id = new_id(mut w)
+            let words: Vec<u32> = [0, id, w.function_ids[function.ix.to_u64()]]
+            for k in 0..arguments.len {
+                let e = bnaga.ExprId { ix: f.body.lists[(arguments.start + k).to_u64()] }
+                push_argument(w, m, f, i, c, e, mut words)?
+            }
+            words[0] = w.void
+            if result is .Some(e) {
+                w.values[e.ix.to_u64()] = id
+                words[0] = value_type(mut w, i.types[e.ix.to_u64()])
+            }
+            put(mut b.body, OP_FUNCTION_CALL, words)
+        }
+        .Atomic { pointer, fun, value, result } => write_atomic(mut w, m, f, i, mut c, mut b, pointer, fun, value, result)?
+        .ImageAtomic { image, coordinate, array_index, fun, value } => write_image_atomic(mut w, m, f, i, mut b, image, coordinate, array_index, fun, value)?
+        .WorkGroupUniformLoad { pointer, result } => {
+            write_barrier(mut w, mut b, bnaga.BARRIER_WORK_GROUP, true)
+            let ty = value_type(mut w, i.types[result.ix.to_u64()])
+            w.values[result.ix.to_u64()] = checked_load(mut w, m, f, i, mut c, mut b, pointer, .None, ty)?
+            write_barrier(mut w, mut b, bnaga.BARRIER_WORK_GROUP, true)
+        }
+        .RayQuery { query, fun } => write_ray_query(mut w, m, f, c, mut b, query, fun)?
+        .SubgroupBallot { result, predicate } => {
+            require(mut w, "GroupNonUniformBallot", CAP_GROUP_NON_UNIFORM_BALLOT)?
+            let ty = vector_type(mut w, .Quad, bnaga.U32)
+            let scope = index_constant(mut w, SCOPE_SUBGROUP)
+            let id = new_id(mut w)
+            put(mut b.body, OP_GROUP_NON_UNIFORM_BALLOT, [ty, id, scope, value_id(w, predicate)])
+            w.values[result.ix.to_u64()] = id
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => write_collective(mut w, m, i, mut b, op, collective_op, argument, result)?
+        .SubgroupGather { mode, argument, result } => write_gather(mut w, i, mut b, mode, argument, result)?
+        .SubgroupBallotFindBit { order, argument, result } => {
+            require(mut w, "GroupNonUniformBallot", CAP_GROUP_NON_UNIFORM_BALLOT)?
+            let id = new_id(mut w)
+            let ty = value_type(mut w, i.types[result.ix.to_u64()])
+            let scope = index_constant(mut w, SCOPE_SUBGROUP)
+            put(mut b.body, if order is .Lsb { OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB } else { OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB }, [ty, id, scope, value_id(w, argument)])
+            w.values[result.ix.to_u64()] = id
+        }
+        .CooperativeStore { target, data } => {
+            let v = value_id(w, target)
+            let layout = index_constant(mut w, if data.row_major { COOP_LAYOUT_ROW_MAJOR_KHR } else { COOP_LAYOUT_COLUMN_MAJOR_KHR })
+            let stride = value_id(w, data.stride)
+            let p = pointer_to(mut w, m, f, i, mut c, mut b, data.pointer, .None)?
+            let sel = Selection {}
+            if p.condition != 0 {
+                only_if(mut w, mut c, mut b, mut sel, p.condition, 0)
+                b.body.append_copy(p.access)
+            }
+            put(mut b.body, OP_COOPERATIVE_MATRIX_STORE_KHR, [p.id, v, layout, stride])
+            let _ = end_selection(mut w, mut c, mut b, move sel, 0)
+        }
+        .RayPipeline(fun) => write_ray_pipeline(mut w, m, f, c, mut b, fun)?
+        .HitObject { hit_object, fun } => write_hit_object(mut w, m, f, c, mut b, hit_object, fun)?
+        .DebugPrintf { format, arguments } => {
+            let ids: Vec<u32> = [w.values[f.body.lists[(arguments.start + k).to_u64()].to_u64()] for k in 0..arguments.len]
+            print(mut w, mut b, f.body.formats[format.to_u64()], ids)
+        }
+        _ => {}
+    }
+}
+
+/// The ids that pass `e` to a function.
+priv fn push_argument(w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, c: Code, e: bnaga.ExprId, mut out: Vec<u32>) fails { Error } {
+    if inner_of(m, i, e) is .Image { class: .External, .. } {
+        if f.exprs.get(e) is .GlobalVariable(g) && w.external.lookup(g.ix) is .Some(ids) {
+            for k in 0..3u64 { out.push(ids[k].variable) }
+            out.push(ids[3].handle)
+        }
+        if f.exprs.get(e) is .FunctionArgument(a) {
+            let at = c.offsets[a.to_u64()].to_u64()
+            for k in at..at + 4 { out.push(c.params[k].id) }
+        }
+        return
+    }
+    if f.exprs.get(e) is .FunctionArgument(a) && a < c.params.len() && c.params[a.to_u64()].copy != 0 { return out.push(c.params[a.to_u64()].copy) }
+    // Vulkan's memory model has no pointer to pass here, and naga gives up.
+    if value_id(w, e) == 0 { fail .Unimplemented("pointers to part of a variable as function arguments") }
+    out.push(value_id(w, e))
+}
+
+priv fn write_atomic(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, pointer: bnaga.ExprId, fun: bnaga.AtomicFunction, value: bnaga.ExprId, result: Option<bnaga.ExprId>) fails { Error } {
+    let id = new_id(mut w)
+    let ty = value_type(mut w, i.types[(result ?? value).ix.to_u64()])
+    if result is .Some(r) { w.values[r.ix.to_u64()] = id }
+    let p = pointer_to(mut w, m, f, i, mut c, mut b, pointer, .None)?
+    if p.condition != 0 { fail .Unimplemented("Atomics out-of-bounds handling") }
+    let (scope, semantics) = atomic_scope(mut w, inner_of(m, i, pointer).space() ?? bnaga.AddressSpace.Function)
+    let v = value_id(w, value)
+    let .Scalar(s) = inner_of(m, i, value) else { fail .Unimplemented("Atomics with non-scalar values") }
+    if fun is .Exchange { compare: .Some(other) } {
+        let one = scalar_type(mut w, s)
+        let boolean = bool_type(mut w)
+        let old = new_id(mut w)
+        let same = new_id(mut w)
+        put(mut b.body, OP_ATOMIC_COMPARE_EXCHANGE, [one, old, p.id, scope, semantics, semantics, v, value_id(w, other)])
+        put(mut b.body, OP_I_EQUAL, [boolean, same, old, value_id(w, other)])
+        return put(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id, old, same])
+    }
+    let op = OP_ATOMIC_EXCHANGE
+    if fun is .Subtract && s.kind is .Float {
+        // There is no instruction for this one.
+        let minus = new_id(mut w)
+        put(mut b.body, OP_F_NEGATE, [ty, minus, v])
+        v = minus
+        op = OP_ATOMIC_F_ADD_EXT
+    } else if !(fun is .Exchange { .. }) { op = atomic_op(fun, s)? }
+    put(mut b.body, op, [ty, id, p.id, scope, semantics, v])
+}
+
+priv fn write_collective(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut b: Block, op: bnaga.SubgroupOperation, how: bnaga.CollectiveOperation, argument: bnaga.ExprId, result: bnaga.ExprId) fails { Error } {
+    let vote = op is .All | .Any
+    if vote { require(mut w, "GroupNonUniformVote", CAP_GROUP_NON_UNIFORM_VOTE)? } else { require(mut w, "GroupNonUniformArithmetic", CAP_GROUP_NON_UNIFORM_ARITHMETIC)? }
+    let id = new_id(mut w)
+    let ty = value_type(mut w, i.types[result.ix.to_u64()])
+    let kind: bnaga.ScalarKind = if inner_of(m, i, result).scalar() is .Some(s) { s.kind } else { .Uint }
+    let float = kind is .Float
+    let signed = kind is .Sint
+    let boolean = kind is .Bool
+    let code = match op {
+        .All => OP_GROUP_NON_UNIFORM_ALL
+        .Any => OP_GROUP_NON_UNIFORM_ANY
+        .Add => if float { OP_GROUP_NON_UNIFORM_F_ADD } else { OP_GROUP_NON_UNIFORM_I_ADD }
+        .Mul => if float { OP_GROUP_NON_UNIFORM_F_MUL } else { OP_GROUP_NON_UNIFORM_I_MUL }
+        .Min => if float { OP_GROUP_NON_UNIFORM_F_MIN } else if signed { OP_GROUP_NON_UNIFORM_S_MIN } else { OP_GROUP_NON_UNIFORM_U_MIN }
+        .Max => if float { OP_GROUP_NON_UNIFORM_F_MAX } else if signed { OP_GROUP_NON_UNIFORM_S_MAX } else { OP_GROUP_NON_UNIFORM_U_MAX }
+        .And => if boolean { OP_GROUP_NON_UNIFORM_LOGICAL_AND } else { OP_GROUP_NON_UNIFORM_BITWISE_AND }
+        .Or => if boolean { OP_GROUP_NON_UNIFORM_LOGICAL_OR } else { OP_GROUP_NON_UNIFORM_BITWISE_OR }
+        .Xor => if boolean { OP_GROUP_NON_UNIFORM_LOGICAL_XOR } else { OP_GROUP_NON_UNIFORM_BITWISE_XOR }
+    }
+    let scope = index_constant(mut w, SCOPE_SUBGROUP)
+    let v = value_id(w, argument)
+    if vote { put(mut b.body, code, [ty, id, scope, v]) } else {
+        put(mut b.body, code, [ty, id, scope, match how { .Reduce => GROUP_REDUCE, .InclusiveScan => GROUP_INCLUSIVE_SCAN, .ExclusiveScan => GROUP_EXCLUSIVE_SCAN }, v])
+    }
+    w.values[result.ix.to_u64()] = id
+}
+
+priv fn write_gather(mut w: Writer, i: bnaga.FunctionInfo, mut b: Block, mode: bnaga.GatherMode, argument: bnaga.ExprId, result: bnaga.ExprId) fails { Error } {
+    match mode {
+        .BroadcastFirst => require(mut w, "GroupNonUniformBallot", CAP_GROUP_NON_UNIFORM_BALLOT)?
+        .Shuffle(_) | .ShuffleXor(_) | .Broadcast(_) => require(mut w, "GroupNonUniformShuffle", CAP_GROUP_NON_UNIFORM_SHUFFLE)?
+        .ShuffleDown(_) | .ShuffleUp(_) => require(mut w, "GroupNonUniformShuffleRelative", CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE)?
+        .QuadBroadcast(_) | .QuadSwap(_) => require(mut w, "GroupNonUniformQuad", CAP_GROUP_NON_UNIFORM_QUAD)?
+    }
+    let id = new_id(mut w)
+    let ty = value_type(mut w, i.types[result.ix.to_u64()])
+    let scope = index_constant(mut w, SCOPE_SUBGROUP)
+    let v = value_id(w, argument)
+    match mode {
+        .BroadcastFirst => put(mut b.body, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, [ty, id, scope, v])
+        .Broadcast(e) => put(mut b.body, OP_GROUP_NON_UNIFORM_SHUFFLE, [ty, id, scope, v, value_id(w, e)])
+        .Shuffle(e) => put(mut b.body, OP_GROUP_NON_UNIFORM_SHUFFLE, [ty, id, scope, v, value_id(w, e)])
+        .ShuffleDown(e) => put(mut b.body, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN, [ty, id, scope, v, value_id(w, e)])
+        .ShuffleUp(e) => put(mut b.body, OP_GROUP_NON_UNIFORM_SHUFFLE_UP, [ty, id, scope, v, value_id(w, e)])
+        .ShuffleXor(e) => put(mut b.body, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR, [ty, id, scope, v, value_id(w, e)])
+        .QuadBroadcast(e) => put(mut b.body, OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, [ty, id, scope, v, value_id(w, e)])
+        .QuadSwap(way) => {
+            let k = index_constant(mut w, match way { .X => 0, .Y => 1, .Diagonal => 2 })
+            put(mut b.body, OP_GROUP_NON_UNIFORM_QUAD_SWAP, [ty, id, scope, v, k])
+        }
+    }
+    w.values[result.ix.to_u64()] = id
+}
+
+// ---------------------------------------------------------------- source positions
+
+/// The text a module was made from, for debuggers.
+pub struct Source {
+    pub file_name: str
+    pub text: str
+    /// A number from `OpSource`; 10 is WGSL.
+    pub language: u32 = 10
+}
+
+/// Says that what follows comes from `span`.
+priv fn write_line(w: Writer, mut b: Block, span: bnaga.Span) {
+    // The last line that starts at or before it.
+    let low: u64 = 0
+    let high = w.source_lines.len()
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if w.source_lines[middle] <= span.start { low = middle } else { high = middle }
+    }
+    let column = span.start - w.source_lines[low] + 1
+    put(mut b.body, OP_LINE, [w.source_file, low.to_u32() + 1, column])
+}
+
+priv fn declare_source(mut w: Writer, s: Source) {
+    w.source_file = new_id(mut w)
+    put_text(mut w.strings, OP_STRING, [w.source_file], s.file_name, [])
+    let b: [u8] = s.text
+    w.source_lines.push(0)
+    for i in 0..b.len() { if b[i] == '\n' { w.source_lines.push(i.to_u32() + 1) } }
+    // An instruction holds 65,535 words, so long sources go in pieces that end between characters.
+    let limit: u64 = 0xFFFF
+    if b.len() <= limit { return put_text(mut w.strings, OP_SOURCE, [s.language, 0, w.source_file], s.text, []) }
+    let start: u64 = 0
+    while start < b.len() {
+        let end = std.num.min(start + limit, b.len())
+        while end < b.len() && b[end] & 0xC0 == 0x80 { end -= 1 }
+        if start == 0 { put_text(mut w.strings, OP_SOURCE, [s.language, 0, w.source_file], s.text[start..end], []) } else {
+            put_text(mut w.strings, OP_SOURCE_CONTINUED, [], s.text[start..end], [])
+        }
+        start = end
+    }
+}

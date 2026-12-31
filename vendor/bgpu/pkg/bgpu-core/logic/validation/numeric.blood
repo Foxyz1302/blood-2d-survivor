@@ -1,0 +1,96 @@
+/// The types of what goes between the stages of a pipeline.
+namespace bgpu_core
+
+@derive(Copy, Eq) pub enum NumericDimension {
+    Scalar,
+    Vector(bnaga.VectorSize),
+    Matrix { columns: bnaga.VectorSize, rows: bnaga.VectorSize },
+}
+
+@derive(Copy, Eq) pub struct NumericType { pub dim: NumericDimension, pub scalar: bnaga.Scalar }
+
+pub fn NumericType.text(t: NumericType) -> str {
+    let dim = match t.dim {
+        .Scalar => "",
+        .Vector(n) => "x${n.count()}",
+        .Matrix { columns, rows } => "x${columns.count()}${rows.count()}",
+    }
+    "${bnaga.rust_debug("${t.scalar.kind}")}${t.scalar.width.to_u32() * 8}$dim"
+}
+
+/// A value with a location that a stage takes or gives.
+@derive(Copy, Eq) pub struct InterfaceVar {
+    pub ty: NumericType
+    pub interpolation: Option<bnaga.Interpolation> = .None
+    pub sampling: Option<bnaga.Sampling> = .None
+    pub per_primitive: bool = false
+}
+
+/// What a vertex buffer gives the vertex stage.
+pub fn InterfaceVar.vertex_attribute(format: bgpu_types.VertexFormat) -> InterfaceVar { InterfaceVar { ty: NumericType.from_vertex_format(format) } }
+
+pub fn InterfaceVar.text(v: InterfaceVar) -> str {
+    "${v.ty.text()} interpolated as ${bnaga.rust_debug("${v.interpolation}")} with sampling ${bnaga.rust_debug("${v.sampling}")}"
+}
+
+priv fn numeric(n: u32, scalar: bnaga.Scalar) -> NumericType {
+    NumericType { dim: if n == 1 { .Scalar } else { .Vector(bnaga.VectorSize.from_count(n)) }, scalar }
+}
+
+/// What a shader sees of an attribute: integers or floats, whatever it is stored as.
+pub fn NumericType.from_vertex_format(f: bgpu_types.VertexFormat) -> NumericType {
+    match f {
+        .Uint8 | .Uint16 | .Uint32 => numeric(1, bnaga.U32),
+        .Uint8x2 | .Uint16x2 | .Uint32x2 => numeric(2, bnaga.U32),
+        .Uint32x3 => numeric(3, bnaga.U32),
+        .Uint8x4 | .Uint16x4 | .Uint32x4 => numeric(4, bnaga.U32),
+        .Sint8 | .Sint16 | .Sint32 => numeric(1, bnaga.I32),
+        .Sint8x2 | .Sint16x2 | .Sint32x2 => numeric(2, bnaga.I32),
+        .Sint32x3 => numeric(3, bnaga.I32),
+        .Sint8x4 | .Sint16x4 | .Sint32x4 => numeric(4, bnaga.I32),
+        .Unorm8 | .Unorm16 | .Snorm8 | .Snorm16 | .Float16 | .Float32 => numeric(1, bnaga.F32),
+        .Unorm8x2 | .Snorm8x2 | .Unorm16x2 | .Snorm16x2 | .Float16x2 | .Float32x2 => numeric(2, bnaga.F32),
+        .Float32x3 => numeric(3, bnaga.F32),
+        .Unorm8x4 | .Snorm8x4 | .Unorm16x4 | .Snorm16x4 | .Float16x4 | .Float32x4 | .Unorm10_10_10_2 | .Unorm8x4Bgra
+            | .Snorm10_10_10_2 => numeric(4, bnaga.F32),
+        .Float64 => numeric(1, bnaga.F64),
+        .Float64x2 => numeric(2, bnaga.F64),
+        .Float64x3 => numeric(3, bnaga.F64),
+        .Float64x4 => numeric(4, bnaga.F64),
+    }
+}
+
+/// What a shader has to write to a color target. The format must have color, in one plane.
+pub fn NumericType.from_texture_format(f: bgpu_types.TextureFormat) -> NumericType {
+    match f {
+        .R8Unorm | .R8Snorm | .R16Float | .R32Float | .R16Snorm | .R16Unorm | .Bc4RUnorm | .Bc4RSnorm | .EacR11Unorm | .EacR11Snorm => numeric(1, bnaga.F32),
+        .R8Uint | .R16Uint | .R32Uint => numeric(1, bnaga.U32),
+        .R8Sint | .R16Sint | .R32Sint => numeric(1, bnaga.I32),
+        .R64Uint => numeric(1, bnaga.U64),
+        .Rg8Unorm | .Rg8Snorm | .Rg16Float | .Rg32Float | .Rg16Snorm | .Rg16Unorm | .Bc5RgUnorm | .Bc5RgSnorm | .EacRg11Unorm | .EacRg11Snorm => numeric(2, bnaga.F32),
+        .Rg8Uint | .Rg16Uint | .Rg32Uint => numeric(2, bnaga.U32),
+        .Rg8Sint | .Rg16Sint | .Rg32Sint => numeric(2, bnaga.I32),
+        .Rg11b10Ufloat | .Rgb9e5Ufloat | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb => numeric(3, bnaga.F32),
+        .Rgba8Uint | .Rgba16Uint | .Rgba32Uint | .Rgb10a2Uint => numeric(4, bnaga.U32),
+        .Rgba8Sint | .Rgba16Sint | .Rgba32Sint => numeric(4, bnaga.I32),
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgb10a2Unorm | .Rgba16Float | .Rgba32Float | .Rgba16Snorm
+            | .Rgba16Unorm | .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc2RgbaUnorm | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb
+            | .Bc7RgbaUnorm | .Bc7RgbaUnormSrgb | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb | .Etc2Rgba8Unorm | .Etc2Rgba8UnormSrgb
+            | .Astc { .. } => numeric(4, bnaga.F32),
+        .Stencil8 | .Depth16Unorm | .Depth32Float | .Depth32FloatStencil8 | .Depth24Plus | .Depth24PlusStencil8 | .NV12 | .P010 => {
+            assert !f.is_depth_stencil_format() && !f.is_multi_planar_format()
+            numeric(4, bnaga.F32)
+        }
+    }
+}
+
+/// Whether a target of type `t` can take what a shader writes: the same kind, and no fewer components.
+fn NumericType.takes(t: NumericType, shader: NumericType) -> bool {
+    if t.scalar.kind != shader.scalar.kind { return false }
+    match (t.dim, shader.dim) {
+        (.Scalar, .Scalar | .Vector(_)) => true,
+        (.Vector(a), .Vector(b)) => a.count() <= b.count(),
+        (.Matrix { .. }, .Matrix { .. }) => t.dim == shader.dim,
+        _ => false,
+    }
+}

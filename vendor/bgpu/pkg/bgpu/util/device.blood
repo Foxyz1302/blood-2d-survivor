@@ -1,0 +1,105 @@
+/// Buffers and textures with their contents from the start, and other shortcuts.
+namespace bgpu
+
+/// What [[Device.create_buffer_init]] takes.
+pub struct BufferInitDescriptor { pub label: str = "", pub contents: [u8], pub usage: u64 }
+
+/// Makes a buffer that has `contents` in it, with zeros up to a multiple of 4.
+pub fn Device.create_buffer_init(d: Device, desc: BufferInitDescriptor) -> Buffer needs { Gpu, std.Log } {
+    let length = desc.contents.len()
+    let buffer = d.create_buffer(label: desc.label.clone(), size: (length + 3) & ~3u64, usage: desc.usage, mapped_at_creation: length > 0)
+    if length > 0 {
+        // If this cannot be, it is because the buffer could not be made, and there is an error already.
+        try { d.write_mapped(buffer, 0, desc.contents)? } catch { e => std.Log.debug(e.message) }
+        d.unmap(buffer)
+    }
+    buffer
+}
+
+/// Makes a texture that has `data` in it, which is all its mip levels and layers with no space between them. `order` says
+/// whether the levels of a layer come together, or the layers of a level.
+pub fn Device.create_texture_with_data(d: Device, desc: bgpu_types.TextureDescriptor, data: [u8], order: bgpu_types.TextureDataOrder = bgpu_types.TextureDataOrder.LayerMajor) -> Texture needs { Gpu, std.Log } {
+    let full = desc.clone()
+    full.usage |= bgpu_types.TextureUsages.COPY_DST
+    let texture = d.create_texture(full)
+    // It cannot be `.None` for the formats that can be written.
+    let block_size = desc.format.block_copy_size(.None) ?? 4
+    let (block_width, block_height) = desc.format.block_dimensions()
+    let layers = desc.array_layer_count()
+    let is_by_layer = order is .LayerMajor
+    let start: u64 = 0
+    for k in 0u32..layers * desc.mip_level_count {
+        let (layer, mip) = if is_by_layer { (k / desc.mip_level_count, k % desc.mip_level_count) } else { (k % layers, k / layers) }
+        let .Some(size) = desc.mip_level_size(mip) else { return texture }
+        if !(desc.dimension is .D3) { size.depth_or_array_layers = 1 }
+        let physical = size.physical_size(desc.format)
+        let bytes_per_row = physical.width / block_width * block_size
+        let rows = physical.height / block_height
+        let length = bytes_per_row.to_u64() * rows.to_u64() * size.depth_or_array_layers.to_u64()
+        d.write_texture(.{ texture: texture, mip_level: mip, origin: .{ z: layer } }, data[start..start + length], .{ bytes_per_row: .Some(bytes_per_row), rows_per_image: .Some(rows) }, physical)
+        start += length
+    }
+    texture
+}
+
+/// Copies part of a buffer into one that can be read, which need not be there: [[Device.read_buffer]] is for buffers with
+/// `MAP_READ`, and this for those with `COPY_SRC`. Waits for the GPU.
+pub fn Device.download_buffer(d: Device, buffer: Buffer, offset: u64 = 0, size: Option<u64> = .None) -> Vec<u8> needs { Gpu, std.Log } fails { Error } {
+    let length = size ?? buffer.size.saturating_sub(offset)
+    let copy = d.create_buffer(size: length, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let encoder = d.create_command_encoder()
+    encoder.copy_buffer_to_buffer(buffer, offset, copy, 0, .Some(length))
+    d.submit([encoder.finish()])
+    let bytes = try d.read_buffer(copy)
+    d.drop(copy)
+    bytes?
+}
+
+/// The attributes of vertices whose fields follow each other with no space between them, each with its shader location.
+///
+/// ```blood
+/// let attributes = bgpu.vertex_attributes([(0, .Float32x2), (1, .Float32x4)])
+/// ```
+pub fn vertex_attributes(fields: [(u32, bgpu_types.VertexFormat)]) -> Vec<bgpu_types.VertexAttribute> {
+    let out: Vec<bgpu_types.VertexAttribute> = Vec.with_capacity(fields.len())
+    let offset: u64 = 0
+    for (shader_location, format) in fields {
+        out.push(bgpu_types.VertexAttribute { format, offset, shader_location })
+        offset += format.size()
+    }
+    out
+}
+
+/// The words of a SPIR-V file, of either byte order.
+pub fn make_spirv(bytes: [u8]) -> Vec<u32> fails { Error } {
+    if bytes.len() % 4 != 0 { fail Error { kind: .Validation, message: "SPIR-V data must be a multiple of 4 bytes long" } }
+    let words = to_u32s(bytes)
+    if words.len() > 0 && words[0] == SPIRV_MAGIC.swap_bytes() { words = [w.swap_bytes() for w in words] }
+    if words.is_empty() || words[0] != SPIRV_MAGIC { fail Error { kind: .Validation, message: "byte slice does not start with SPIR-V magic number. Make sure you are using a binary SPIR-V file." } }
+    words
+}
+priv const SPIRV_MAGIC: u32 = 0x07230203
+
+/// A name to keep the pipeline cache of this adapter by, or `.None` if its API has none.
+pub fn pipeline_cache_key(info: bgpu_types.AdapterInfo) -> Option<str> {
+    if info.backend is .Vulkan { .Some("wgpu_pipeline_cache_vulkan_${info.vendor}_${info.device}") } else { .None }
+}
+
+/// The adapter whose name contains what `WGPU_ADAPTER_NAME` says, or if that is not set the best one, for the
+/// `WGPU_POWER_PREF` there is.
+pub fn Instance.request_adapter_from_env(i: Instance, compatible_surface: Option<view Surface> = .None) -> Adapter needs { Gpu, std.Log, std.sys.Env } fails { Error } {
+    let .Some(wanted) = std.sys.Env.var("WGPU_ADAPTER_NAME") else {
+        return i.request_adapter(power_preference: bgpu_types.PowerPreference.from_env() ?? .None, compatible_surface: compatible_surface)?
+    }
+    let name = std.text.lower(wanted)
+    let found: Vec<Adapter> = Vec.new_linear()
+    i.enumerate_adapters().drain_with(|move a: Adapter| {
+        let fits = found.is_empty() && std.text.lower(a.get_info().name).contains(name)
+        if compatible_surface is .Some(s) { fits = fits && a.is_surface_supported(s) }
+        if fits { found.push_linear(move a) } else { a.close() }
+    })
+    // There is one or none.
+    let best = try found.pop_linear()
+    found.drain_with(|move a: Adapter| { a.close() })
+    try { (move best)? } catch { _ => fail Error { kind: .Unavailable, message: "WGPU_ADAPTER_NAME set but no matching adapter found!" } }
+}

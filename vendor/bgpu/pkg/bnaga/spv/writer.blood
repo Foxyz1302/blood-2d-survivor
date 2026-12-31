@@ -1,0 +1,510 @@
+/// The state of the writer, and whole modules.
+namespace bnaga.spv
+
+/// The ids of a global variable. The last two hold only inside the function being written.
+@derive(Copy)
+priv struct GlobalIds {
+    variable: u32 = 0
+    /// The texture or sampler loaded from it, or 0.
+    handle: u32 = 0
+    /// A pointer to the value itself, inside any struct around it.
+    access: u32 = 0
+}
+
+/// Planes of an external texture, then its parameters.
+priv const PARAMS: u32 = 3
+
+/// What a global variable of the module turns into: itself, or one part of an external texture.
+@derive(Copy, Eq)
+priv enum Part {
+    Whole
+    /// 0 to 2.
+    Plane(u32)
+    Params
+}
+
+/// A function the shader does not have, but that its code needs.
+@derive(Copy, Eq, Hash)
+priv enum Wrapped {
+    /// Integer division, or its remainder, that no operand can make undefined.
+    Binary { divide: bool, left: u32, right: u32 }
+    FromStd140(bnaga.TypeId)
+    GetColumn(bnaga.TypeId)
+}
+
+priv struct Writer {
+    o: Options
+    debug: bool
+    last_id: u32 = 0
+    void: u32 = 0
+    /// The GLSL.std.450 instructions.
+    gl: u32 = 0
+    /// In the order they were first needed.
+    capabilities: Vec<u32> = [CAP_SHADER]
+    extensions: Vec<str> = []
+    // Sections of the module.
+    extension_words: Vec<u32> = []
+    imports: Vec<u32> = []
+    entry_points: Vec<u32> = []
+    modes: Vec<u32> = []
+    strings: Vec<u32> = []
+    names: Vec<u32> = []
+    /// The decorations of mesh shader outputs, which naga writes before the others.
+    mesh_annotations: Vec<u32> = []
+    annotations: Vec<u32> = []
+    declarations: Vec<u32> = []
+    definitions: Vec<u32> = []
+    // Types.
+    type_ids: Vec<u32>
+    /// By [[numeric_place]], or 0.
+    numeric_ids: Vec<u32>
+    /// By the type pointed at, in the high half, and the storage class.
+    pointers: Map<u64, u32> = Map.new()
+    /// The other types made on demand.
+    locals: Map<Local, u32> = Map.new()
+    function_types: Map<Vec<u32>, u32> = Map.new()
+    u32_pair: u32 = 0
+    std140: Vec<Std140> = []
+    /// By type: a position in `std140` plus one, or 0.
+    std140_ids: Vec<u32>
+    // Constants.
+    scalars: Map<ScalarKey, u32> = Map.new()
+    composites: Map<CompositeKey, u32> = Map.new()
+    nulls: Map<u32, u32> = Map.new()
+    /// By module-scope expression.
+    constant_ids: Vec<u32> = []
+    // Variables and functions.
+    globals: Vec<GlobalIds>
+    /// By variable, for external textures: three planes and the parameters.
+    external: Map<u32, [GlobalIds; 4]> = Map.new()
+    function_ids: Vec<u32>
+    wrapped: Map<Wrapped, u32> = Map.new()
+    query_functions: Map<u32, u32> = Map.new()
+    ray_functions: Map<u64, u32> = Map.new()
+    has_pipelines: bool = false
+    hit_attributes: u32 = 0
+    /// `f16` inputs and outputs that go through this `f32` type.
+    half_varyings: Map<u32, u32> = Map.new()
+    printf: u32 = 0
+    /// The name of the source file, or 0, and where each of its lines starts.
+    source_file: u32 = 0
+    source_lines: Vec<u32> = []
+    /// The value of each expression of the function being written, or 0.
+    values: Vec<u32> = []
+}
+
+// ---------------------------------------------------------------- small instructions
+
+priv fn use_capability(mut w: Writer, c: u32) { if !w.capabilities.contains(c) { w.capabilities.push(c) } }
+
+/// Uses the first of `any_of` that is available.
+priv fn require_any(mut w: Writer, what: str, any_of: [u32]) fails { Error } {
+    if any_of.len() == 0 { return }
+    let chosen: Option<u32> = if w.o.capabilities.is_none() { .Some(any_of[0]) } else { .None }
+    for c in any_of {
+        if chosen.is_none() && (w.o.capabilities ?? []).contains(c) { chosen = .Some(c) }
+    }
+    let .Some(c) = chosen else { fail .MissingCapabilities { what: what.clone(), any_of: any_of.to_vec() } }
+    use_capability(mut w, c)
+}
+
+priv fn require(mut w: Writer, what: str, c: u32) fails { Error } { require_any(mut w, what, [c])? }
+
+priv fn use_extension(mut w: Writer, name: str) { if !w.extensions.contains(name.clone()) { w.extensions.push(name.clone()) } }
+
+priv fn require_hit_objects(mut w: Writer) fails { Error } {
+    require(mut w, "hit objects", CAP_SHADER_INVOCATION_REORDER_EXT)?
+    use_extension(mut w, "SPV_EXT_shader_invocation_reorder")
+}
+
+priv fn decorate(mut w: Writer, id: u32, decoration: u32, operands: [u32]) { put2(mut w.annotations, OP_DECORATE, [id, decoration], operands) }
+
+/// Names `id`, when names are wanted.
+priv fn name_id(mut w: Writer, id: u32, name: str) { if w.debug { put_text(mut w.names, OP_NAME, [id], name, []) } }
+priv fn name_member(mut w: Writer, id: u32, index: u32, name: str) { if w.debug { put_text(mut w.names, OP_MEMBER_NAME, [id, index], name, []) } }
+
+/// Declares a variable outside of functions.
+priv fn declare_variable(mut w: Writer, pointer: u32, id: u32, class: u32, init: u32) {
+    if init == 0 { put(mut w.declarations, OP_VARIABLE, [pointer, id, class]) } else { put(mut w.declarations, OP_VARIABLE, [pointer, id, class, init]) }
+}
+
+priv fn built_in_variable(mut w: Writer, pointer: u32, id: u32, class: u32, built_in: u32) {
+    declare_variable(mut w, pointer, id, class, 0)
+    decorate(mut w, id, DECO_BUILT_IN, [built_in])
+}
+
+/// Where hit objects keep barycentrics.
+priv fn hit_attributes(mut w: Writer) -> u32 {
+    if w.hit_attributes == 0 {
+        let v = vector_type(mut w, .Bi, bnaga.F32)
+        let p = pointer_type(mut w, v, CLASS_HIT_OBJECT_ATTRIBUTE_EXT)
+        let id = new_id(mut w)
+        declare_variable(mut w, p, id, CLASS_HIT_OBJECT_ATTRIBUTE_EXT, 0)
+        name_id(mut w, id, "naga_hit_object_attributes")
+        w.hit_attributes = id
+    }
+    w.hit_attributes
+}
+
+priv fn function_type(mut w: Writer, result: u32, parameters: [u32]) -> u32 {
+    let key: Vec<u32> = [result]
+    add(mut key, parameters)
+    if w.function_types.lookup(key) is .Some(id) { return id }
+    let id = new_id(mut w)
+    put2(mut w.declarations, OP_TYPE_FUNCTION, [id], key)
+    let _ = w.function_types.insert(key, id)
+    id
+}
+
+/// Prints `text`, a `printf` format, from the shader.
+priv fn print(mut w: Writer, mut b: Block, text: str, arguments: [u32]) {
+    if w.printf == 0 {
+        use_extension(mut w, "SPV_KHR_non_semantic_info")
+        w.printf = new_id(mut w)
+        put_text(mut w.imports, OP_EXT_INST_IMPORT, [w.printf], "NonSemantic.DebugPrintf", [])
+    }
+    let string = new_id(mut w)
+    put_text(mut w.strings, OP_STRING, [string], text, [])
+    let id = new_id(mut w)
+    put2(mut b.body, OP_EXT_INST, [w.void, id, w.printf, 1, string], arguments)
+}
+
+/// Makes every use of `id` able to differ between invocations.
+priv fn decorate_non_uniform(mut w: Writer, id: u32) fails { Error } {
+    require(mut w, "NonUniformEXT", CAP_SHADER_NON_UNIFORM)?
+    use_extension(mut w, "SPV_EXT_descriptor_indexing")
+    decorate(mut w, id, DECO_NON_UNIFORM, [])
+}
+
+/// Begins a function of ours, whose parameters have these types and names.
+priv fn begin_function(mut w: Writer, mut c: Code, name: str, types: [u32], names: [str], result: u32) -> u32 {
+    let id = new_id(mut w)
+    name_id(mut w, id, name)
+    for i in 0..types.len() {
+        let p = new_id(mut w)
+        c.params.push(Param { id: p })
+        name_id(mut w, p, names[i])
+    }
+    let ty = function_type(mut w, result, types)
+    put(mut c.signature, OP_FUNCTION, [result, id, 0, ty])
+    for i in 0..types.len() { put(mut c.signature, OP_FUNCTION_PARAMETER, [types[i], c.params[i].id]) }
+    id
+}
+
+/// Ends the last block of a function of ours, and the function.
+priv fn finish_function(mut w: Writer, mut c: Code, mut b: Block, value: u32) {
+    end_block(mut c, mut b, 0, OP_RETURN_VALUE, [value])
+    put_function(mut w.definitions, c)
+}
+
+// ---------------------------------------------------------------- resources
+
+/// Where a global variable of the module, or a part of it, goes.
+@derive(Copy)
+priv struct Resolved {
+    space: bnaga.AddressSpace
+    ty: Lookup
+    target: Option<BindingTarget>
+}
+
+priv fn is_external(m: bnaga.Module, ty: bnaga.TypeId) -> bool { m.types.inner(ty) is .Image { class: .External, .. } }
+
+priv fn external_params(m: bnaga.Module) -> bnaga.TypeId { m.special.external_texture_params ?? bnaga.TypeId { ix: 0 } }
+
+priv fn binding_target(w: Writer, m: bnaga.Module, v: bnaga.GlobalVariable) -> Option<BindingTarget> fails { Error } {
+    let .Some(from) = v.binding else { return .None }
+    for r in w.o.bindings { if r.from == from { return .Some(r.to) } }
+    if !w.o.fake_missing_bindings { fail .MissingBinding(from) }
+    if is_external(m, v.ty) { fail .UnsupportedFakeBinding(from) }
+    .Some(BindingTarget { descriptor_set: from.group, binding: from.binding })
+}
+
+priv fn resolve_global(w: Writer, m: bnaga.Module, v: bnaga.GlobalVariable, part: Part) -> Resolved fails { Error } {
+    let target = binding_target(w, m, v)?
+    match part {
+        .Whole => {
+            let ty: Lookup = .Stored(v.ty)
+            if target is .Some(t) && t.array_size is .Some(size) && m.types.inner(v.ty) is .BindingArray { base, .. } {
+                ty = .Local(.BindingArray { base, size })
+            }
+            Resolved { space: v.space, ty, target }
+        }
+        .Plane(i) => Resolved { space: .Handle, ty: .Local(.Image(EXTERNAL_PLANE)), target: next_binding(target, i) }
+        .Params => Resolved { space: .Uniform, ty: .Stored(external_params(m)), target: next_binding(target, PARAMS) }
+    }
+}
+
+priv fn next_binding(t: Option<BindingTarget>, by: u32) -> Option<BindingTarget> {
+    let .Some(first) = t else { return .None }
+    .Some(BindingTarget { descriptor_set: first.descriptor_set, binding: first.binding + by })
+}
+
+/// What a binding array holds.
+priv fn binding_array_base(m: bnaga.Module, ty: Lookup) -> Option<bnaga.TypeId> {
+    match ty {
+        .Stored(id) => if m.types.inner(id) is .BindingArray { base, .. } { .Some(base) } else { .None }
+        .Local(.BindingArray { base, .. }) => .Some(base)
+        .Local(_) => .None
+    }
+}
+
+/// Whether a buffer has to be put in a struct, which is the only thing Vulkan binds.
+priv fn needs_wrapper(m: bnaga.Module, v: bnaga.GlobalVariable, part: Part) -> bool {
+    let ty = match part {
+        .Whole => {
+            if !(v.space is .Uniform | .Storage { .. } | .Immediate) { return false }
+            v.ty
+        }
+        .Plane(_) => return false
+        .Params => external_params(m)
+    }
+    match m.types.inner(ty) {
+        // A struct that ends in a runtime array cannot be inside another.
+        .Struct { members, .. } => members.len > 0 && !(m.types.inner(m.types.member(members, members.len - 1).ty) is .Array { size: .Dynamic, .. })
+        .BindingArray { .. } => false
+        _ => true
+    }
+}
+
+priv fn declare_global(mut w: Writer, m: bnaga.Module, v: bnaga.GlobalVariable, part: Part) -> u32 fails { Error } {
+    let r = resolve_global(w, m, v, part)?
+    let whole = part is .Whole
+    let id = new_id(mut w)
+    let class = storage_class(r.space)
+    let stored: Option<bnaga.TypeId> = if r.ty is .Stored(ty) { .Some(ty) } else { .None }
+    if r.space is .RayPayload | .IncomingRayPayload { require(mut w, "ray tracing pipelines", CAP_RAY_TRACING_KHR)? }
+    if whole {
+        if v.memory & bnaga.MEMORY_COHERENT != 0 { decorate(mut w, id, DECO_COHERENT, []) }
+        if v.memory & bnaga.MEMORY_VOLATILE != 0 { decorate(mut w, id, DECO_VOLATILE, []) }
+        if v.name is .Some(name) { name_id(mut w, id, name) }
+    }
+    let access: Option<u32> = if r.space is .Storage { access: a } { .Some(a) } else if stored is .Some(ty) {
+        if m.types.inner(ty) is .Image { class: .Storage { access: a, .. }, .. } { .Some(a) } else { .None }
+    } else { .None }
+    if access is .Some(a) {
+        if a & bnaga.ACCESS_LOAD == 0 { decorate(mut w, id, DECO_NON_READABLE, []) }
+        if a & bnaga.ACCESS_STORE == 0 { decorate(mut w, id, DECO_NON_WRITABLE, []) }
+    }
+    if r.target is .Some(t) {
+        decorate(mut w, id, DECO_DESCRIPTOR_SET, [t.descriptor_set])
+        decorate(mut w, id, DECO_BINDING, [t.binding])
+    }
+    let init: u32 = if whole && v.init is .Some(e) { w.constant_ids[e.ix.to_u64()] } else { 0 }
+    let inner = lookup_type(mut w, r.ty)
+    let pointer: u32 = 0
+    if needs_wrapper(m, v, part) && stored is .Some(ty) {
+        let wrapper = new_id(mut w)
+        decorate(mut w, wrapper, DECO_BLOCK, [])
+        let content = inner
+        if r.space is .Uniform && std140_type(w, ty) is .Some(other) {
+            put(mut w.annotations, OP_MEMBER_DECORATE, [wrapper, 0, DECO_OFFSET, 0])
+            content = other
+        } else {
+            decorate_member(mut w, m, wrapper, 0, bnaga.StructMember { name: .None, ty, binding: .None, offset: 0 }, true)
+        }
+        put(mut w.declarations, OP_TYPE_STRUCT, [wrapper, content])
+        pointer = new_id(mut w)
+        put(mut w.declarations, OP_TYPE_POINTER, [pointer, class, wrapper])
+    } else {
+        if r.space is .Storage { .. } && binding_array_base(m, r.ty) is .Some(base) {
+            let runtime = m.types.inner(base) is .Struct { members, .. } && members.len > 0
+                && m.types.inner(m.types.member(members, members.len - 1).ty) is .Array { size: .Dynamic, .. }
+            if !runtime { decorate(mut w, stored_type(w, base), DECO_BLOCK, []) }
+        }
+        pointer = pointer_type(mut w, inner, class)
+    }
+    if init == 0 && (r.space is .Private || r.space is .WorkGroup && w.o.zero_initialize is .Native) { init = null_constant(mut w, inner) }
+    declare_variable(mut w, pointer, id, class, init)
+    id
+}
+
+priv fn declare_constant(mut w: Writer, m: bnaga.Module, info: bnaga.ModuleInfo, i: u64) fails { Error } {
+    let id = match m.global_exprs.items[i] {
+        .Literal(l) => scalar_constant(mut w, l)
+        .Constant(c) => w.constant_ids[m.constants[c.ix.to_u64()].init.ix.to_u64()]
+        .ZeroValue(ty) => null_constant(mut w, stored_type(w, ty))
+        .Compose { ty, components } => {
+            let ids: Vec<u32> = [w.constant_ids[e.ix.to_u64()] for e in m.global_exprs.flatten(m.types, ty, components)]
+            composite_constant(mut w, .Stored(ty), ids)
+        }
+        .Splat { size, value } => {
+            let v = w.constant_ids[value.ix.to_u64()]
+            let ty = resolution_lookup(mut w, info.global_types[i])
+            let parts: [u32; 4] = [v, v, v, v]
+            composite_constant(mut w, ty, parts[0..size.count().to_u64()])
+        }
+        _ => fail .Override
+    }
+    w.constant_ids.push(id)
+}
+
+// ---------------------------------------------------------------- the module
+
+/// What of ray tracing a module uses.
+@derive(Copy)
+priv struct RayUses { pipelines: bool = false, queries: bool = false }
+
+priv fn ray_uses(m: bnaga.Module, entry: Option<u64>) -> RayUses {
+    let uses = RayUses {}
+    let any = m.special.ray_desc.is_some()
+    for t in m.types.items {
+        match t.inner {
+            .AccelerationStructure { .. } => any = true
+            .RayQuery { .. } => uses.queries = true
+            .HitObject => uses.pipelines = true
+            _ => {}
+        }
+    }
+    for i in 0..m.entry_points.len() {
+        if entry is .Some(e) && e != i { continue }
+        if m.entry_points[i].stage is .RayGeneration | .AnyHit | .ClosestHit | .Miss { uses.pipelines = true } else if any { uses.queries = true }
+    }
+    uses
+}
+
+priv fn is_mesh_binding(b: Option<bnaga.Binding>) -> bool {
+    match b {
+        .Some(.Location { per_primitive, .. }) => per_primitive
+        .Some(.BuiltIn(x)) => match x {
+            .MeshTaskSize | .CullPrimitive | .PointIndex | .LineIndices | .TriangleIndices | .VertexCount | .Vertices | .PrimitiveCount | .Primitives => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn uses_mesh_shaders(m: bnaga.Module) -> bool {
+    for f in m.types.members { if is_mesh_binding(f.binding) { return true } }
+    for e in m.entry_points {
+        if e.stage is .Mesh | .Task { return true }
+        for a in e.function.arguments { if is_mesh_binding(a.binding) { return true } }
+        if e.function.result is .Some(r) && is_mesh_binding(r.binding) { return true }
+    }
+    for g in m.globals { if g.space is .TaskPayload { return true } }
+    false
+}
+
+priv fn reorders(b: bnaga.Body) -> bool {
+    for s in b.stmts { if s is .RayPipeline(.ReorderThread { .. }) { return true } }
+    false
+}
+
+priv fn uses_invocation_reorder(m: bnaga.Module) -> bool {
+    for t in m.types.items { if t.inner is .HitObject { return true } }
+    for f in m.functions { if reorders(f.body) { return true } }
+    for e in m.entry_points { if reorders(e.function.body) { return true } }
+    false
+}
+
+priv fn has_view_index(m: bnaga.Module, b: Option<bnaga.Binding>, ty: bnaga.TypeId) -> bool {
+    let .Struct { members, .. } = m.types.inner(ty) else { return b is .Some(.BuiltIn(.ViewIndex)) }
+    for k in 0..members.len {
+        let f = m.types.member(members, k)
+        if has_view_index(m, f.binding, f.ty) { return true }
+    }
+    false
+}
+
+/// `m` as SPIR-V words: all of it, or only what `entry` needs. `info` is what validation found out
+/// about it, and its overrides must have been replaced with their values.
+pub fn write(m: bnaga.Module, info: bnaga.ModuleInfo, move o: Options, entry: Option<bnaga.EntryPointName>) -> Vec<u32> fails { Error } {
+    let index: Option<u64> = .None
+    if entry is .Some(e) {
+        for i in 0..m.entry_points.len() {
+            if index.is_none() && m.entry_points[i].stage == e.stage && m.entry_points[i].name == e.name { index = .Some(i) }
+        }
+        if index.is_none() { fail .EntryPointNotFound }
+    }
+    let types = m.types.items.len()
+    let w = Writer {
+        debug: o.flags & DEBUG != 0, o, type_ids: Vec.filled(types, 0), std140_ids: Vec.filled(types, 0),
+        numeric_ids: Vec.filled(NUMERIC_PLACES, 0), globals: Vec.filled(m.globals.len(), GlobalIds {}), function_ids: Vec.filled(m.functions.len(), 0),
+    }
+    w.gl = new_id(mut w)
+    w.void = new_id(mut w)
+    write_module(mut w, m, info, index)?
+
+    let out: Vec<u32> = [0x0723_0203, 0x0001_0000 | w.o.minor.to_u32() << 8, 28, w.last_id + 1, 0]
+    for c in w.capabilities { put(mut out, OP_CAPABILITY, [c]) }
+    if m.entry_points.is_empty() { put(mut out, OP_CAPABILITY, [CAP_LINKAGE]) }
+    out.append_copy(w.extension_words)
+    for e in w.extensions { put_text(mut out, OP_EXTENSION, [], e, []) }
+    out.append_copy(w.imports)
+    put(mut out, OP_MEMORY_MODEL, [ADDRESSING_LOGICAL, if w.capabilities.contains(CAP_VULKAN_MEMORY_MODEL) { MEMORY_MODEL_VULKAN } else { MEMORY_MODEL_GLSL450 }])
+    out.append_copy(w.entry_points)
+    out.append_copy(w.modes)
+    out.append_copy(w.strings)
+    out.append_copy(w.names)
+    out.append_copy(w.mesh_annotations)
+    out.append_copy(w.annotations)
+    out.append_copy(w.declarations)
+    out.append_copy(w.definitions)
+    out
+}
+
+priv fn write_module(mut w: Writer, m: bnaga.Module, info: bnaga.ModuleInfo, entry: Option<u64>) fails { Error } {
+    let rays = ray_uses(m, entry)
+    w.has_pipelines = rays.pipelines
+    let storage = false
+    for g in m.globals { if g.space is .Storage { .. } { storage = true } }
+    if w.o.minor < 3 && storage { put_text(mut w.extension_words, OP_EXTENSION, [], "SPV_KHR_storage_buffer_storage_class", []) }
+    let views = false
+    for e in m.entry_points { for a in e.function.arguments { if has_view_index(m, a.binding, a.ty) { views = true } } }
+    if views { put_text(mut w.extension_words, OP_EXTENSION, [], "SPV_KHR_multiview", []) }
+    if rays.queries { put_text(mut w.extension_words, OP_EXTENSION, [], "SPV_KHR_ray_query", []) }
+    if m.special.ray_vertex_return.is_some() { put_text(mut w.extension_words, OP_EXTENSION, [], "SPV_KHR_ray_tracing_position_fetch", []) }
+    if uses_mesh_shaders(m) {
+        use_extension(mut w, "SPV_EXT_mesh_shader")
+        require(mut w, "Mesh Shaders", CAP_MESH_SHADING_EXT)?
+        if w.o.minor < 4 { fail .VersionTooLow { major: 1, minor: 4 } }
+    }
+    if rays.pipelines {
+        if w.o.minor < 4 { fail .VersionTooLow { major: 1, minor: 4 } }
+        put_text(mut w.extension_words, OP_EXTENSION, [], "SPV_KHR_ray_tracing", [])
+    }
+    put(mut w.declarations, OP_TYPE_VOID, [w.void])
+    if uses_invocation_reorder(m) {
+        require_hit_objects(mut w)?
+        let _ = hit_attributes(mut w)
+    }
+    put_text(mut w.imports, OP_EXT_INST_IMPORT, [w.gl], "GLSL.std.450", [])
+    if w.debug && w.o.source is .Some(s) { declare_source(mut w, s.clone()) }
+
+    let bools: Vec<bool> = []
+    for i in 0..m.types.items.len() {
+        let ty = bnaga.TypeId { ix: i.to_u32() }
+        let has_bool = contains_bool(m, m.types.inner(ty), bools)
+        bools.push(has_bool)
+        if !is_external(m, ty) { declare_stored(mut w, m, ty, has_bool)? }
+    }
+    for g in m.globals { if g.space is .Uniform { let _ = declare_std140(mut w, m, g.ty)? } }
+    if m.special.external_texture_params is .Some(ty) { let _ = declare_std140(mut w, m, ty)? }
+    for i in 0..m.global_exprs.items.len() { declare_constant(mut w, m, info, i)? }
+    for c in m.constants { if c.name is .Some(name) { name_id(mut w, w.constant_ids[c.init.ix.to_u64()], name) } }
+    for i in 0..m.globals.len() {
+        if entry is .Some(e) && info.entry_points[e].global_uses[i] == 0 { continue }
+        let v = m.globals[i]
+        if is_external(m, v.ty) {
+            let ids: [GlobalIds; 4] = [GlobalIds {}, GlobalIds {}, GlobalIds {}, GlobalIds {}]
+            for p in 0..3u32 { ids[p.to_u64()].variable = declare_global(mut w, m, v, .Plane(p))? }
+            ids[3].variable = declare_global(mut w, m, v, .Params)?
+            let _ = w.external.insert(i.to_u32(), ids)
+        } else {
+            w.globals[i].variable = declare_global(mut w, m, v, .Whole)?
+        }
+    }
+    for i in 0..m.functions.len() {
+        if entry is .Some(e) && !reachable(info.entry_points[e], info.functions[i]) { continue }
+        let _ = write_function(mut w, m, m.functions[i], info.functions[i], .Function(i))?
+    }
+    for i in 0..m.entry_points.len() {
+        if entry is .Some(e) && e != i { continue }
+        write_entry_point(mut w, m, m.entry_points[i], info.entry_points[i], i)?
+    }
+}
+
+/// Whether an entry point can call `f`, judging by the variables and stages of both.
+priv fn reachable(e: bnaga.FunctionInfo, f: bnaga.FunctionInfo) -> bool {
+    for i in 0..f.global_uses.len() { if f.global_uses[i] & ~e.global_uses[i] != 0 { return false } }
+    e.available_stages & ~f.available_stages == 0
+}

@@ -1,0 +1,111 @@
+/// Color targets against what a fragment shader writes, and against the limits.
+namespace bgpu_core
+
+/// What is wrong with a color target of a pipeline.
+@derive(Eq) pub enum ColorStateError {
+    FormatNotRenderable(bgpu_types.TextureFormat),
+    FormatNotBlendable(bgpu_types.TextureFormat),
+    FormatNotColor(bgpu_types.TextureFormat),
+    /// `guaranteed` is what WebGPU says of the format, `supported` what the adapter can do.
+    InvalidSampleCount { count: u32, format: bgpu_types.TextureFormat, guaranteed: Vec<u32>, supported: Vec<u32> },
+    IncompatibleFormat { pipeline: NumericType, shader: NumericType },
+    /// `ColorWrites` bits.
+    InvalidWriteMask(u32),
+    BlendFactorOnUnsupportedTarget { factor: bgpu_types.BlendFactor, target: u32 },
+    InvalidAlphaBlend { which: str, factor: bgpu_types.BlendFactor },
+    InvalidMinMaxBlendFactor { factor: bgpu_types.BlendFactor, target: u32 },
+    OutputNotPresent,
+}
+
+@cold
+pub fn ColorStateError.text(e: ColorStateError) -> str {
+    match e {
+        .FormatNotRenderable(f) => "Format ${format_debug(f)} is not renderable",
+        .FormatNotBlendable(f) => "Format ${format_debug(f)} is not blendable",
+        .FormatNotColor(f) => "Format ${format_debug(f)} does not have a color aspect",
+        .InvalidSampleCount { count, format, guaranteed, supported } => sample_count_text(count, format, guaranteed, supported),
+        .IncompatibleFormat { pipeline, shader } => "Output format ${pipeline.text()} is incompatible with the shader ${shader.text()}",
+        .InvalidWriteMask(bits) => "Invalid write mask ColorWrites($bits)",
+        .BlendFactorOnUnsupportedTarget { factor, target } => {
+            "Using the blend factor ${bnaga.rust_debug("$factor")} for render target $target is not possible. Only the first render target may be used when dual-source blending."
+        }
+        .InvalidAlphaBlend { which, factor } => "The $which blend factor ${bnaga.rust_debug("$factor")} is not valid because the shader output does not have an alpha channel.",
+        .InvalidMinMaxBlendFactor { factor, target } => {
+            "Blend factor ${bnaga.rust_debug("$factor")} for render target $target is not valid. Blend factor must be `one` when using min/max blend operations."
+        }
+        .OutputNotPresent => "Shader does not produce an output at this index",
+    }
+}
+
+/// For color and for depth and stencil formats.
+@cold
+pub fn sample_count_text(count: u32, format: bgpu_types.TextureFormat, guaranteed: Vec<u32>, supported: Vec<u32>) -> str {
+    "Sample count $count is not supported by format ${format_debug(format)} on this device. The WebGPU spec guarantees ${list_debug(guaranteed)} samples are supported by this format. With the TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES feature your device supports ${list_debug(supported)}."
+}
+
+@cold priv fn list_debug(list: Vec<u32>) -> str {
+    let parts: Vec<str> = ["$n" for n in list]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+pub fn ColorStateError.webgpu_error_type(_: ColorStateError) -> bgpu_types.ErrorType { .Validation }
+
+/// Requires a target to be able to take what the shader writes to it.
+pub fn check_color_target(target: bgpu_types.ColorTargetState, output: NumericType) fails { ColorStateError } {
+    let pipeline = NumericType.from_texture_format(target.format)
+    if !pipeline.takes(output) { fail .IncompatibleFormat { pipeline, shader: output } }
+    let .Some(blend) = target.blend else { return }
+    if output.dim is .Vector(.Quad) { return }
+    if blend.color.src_factor.uses_source_alpha() { fail .InvalidAlphaBlend { which: "source", factor: blend.color.src_factor } }
+    if blend.color.dst_factor.uses_source_alpha() { fail .InvalidAlphaBlend { which: "destination", factor: blend.color.dst_factor } }
+}
+
+/// The index of a color target, and what is wrong with it.
+pub struct ColorTargetError { pub target: u32, pub error: ColorStateError }
+
+/// Requires every target of a pipeline that is written to have a fitting output in `io`, what the fragment shader
+/// gives. An output without a target is ignored.
+pub fn check_color_targets(targets: [Option<bgpu_types.ColorTargetState>], io: StageIo) fails { ColorTargetError } {
+    let written: u64 = 0
+    for v in io.varyings {
+        written |= 1u64 << v.location
+        if v.location.to_u64() < targets.len() && targets[v.location.to_u64()] is .Some(target) {
+            try { check_color_target(target, v.var.ty)? } catch { error => fail ColorTargetError { target: v.location, error } }
+        }
+    }
+    for i in 0..targets.len() {
+        if targets[i] is .Some(target) && target.write_mask != 0 && (written >> i) & 1 == 0 {
+            fail ColorTargetError { target: i.to_u32(), error: .OutputNotPresent }
+        }
+    }
+}
+
+@derive(Copy, Eq) pub enum ColorLimitError {
+    TooMany { given: u64, limit: u64 },
+    TooManyBytesPerSample { total: u32, limit: u32 },
+}
+
+@cold
+pub fn ColorLimitError.text(e: ColorLimitError) -> str {
+    match e {
+        .TooMany { given, limit } => "The number of color attachments $given exceeds the limit $limit",
+        .TooManyBytesPerSample { total, limit } => "The total number of bytes per sample in color attachments $total exceeds the limit $limit",
+    }
+}
+
+pub fn ColorLimitError.webgpu_error_type(_: ColorLimitError) -> bgpu_types.ErrorType { .Validation }
+
+pub fn check_color_attachment_count(given: u64, limit: u32) fails { ColorLimitError } {
+    if given > limit.to_u64() { fail .TooMany { given, limit: limit.to_u64() } }
+}
+
+/// <https://gpuweb.github.io/gpuweb/#abstract-opdef-calculating-color-attachment-bytes-per-sample>. All formats must
+/// be renderable.
+pub fn check_color_attachment_bytes_per_sample(formats: [bgpu_types.TextureFormat], limit: u32) fails { ColorLimitError } {
+    let total: u32 = 0
+    for f in formats {
+        let align = f.target_component_alignment() ?? 1
+        total = (total + align - 1) / align * align + (f.target_pixel_byte_cost() ?? 0)
+    }
+    if total > limit { fail .TooManyBytesPerSample { total, limit } }
+}

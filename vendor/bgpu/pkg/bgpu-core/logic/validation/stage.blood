@@ -1,0 +1,310 @@
+/// Checking the stages of a pipeline one after another.
+namespace bgpu_core
+
+/// The least size a buffer must have for the shaders.
+@derive(Copy, Eq) pub struct MinimumBindingSize { pub bind: bnaga.ResourceBinding, pub size: u64 }
+
+/// What the stages of a pipeline use together.
+pub struct PipelineResources {
+    /// The user's layout, which the shaders have to fit.
+    pub provided: Option<PipelineLayoutEntries> = .None
+    /// Without one, the layouts that the shaders so far need, by group.
+    pub derived: Vec<LayoutEntries> = []
+    /// Only with a user's layout.
+    pub minimum_binding_sizes: Vec<MinimumBindingSize> = []
+    pub immediates: ImmediateUsage = ImmediateUsage {}
+}
+
+pub fn PipelineResources.from_layout(move layout: PipelineLayoutEntries) -> PipelineResources { PipelineResources { provided: .Some(layout) } }
+
+/// For a pipeline that was given no layout.
+pub fn PipelineResources.derive(limits: bgpu_types.Limits) -> PipelineResources {
+    PipelineResources { derived: [LayoutEntries.new() for _ in 0..std.num.min(limits.max_bind_groups.to_u64(), bgpu_hal.MAX_BIND_GROUPS)] }
+}
+
+/// For each group, the least sizes of the buffers whose layout says none, in the order of
+/// [[LayoutEntries.late_sized_bindings]].
+pub fn PipelineResources.late_sizes(r: PipelineResources, group: u32, layout: LayoutEntries) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for binding in layout.late_sized_bindings() {
+        let size: u64 = 0
+        for m in r.minimum_binding_sizes { if m.bind.group == group && m.bind.binding == binding { size = m.size } }
+        out.push(size)
+    }
+    out
+}
+
+@derive(Copy, Eq) pub struct StageVarying { pub location: u32, pub var: InterfaceVar }
+
+/// What a stage gives the next one.
+pub struct StageIo {
+    /// By location, in ascending order.
+    pub varyings: Vec<StageVarying> = []
+    /// After a task shader.
+    pub task_payload_size: Option<u32> = .None
+    /// After a mesh shader, whether it writes the primitive index.
+    pub primitive_index: Option<bool> = .None
+    pub ray_tracing_payload: Option<Vec<u32>> = .None
+}
+
+/// Sets what is at a location, and answers whether there was something.
+pub fn StageIo.set(mut io: StageIo, location: u32, var: InterfaceVar) -> bool {
+    let at = io.varyings.len()
+    while at > 0 && io.varyings[at - 1].location >= location { at -= 1 }
+    if at < io.varyings.len() && io.varyings[at].location == location {
+        io.varyings[at].var = var
+        return true
+    }
+    insert_at(mut io.varyings, at, StageVarying { location, var })
+    false
+}
+
+pub fn StageIo.get(io: StageIo, location: u32) -> Option<InterfaceVar> {
+    for v in io.varyings { if v.location == location { return .Some(v.var) } }
+    .None
+}
+
+/// A stage, with what the pipeline says about it.
+@derive(Copy) pub enum StageKind {
+    Vertex { topology: bgpu_types.PrimitiveTopology },
+    Task,
+    Mesh,
+    Fragment { dual_source_blending: bool, has_depth_attachment: bool },
+    Compute,
+    RayGeneration,
+    Miss,
+    AnyHit,
+    ClosestHit,
+}
+
+pub fn StageKind.stage(k: StageKind) -> bnaga.ShaderStage {
+    match k {
+        .Vertex { .. } => .Vertex,
+        .Task => .Task,
+        .Mesh => .Mesh,
+        .Fragment { .. } => .Fragment,
+        .Compute => .Compute,
+        .RayGeneration => .RayGeneration,
+        .Miss => .Miss,
+        .AnyHit => .AnyHit,
+        .ClosestHit => .ClosestHit,
+    }
+}
+
+/// Requires the entry point `name` to work as this stage of a pipeline, after a stage that gives `inputs`, and answers
+/// what it gives the next. `resources` learns what it uses. `topology` is that of the pipeline, if it draws.
+pub fn ShaderInterface.check_stage(
+    s: ShaderInterface, mut resources: PipelineResources, limits: bgpu_types.Limits, name: str, kind: StageKind, inputs: StageIo,
+    topology: Option<bgpu_types.PrimitiveTopology>,
+) -> StageIo fails { StageError } {
+    let stage = kind.stage()
+    let .Some(at) = s.find(stage, name) else { fail .NoEntryPointWithNameForStage { name: name.clone(), stage } }
+    let e = s.entry_points[at]
+    check_resources(mut resources, s, e)?
+    if resources.provided is .Some(layout) { check_filtering(layout, s, e)? }
+    if stage.compute_like() { check_workgroup(limits, e)? }
+
+    let writes_primitive_index = false
+    let has_draw_index = false
+    let has_per_vertex = false
+    for i in e.inputs {
+        match i {
+            .UserDefined { location, var } => {
+                if input_error(stage, var, inputs.get(location)) is .Some(error) { fail .Input { location, var, error } }
+                has_per_vertex = has_per_vertex || var.interpolation is .Some(.PerVertex)
+            }
+            .BuiltIn(.PrimitiveIndex) => writes_primitive_index = true,
+            .BuiltIn(.DrawIndex) => has_draw_index = true,
+            _ => {}
+        }
+    }
+    match kind {
+        .Vertex { topology: t } => check_vertex_outputs(limits, e, t)?,
+        .Fragment { dual_source_blending, has_depth_attachment } => check_fragment(limits, e, dual_source_blending, has_depth_attachment)?,
+        .Mesh => for o in e.outputs { if o is .BuiltIn(.PrimitiveIndex) { writes_primitive_index = true } },
+        _ => {}
+    }
+    if e.mesh_info is .Some(mesh) {
+        if mesh.max_vertices > limits.max_mesh_output_vertices { fail .TooManyMeshVertices { limit: limits.max_mesh_output_vertices, value: mesh.max_vertices } }
+        if mesh.max_primitives > limits.max_mesh_output_primitives {
+            fail .TooManyMeshPrimitives { limit: limits.max_mesh_output_primitives, value: mesh.max_primitives }
+        }
+        if topology != Option<bgpu_types.PrimitiveTopology>.Some(mesh.topology) { fail .MeshTopologyMismatch }
+    }
+    let payload = e.task_payload_size ?? 0
+    if payload > limits.max_task_payload_size { fail .TaskPayloadTooLarge { limit: limits.max_task_payload_size, value: payload } }
+    if stage is .Mesh && e.task_payload_size != inputs.task_payload_size {
+        fail .TaskPayloadMustMatch { input: inputs.task_payload_size, shader: e.task_payload_size }
+    }
+    if stage is .Fragment && inputs.primitive_index is .Some(given) && given != writes_primitive_index {
+        fail (if given { StageError.MissingPrimitiveIndex } else { StageError.InvalidPrimitiveIndex })
+    }
+    if stage is .Mesh && inputs.task_payload_size.is_some() && has_draw_index { fail .DrawIdError }
+    if has_per_vertex && !(topology is .Some(t) && t.is_triangles()) { fail .PerVertexNotTriangles }
+
+    let out = StageIo { task_payload_size: e.task_payload_size }
+    for o in e.outputs { if o is .UserDefined { location, var } { let _ = out.set(location, var) } }
+    if stage is .Mesh { out.primitive_index = .Some(writes_primitive_index) }
+
+    let immediates = e.immediate_usage.merge(resources.immediates)
+    if resources.provided is .Some(layout) {
+        if layout.immediate_size < immediates.size { fail .LayoutImmediateSize { layout: layout.immediate_size, required: immediates.size } }
+    }
+    resources.immediates = immediates
+
+    out.ray_tracing_payload = inputs.ray_tracing_payload.clone()
+    if e.ray_tracing_payload is .Some(own) {
+        if inputs.ray_tracing_payload is .Some(given) && given != own { fail .RayTracingPayloadMismatch }
+        out.ray_tracing_payload = .Some(own.clone())
+    }
+    out
+}
+
+/// Checks what the entry point uses against the layout, or adds it to the layout that is derived.
+priv fn check_resources(mut resources: PipelineResources, s: ShaderInterface, e: EntryInterface) fails { StageError } {
+    let visibility = stage_bit(e.stage)
+    for index in e.resources {
+        let r = s.resources[index.to_u64()]
+        if resources.provided.is_some() && r.ty is .Buffer { minimum_binding_size } {
+            raise_minimum(mut resources.minimum_binding_sizes, r.bind, minimum_binding_size)
+        }
+        try {
+            if resources.provided is .Some(layout) {
+                let .Some(entry) = layout.get(r.bind.group, r.bind.binding) else { fail BindingError.Missing }
+                if entry.visibility & visibility != visibility { fail BindingError.Invisible }
+                r.check_binding_use(entry)?
+            } else {
+                let group = r.bind.group.to_u64()
+                if group >= resources.derived.len() { fail BindingError.Missing }
+                let sampled = false
+                for p in e.sampling_pairs { sampled = sampled || p.texture == index }
+                let ty = r.derive_binding_type(sampled)?
+                resources.derived[group].derive(r.bind.binding, ty, visibility)?
+            }
+        } catch { error => fail .Binding { bind: r.bind, error } }
+    }
+}
+
+priv fn raise_minimum(mut sizes: Vec<MinimumBindingSize>, bind: bnaga.ResourceBinding, size: u64) {
+    for m in mut sizes {
+        if m.bind == bind {
+            m.size = std.num.max(m.size, size)
+            return
+        }
+    }
+    sizes.push(MinimumBindingSize { bind, size })
+}
+
+/// Requires that no filtering sampler is used with a texture that cannot be filtered. Every binding is in the layout.
+/// A derived layout is always right.
+priv fn check_filtering(layout: PipelineLayoutEntries, s: ShaderInterface, e: EntryInterface) fails { StageError } {
+    for p in e.sampling_pairs {
+        let texture = s.resources[p.texture.to_u64()].bind
+        let sampler = s.resources[p.sampler.to_u64()].bind
+        let .Some(how) = layout.get(sampler.group, sampler.binding) else { continue }
+        let .Some(what) = layout.get(texture.group, texture.binding) else { continue }
+        if !(how.ty is .Sampler(.Filtering)) { continue }
+        let .Texture { sample_type, .. } = what.ty else { continue }
+        match sample_type {
+            .Float { filterable: false } => fail .Filtering { texture, sampler, error: .Float },
+            .Sint | .Uint => fail .Filtering { texture, sampler, error: .Integer },
+            _ => {}
+        }
+    }
+}
+
+priv fn check_workgroup(limits: bgpu_types.Limits, e: EntryInterface) fails { StageError } {
+    if e.workgroup_storage_size > limits.max_compute_workgroup_storage_size.to_u64() {
+        fail .WorkgroupStorageSizeLimitExceeded { used: e.workgroup_storage_size, limit: limits.max_compute_workgroup_storage_size }
+    }
+    let check: WorkgroupLimits = match e.stage { .Task => .Task, .Mesh => .Mesh, _ => .Compute }
+    let total = try { check_workgroup_size(limits, check, e.workgroup_size)? } catch { why => fail .InvalidWorkgroupSize(why) }
+    if total == 0 { fail .InvalidWorkgroupSize(.Zero { dimensions: e.workgroup_size }) }
+}
+
+/// Requires a workgroup size, or the size of a mesh draw, to be within the limits, and answers how many there are in
+/// all. That may be 0, which only a draw or a dispatch allows.
+pub fn check_workgroup_size(limits: bgpu_types.Limits, check: WorkgroupLimits, size: [u32; 3]) -> u32 fails { InvalidWorkgroupSizeError } {
+    let (each, total_limit) = match check {
+        .Compute => ([limits.max_compute_workgroup_size_x, limits.max_compute_workgroup_size_y, limits.max_compute_workgroup_size_z], limits.max_compute_invocations_per_workgroup),
+        .Task => (same(limits.max_task_invocations_per_dimension), limits.max_task_invocations_per_workgroup),
+        .Mesh => (same(limits.max_mesh_invocations_per_dimension), limits.max_mesh_invocations_per_workgroup),
+        .TaskDraw => (same(limits.max_task_workgroups_per_dimension), limits.max_task_workgroup_total_count),
+        .MeshDraw => (same(limits.max_mesh_workgroups_per_dimension), limits.max_mesh_workgroup_total_count),
+    }
+    let total = size[0].saturating_mul(size[1]).saturating_mul(size[2])
+    if total > total_limit || size[0] > each[0] || size[1] > each[1] || size[2] > each[2] {
+        fail .LimitExceeded { dimensions: size, per_dimension_limits: each, total, total_limit, check }
+    }
+    total
+}
+
+priv fn same(n: u32) -> [u32; 3] { [n, n, n] }
+
+/// What is wrong with what a stage takes at a location, given what the stage before puts there.
+priv fn input_error(stage: bnaga.ShaderStage, var: InterfaceVar, given: Option<InterfaceVar>) -> Option<InputError> {
+    let .Some(p) = given else { return .Some(.Missing) }
+    match stage {
+        // The driver fills the components that a vertex buffer does not have.
+        .Vertex => {
+            if var.ty.scalar.kind != p.ty.scalar.kind { return .Some(.WrongType(p.ty)) }
+            if var.per_primitive { return .Some(.WrongPerPrimitive { pipeline_input: p.per_primitive, shader: true }) }
+        }
+        .Fragment => {
+            if var.interpolation != p.interpolation { return .Some(.InterpolationMismatch(p.interpolation)) }
+            if var.sampling != p.sampling { return .Some(.SamplingMismatch(p.sampling)) }
+            if var.ty != p.ty { return .Some(.WrongType(p.ty)) }
+            if var.per_primitive != p.per_primitive { return .Some(.WrongPerPrimitive { pipeline_input: p.per_primitive, shader: var.per_primitive }) }
+        }
+        _ => return .Some(.WrongType(p.ty)),
+    }
+    .None
+}
+
+priv fn check_vertex_outputs(limits: bgpu_types.Limits, e: EntryInterface, topology: bgpu_types.PrimitiveTopology) fails { StageError } {
+    let limit = limits.max_inter_stage_shader_variables
+    let deductions: Vec<InterStageDeduction> = []
+    if topology is .PointList { deductions.push(.PointListPrimitiveTopology) }
+    for o in e.outputs { if o is .ClipDistances { array_size } { deductions.push(.ClipDistances { array_size }) } }
+    let variables = limit
+    let last = limit.saturating_sub(1)
+    for d in deductions {
+        variables = variables.saturating_sub(d.variables())
+        last = last.saturating_sub(d.locations())
+    }
+    let found: u32 = 0
+    for o in e.outputs {
+        let .UserDefined { location, var } = o else { continue }
+        if location > last { fail .VertexOutputLocationTooLarge { location, var, limit, deductions } }
+        found += 1
+    }
+    if found > variables { fail .TooManyUserDefinedVertexOutputs { num_found: found, limit, deductions } }
+}
+
+priv fn check_fragment(limits: bgpu_types.Limits, e: EntryInterface, dual_source_blending: bool, has_depth_attachment: bool) fails { StageError } {
+    let limit = limits.max_inter_stage_shader_variables
+    let deductions: Vec<InterStageDeduction> = [InterStageDeduction.BuiltIn(b) for i in e.inputs if i is .BuiltIn(b)]
+    let variables = limit
+    for d in deductions { variables = variables.saturating_sub(d.variables()) }
+    let found: u32 = 0
+    for i in e.inputs {
+        let .UserDefined { location, var } = i else { continue }
+        if location >= limit { fail .FragmentInputLocationTooLarge { location, var, limit, deductions } }
+        found += 1
+    }
+    if found > variables { fail .TooManyUserDefinedFragmentInputs { num_found: found, limit, deductions } }
+    for o in e.outputs {
+        let .UserDefined { location, var } = o else { continue }
+        if location >= limits.max_color_attachments { fail .ColorAttachmentLocationTooLarge { location, var, limit: limits.max_color_attachments } }
+    }
+    // The other way around is no error: a shader may give more than the pipeline uses.
+    if dual_source_blending && !e.dual_source_blending { fail .InvalidDualSourceBlending }
+    if !has_depth_attachment { for o in e.outputs { if o is .BuiltIn(.FragDepth) { fail .MissingFragDepthAttachment } } }
+}
+
+/// Whether a vertex shader writes a position that may differ a little between pipelines, because it has no
+/// `@invariant`. wgpu warns if the pipeline compares depth for equality.
+pub fn EntryInterface.position_may_vary(e: EntryInterface) -> bool {
+    for o in e.outputs { if o is .BuiltIn(.Position { invariant: false }) { return true } }
+    false
+}

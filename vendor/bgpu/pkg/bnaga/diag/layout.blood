@@ -1,0 +1,109 @@
+/// What of the source a diagnostic shows: the lines its labels are on, and where on them.
+namespace bnaga.diag
+
+/// A label within one line, in bytes from the start of the line.
+struct Single {
+    start: u64
+    end: u64
+    text: str
+}
+
+@derive(Copy) enum Edge { Top, Left, Bottom }
+
+/// The part of a label of several lines that is on one of them.
+struct Multi {
+    /// Its column in the gutter.
+    column: u64
+    edge: Edge
+    /// Where the mark starts or ends, in bytes from the start of the line.
+    at: u64 = 0
+    text: str = ""
+}
+
+struct Line {
+    index: u64
+    singles: Vec<Single> = []
+    multis: Vec<Multi> = []
+    shown: bool = false
+}
+
+struct Snippet {
+    /// In order of their index.
+    lines: Vec<Line> = []
+    columns: u64 = 0
+    /// The width of the line numbers.
+    padding: u64 = 0
+    /// Where the earliest label starts.
+    first: u64 = 0
+}
+
+priv fn digits(n: u64) -> u64 {
+    let rest = n
+    let count: u64 = 1
+    while rest >= 10 { rest /= 10; count += 1 }
+    count
+}
+
+priv fn Snippet.line(mut s: Snippet, index: u64) -> u64 {
+    let at: u64 = 0
+    while at < s.lines.len() && s.lines[at].index < index { at += 1 }
+    if at == s.lines.len() || s.lines[at].index != index {
+        // `at` is at most the length.
+        try { s.lines.insert(at, Line { index })? } catch { std.NotFound { .. } => return 0 }
+    }
+    at
+}
+
+/// Where among the labels of a line one of `start..end` goes, as Rust's binary search finds it.
+priv fn place_among(singles: [Single], start: u64, end: u64) -> u64 {
+    let size = singles.len()
+    if size == 0 { return 0 }
+    let base: u64 = 0
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        let above = singles[mid].start > start || (singles[mid].start == start && singles[mid].end > end)
+        if !above { base = mid }
+        size -= half
+    }
+    let below = singles[base].start < start || (singles[base].start == start && singles[base].end < end)
+    base + if below { 1 } else { 0 }
+}
+
+priv fn Snippet.add(mut s: Snippet, starts: [u64], label: bnaga.wgsl.Label) {
+    let start = label.span.start.to_u64()
+    let end = label.span.end.to_u64()
+    let first = line_of(starts, start)
+    let last = line_of(starts, end)
+    s.first = std.num.min(s.first, start)
+    s.padding = std.num.max(s.padding, digits(std.num.max(first, last) + 1))
+    if first == last {
+        let from = start - starts[first]
+        let to = std.num.max(end - starts[first], from + 1)
+        let i = s.line(first)
+        let at = place_among(s.lines[i].singles, from, to)
+        s.lines[i].shown = true
+        try { s.lines[i].singles.insert(at, Single { start: from, end: to, text: label.text.clone() })? } catch { std.NotFound { .. } => return }
+        return
+    }
+    let column = s.columns
+    s.columns += 1
+    let i = s.line(first)
+    s.lines[i].multis.push(Multi { column, edge: .Top, at: start - starts[first] })
+    s.lines[i].shown = true
+    for n in (first + 1)..last {
+        let i = s.line(n)
+        s.lines[i].multis.push(Multi { column, edge: .Left })
+        if n - first <= 3 || last - n <= 1 { s.lines[i].shown = true }
+    }
+    let i = s.line(last)
+    s.lines[i].multis.push(Multi { column, edge: .Bottom, at: end - starts[last], text: label.text.clone() })
+    s.lines[i].shown = true
+}
+
+/// The snippet for labels, of which there is at least one.
+fn snippet_of(starts: [u64], labels: [bnaga.wgsl.Label]) -> Snippet {
+    let s = Snippet { first: u64.MAX }
+    for l in labels { s.add(starts, l) }
+    s
+}

@@ -1,0 +1,117 @@
+/// What copies have to comply with: https://gpuweb.github.io/gpuweb/#copies
+namespace bgpu_core
+
+/// Where a copy takes place in a texture, for the hal and for the trackers.
+@derive(Copy) struct CopyRange { extent: bgpu_hal.CopyExtent, base: bgpu_hal.TextureCopyBase, layers: u32, selector: bgpu_types.TextureSelector }
+
+/// Whether a copy of `size` leaves everything as it is.
+fn is_empty_copy(size: bgpu_types.Extent3d) -> bool { size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 }
+
+fn check_copy_range(place: TexturePlace, desc: bgpu_types.TextureDescriptor, side: CopySide, size: bgpu_types.Extent3d) -> CopyRange fails { TransferError } {
+    let aspects = bgpu_hal.FormatAspects.new(desc.format, place.aspect)
+    if aspects == 0 { fail TransferError.InvalidTextureAspect { format: desc.format, aspect: place.aspect } }
+    let all_planes = desc.format.is_multi_planar_format() && place.aspect is .All
+    let (block_width, block_height) = if all_planes { desc.format.size_multiple_requirement() } else { desc.format.block_dimensions() }
+    let plane = place.aspect.to_plane()
+    if place.mip >= desc.mip_level_count { fail TransferError.InvalidTextureMipLevel { level: place.mip, total: desc.mip_level_count } }
+    let extent = desc.plane_size(place.mip, if all_planes { .Some(0) } else { plane }).physical_size(desc.format)
+    let o = place.origin
+    let whole = desc.format.is_depth_stencil_format() || desc.sample_count > 1
+    check_copy_dimension(desc, side, plane, .X, o.x, size.width, extent.width, whole)?
+    check_copy_dimension(desc, side, plane, .Y, o.y, size.height, extent.height, whole)?
+    check_copy_dimension(desc, side, plane, .Z, o.z, size.depth_or_array_layers, extent.depth_or_array_layers, false)?
+    if o.x % block_width != 0 { fail TransferError.UnalignedCopyOriginX }
+    if o.y % block_height != 0 { fail TransferError.UnalignedCopyOriginY }
+    if size.width % block_width != 0 { fail TransferError.UnalignedCopyWidth }
+    if size.height % block_height != 0 { fail TransferError.UnalignedCopyHeight }
+    let count = size.depth_or_array_layers
+    let (depth, layers, first_layer, z): (u32, u32, u32, u32) = match desc.dimension { .D1 => (1, 1, 0, 0), .D2 => (1, count, o.z, 0), .D3 => (count, 1, 0, o.z) }
+    CopyRange {
+        extent: bgpu_hal.CopyExtent { width: size.width, height: size.height, depth },
+        base: bgpu_hal.TextureCopyBase { mip_level: place.mip, array_layer: first_layer, origin: bgpu_types.Origin3d { x: o.x, y: o.y, z }, aspect: aspects },
+        layers,
+        selector: bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: place.mip, end: place.mip + 1 }, layers: bgpu_types.MipRange { start: first_layer, end: first_layer + layers } },
+    }
+}
+
+/// `whole` asks for all of the texture.
+priv fn check_copy_dimension(
+    desc: bgpu_types.TextureDescriptor, side: CopySide, plane: Option<u32>, dimension: TextureErrorDimension, start_offset: u32, size: u32, texture_size: u32, whole: bool,
+) fails { TransferError } {
+    let end_offset = start_offset.wrapping_add(size)
+    if whole && (start_offset != 0 || size != texture_size) {
+        fail TransferError.UnsupportedPartialTransfer { format: desc.format, sample_count: desc.sample_count, start_offset, end_offset, texture_size, dimension, side }
+    }
+    if start_offset > texture_size || texture_size - start_offset < size { fail TransferError.TextureOverrun { start_offset, end_offset, texture_size, dimension, side, plane } }
+}
+
+fn check_copy_src_format(format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect) fails { TransferError } {
+    if format is .Depth24Plus { fail TransferError.CopyFromForbiddenTextureFormat(format) }
+    if format is .Depth24PlusStencil8 && aspect is .DepthOnly { fail TransferError.CopyFromForbiddenTextureFormatAspect { format, aspect } }
+}
+
+fn check_copy_dst_format(format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect) fails { TransferError } {
+    if format is .Depth24Plus | .Depth32Float { fail TransferError.CopyToForbiddenTextureFormat(format) }
+    if format is .Depth24PlusStencil8 | .Depth32FloatStencil8 && aspect is .DepthOnly { fail TransferError.CopyToForbiddenTextureFormatAspect { format, aspect } }
+}
+
+/// For copies with a buffer, of the one aspect in `aspects`. `is_aligned` says that the GPU reads or writes the buffer as
+/// the layout says.
+fn check_buffer_layout(s: State, place: TexturePlace, aspects: u8, desc: bgpu_types.TextureDescriptor, layout: bgpu_types.TexelCopyBufferLayout, is_aligned: bool) fails { TransferError } {
+    if desc.sample_count != 1 { fail TransferError.InvalidSampleCount { sample_count: desc.sample_count } }
+    if !bgpu_hal.FormatAspects.is_one(aspects) { fail TransferError.CopyAspectNotOne }
+    if !is_aligned { return }
+    let block = desc.format.block_copy_size(.Some(place.aspect)) ?? 1
+    let align = if desc.format.is_depth_stencil_format() { 4 } else { block }
+    if layout.offset % align.to_u64() != 0 { fail TransferError.UnalignedBufferOffset(layout.offset) }
+    if layout.bytes_per_row is .Some(bytes_per_row) {
+        let alignment = if s.facts.features.contains(bgpu_types.Features.UNRESTRICTED_BYTES_PER_ROW) { block } else { bgpu_types.COPY_BYTES_PER_ROW_ALIGNMENT }
+        if bytes_per_row % alignment != 0 { fail TransferError.UnalignedBytesPerRow { bytes_per_row, alignment } }
+    }
+}
+
+/// How many bytes a copy takes in the buffer, how far apart its layers are, and whether there are no gaps between rows.
+@derive(Copy) struct LinearCopy { bytes: u64, layer_stride: u64, is_contiguous: bool }
+
+fn check_linear_data(layout: bgpu_types.TexelCopyBufferLayout, format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect, buffer_size: u64, side: CopySide, size: bgpu_types.Extent3d) -> LinearCopy fails { TransferError } {
+    let c = match layout.get_buffer_texture_copy_info(format, aspect, size) {
+        .Ok(c) => c,
+        .Err(e) => match e {
+            .InvalidBytesPerRow => fail TransferError.InvalidBytesPerRow,
+            .InvalidRowsPerImage => fail TransferError.InvalidRowsPerImage,
+            .ImageStrideOverflow | .ImageBytesOverflow(_) | .ArraySizeOverflow(_) => fail TransferError.SizeOverflow,
+        },
+    }
+    if c.copy_width % c.block_width_texels != 0 { fail TransferError.UnalignedCopyWidth }
+    if c.copy_height % c.block_height_texels != 0 { fail TransferError.UnalignedCopyHeight }
+    let many_images = c.depth_or_array_layers > 1
+    let many_rows = many_images || c.height_blocks > 1
+    if layout.bytes_per_row.is_none() && many_rows { fail TransferError.UnspecifiedBytesPerRow }
+    if layout.rows_per_image.is_none() && many_images { fail TransferError.UnspecifiedRowsPerImage }
+    if c.offset > buffer_size { fail TransferError.BufferStartOffsetOverrun { start_offset: c.offset, buffer_size, side } }
+    if c.bytes_in_copy > buffer_size - c.offset { fail TransferError.BufferEndOffsetOverrun { start_offset: c.offset, size: c.bytes_in_copy, buffer_size, side } }
+    let is_contiguous = (c.row_stride_bytes == c.row_bytes_dense || !many_rows) && (c.image_stride_bytes == c.image_bytes_dense || !many_images)
+    LinearCopy { bytes: c.bytes_in_copy, layer_stride: c.image_stride_bytes, is_contiguous }
+}
+
+/// Requires that the two sides of a copy within a texture have nothing in common.
+fn check_copy_within(src: TexturePlace, dst: TexturePlace, format: bgpu_types.TextureFormat, layers: u32) fails { TransferError } {
+    if bgpu_hal.FormatAspects.new(format, src.aspect) & bgpu_hal.FormatAspects.new(format, dst.aspect) == 0 { return }
+    if src.origin.z >= dst.origin.z + layers || dst.origin.z >= src.origin.z + layers { return }
+    if src.mip != dst.mip { return }
+    fail TransferError.InvalidCopyWithinSameTexture { src_aspects: src.aspect, dst_aspects: dst.aspect, src_origin_z: src.origin.z, dst_origin_z: dst.origin.z, array_layer_count: layers }
+}
+
+/// The formats that two textures have to share for a copy: as an error names it, and to compare.
+fn copy_format(format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect) -> (bgpu_types.TextureFormat, bgpu_types.TextureFormat) {
+    if aspect.to_plane().is_some() {
+        let of_plane = format.aspect_specific_format(aspect) ?? format
+        return (of_plane, of_plane)
+    }
+    (format, format.remove_srgb_suffix())
+}
+
+fn State.check_depth_copies(s: State, format: bgpu_types.TextureFormat) fails { TransferError } {
+    if !format.is_depth_stencil_format() { return }
+    if s.lacks_downlevel(bgpu_types.DownlevelFlags.DEPTH_TEXTURE_AND_BUFFER_COPIES) is .Some(m) { fail TransferError.MissingDownlevelFlags(m) }
+}

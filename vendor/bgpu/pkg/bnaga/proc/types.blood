@@ -1,0 +1,281 @@
+/// Questions about types: https://www.w3.org/TR/WGSL/#types
+namespace bnaga
+
+/// A type an expression has: one the module stores, or one that needs no storage.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Resolution {
+    Stored(TypeId)
+    Value(TypeInner)
+}
+
+priv fn scalar_type(s: Scalar) -> Resolution { .Value(.Scalar(s)) }
+priv fn vector_type(size: VectorSize, scalar: Scalar) -> Resolution { .Value(.Vector { size, scalar }) }
+
+@inline
+pub fn Types.resolve(t: Types, r: Resolution) -> TypeInner {
+    match r {
+        .Stored(id) => t.inner(id)
+        .Value(inner) => inner
+    }
+}
+
+/// The scalar a scalar, vector or matrix is made of.
+pub fn TypeInner.scalar(i: TypeInner) -> Option<Scalar> {
+    match i {
+        .Scalar(s) => .Some(s)
+        .Vector { scalar, .. } => .Some(scalar)
+        .Matrix { scalar, .. } => .Some(scalar)
+        .CooperativeMatrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+}
+
+/// A scalar or vector, taken apart.
+@derive(Copy, Eq)
+priv struct Sized { size: Option<VectorSize>, scalar: Scalar }
+
+priv fn sized(i: TypeInner) -> Option<Sized> {
+    match i {
+        .Scalar(scalar) => .Some(Sized { size: .None, scalar })
+        .Vector { size, scalar } => .Some(Sized { size: .Some(size), scalar })
+        _ => .None
+    }
+}
+
+/// The scalar that automatic conversions change, looking through arrays.
+priv fn convertible_scalar(t: Types, i: TypeInner) -> Option<Scalar> {
+    match i {
+        .Scalar(s) => .Some(s)
+        .Vector { scalar, .. } => .Some(scalar)
+        .Matrix { scalar, .. } => .Some(scalar)
+        .Array { base, .. } => convertible_scalar(t, t.inner(base))
+        _ => .None
+    }
+}
+
+/// [[convertible_scalar]] of what a pointer points at.
+priv fn pointee_scalar(t: Types, i: TypeInner) -> Option<Scalar> {
+    match i {
+        .Pointer { base, .. } => convertible_scalar(t, t.inner(base))
+        .ValuePointer { scalar, .. } => .Some(scalar)
+        _ => convertible_scalar(t, i)
+    }
+}
+
+priv fn pointer_space(i: TypeInner) -> Option<AddressSpace> {
+    match i {
+        .Pointer { space, .. } => .Some(space)
+        .ValuePointer { space, .. } => .Some(space)
+        _ => .None
+    }
+}
+
+/// The type a pointer points at.
+pub fn TypeInner.pointee(i: TypeInner) -> Option<Resolution> {
+    match i {
+        .Pointer { base, .. } => .Some(.Stored(base))
+        .ValuePointer { size: .None, scalar, .. } => .Some(scalar_type(scalar))
+        .ValuePointer { size: .Some(size), scalar, .. } => .Some(vector_type(size, scalar))
+        _ => .None
+    }
+}
+
+/// Pointers to scalars and vectors have two spellings; this picks one.
+priv fn canonical(t: Types, i: TypeInner) -> TypeInner {
+    if i is .Pointer { base, space } {
+        if sized(t.inner(base)) is .Some(s) { return .ValuePointer { size: s.size, scalar: s.scalar, space } }
+    }
+    i
+}
+
+/// Whether two types are the same. A struct equals only itself.
+priv fn same_type(t: Types, a: Resolution, b: Resolution) -> bool {
+    if a is .Stored(x) && b is .Stored(y) && x == y { return true }
+    let inner = t.resolve(a)
+    if inner is .Struct { .. } { return false }
+    canonical(t, inner) == canonical(t, t.resolve(b))
+}
+
+pub fn Types.is_abstract(t: Types, i: TypeInner) -> bool {
+    match i {
+        .Scalar(s) => s.is_abstract()
+        .Vector { scalar, .. } => scalar.is_abstract()
+        .Matrix { scalar, .. } => scalar.is_abstract()
+        .Atomic(s) => s.is_abstract()
+        .Array { base, .. } => t.is_abstract(t.inner(base))
+        _ => false
+    }
+}
+
+/// Whether a value constructor can build it.
+pub fn Types.is_constructible(t: Types, i: TypeInner) -> bool {
+    match i {
+        .Array { base, size: .Constant(_), .. } => t.is_constructible(t.inner(base))
+        .Struct { members, .. } => for k in 0..members.len {
+            if !t.is_constructible(t.inner(t.member(members, k).ty)) { return false }
+        } else { true }
+        .Scalar(_) | .Vector { .. } | .Matrix { .. } | .RayQuery { .. } | .HitObject | .CooperativeMatrix { .. } => true
+        _ => false
+    }
+}
+
+pub fn Types.is_dynamically_sized(t: Types, i: TypeInner) -> bool {
+    match i {
+        .Array { size: .Constant(_), .. } => false
+        .Array { .. } => true
+        .Struct { members, .. } => members.len > 0 && t.is_dynamically_sized(t.inner(t.member(members, members.len - 1).ty))
+        _ => false
+    }
+}
+
+/// How many components `i` has, when that is fixed.
+priv fn component_count(i: TypeInner) -> Option<u32> {
+    match i {
+        .Vector { size, .. } => .Some(size.count())
+        .Matrix { columns, .. } => .Some(columns.count())
+        .Array { size: .Constant(n), .. } => .Some(n)
+        .Struct { members, .. } => .Some(members.len)
+        _ => .None
+    }
+}
+
+priv fn component_type(t: Types, i: TypeInner, index: u32) -> Option<Resolution> {
+    match i {
+        .Vector { scalar, .. } => .Some(scalar_type(scalar))
+        .Matrix { rows, scalar, .. } => .Some(vector_type(rows, scalar))
+        .Array { base, size: .Constant(_), .. } => .Some(.Stored(base))
+        .Struct { members, .. } => .Some(.Stored(t.member(members, index).ty))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------- automatic conversions
+
+/// The scalar both `a` and `b` convert to on their own, if there is one:
+/// https://www.w3.org/TR/WGSL/#conversion-rank
+priv fn combine(a: Scalar, b: Scalar) -> Option<Scalar> {
+    if a == b { return .Some(a) }
+    match a.kind {
+        .AbstractInt => if b.kind is .Bool { .None } else { .Some(b) }
+        .AbstractFloat => match b.kind {
+            .AbstractInt => .Some(a)
+            .Float => .Some(b)
+            _ => .None
+        }
+        _ => if b.is_abstract() { combine(b, a) } else { .None }
+    }
+}
+
+priv fn converts_to(from: Scalar, to: Scalar) -> bool { combine(from, to) == Option<Scalar>.Some(to) }
+
+/// The scalar a value of type `from` takes on when it converts to `to` on its own.
+priv fn automatic_goal(t: Types, from: TypeInner, to: TypeInner) -> Option<Scalar> {
+    let ok = match from {
+        .Scalar(_) => to is .Scalar(_)
+        .Vector { size, .. } => to is .Vector { size: s, .. } && s == size
+        .Matrix { columns, rows, .. } => to is .Matrix { columns: c, rows: r, .. } && c == columns && r == rows
+        .Array { base, size, .. } => {
+            if to is .Array { base: b, size: s, .. } && s == size { return automatic_goal(t, t.inner(base), t.inner(b)) }
+            false
+        }
+        _ => false
+    }
+    if !ok { return .None }
+    let .Some(a) = from.scalar() else { return .None }
+    let .Some(b) = to.scalar() else { return .None }
+    match a.kind {
+        .AbstractFloat if b.kind is .Float => .Some(b)
+        .AbstractInt if b.kind is .Sint | .Uint | .AbstractFloat | .Float => .Some(b)
+        _ => .None
+    }
+}
+
+/// The type an abstract scalar becomes when nothing asks for another.
+priv fn concretized(s: Scalar) -> Scalar {
+    match s.kind {
+        .AbstractInt => I32
+        .AbstractFloat => F32
+        _ => s
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+/// Size and alignment in bytes: https://www.w3.org/TR/WGSL/#alignment-and-size
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub size: u32
+    pub align: u32
+}
+
+priv const MAX_TYPE_SIZE: u32 = 0x7FFF_FFFF
+
+/// `n` rounded up to a multiple of `align`, a power of two.
+@overflow(wrap)
+pub fn round_up(align: u32, n: u32) -> u32 { (n + align - 1) & ~(align - 1) }
+
+pub fn Layout.stride(l: Layout) -> u32 { round_up(l.align, l.size) }
+
+/// A type that would take more than 2 GiB.
+@derive(Copy, Eq, Show)
+pub struct TooLarge { pub ty: TypeId }
+
+/// Extends `layouts` to every type in `m`.
+priv fn update_layouts(mut layouts: Vec<Layout>, m: Module) fails { TooLarge } {
+    while layouts.len() < m.types.items.len() {
+        let id = TypeId { ix: layouts.len().to_u32() }
+        let one = layout_of(layouts, m, m.types.inner(id))
+        let .Some(l) = one else { fail TooLarge { ty: id } }
+        layouts.push(l)
+    }
+}
+
+/// Vectors of three are aligned as if they had four.
+priv fn vector_align(size: VectorSize) -> u32 { if size is .Bi { 2 } else { 4 } }
+
+/// `None` when the type is too large.
+priv fn layout_of(layouts: Vec<Layout>, m: Module, i: TypeInner) -> Option<Layout> {
+    match i {
+        .Scalar(s) => .Some(Layout { size: s.width.to_u32(), align: s.width.to_u32() })
+        .Atomic(s) => .Some(Layout { size: s.width.to_u32(), align: s.width.to_u32() })
+        .Vector { size, scalar } => {
+            let w = scalar.width.to_u32()
+            .Some(Layout { size: size.count() * w, align: vector_align(size) * w })
+        }
+        .Matrix { columns, rows, scalar } => {
+            let align = vector_align(rows) * scalar.width.to_u32()
+            .Some(Layout { size: align * columns.count(), align })
+        }
+        .CooperativeMatrix { columns, rows, scalar, .. } => {
+            let w = scalar.width.to_u32()
+            .Some(Layout { size: columns.count() * rows.count() * w, align: rows.count() * w })
+        }
+        .Pointer { .. } | .ValuePointer { .. } => .Some(Layout { size: 4, align: 1 })
+        .Array { base, size, stride } => {
+            let count: u64 = match size {
+                .Constant(n) => n.to_u64()
+                .Pending(o) => override_length(m, o).to_u64()
+                .Dynamic => 1
+            }
+            let bytes = count * stride.to_u64()
+            if count > MAX_TYPE_SIZE || bytes > MAX_TYPE_SIZE { return .None }
+            .Some(Layout { size: bytes.to_u32(), align: layouts[base.ix.to_u64()].align })
+        }
+        .Struct { members, span } => {
+            let align: u32 = 1
+            for k in 0..members.len { align = std.num.max(align, layouts[m.types.member(members, k).ty.ix.to_u64()].align) }
+            .Some(Layout { size: span, align })
+        }
+        _ => .Some(Layout { size: 0, align: 1 })
+    }
+}
+
+/// The length an override gives an array today, or 0 when only the pipeline will know.
+priv fn override_length(m: Module, id: OverrideId) -> u32 {
+    if m.overrides[id.ix.to_u64()].init is .Some(e) {
+        if constant_literal(m, m.global_exprs, e) is .Some(l) {
+            if literal_u32(l) is .Ok(n) { return n }
+        }
+    }
+    0
+}

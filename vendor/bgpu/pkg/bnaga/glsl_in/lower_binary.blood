@@ -1,0 +1,125 @@
+/// Binary operators, which GLSL applies to shapes the IR does not: naga's `Binary` case of
+/// `lower_inner`.
+namespace bnaga.glsl_in
+
+@derive(Copy)
+priv struct MatrixShape {
+    columns: bnaga.VectorSize
+    rows: bnaga.VectorSize
+    scalar: bnaga.Scalar
+}
+
+priv fn cannot_apply(mut p: Front, a: bnaga.TypeInner, b: bnaga.TypeInner, meta: bnaga.Span) {
+    push_error(mut p, semantic("Cannot apply operation to ${inner_debug(a)} and ${inner_debug(b)}", meta))
+}
+
+priv fn matrix_type(mut p: Front, m: MatrixShape) -> bnaga.TypeId {
+    insert_type(mut p, .None, .Matrix { columns: m.columns, rows: m.rows, scalar: m.scalar }, bnaga.Span {})
+}
+
+priv fn lower_binary(mut p: Front, lhs: u32, op: bnaga.BinaryOp, rhs: u32, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let (left, left_meta) = lower_value(mut p, lhs, .Rhs)?
+    let (right, right_meta) = lower_value(mut p, rhs, .Rhs)?
+    if op is .ShiftLeft | .ShiftRight {
+        right = implicit_conversion(mut p, right, right_meta, bnaga.U32)?
+    } else {
+        let (l, r) = binary_conversion(mut p, left, left_meta, right, right_meta)?
+        left = l
+        right = r
+    }
+    let a = resolve_type(mut p, left, left_meta)?
+    let b = resolve_type(mut p, right, right_meta)?
+    if a is .Matrix { columns, rows, scalar } {
+        if b is .Matrix { .. } {
+            return matrix_matrix(mut p, op, left, right, a, b, meta)?
+        }
+        if b is .Scalar(other) {
+            if scalar != other { cannot_apply(mut p, a, b, meta) }
+            if !(op is .Divide | .Add | .Subtract) { return binary_expr(mut p, op, left, right, meta)? }
+            return matrix_scalar(mut p, op, left, right, MatrixShape { columns, rows, scalar }, false, meta)?
+        }
+    }
+    if a is .Scalar(scalar) && b is .Matrix { columns, rows, scalar: other } {
+        if scalar != other { cannot_apply(mut p, a, b, meta) }
+        if !(op is .Divide | .Add | .Subtract) { return binary_expr(mut p, op, left, right, meta)? }
+        return matrix_scalar(mut p, op, right, left, MatrixShape { columns, rows, scalar }, true, meta)?
+    }
+    if a is .Vector { .. } && b is .Vector { .. } {
+        if op is .Equal | .NotEqual {
+            let fun: bnaga.RelationalFunction = if op is .Equal { .All } else { .Any }
+            let argument = binary_expr(mut p, op, left, right, meta)?
+            return add_expression(mut p, .Relational { fun, argument }, meta)?
+        }
+        return binary_expr(mut p, op, left, right, meta)?
+    }
+    if a is .Vector { size, .. } && b is .Scalar(_) {
+        if op is .Add | .Subtract | .Divide | .And | .ExclusiveOr | .InclusiveOr | .ShiftLeft | .ShiftRight {
+            let splatted = splat_expr(mut p, size, right, meta)?
+            return binary_expr(mut p, op, left, splatted, meta)?
+        }
+    }
+    if a is .Scalar(_) && b is .Vector { size, .. } {
+        if op is .Add | .Subtract | .Divide | .And | .ExclusiveOr | .InclusiveOr {
+            let splatted = splat_expr(mut p, size, left, meta)?
+            return binary_expr(mut p, op, splatted, right, meta)?
+        }
+    }
+    binary_expr(mut p, op, left, right, meta)?
+}
+
+priv fn matrix_matrix(mut p: Front, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId, a: bnaga.TypeInner,
+    b: bnaga.TypeInner, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let .Matrix { columns, rows, scalar } = a else { return binary_expr(mut p, op, left, right, meta)? }
+    let .Matrix { columns: other_columns, rows: other_rows, scalar: other_scalar } = b else {
+        return binary_expr(mut p, op, left, right, meta)?
+    }
+    let fits = if op is .Multiply { columns == other_rows } else { columns == other_columns && rows == other_rows }
+    if !fits || scalar != other_scalar { cannot_apply(mut p, a, b, meta) }
+    if op is .Divide {
+        let components: Vec<bnaga.ExprId> = []
+        for index in 0..columns.count() {
+            let l = access_index(mut p, left, index, meta)?
+            let r = access_index(mut p, right, index, meta)?
+            components.push(binary_expr(mut p, op, l, r, meta)?)
+        }
+        let ty = matrix_type(mut p, MatrixShape { columns, rows, scalar })
+        return add_compose(mut p, ty, components, meta)?
+    }
+    if op is .Equal | .NotEqual {
+        let equals = op is .Equal
+        let combine: bnaga.BinaryOp = if equals { .LogicalAnd } else { .LogicalOr }
+        let fun: bnaga.RelationalFunction = if equals { .All } else { .Any }
+        let root: Option<bnaga.ExprId> = .None
+        for index in 0..columns.count() {
+            let l = access_index(mut p, left, index, meta)?
+            let r = access_index(mut p, right, index, meta)?
+            let argument = binary_expr(mut p, op, l, r, meta)?
+            let compare = add_expression(mut p, .Relational { fun, argument }, meta)?
+            if root is .Some(previous) {
+                root = .Some(binary_expr(mut p, combine, compare, previous, meta)?)
+            } else {
+                root = .Some(compare)
+            }
+        }
+        if root is .Some(done) { return done }
+    }
+    binary_expr(mut p, op, left, right, meta)?
+}
+
+/// A matrix and a scalar, column by column; `scalar_first` puts the scalar on the left.
+priv fn matrix_scalar(mut p: Front, op: bnaga.BinaryOp, matrix: bnaga.ExprId, value: bnaga.ExprId, m: MatrixShape,
+    scalar_first: bool, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let vector = splat_expr(mut p, m.rows, value, meta)?
+    let components: Vec<bnaga.ExprId> = []
+    for index in 0..m.columns.count() {
+        let column = access_index(mut p, matrix, index, meta)?
+        let out = if scalar_first {
+            binary_expr(mut p, op, vector, column, meta)?
+        } else {
+            binary_expr(mut p, op, column, vector, meta)?
+        }
+        components.push(out)
+    }
+    let ty = matrix_type(mut p, m)
+    add_compose(mut p, ty, components, meta)?
+}

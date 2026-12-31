@@ -1,0 +1,218 @@
+/// Functions of ours that shaders call.
+namespace bnaga.spv
+
+/// Writes the functions that `f` is going to call.
+priv fn write_wrapped(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo) fails { Error } {
+    for k in 0..f.exprs.items.len() {
+        match f.exprs.items[k] {
+            .Binary { op, left, right } => {
+                let .Some(n) = numeric_of(m.types.resolve(i.types[k])) else { continue }
+                let s = numeric_scalar(n)
+                if !(op is .Divide | .Modulo) || !(s.kind is .Sint | .Uint) { continue }
+                if w.o.int_div_checks || op is .Modulo && s.kind is .Sint {
+                    write_division(mut w, op is .Divide, n, i.types[left.ix.to_u64()], i.types[right.ix.to_u64()])
+                }
+            }
+            .Load { pointer } => {
+                if m.types.resolve(i.types[pointer.ix.to_u64()]) is .Pointer { base, space: .Uniform } { write_from_std140(mut w, m, base)? }
+            }
+            .Access { base, .. } => {
+                let .Pointer { base: ty, space: .Uniform } = m.types.resolve(i.types[base.ix.to_u64()]) else { continue }
+                if !(m.types.inner(ty) is .Matrix { rows: .Bi, .. }) { continue }
+                write_get_column(mut w, m, ty)
+                if !is_split_matrix(m, f, i, base) { write_from_std140(mut w, m, ty)? }
+            }
+            _ => {}
+        }
+    }
+    for g in 0..m.globals.len() {
+        if i.global_uses[g] != 0 && is_external(m, m.globals[g].ty) { return write_from_std140(mut w, m, external_params(m))? }
+    }
+}
+
+/// Whether `pointer` is a two-row matrix in a struct of a uniform buffer, whose columns are members
+/// of the struct declared instead.
+priv fn is_split_matrix(m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, pointer: bnaga.ExprId) -> bool {
+    let .Pointer { base, space: .Uniform } = m.types.resolve(i.types[pointer.ix.to_u64()]) else { return false }
+    if !(m.types.inner(base) is .Matrix { rows: .Bi, .. }) { return false }
+    let .AccessIndex { base: parent, .. } = f.exprs.get(pointer) else { return false }
+    let .Pointer { base: outer, .. } = m.types.resolve(i.types[parent.ix.to_u64()]) else { return false }
+    m.types.inner(outer) is .Struct { .. }
+}
+
+/// Division, or its remainder, where dividing by zero, or the least integer by -1, divides by 1.
+priv fn write_division(mut w: Writer, divide: bool, n: Numeric, left: bnaga.Resolution, right: bnaga.Resolution) {
+    let result = numeric_type(mut w, n)
+    let l = value_type(mut w, left)
+    let r = value_type(mut w, right)
+    let key = Wrapped.Binary { divide, left: l, right: r }
+    if w.wrapped.lookup(key).is_some() { return }
+    let c = Code {}
+    let id = begin_function(mut w, mut c, if divide { "naga_div" } else { "naga_mod" }, [l, r], ["lhs", "rhs"], result)
+    let _ = w.wrapped.insert(key, id)
+    let lhs = c.params[0].id
+    let rhs = c.params[1].id
+    let b = Block { label: new_id(mut w) }
+    let s = numeric_scalar(n)
+    let signed = s.kind is .Sint
+    let boolean = numeric_type(mut w, with_scalar(n, bnaga.BOOL))
+    let zero = small_constant(mut w, 0, s)
+    zero = splat_constant(mut w, n, zero)
+    let bad = new_id(mut w)
+    put(mut b.body, OP_I_EQUAL, [boolean, bad, rhs, zero])
+    if signed {
+        let least = scalar_constant(mut w, bnaga.Literal.int(s, 1u64 << (s.width.to_u64() * 8 - 1)))
+        let minus_one = scalar_constant(mut w, bnaga.Literal.int(s, 0xFFFF_FFFF_FFFF_FFFF))
+        least = splat_constant(mut w, n, least)
+        minus_one = splat_constant(mut w, n, minus_one)
+        let is_least = new_id(mut w)
+        put(mut b.body, OP_I_EQUAL, [boolean, is_least, lhs, least])
+        let is_minus_one = new_id(mut w)
+        put(mut b.body, OP_I_EQUAL, [boolean, is_minus_one, rhs, minus_one])
+        let both = new_id(mut w)
+        put(mut b.body, OP_LOGICAL_AND, [boolean, both, is_least, is_minus_one])
+        let any = new_id(mut w)
+        put(mut b.body, OP_LOGICAL_OR, [boolean, any, bad, both])
+        bad = any
+    }
+    let one = small_constant(mut w, 1, s)
+    one = splat_constant(mut w, n, one)
+    let divisor = new_id(mut w)
+    put(mut b.body, OP_SELECT, [r, divisor, bad, one, rhs])
+    let value = new_id(mut w)
+    if !divide && signed {
+        // `OpSRem` is undefined for some negative operands, so the remainder is worked out.
+        put(mut b.body, OP_S_DIV, [result, value, lhs, divisor])
+        let product = new_id(mut w)
+        put(mut b.body, OP_I_MUL, [result, product, value, divisor])
+        let rest = new_id(mut w)
+        put(mut b.body, OP_I_SUB, [result, rest, lhs, product])
+        value = rest
+    } else {
+        put(mut b.body, if !divide { OP_U_MOD } else if signed { OP_S_DIV } else { OP_U_DIV }, [result, value, lhs, divisor])
+    }
+    finish_function(mut w, mut c, mut b, value)
+}
+
+/// The function that turns the replacement for `ty` back into `ty`.
+priv fn write_from_std140(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId) fails { Error } {
+    let .Some(from) = std140_type(w, ty) else { return }
+    let key = Wrapped.FromStd140(ty)
+    if w.wrapped.lookup(key).is_some() { return }
+    let result = stored_type(w, ty)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "${m.type_spelling(ty)}_from_std140", [from], ["value"], result)
+    let _ = w.wrapped.insert(key, id)
+    let whole = c.params[0].id
+    let b = Block { label: new_id(mut w) }
+    let parts: Vec<u32> = []
+    match m.types.inner(ty) {
+        .Matrix { columns, scalar, .. } => parts = take_columns(mut w, mut b, whole, 0, columns, scalar)
+        .Array { base, size, .. } => {
+            write_from_std140(mut w, m, base)?
+            let element = stored_type(w, base)
+            let stored = std140_type(w, base) ?? element
+            let convert = w.wrapped.lookup(.FromStd140(base)) ?? 0
+            let .Some(n) = array_size(m, size)? else { fail bad_module("Uniform buffers cannot contain dynamic arrays") }
+            for i in 0..n {
+                let raw = new_id(mut w)
+                put(mut b.body, OP_COMPOSITE_EXTRACT, [stored, raw, whole, i])
+                let value = new_id(mut w)
+                put(mut b.body, OP_FUNCTION_CALL, [element, value, convert, raw])
+                parts.push(value)
+            }
+        }
+        .Struct { members, .. } => {
+            let next: u32 = 0
+            for k in 0..members.len {
+                let f = m.types.member(members, k).ty
+                let value = new_id(mut w)
+                let t = stored_type(w, f)
+                parts.push(value)
+                if m.types.inner(f) is .Matrix { columns, rows: .Bi, scalar } {
+                    let ids = take_columns(mut w, mut b, whole, next, columns, scalar)
+                    put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [t, value], ids)
+                    next += columns.count()
+                    continue
+                }
+                write_from_std140(mut w, m, f)?
+                if std140_type(w, f) is .Some(stored) {
+                    let raw = new_id(mut w)
+                    put(mut b.body, OP_COMPOSITE_EXTRACT, [stored, raw, whole, next])
+                    put(mut b.body, OP_FUNCTION_CALL, [t, value, w.wrapped.lookup(.FromStd140(f)) ?? 0, raw])
+                } else {
+                    put(mut b.body, OP_COMPOSITE_EXTRACT, [t, value, whole, next])
+                }
+                next += 1
+            }
+        }
+        _ => {}
+    }
+    let value = new_id(mut w)
+    put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [result, value], parts)
+    finish_function(mut w, mut c, mut b, value)
+}
+
+/// The columns of a two-row matrix, which are members of `whole` from `first` on.
+priv fn take_columns(mut w: Writer, mut b: Block, whole: u32, first: u32, columns: bnaga.VectorSize, scalar: bnaga.Scalar) -> Vec<u32> {
+    let ty = vector_type(mut w, .Bi, scalar)
+    let out: Vec<u32> = []
+    for i in 0..columns.count() {
+        let id = new_id(mut w)
+        put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, id, whole, first + i])
+        out.push(id)
+    }
+    out
+}
+
+/// The function that picks a column of a matrix by an index only known at run time.
+priv fn write_get_column(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId) {
+    let key = Wrapped.GetColumn(ty)
+    if w.wrapped.lookup(key).is_some() { return }
+    let .Matrix { columns, scalar, .. } = m.types.inner(ty) else { return }
+    let u = u32_type(mut w)
+    let column = vector_type(mut w, .Bi, scalar)
+    let c = Code {}
+    let id = begin_function(mut w, mut c, "${m.type_spelling(ty)}_get_column", [stored_type(w, ty), u], ["matrix", "column_index"], column)
+    let _ = w.wrapped.insert(key, id)
+    let matrix = c.params[0].id
+    let entry = new_id(mut w)
+    let b = Block { label: entry }
+    let merge = new_id(mut w)
+    put(mut b.body, OP_SELECTION_MERGE, [merge, 0])
+    let cases: Vec<u32> = []
+    for i in 0..columns.count() {
+        cases.push(i)
+        cases.push(new_id(mut w))
+    }
+    let policy = w.o.bounds.index
+    let otherwise = match policy {
+        .Restrict => cases[cases.len() - 1]
+        .ReadZeroSkipWrite => merge
+        .Unchecked => new_id(mut w)
+    }
+    let words: Vec<u32> = [c.params[1].id, otherwise]
+    words.append_copy(cases)
+    end_block(mut c, mut b, 0, OP_SWITCH, words)
+    let result = Vec.with_capacity<u32>(12)
+    for i in 0..columns.count() {
+        b.label = cases[(i * 2 + 1).to_u64()]
+        let value = new_id(mut w)
+        put(mut b.body, OP_COMPOSITE_EXTRACT, [column, value, matrix, i])
+        result.push(value)
+        result.push(b.label)
+        end_block(mut c, mut b, 0, OP_BRANCH, [merge])
+    }
+    if policy is .ReadZeroSkipWrite {
+        result.push(null_constant(mut w, column))
+        result.push(entry)
+    }
+    if policy is .Unchecked {
+        b.label = otherwise
+        end_block(mut c, mut b, 0, OP_UNREACHABLE, [])
+    }
+    b.label = merge
+    let value = new_id(mut w)
+    put2(mut b.body, OP_PHI, [column, value], result)
+    finish_function(mut w, mut c, mut b, value)
+}

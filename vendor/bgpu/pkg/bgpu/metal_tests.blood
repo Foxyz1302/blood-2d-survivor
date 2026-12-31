@@ -1,0 +1,90 @@
+/// Metal pipeline cooking through the public API.
+namespace bgpu
+
+test "exporting MSL on another backend releases the implicit layout and shader" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let module = d.create_shader_module(source: .Wgsl("@compute @workgroup_size(1) fn main() {}"))
+        let exported = try { d.compute_msl(module: module, entry_point: "main")? }
+        assert exported is .Err
+        let p = d.create_compute_pipeline(module: module, entry_point: "main")
+        d.drop(p)
+        d.drop(module)
+    } }
+}
+
+test "Metal binary archives survive serialization and preserve the miss label" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null, std.sys.Host } {
+        let i = Instance.new(backends: bgpu_types.Backends.METAL, flags: bgpu_types.InstanceFlags.DISCARD_HAL_LABELS)
+        defer i.close()
+        let a = try { i.request_adapter()? } catch { Error { kind: .Unavailable, .. } => return, e => fail e }
+        defer a.close()
+        if !a.features().contains(bgpu_types.Features.PIPELINE_CACHE) { return }
+        let d = a.request_device(required_features: bgpu_types.Features.PIPELINE_CACHE)?
+        defer d.close()
+        let module = d.create_shader_module(source: .Wgsl("@compute @workgroup_size(1) fn main() {}
+@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }"))
+        let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let path = "$dir/bgpu-archive-${std.sys.Clock.now()}.metallib"
+        let cache = d.create_pipeline_cache(path: .Some(path), fallback: true)
+        let desc = ComputePipelineDescriptor { label: "lighting", module, entry_point: "main", cache: .Some(cache) }
+        let sources = d.compute_msl(desc)?
+        let repeated = d.compute_msl(desc)?
+        let specialized = d.create_shader_module(source: .Wgsl("override n: u32;
+@group(0) @binding(0) var<storage, read_write> result: u32;
+@compute @workgroup_size(1) fn cs() { result = n; }"))
+        let one = d.compute_msl(module: specialized, constants: [.{ key: "n", value: 1.0 }])?
+        let two = d.compute_msl(module: specialized, constants: [.{ key: "n", value: 2.0 }])?
+        assert one[0].hash() != two[0].hash()
+        assert sources.len() == 1 && sources[0].text == repeated[0].text && sources[0].hash() == repeated[0].hash()
+        // tools/metal-libraries.sh supplies the bytes in a second process.
+        if std.sys.Env.var("BGPU_TEST_MSL") is .Some(path) { std.sys.Fs.write(path, std.bytes.of_str(sources[0].text))? }
+        if std.sys.Env.var("BGPU_TEST_METALLIB") is .Some(path) {
+            let bytes = std.sys.Fs.read(path)?
+            // A wrong key must actually use the supplied library, which lacks this entry.
+            let other = d.create_shader_module(source: .Wgsl("@compute @workgroup_size(1) fn missing_entry() {}"))
+            let wrong = d.compute_msl(module: other)?
+            d.set_metal_libraries([.{ hash: wrong[0].hash(), data: bytes }])?
+            let errors = d.push_error_scope(.Internal)
+            let invalid = d.create_compute_pipeline(module: other)
+            assert errors.pop(d).is_some()
+            d.drop(invalid)
+            d.set_metal_libraries([.{ hash: sources[0].hash(), data: bytes }])?
+        }
+        let scope = d.push_error_scope(.Validation)
+        desc.fail_on_binary_archive_miss = true
+        let miss = d.create_compute_pipeline(desc)
+        let .Some(e) = scope.pop(d) else { return assert false }
+        assert e.binary_archive_miss is .Some("lighting")
+        d.drop(miss)
+        desc.fail_on_binary_archive_miss = false
+        desc.add_to_cache = true
+        d.drop(d.create_compute_pipeline(desc))
+        let targets: Vec<Option<bgpu_types.ColorTargetState>> = [.Some(.{ format: .Rgba8Unorm })]
+        let render = RenderPipelineDescriptor {
+            vertex: .{ module, entry_point: "vs" }, fragment: .Some(.{ module, entry_point: "fs", targets }),
+            cache: .Some(cache), add_to_cache: true,
+        }
+        assert (d.render_msl(render)?).len() == 2
+        d.drop(d.create_render_pipeline(render))
+        d.serialize_pipeline_cache(cache, path)?
+        d.drop(cache)
+        let reopened = d.create_pipeline_cache(path: .Some(path))
+        desc.cache = .Some(reopened)
+        desc.add_to_cache = false
+        desc.fail_on_binary_archive_miss = true
+        d.drop(d.create_compute_pipeline(desc))
+        render.cache = .Some(reopened)
+        render.add_to_cache = false
+        render.fail_on_binary_archive_miss = true
+        render.support_indirect_command_buffers = true
+        d.drop(d.create_render_pipeline(render))
+        d.drop(reopened)
+        d.set_metal_libraries([])?
+        std.sys.Fs.remove(path)?
+    } }
+}

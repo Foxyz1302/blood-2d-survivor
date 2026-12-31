@@ -1,0 +1,109 @@
+/// Questions back ends ask about a module.
+namespace bnaga
+
+/// The name of a type, or what WGSL calls it if it has none.
+pub fn Module.type_name(m: Module, ty: TypeId) -> str { type_name_of(m, ty) }
+
+/// The value of `id`, one of `e`, if it is a constant that a `u32` can hold.
+pub fn Module.const_u32(m: Module, e: Exprs, id: ExprId) -> Option<u32> { if const_u32_in(m, e, id) is .Ok(n) { .Some(n) } else { .None } }
+
+/// The components of a `Compose`, where a vector built from vectors lists each scalar.
+pub fn Exprs.flatten(e: Exprs, t: Types, ty: TypeId, components: Run) -> Vec<ExprId> {
+    let items: Vec<ExprId> = [e.item(components, i) for i in 0..components.len]
+    let .Vector { size, .. } = t.inner(ty) else { return items }
+    for _ in 0..2 {
+        let next: Vec<ExprId> = []
+        for c in items {
+            if e.get(c) is .Compose { components: inner, .. } { for i in 0..inner.len { next.push(e.item(inner, i)) } } else { next.push(c) }
+        }
+        items = next
+    }
+    let out: Vec<ExprId> = []
+    for c in items {
+        if e.get(c) is .Splat { size: n, value } { for _ in 0..n.count() { out.push(value) } } else { out.push(c) }
+    }
+    out.truncate(size.count().to_u64())
+    out
+}
+
+/// The variable that `pointer` points into.
+pub fn Function.originating_global(f: Function, pointer: ExprId) -> Option<GlobalId> {
+    let at = pointer
+    loop {
+        match f.exprs.get(at) {
+            .Access { base, .. } => at = base
+            .AccessIndex { base, .. } => at = base
+            .GlobalVariable(g) => return .Some(g)
+            _ => return .None
+        }
+    }
+}
+
+/// Where a pointer points.
+pub fn TypeInner.space(i: TypeInner) -> Option<AddressSpace> { pointer_space(i) }
+
+pub fn TypeInner.is_external_image(i: TypeInner) -> bool { i is .Image { class: .External, .. } }
+
+/// The scalar a shader reads or writes for the texel format.
+pub fn StorageFormat.scalar(f: StorageFormat) -> Scalar { format_scalar(f) }
+
+/// `n` in any type that has it.
+pub fn Literal.small(n: u8, s: Scalar) -> Option<Literal> { small_literal(n, s) }
+
+/// The low bits of `bits` in the integer type `s`.
+pub fn Literal.int(s: Scalar, bits: u64) -> Literal { int_literal(s, bits) }
+
+/// The value of a float literal.
+pub fn Literal.float(l: Literal) -> Option<f64> { literal_float(l) }
+
+/// The least and the greatest value of `float` that can be turned into `int`.
+pub fn float_range_of(float: Scalar, int: Scalar) -> [Literal; 2] {
+    let signed = int.kind is .Sint
+    if float.width == 2 { return [.F16(if signed { 0xFBFF } else { 0 }), .F16(0x7BFF)] }
+    let bits = int.width.to_u32() * 8
+    let whole: f64 = match int.width { 2 => 65536.0, 4 => 4294967296.0, _ => 18446744073709551616.0 }
+    let limit = if signed { whole / 2.0 } else { whole }
+    // The distance between floats just below the limit, unless they hold every integer there.
+    let precision: u32 = if float.width == 4 { 24 } else { 53 }
+    let magnitude = if signed { bits - 1 } else { bits }
+    let step: f64 = if magnitude > precision { (1u64 << (magnitude - precision)).to_f64() } else { 1.0 }
+    let least = if signed { -limit } else { 0.0 }
+    [float_literal(float, least), float_literal(float, limit - step)]
+}
+
+test "questions about a module" {
+    let m = Module {}
+    let u = m.types.insert(.None, .Scalar(U32), Span {})
+    let a = m.types.insert(.Some("List"), .Array { base: u, size: .Constant(4), stride: 4 }, Span {})
+    let v = m.types.insert(.None, .Vector { size: .Tri, scalar: U32 }, Span {})
+    assert m.array_length(.Constant(4)) == Option<u32>.Some(4) && m.array_length(.Dynamic).is_none()
+    assert m.type_name(a) == "List" && m.type_name(v) == "vec3<u32>"
+    let pointer = TypeInner.Pointer { base: a, space: .Private }
+    assert pointer.pointee() == Option<Resolution>.Some(.Stored(a)) && pointer.space() == Option<AddressSpace>.Some(.Private)
+    assert m.types.inner(a).pointee().is_none() && m.types.inner(a).space().is_none()
+
+    let f = Function {}
+    let n = f.exprs.push(.Literal(.U32(7)), Span {})
+    let g = f.exprs.push(.GlobalVariable(GlobalId { ix: 3 }), Span {})
+    let part = f.exprs.push(.AccessIndex { base: g, index: 1 }, Span {})
+    let pair = f.exprs.push(.Splat { size: .Bi, value: n }, Span {})
+    assert f.exprs.get(n).needs_no_emit() && f.exprs.get(g).needs_no_emit() && !f.exprs.get(part).needs_no_emit()
+    assert m.const_u32(f.exprs, n) == Option<u32>.Some(7) && m.const_u32(f.exprs, g).is_none()
+    assert f.originating_global(part) == Option<GlobalId>.Some(GlobalId { ix: 3 }) && f.originating_global(n).is_none()
+    let components = f.exprs.list([pair, n])
+    assert f.exprs.flatten(m.types, v, components) == [n, n, n]
+    assert StorageFormat.R32Sint.scalar() == I32 && Literal.small(1, F16) == Option<Literal>.Some(.F16(0x3C00))
+}
+
+test "ranges of integers in floats" {
+    assert float_range_of(F32, I32) == [Literal.F32(-2147483648.0), Literal.F32(2147483520.0)]
+    assert float_range_of(F32, U32) == [Literal.F32(0.0), Literal.F32(4294967040.0)]
+    assert float_range_of(F32, I64) == [Literal.F32(-9223372036854775808.0), Literal.F32(9223371487098961920.0)]
+    assert float_range_of(F32, U64) == [Literal.F32(0.0), Literal.F32(18446742974197923840.0)]
+    assert float_range_of(F32, U16) == [Literal.F32(0.0), Literal.F32(65535.0)]
+    assert float_range_of(F64, I32) == [Literal.F64(-2147483648.0), Literal.F64(2147483647.0)]
+    assert float_range_of(F64, I64) == [Literal.F64(-9223372036854775808.0), Literal.F64(9223372036854774784.0)]
+    assert float_range_of(F64, U64) == [Literal.F64(0.0), Literal.F64(18446744073709549568.0)]
+    assert float_range_of(F16, I32) == [Literal.F16(0xFBFF), Literal.F16(0x7BFF)]
+    assert float_range_of(F16, U64) == [Literal.F16(0), Literal.F16(0x7BFF)]
+}

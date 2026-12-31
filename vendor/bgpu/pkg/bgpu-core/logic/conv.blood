@@ -1,0 +1,82 @@
+/// From the usages a resource is made with to the states it can be in.
+namespace bgpu_core
+
+/// Whether WebGPU can copy an image of the web page to the format.
+pub fn is_external_image_copy_target(f: bgpu_types.TextureFormat) -> bool {
+    f is .R8Unorm | .R16Float | .R32Float | .Rg8Unorm | .Rg16Float | .Rg32Float | .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb
+        | .Rgb10a2Unorm | .Rgba16Float | .Rgba32Float
+}
+
+/// The `BufferUses` bits of `BufferUsages` bits.
+pub fn map_buffer_usage(usage: u64) -> u16 {
+    let pairs: [(u64, u16); 12] = [
+        (bgpu_types.BufferUsages.MAP_READ, bgpu_types.BufferUses.MAP_READ),
+        (bgpu_types.BufferUsages.MAP_WRITE, bgpu_types.BufferUses.MAP_WRITE),
+        (bgpu_types.BufferUsages.COPY_SRC, bgpu_types.BufferUses.COPY_SRC),
+        (bgpu_types.BufferUsages.COPY_DST, bgpu_types.BufferUses.COPY_DST),
+        (bgpu_types.BufferUsages.INDEX, bgpu_types.BufferUses.INDEX),
+        (bgpu_types.BufferUsages.VERTEX, bgpu_types.BufferUses.VERTEX),
+        (bgpu_types.BufferUsages.UNIFORM, bgpu_types.BufferUses.UNIFORM),
+        (bgpu_types.BufferUsages.STORAGE, bgpu_types.BufferUses.STORAGE_READ_ONLY | bgpu_types.BufferUses.STORAGE_READ_WRITE),
+        (bgpu_types.BufferUsages.INDIRECT, bgpu_types.BufferUses.INDIRECT),
+        (bgpu_types.BufferUsages.QUERY_RESOLVE, bgpu_types.BufferUses.QUERY_RESOLVE),
+        (bgpu_types.BufferUsages.BLAS_INPUT, bgpu_types.BufferUses.BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT),
+        (bgpu_types.BufferUsages.TLAS_INPUT, bgpu_types.BufferUses.TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT),
+    ]
+    let uses: u16 = 0
+    for (from, to) in pairs { if usage & from != 0 { uses |= to } }
+    uses
+}
+
+priv const COLOR_ASPECTS: u8 = bgpu_hal.FormatAspects.COLOR | bgpu_hal.FormatAspects.PLANE_0 | bgpu_hal.FormatAspects.PLANE_1 | bgpu_hal.FormatAspects.PLANE_2
+
+/// The `TextureUses` bits of `TextureUsages` bits, for a format with these `FormatAspects` and
+/// `TextureFormatFeatureFlags` bits.
+pub fn map_texture_usage(usage: u32, aspects: u8, flags: u32) -> u32 {
+    let uses: u32 = 0
+    if usage & bgpu_types.TextureUsages.COPY_SRC != 0 { uses |= bgpu_types.TextureUses.COPY_SRC }
+    if usage & bgpu_types.TextureUsages.COPY_DST != 0 { uses |= bgpu_types.TextureUses.COPY_DST }
+    if usage & bgpu_types.TextureUsages.TEXTURE_BINDING != 0 { uses |= bgpu_types.TextureUses.RESOURCE }
+    if usage & bgpu_types.TextureUsages.STORAGE_BINDING != 0 {
+        if flags & bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_ONLY != 0 { uses |= bgpu_types.TextureUses.STORAGE_READ_ONLY }
+        if flags & bgpu_types.TextureFormatFeatureFlags.STORAGE_WRITE_ONLY != 0 { uses |= bgpu_types.TextureUses.STORAGE_WRITE_ONLY }
+        if flags & bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_WRITE != 0 { uses |= bgpu_types.TextureUses.STORAGE_READ_WRITE }
+    }
+    if usage & bgpu_types.TextureUsages.RENDER_ATTACHMENT != 0 {
+        uses |= if aspects & COLOR_ASPECTS != 0 { bgpu_types.TextureUses.COLOR_TARGET } else {
+            bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.STENCIL_WRITE | bgpu_types.TextureUses.STENCIL_READ
+        }
+    }
+    if usage & bgpu_types.TextureUsages.STORAGE_ATOMIC != 0 { uses |= bgpu_types.TextureUses.STORAGE_ATOMIC }
+    if usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 { uses |= bgpu_types.TextureUses.TRANSIENT }
+    uses
+}
+
+/// The `TextureUses` bits of a texture. There is always one by which it can be cleared.
+pub fn map_texture_usage_for_texture(desc: bgpu_types.TextureDescriptor, features: bgpu_types.TextureFormatFeatures) -> u32 {
+    let clear = if desc.format.is_depth_stencil_format() {
+        bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE
+    } else if desc.usage & bgpu_types.TextureUsages.COPY_DST == 0 && features.allowed_usages & bgpu_types.TextureUsages.RENDER_ATTACHMENT != 0 && desc.dimension is .D2 {
+        bgpu_types.TextureUses.COLOR_TARGET
+    } else { bgpu_types.TextureUses.COPY_DST }
+    map_texture_usage(desc.usage, bgpu_hal.FormatAspects.of(desc.format), features.flags) | clear
+}
+
+/// The `TextureUsages` bits of `TextureUses` bits.
+pub fn map_texture_usage_from_hal(uses: u32) -> u32 {
+    let storage = bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE
+    let usage: u32 = 0
+    if uses & bgpu_types.TextureUses.COPY_SRC != 0 { usage |= bgpu_types.TextureUsages.COPY_SRC }
+    if uses & bgpu_types.TextureUses.COPY_DST != 0 { usage |= bgpu_types.TextureUsages.COPY_DST }
+    if uses & bgpu_types.TextureUses.RESOURCE != 0 { usage |= bgpu_types.TextureUsages.TEXTURE_BINDING }
+    if uses & storage != 0 { usage |= bgpu_types.TextureUsages.STORAGE_BINDING }
+    if uses & bgpu_types.TextureUses.COLOR_TARGET != 0 { usage |= bgpu_types.TextureUsages.RENDER_ATTACHMENT }
+    if uses & bgpu_types.TextureUses.STORAGE_ATOMIC != 0 { usage |= bgpu_types.TextureUsages.STORAGE_ATOMIC }
+    if uses & bgpu_types.TextureUses.TRANSIENT != 0 { usage |= bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT }
+    usage
+}
+
+/// The `BindGroupLayoutFlags` bits of layouts made with these features.
+pub fn bind_group_layout_flags(features: bgpu_types.Features) -> u32 {
+    if features.features_wgpu & bgpu_types.FeaturesWGPU.PARTIALLY_BOUND_BINDING_ARRAY != 0 { bgpu_hal.BindGroupLayoutFlags.PARTIALLY_BOUND } else { 0 }
+}

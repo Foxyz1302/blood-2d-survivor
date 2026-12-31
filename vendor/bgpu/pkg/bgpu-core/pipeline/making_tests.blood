@@ -1,0 +1,280 @@
+/// What other threads can do while pipelines are made. Noop stops if a call names what is gone, or if something is left at the end.
+namespace bgpu_core
+
+priv const ALL_STAGES: str = "
+@group(0) @binding(0) var<uniform> a: vec4f;
+@group(1) @binding(0) var<storage, read_write> b: array<u32>;
+override n: u32 = 1;
+@vertex fn vs() -> @builtin(position) vec4f { return a; }
+@fragment fn fs() -> @location(0) vec4f { return a; }
+@compute @workgroup_size(n) fn cs() { b[0] = u32(a.x); }
+"
+priv const RAY_STAGES: str = "
+enable wgpu_ray_tracing_pipeline;
+struct Load { x: f32 }
+var<ray_payload> out_load: Load;
+var<incoming_ray_payload> load: Load;
+@group(0) @binding(0) var world: acceleration_structure;
+@ray_generation fn start() { traceRay(world, RayDesc(), &out_load); }
+@miss @incoming_payload(load) fn miss() { load.x = 0.0; }
+@closest_hit @incoming_payload(load) fn hit() { load.x = 1.0; }
+"
+
+/// What a pipeline is made of.
+@derive(Copy) priv struct Parts { module: ShaderModuleId, layout: Option<PipelineLayoutId>, groups: [Option<BindGroupLayoutId>; 2], cache: Option<PipelineCacheId> }
+
+priv fn module_of(d: Device, source: str) -> ShaderModuleId needs { bgpu_hal.Gpu } {
+    let code = ShaderSource.Wgsl(source.clone())
+    d.create_shader_module(ShaderModuleDescriptor { label: "" }, move code)
+}
+
+priv fn parts(d: Device, has_layout: bool, cache: PipelineCacheId) -> Parts needs { bgpu_hal.Gpu, std.Log } {
+    let out = Parts { module: module_of(d, ALL_STAGES), layout: .None, groups: [.None, .None], cache: .Some(cache) }
+    if !has_layout { return out }
+    let all = bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT | bgpu_types.ShaderStages.COMPUTE
+    let kinds: [bgpu_types.BufferBindingType; 2] = [.Uniform, .Storage { read_only: false }]
+    for i in 0..2 {
+        let ty = bgpu_types.BindingType.Buffer { ty: kinds[i], has_dynamic_offset: false, min_binding_size: .None }
+        out.groups[i] = .Some(d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries: [bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: if i == 0 { all } else { bgpu_types.ShaderStages.COMPUTE }, ty }] }))
+    }
+    out.layout = .Some(d.create_pipeline_layout(PipelineLayoutDescriptor { label: "", bind_group_layouts: out.groups }))
+    out
+}
+
+priv fn drop_parts(d: Device, p: Parts) needs { bgpu_hal.Gpu } {
+    for g in p.groups { if g is .Some(id) { d.drop_bind_group_layout(id) } }
+    if p.layout is .Some(id) { d.drop_pipeline_layout(id) }
+    d.drop_shader_module(p.module)
+}
+
+priv fn drop_cache(d: Device, p: Parts) needs { bgpu_hal.Gpu } { if p.cache is .Some(id) { d.drop_pipeline_cache(id) } }
+
+priv fn render(d: Device, p: Parts, label: str) -> RenderPipelineId needs { bgpu_hal.Gpu, std.Log } {
+    let stage = ProgrammableStage { module: p.module, constants: [] }
+    let targets: [Option<bgpu_types.ColorTargetState>; 1] = [.Some(bgpu_types.ColorTargetState { format: .Rgba8Unorm })]
+    d.create_render_pipeline(RenderPipelineDescriptor { label, layout: p.layout, vertex: .Vertex(VertexState { stage, buffers: [] }), fragment: .Some(FragmentState { stage, targets }), cache: p.cache })
+}
+
+priv fn compute(d: Device, p: Parts, label: str) -> ComputePipelineId needs { bgpu_hal.Gpu, std.Log } {
+    d.create_compute_pipeline(ComputePipelineDescriptor { label, layout: p.layout, stage: ProgrammableStage { module: p.module, constants: [] }, cache: p.cache })
+}
+
+priv fn rays(d: Device, module: ShaderModuleId, label: str) -> RayTracingPipelineId needs { bgpu_hal.Gpu, std.Log } {
+    let stage = ProgrammableStage { module, constants: [] }
+    d.create_ray_tracing_pipeline(RayTracingPipelineDescriptor { label, ray_generation: stage, miss: stage, intersections: [.Triangle { closest_hit: stage, any_hit: .None }], max_recursion_depth: 1 })
+}
+
+priv fn open_for_rays() -> (Instance, Device) needs { bgpu_hal.Gpu, std.Log, std.Unsafe } fails { RequestDeviceError } {
+    open_noop(bgpu_types.DeviceDescriptor {
+        required_features: bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES.union(bgpu_types.Features.PIPELINE_CACHE),
+        required_limits: bgpu_types.Limits.defaults().using_minimum_supported_acceleration_structure_values().using_minimum_supported_ray_tracing_pipeline_values(),
+        experimental_features: bgpu_types.ExperimentalFeatures.enabled(),
+    })?
+}
+
+/// Writes to a buffer, records and submits, as a frame does.
+priv fn frame(d: Device, b: BufferId) needs { bgpu_hal.Gpu, std.Log } {
+    d.write_buffer(b, 0, [1, 2, 3, 4])
+    let e = d.create_command_encoder("")
+    e.clear_buffer(b, 0, .None)
+    let c = e.finish("")
+    CommandEncoder.close(move e)
+    let _ = d.submit([c])
+    let _ = try { d.poll(.Poll)? } catch { WaitIdleError.Device(_) | WaitIdleError.Timeout | WaitIdleError.WrongSubmissionIndex { .. } => bgpu_types.PollStatus.Poll }
+}
+
+/// How many shader modules, pipeline layouts and pipeline caches there are.
+priv fn count(d: Device) -> [u64; 3] {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> [u64; 3] { [l.state[0].shaders.count(), l.state[0].pipeline_layouts.count(), l.state[0].caches.count()] })
+}
+
+/// What one thread does while another is in the hal, and what it saw.
+@derive(Copy) priv struct Meanwhile { inside: [u64; 3] = [0, 0, 0], found: bool = false, errors: u64 = 0 }
+
+/// Thread 0 makes a pipeline of kind `kind`, and thread 1 uses the device once that one is in the hal, and lets it go on last.
+priv fn beside(d: Device, gate: std.sync.Shared<bgpu_hal.noop.Gate>, p: Parts, module: ShaderModuleId, b: BufferId, kind: u64, destroys: bool, thread: u64) -> Meanwhile needs { bgpu_hal.Gpu, std.Log } {
+    let out = Meanwhile {}
+    if thread == 0 {
+        // It drops the id as soon as it has it, so that nothing may be left.
+        match kind {
+            0 => {
+                let id = render(d, p, "made")
+                out.found = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bool { if l.state[0].render_pipeline_at(id) is .Some(i) { l.state[0].render_pipelines.is_valid(i) } else { false } })
+                d.drop_render_pipeline(id)
+            }
+            1 => {
+                let id = compute(d, p, "made")
+                out.found = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bool { if l.state[0].compute_pipeline_at(id) is .Some(i) { l.state[0].compute_pipelines.is_valid(i) } else { false } })
+                d.drop_compute_pipeline(id)
+            }
+            _ => {
+                let id = rays(d, module, "made")
+                out.found = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bool { if l.state[0].ray_pipeline_at(id) is .Some(i) { l.state[0].ray_pipelines.is_valid(i) } else { false } })
+                d.drop_ray_tracing_pipeline(id)
+            }
+        }
+        return out
+    }
+    std.sync.Shared.with(gate, |g: bgpu_hal.noop.Gate| { g.meet() })
+    frame(d, b)
+    drop_parts(d, p)
+    drop_cache(d, p)
+    d.drop_shader_module(module)
+    out.inside = count(d)
+    if destroys { d.destroy() }
+    frame(d, b)
+    std.sync.Shared.with(gate, |g: bgpu_hal.noop.Gate| { g.open(1) })
+    out
+}
+
+priv fn run_beside(kind: u64, has_layout: bool, destroys: bool) -> (Meanwhile, Meanwhile, [u64; 3]) needs { bgpu_hal.Gpu, std.Log, std.Unsafe, std.tasks.Tasks } fails { RequestDeviceError } {
+    let (i, d) = open_for_rays()?
+    let p = parts(d, has_layout, d.create_pipeline_cache(PipelineCacheDescriptor { label: "" }))
+    let module = module_of(d, RAY_STAGES)
+    let b = d.create_buffer(bgpu_types.BufferDescriptor { label: "", size: 16, usage: bgpu_types.BufferUsages.COPY_DST })
+    let gate = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> std.sync.Shared<bgpu_hal.noop.Gate> { bgpu_hal.noop.gate(l.gear[0].hal) })
+    std.sync.Shared.with(gate, |g: bgpu_hal.noop.Gate| { g.shut() })
+    let threads: Vec<u64> = [0, 1]
+    let seen = std.tasks.par_map(threads, { (n: u64) -> Meanwhile => beside(d, gate, p, module, b, kind, destroys, n) })
+    // The queue has yet to be done with the table of a ray tracing pipeline.
+    if !destroys { frame(d, b) }
+    let after = count(d)
+    let errors = d.take_uncaptured_errors()
+    for e in errors { std.Log.error(e.text()) }
+    seen[0].errors = errors.len()
+    d.drop_buffer(b)
+    std.sync.Shared.release(move gate)
+    Device.close(move d)
+    Instance.close(move i)
+    let other = seen.pop() ?? Meanwhile {}
+    (seen.pop() ?? Meanwhile {}, move other, after)
+}
+
+test "a device can be used while another thread is in the hal's making of a pipeline" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        for kind in 0..3 {
+            for has_layout in [true, false] {
+                let (maker, other, after) = run_beside(kind, has_layout, false)?
+                assert maker.found && maker.errors == 0
+                // What the pipeline is made of outlives its last user, and nothing else does.
+                assert other.inside == (if kind == 2 { [1, 1, 0] } else { [1, 1, 1] })
+                assert after == [0, 0, 0]
+            }
+        }
+    } }
+}
+
+test "a pipeline that is in the hal when the device is destroyed is made" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        for kind in 0..2 {
+            for has_layout in [true, false] {
+                let (maker, _, after) = run_beside(kind, has_layout, true)?
+                assert maker.found && maker.errors == 0 && after == [0, 0, 0]
+            }
+        }
+    } }
+}
+
+/// Threads that make a pipeline, and one more that waits until all of them are in the hal.
+priv fn at_once(d: Device, gate: std.sync.Shared<bgpu_hal.noop.Gate>, p: Parts, makers: u64, thread: u64) -> u64 needs { bgpu_hal.Gpu, std.Log } {
+    if thread < makers {
+        d.drop_compute_pipeline(compute(d, p, "$thread"))
+        return 0
+    }
+    for _ in 0..makers { std.sync.Shared.with(gate, |g: bgpu_hal.noop.Gate| { g.meet() }) }
+    std.sync.Shared.with(gate, |g: bgpu_hal.noop.Gate| { g.open(makers) })
+    makers
+}
+
+test "several threads are in the hal's making of pipelines at once" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        let (i, d) = open_for_rays()?
+        let p = parts(d, true, d.create_pipeline_cache(PipelineCacheDescriptor { label: "" }))
+        let gate = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> std.sync.Shared<bgpu_hal.noop.Gate> { bgpu_hal.noop.gate(l.gear[0].hal) })
+        std.sync.Shared.with(gate, |g: bgpu_hal.noop.Gate| { g.shut() })
+        let threads: Vec<u64> = [0, 1, 2, 3]
+        let met = std.tasks.par_map(threads, { (n: u64) -> u64 => at_once(d, gate, p, 3, n) })
+        std.sync.Shared.release(move gate)
+        let errors = d.take_uncaptured_errors().len()
+        drop_parts(d, p)
+        drop_cache(d, p)
+        Device.close(move d)
+        Instance.close(move i)
+        assert met == [0, 0, 0, 3] && errors == 0
+    } }
+}
+
+/// The label of what an id leads to, and whether it is valid.
+priv fn found(d: Device, kind: ResourceKind, at: Ref) -> str {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> str {
+        let .Some(i) = l.state[0].find(kind, at) else { return "nothing" }
+        if kind is .RenderPipeline { return "${l.state[0].render_pipelines.items[i.to_u64()].label} ${l.state[0].render_pipelines.is_valid(i)}" }
+        "${l.state[0].compute_pipelines.items[i.to_u64()].label} ${l.state[0].compute_pipelines.is_valid(i)}"
+    })
+}
+
+/// Makes pipelines of all kinds, some of them wrong, and drops what they are made of. The answer is what was not as it should be.
+/// With `destroys`, this thread destroys the device on the way, and with `others_destroy` some thread does.
+priv fn churn(move d: Device, shared: Parts, thread: u64, destroys: bool, others_destroy: bool) -> str needs { bgpu_hal.Gpu, std.Log } {
+    let wrong = ""
+    let cache = shared.cache ?? PipelineCacheId {}
+    let b = d.create_buffer(bgpu_types.BufferDescriptor { label: "", size: 16, usage: bgpu_types.BufferUsages.COPY_DST })
+    for round in 0u64..12 {
+        let label = "$thread/$round"
+        let p = if round % 3 == 0 { shared } else { parts(d, round % 2 == 0, cache) }
+        let scope = d.push_error_scope(.Validation)
+        let r = render(d, p, label)
+        let c = compute(d, p, label)
+        // An entry point that is not there, so an error of this thread.
+        let bad = d.create_compute_pipeline(ComputePipelineDescriptor { label, layout: p.layout, stage: ProgrammableStage { module: p.module, entry_point: .Some("none"), constants: [] } })
+        let caught = try { d.pop_error_scope_checked(scope)? } catch { ErrorScopeError.Empty | ErrorScopeError.NoScopeHere | ErrorScopeError.WrongOrder => Option<ContextError>.None }
+        if round % 3 != 0 { drop_parts(d, p) }
+        if !others_destroy {
+            if found(d, .RenderPipeline, r.at) != "$label true" { wrong.push("$label: render; ") }
+            if found(d, .ComputePipeline, c.at) != "$label true" { wrong.push("$label: compute; ") }
+            if !(caught is .Some(e) && e.label == label) { wrong.push("$label: error; ") }
+        }
+        if found(d, .ComputePipeline, bad.at) != "$label false" { wrong.push("$label: bad; ") }
+        frame(d, b)
+        d.drop_render_pipeline(r)
+        d.drop_compute_pipeline(c)
+        d.drop_compute_pipeline(bad)
+        if destroys && round == 6 { d.destroy() }
+    }
+    d.drop_buffer(b)
+    Device.close(move d)
+    wrong
+}
+
+priv fn run_churn(destroys: bool) -> Vec<str> needs { bgpu_hal.Gpu, std.Log, std.Unsafe, std.tasks.Tasks } fails { RequestDeviceError } {
+    let (i, d) = open_for_rays()?
+    let shared = parts(d, true, d.create_pipeline_cache(PipelineCacheDescriptor { label: "" }))
+    // Each thread gets a handle of its own, and whichever is the last to close it ends the device.
+    let handles: std.sync.Channel<Device> = std.sync.Channel.new(0)
+    let threads: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    for _ in threads { match handles.try_send(d.share()) { .Ok(_) => (), .Err(e) => match move e { .Full { item } | .Closed { item } => Device.close(move item) } } }
+    Device.close(move d)
+    Instance.close(move i)
+    let wrong = std.tasks.par_map(threads, { (n: u64) -> str => {
+        match try { handles.recv()? } {
+            .Ok(own) => churn(move own, shared, n, destroys && n == 3, destroys),
+            .Err(_) => "no handle",
+        }
+    } })
+    std.sync.Channel.close_drain(move handles) { move x => Device.close(move x) }
+    [w.clone() for w in wrong if !w.is_empty()]
+}
+
+test "threads that make pipelines keep out of each other's way" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        let none: Vec<str> = []
+        assert run_churn(false)? == none
+    } }
+}
+
+test "a device may be destroyed while threads make pipelines" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+        let none: Vec<str> = []
+        for _ in 0..4 { assert run_churn(true)? == none }
+    } }
+}

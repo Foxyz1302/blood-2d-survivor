@@ -1,0 +1,98 @@
+/// Tests of what goes between this package and the hal, on the back end that does nothing.
+namespace bgpu
+
+priv const COPY_BOTH: u64 = bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.COPY_DST
+
+test "a buffer of the hal is a buffer like any other" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let made = d.with_hal(|mut x: bgpu_core.Locked| -> Option<bgpu_hal.Buffer> {
+            try { (x.gear[0].hal.create_buffer(bgpu_hal.BufferDescriptor { size: 16, usage: bgpu_types.BufferUses.COPY_SRC | bgpu_types.BufferUses.COPY_DST })?).0 }
+        })
+        let .Some(raw) = made else {
+            assert false
+            return
+        }
+        let b = d.create_buffer_from_hal(raw, .{ size: 16, usage: COPY_BOTH })
+        assert (d.buffer_as_hal(b) ?? bgpu_hal.Buffer {}).raw == raw.raw
+        d.write_buffer(b, 0, [1, 2, 3, 4])
+        assert d.submit([]) is .Some
+        d.destroy(b)
+        assert d.buffer_as_hal(b) is .None
+    } }
+}
+
+test "an encoder takes native commands" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let b = d.create_buffer(size: 16, usage: COPY_BOTH)
+        let raw = d.buffer_as_hal(b) ?? bgpu_hal.Buffer {}
+        for is_kept in [true, false] {
+            let e = d.create_command_encoder()
+            let .Some(at) = e.open_hal() else {
+                assert false
+                e.discard()
+                return
+            }
+            d.with_hal(|mut x: bgpu_core.Locked| { x.gear[0].encoders[at].clear_buffer(raw, bgpu_hal.MemoryRange { start: 0, end: 16 }) })
+            if is_kept { assert d.submit([e.finish()]) is .Some } else { e.discard() }
+        }
+    } }
+}
+
+test "a device is made of one that the hal opened" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let desc = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP }
+        desc.backend_options.noop.enable = true
+        let i = Instance.new(desc)
+        defer i.close()
+        let a = i.request_adapter()?
+        defer a.close()
+        let asked = bgpu_types.DeviceDescriptor {}
+        let open = a.as_hal().open(asked.required_features, asked.required_limits, .Performance, 0)?
+        let d = a.create_device_from_hal(move open, asked)?
+        defer d.close()
+        assert i.with_hal(|mut x: bgpu_core.InstanceState| -> bool { x.place_of(.Noop) is .Some && x.place_of(.Vulkan) is .None })
+        assert d.submit([d.create_command_encoder().finish()]) is .Some
+    } }
+}
+
+test "the core's things and these are the same" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        let (i, d) = open_noop()?
+        defer i.close()
+        defer d.close()
+        let b = d.create_buffer(size: 16, usage: COPY_BOTH)
+        let t = d.create_texture(size: .{ width: 4, height: 2 }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.COPY_DST)
+        assert Buffer.from_core(d, b.as_core()) == b && Texture.from_core(d, t.as_core()) == .Some(t)
+        d.drop(t)
+        assert Texture.from_core(d, t.as_core()) is .None
+        // A device of the core's, made by hand.
+        let desc = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP }
+        desc.backend_options.noop.enable = true
+        let builder = bgpu_core.InstanceBuilder.new("mine", desc)
+        builder.try_add(.Noop)
+        let own = Instance.from_core(builder.build())
+        defer own.close()
+        let a = own.request_adapter()?
+        defer a.close()
+        let other = a.request_device()?
+        defer other.close()
+        assert other.submit([other.create_command_encoder().finish()]) is .Some
+    } }
+}
+
+test "formats of textures and of shaders go both ways" {
+    for f in [bgpu_types.TextureFormat.Rgba8Unorm, .Bgra8Unorm, .R32Float, .Rgba16Snorm, .R64Uint] {
+        let .Some(s) = bgpu_core.storage_format(f) else {
+            assert false
+            continue
+        }
+        assert bgpu_core.texture_format_of(s) == f
+    }
+    assert bgpu_core.storage_format(.Depth32Float) is .None
+}

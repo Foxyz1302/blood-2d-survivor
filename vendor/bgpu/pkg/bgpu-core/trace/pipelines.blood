@@ -1,0 +1,323 @@
+/// What traces say of shaders and pipelines.
+namespace bgpu_core
+
+/// The code of a shader for a file of its own. A file has no place for the options that GLSL and SPIR-V are read with, and
+/// players need none for WGSL, so it is written as that if it can be.
+struct TracedCode { kind: str, data: Vec<u8> }
+
+/// It takes about as long as reading the shader.
+@cold
+fn TracedCode.of(source: ShaderSource) -> TracedCode {
+    match source {
+        .Wgsl(code) => TracedCode.text("wgsl", code),
+        .Glsl(code, options) => {
+            let read = try { bnaga.glsl_in.parse(code, options)? }
+            if read is .Ok(m) && wgsl_of(m) is .Some(text) { TracedCode.text("wgsl", text) } else { TracedCode.text("glsl", code) }
+        }
+        .SpirV(words, options) => {
+            let read = try { bnaga.spv_in.parse(words, options)? }
+            if read is .Ok(m) && wgsl_of(m) is .Some(text) { TracedCode.text("wgsl", text) } else { TracedCode { kind: "spv", data: bytes_of_words(words) } }
+        }
+        // One that is not valid is as something that is not WGSL.
+        .Naga(m) => TracedCode.text("wgsl", wgsl_of(m) ?? "this module was not valid"),
+    }
+}
+
+priv fn TracedCode.text(kind: str, code: str) -> TracedCode {
+    let data: [u8] = code
+    TracedCode { kind: kind.clone(), data: data.to_vec() }
+}
+
+/// `.None` if the module is not valid, or has something that WGSL has not.
+priv fn wgsl_of(m: bnaga.Module) -> Option<str> {
+    let known = try { bnaga.validate(m, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })? }
+    let .Ok(info) = known else { return .None }
+    let written = try { bnaga.wgsl_out.write(m, info, 0)? }
+    if move written is .Ok(text) { .Some(text) } else { .None }
+}
+
+fn bytes_of_words(words: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(words.len() * 4)
+    for w in words { for k in 0u32..4 { out.push(((w >> (k * 8)) & 0xFF).to_u8()) } }
+    out
+}
+
+@cold
+fn State.trace_shader(mut s: State, i: u32, desc: ShaderModuleDescriptor, code: str) needs { bgpu_hal.Gpu } {
+    let c = desc.runtime_checks
+    let r = Ron {}
+    r.open("CreateShaderModule(")
+    r.line("id: ${trace_id(s.shaders.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.open("runtime_checks: (")
+    r.line("bounds_checks: ${c.bounds_checks}")
+    r.line("force_loop_bounding: ${c.force_loop_bounding}")
+    r.line("ray_query_initialization_tracking: ${c.ray_query_initialization_tracking}")
+    r.line("task_shader_dispatch_tracking: ${c.task_shader_dispatch_tracking}")
+    r.line("mesh_shader_primitive_indices_clamp: ${c.mesh_shader_primitive_indices_clamp}")
+    r.line("int_div_checks: ${c.int_div_checks}")
+    r.close(")")
+    r.close(")")
+    r.line("data: $code")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_passthrough(mut s: State, i: u32, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough) needs { bgpu_hal.Gpu } {
+    let files: Vec<str> = []
+    if desc.spirv is .Some(x) { files.push(s.trace.add_file("spv", bytes_of_words(x))) }
+    if desc.dxil is .Some(x) { files.push(s.trace.add_file("dxil", x)) }
+    if desc.hlsl is .Some(x) { files.push(s.trace.add_file("hlsl", x)) }
+    if desc.metallib is .Some(x) { files.push(s.trace.add_file("metallib", x)) }
+    if desc.msl is .Some(x) { files.push(s.trace.add_file("metal", x)) }
+    if desc.glsl is .Some(x) { files.push(s.trace.add_file("glsl", x)) }
+    if desc.wgsl is .Some(x) { files.push(s.trace.add_file("wgsl", x)) }
+    let r = Ron {}
+    r.open("CreateShaderModulePassthrough(")
+    r.line("id: ${trace_id(s.shaders.ref_to(i, 0))}")
+    if r.open_list("data: ", files.len()) {
+        for f in files { r.line(f) }
+        r.close("]")
+    }
+    r.line("label: ${ron_label(desc.label)}")
+    if r.open_list("entry_points: ", desc.entry_points.len()) {
+        for e in desc.entry_points {
+            let (x, y, z) = e.workgroup_size
+            r.open("(")
+            r.line("name: ${ron_str(e.name)}")
+            r.line("workgroup_size: ($x, $y, $z)")
+            r.close(")")
+        }
+        r.close("]")
+    }
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+priv fn Ron.stage(mut r: Ron, x: ProgrammableStage) {
+    r.line("module: ${trace_id(x.module.at)}")
+    r.line("entry_point: ${ron_option_str(x.entry_point)}")
+    if x.constants.is_empty() {
+        r.line("constants: {}")
+    } else {
+        r.open("constants: {")
+        for c in x.constants { r.line("${ron_str(c.key)}: ${bnaga.back.f64_debug(c.value)}") }
+        r.close("}")
+    }
+    r.line("zero_initialize_workgroup_memory: ${x.zero_initialize_workgroup_memory}")
+}
+
+priv fn Ron.named_stage(mut r: Ron, name: str, x: ProgrammableStage) {
+    r.open("$name: (")
+    r.stage(x)
+    r.close(")")
+}
+
+priv fn option_layout(l: Option<PipelineLayoutId>) -> str { if l is .Some(x) { "Some(${trace_id(x.at)})" } else { "None" } }
+priv fn option_cache(c: Option<PipelineCacheId>) -> str { if c is .Some(x) { "Some(${trace_id(x.at)})" } else { "None" } }
+
+@cold
+fn State.trace_compute_pipeline(mut s: State, i: u32, desc: ComputePipelineDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateComputePipeline(")
+    r.line("id: ${trace_id(s.compute_pipelines.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("layout: ${option_layout(desc.layout)}")
+    r.named_stage("stage", desc.stage)
+    r.line("cache: ${option_cache(desc.cache)}")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_ray_pipeline(mut s: State, i: u32, desc: RayTracingPipelineDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateRayTracingPipeline(")
+    r.line("id: ${trace_id(s.ray_pipelines.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("layout: ${option_layout(desc.layout)}")
+    r.named_stage("ray_generation", desc.ray_generation)
+    r.named_stage("miss", desc.miss)
+    if r.open_list("intersections: ", desc.intersections.len()) {
+        for x in desc.intersections {
+            let .Triangle { closest_hit, any_hit } = x
+            r.open("Triangle(")
+            r.named_stage("closest_hit", closest_hit)
+            if any_hit is .Some(a) {
+                r.open("any_hit: Some((")
+                r.stage(a)
+                r.close("))")
+            } else { r.line("any_hit: None") }
+            r.close(")")
+        }
+        r.close("]")
+    }
+    r.line("max_recursion_depth: ${desc.max_recursion_depth}")
+    r.line("cache: ${option_cache(desc.cache)}")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_cache(mut s: State, i: u32, desc: PipelineCacheDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreatePipelineCache(")
+    r.line("id: ${trace_id(s.caches.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    if desc.data is .Some(data) && !data.is_empty() {
+        r.open("data: Some([")
+        for b in data { r.line("$b") }
+        r.close("])")
+    } else { r.line(if desc.data is .Some { "data: Some([])" } else { "data: None" }) }
+    r.line("fallback: ${desc.fallback}")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_render_pipeline(mut s: State, i: u32, desc: RenderPipelineDescriptor) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("CreateGeneralRenderPipeline(")
+    r.line("id: ${trace_id(s.render_pipelines.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("layout: ${option_layout(desc.layout)}")
+    match desc.vertex {
+        .Vertex(v) => {
+            r.open("vertex: Vertex((")
+            r.named_stage("stage", v.stage)
+            r.vertex_buffers(v.buffers)
+            r.close("))")
+        }
+        .Mesh { task, mesh } => {
+            if task is .Some(t) {
+                r.open("vertex: Mesh(Some((")
+                r.named_stage("stage", t)
+                r.depth -= 1
+                r.open(")), (")
+            } else { r.open("vertex: Mesh(None, (") }
+            r.named_stage("stage", mesh)
+            r.close("))")
+        }
+    }
+    r.primitive(desc.primitive)
+    if desc.depth_stencil is .Some(d) { r.depth_stencil(d) } else { r.line("depth_stencil: None") }
+    r.open("multisample: (")
+    r.line("count: ${desc.multisample.count}")
+    r.line("mask: ${desc.multisample.mask}")
+    r.line("alphaToCoverageEnabled: ${desc.multisample.alpha_to_coverage_enabled}")
+    r.close(")")
+    if desc.fragment is .Some(f) {
+        r.open("fragment: Some((")
+        r.named_stage("stage", f.stage)
+        r.targets(f.targets)
+        r.close("))")
+    } else { r.line("fragment: None") }
+    r.line("multiview_mask: ${if desc.multiview_mask is .Some(m) && m != 0 { "Some($m)" } else { "None" }}")
+    r.line("cache: ${option_cache(desc.cache)}")
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+priv fn Ron.vertex_buffers(mut r: Ron, all: [Option<VertexBufferLayout>]) {
+    if !r.open_list("buffers: ", all.len()) { return }
+    for b in all {
+        let .Some(x) = b else {
+            r.line("None")
+            continue
+        }
+        r.open("Some((")
+        r.line("arrayStride: ${x.array_stride}")
+        r.line("stepMode: ${ron_kebab(x.step_mode)}")
+        if r.open_list("attributes: ", x.attributes.len()) {
+            for a in x.attributes {
+                r.open("(")
+                r.line("format: ${ron_kebab(a.format)}")
+                r.line("offset: ${a.offset}")
+                r.line("shaderLocation: ${a.shader_location}")
+                r.close(")")
+            }
+            r.close("]")
+        }
+        r.close("))")
+    }
+    r.close("]")
+}
+
+priv fn Ron.primitive(mut r: Ron, p: bgpu_types.PrimitiveState) {
+    r.open("primitive: (")
+    r.line("topology: ${ron_kebab(p.topology)}")
+    r.line("stripIndexFormat: ${ron_option(p.strip_index_format)}")
+    r.line("frontFace: ${ron_kebab(p.front_face)}")
+    r.line("cullMode: ${ron_option(p.cull_mode)}")
+    r.line("unclippedDepth: ${p.unclipped_depth}")
+    r.line("polygonMode: ${ron_kebab(p.polygon_mode)}")
+    r.line("conservative: ${p.conservative}")
+    r.close(")")
+}
+
+priv fn Ron.stencil_face(mut r: Ron, name: str, f: bgpu_types.StencilFaceState) {
+    r.open("$name: (")
+    r.line("compare: ${ron_kebab(f.compare)}")
+    r.line("failOp: ${ron_kebab(f.fail_op)}")
+    r.line("depthFailOp: ${ron_kebab(f.depth_fail_op)}")
+    r.line("passOp: ${ron_kebab(f.pass_op)}")
+    r.close(")")
+}
+
+priv fn Ron.depth_stencil(mut r: Ron, d: bgpu_types.DepthStencilState) {
+    r.open("depth_stencil: Some((")
+    r.line("format: ${ron_format(d.format)}")
+    r.line("depth_write_enabled: ${ron_some(d.depth_write_enabled)}")
+    r.line("depth_compare: ${ron_option(d.depth_compare)}")
+    r.open("stencil: (")
+    r.stencil_face("front", d.stencil.front)
+    r.stencil_face("back", d.stencil.back)
+    r.line("read_mask: ${d.stencil.read_mask}")
+    r.line("write_mask: ${d.stencil.write_mask}")
+    r.close(")")
+    r.open("bias: (")
+    r.line("constant: ${d.bias.constant}")
+    r.line("slope_scale: ${ron_f32(d.bias.slope_scale)}")
+    r.line("clamp: ${ron_f32(d.bias.clamp)}")
+    r.close(")")
+    r.close("))")
+}
+
+priv fn Ron.blend(mut r: Ron, name: str, b: bgpu_types.BlendComponent) {
+    r.open("$name: (")
+    r.line("srcFactor: ${ron_kebab(b.src_factor)}")
+    r.line("dstFactor: ${ron_kebab(b.dst_factor)}")
+    r.line("operation: ${ron_kebab(b.operation)}")
+    r.close(")")
+}
+
+priv fn Ron.targets(mut r: Ron, all: [Option<bgpu_types.ColorTargetState>]) {
+    if !r.open_list("targets: ", all.len()) { return }
+    for t in all {
+        let .Some(x) = t else {
+            r.line("None")
+            continue
+        }
+        r.open("Some((")
+        r.line("format: ${ron_format(x.format)}")
+        if x.blend is .Some(b) {
+            r.open("blend: Some((")
+            r.blend("color", b.color)
+            r.blend("alpha", b.alpha)
+            r.close("))")
+        } else { r.line("blend: None") }
+        r.line("writeMask: ${x.write_mask}")
+        r.close("))")
+    }
+    r.close("]")
+}

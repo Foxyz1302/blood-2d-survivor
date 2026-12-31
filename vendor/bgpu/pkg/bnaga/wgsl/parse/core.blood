@@ -1,0 +1,262 @@
+/// The WGSL parser's state and the helpers its grammar files share. It accepts what naga accepts:
+/// https://www.w3.org/TR/WGSL/#grammar-recursive-descent
+namespace bnaga.wgsl
+
+/// What [[parse]] keeps and allows.
+@derive(Copy)
+pub struct Options {
+    /// Keeps doc comments.
+    pub docs: bool = false
+    /// `CAP_*` bits. An `enable` directive that needs others is an error.
+    pub capabilities: u64 = bnaga.CAP_ALL
+    /// What a module has without an `enable`, for those that were written before it was asked for.
+    pub enabled: Extensions = Extensions {}
+}
+
+/// Parses a module.
+pub fn parse(src: str, o: Options) -> Ast fails { Error } {
+    let t = lex(src, o.docs)
+    let words = t.symbols.len()
+    // Room for what most shaders have for each token.
+    let n = t.toks.len()
+    let ast = Ast {
+        src: src.clone(), symbols: t.symbols, numbers: t.numbers, exprs: Vec.with_capacity(n / 3), expr_spans: Vec.with_capacity(n / 3),
+        names: Vec.with_capacity(n / 4), stmts: Vec.with_capacity(n / 12), locals: Vec.with_capacity(n / 20), lists: Vec.with_capacity(n / 5),
+        deps: Vec.with_capacity(n / 9), extensions: o.enabled,
+    }
+    let p = Parser {
+        ast,
+        toks: t.toks,
+        docs: t.docs,
+        scratch: [],
+        local_of: Vec.filled(words, 0),
+        local_scopes: [],
+        undo: [],
+        scopes: [],
+        listed_by: Vec.filled(words, 0),
+        capabilities: o.capabilities,
+    }
+    module(mut p)?
+    check_height(p.ast)?
+    p.ast
+}
+
+priv struct Parser {
+    ast: Ast
+    toks: Vec<Token>
+    pos: u64 = 0
+    /// Nested expressions and statements.
+    depth: u32 = 0
+    docs: Vec<Doc>
+    next_doc: u64 = 0
+    capabilities: u64
+    /// Lists being built. Each is moved to `ast.lists` when it ends, so nested ones stay whole.
+    scratch: Vec<u32>
+    /// By symbol: the local it names now, plus one.
+    local_of: Vec<u32>
+    /// Parallel to `ast.locals`: how many scopes were open where each was declared.
+    local_scopes: Vec<u64>
+    undo: Vec<Shadowed>
+    /// The length of `undo` when each open scope began.
+    scopes: Vec<u64>
+    /// By symbol: the last declaration to list it as a dependency, counted from one.
+    listed_by: Vec<u32>
+}
+
+/// What a symbol named before a declaration took it over.
+@derive(Copy)
+priv struct Shadowed { sym: u32, before: u32 }
+
+// ---------------------------------------------------------------- tokens
+
+@inline
+priv fn peek(p: Parser) -> Token { p.toks[p.pos] }
+
+/// Takes the next token; `End` stays put.
+priv fn next(mut p: Parser) -> Token {
+    let t = p.toks[p.pos]
+    if !(t.kind is .End) { p.pos += 1 }
+    t
+}
+
+/// Whether `t` is the punctuation `c` and not a longer operator that starts with it.
+@inline
+priv fn is_plain(t: Token, c: u8) -> bool { t.op == c && t.kind is .Paren | .Separator | .Operation }
+
+priv fn at(p: Parser, c: u8) -> bool { is_plain(peek(p), c) }
+
+priv fn accept(mut p: Parser, c: u8) -> bool {
+    let hit = at(p, c)
+    if hit { p.pos += 1 }
+    hit
+}
+
+priv fn expect(mut p: Parser, c: u8) -> Token fails { Error } {
+    let t = peek(p)
+    if !is_plain(t, c) { fail unexpected(p, t, describe(c)) }
+    p.pos += 1
+    t
+}
+
+priv fn is_word(t: Token, sym: u32) -> bool { t.kind is .Word && t.aux == sym }
+
+priv fn accept_word(mut p: Parser, sym: u32) -> bool {
+    let hit = is_word(peek(p), sym)
+    if hit { p.pos += 1 }
+    hit
+}
+
+/// Where the last token taken ends.
+priv fn last_end(p: Parser) -> u32 { if p.pos == 0 { 0 } else { p.toks[p.pos - 1].end } }
+
+priv fn span_from(p: Parser, start: u32) -> bnaga.Span { bnaga.Span { start, end: last_end(p) } }
+
+priv fn text_of(p: Parser, s: bnaga.Span) -> str { p.ast.text(s).to_owned() }
+
+/// A word used as a name. Reserved words pass: only [[new_ident]] refuses them.
+priv fn ident(mut p: Parser) -> Word fails { Error } {
+    let t = peek(p)
+    if !(t.kind is .Word) { fail unexpected(p, t, "identifier") }
+    let text = p.ast.text(t.span())
+    if text == "_" {
+        let e = error_at(t.span(), "Identifier can't be `_`", "invalid identifier")
+        e.notes.push("Use phony assignment instead (`_ =` notice the absence of `let` or `var`)")
+        fail e
+    }
+    if text.starts_with("__") {
+        fail naming(p, t.span(), "Identifier starts with a reserved prefix", "invalid identifier")
+    }
+    p.pos += 1
+    Word { sym: t.aux, span: t.span() }
+}
+
+/// A word being declared, or a member's name.
+priv fn new_ident(mut p: Parser) -> Word fails { Error } {
+    let w = ident(mut p)?
+    if is_reserved(w.sym) {
+        let name = text_of(p, w.span)
+        fail error_at(w.span, "name `$name` is a reserved keyword", "definition of `$name`")
+    }
+    w
+}
+
+// ---------------------------------------------------------------- errors
+
+@cold
+priv fn unexpected(p: Parser, t: Token, expected: str) -> Error {
+    if t.kind is .UnterminatedComment {
+        return error_at(t.span(), "unterminated block comment", "must be closed with `*/`")
+    }
+    // A string's token is what its quotes hold; the error is about all of it.
+    let span = if t.kind is .String { bnaga.Span { start: t.start - 1, end: t.end + 1 } } else { t.span() }
+    error_at(span, "expected $expected, found ${quoted(p.ast.text(span))}", "expected $expected")
+}
+
+/// `problem: ` and the source text at `s`.
+@cold
+priv fn naming(p: Parser, s: bnaga.Span, problem: str, label: str) -> Error {
+    error_at(s, "$problem: `${p.ast.text(s)}`", label)
+}
+
+@cold
+priv fn describe(c: u8) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_byte(c)
+    let text = s.to_str() ?? ""
+    if c == '=' { "operation (`$text`)" } else { "`$text`" }
+}
+
+/// Fails unless the module enabled `e`.
+priv fn require(p: Parser, e: Extension, at: bnaga.Span) fails { Error } {
+    if !p.ast.extensions.has(e) { fail extension_off(e, at) }
+}
+
+/// Counts one more nested expression or statement, so hostile input cannot exhaust the stack.
+priv fn enter(mut p: Parser) fails { Error } {
+    p.depth += 1
+    if p.depth >= 200 {
+        let e = Error { message: "internal WGSL front end error" }
+        e.notes.push("Parser recursion limit exceeded")
+        fail e
+    }
+}
+
+priv fn leave(mut p: Parser) { p.depth -= 1 }
+
+// ---------------------------------------------------------------- lists
+
+/// Moves everything on `scratch` past `base` into `ast.lists`.
+priv fn commit(mut p: Parser, base: u64) -> bnaga.Run {
+    let run = bnaga.Run { start: p.ast.lists.len().to_u32(), len: (p.scratch.len() - base).to_u32() }
+    for i in base..p.scratch.len() { p.ast.lists.push(p.scratch[i]) }
+    p.scratch.truncate(base)
+    run
+}
+
+/// Takes the doc comments right before the next token. One of the module's ends them, as it does in naga.
+priv fn take_docs(mut p: Parser) -> bnaga.Run {
+    let start = p.ast.docs.len()
+    let ended = false
+    while p.next_doc < p.docs.len() && p.docs[p.next_doc].before <= p.pos {
+        let d = p.docs[p.next_doc]
+        if d.before == p.pos {
+            ended = ended || d.module || d.cut
+            if !ended { p.ast.docs.push(d.span) }
+        }
+        p.next_doc += 1
+    }
+    bnaga.Run { start: start.to_u32(), len: (p.ast.docs.len() - start).to_u32() }
+}
+
+// ---------------------------------------------------------------- scopes
+
+priv fn open_scope(mut p: Parser) { p.scopes.push(p.undo.len()) }
+
+/// Ends the innermost scope, so its names mean what they did before.
+priv fn close_scope(mut p: Parser) {
+    let last = p.scopes.len() - 1
+    let keep = p.scopes[last]
+    let i = p.undo.len()
+    while i > keep {
+        i -= 1
+        let u = p.undo[i]
+        p.local_of[u.sym.to_u64()] = u.before
+    }
+    p.undo.truncate(keep)
+    p.scopes.truncate(last)
+}
+
+/// Records a local without naming it yet.
+priv fn add_local(mut p: Parser, l: Local) -> LocalId {
+    p.ast.locals.push(l)
+    p.local_scopes.push(0)
+    LocalId { ix: (p.ast.locals.len() - 1).to_u32() }
+}
+
+/// Makes `id`'s name mean it until the innermost scope ends.
+priv fn bind_local(mut p: Parser, id: LocalId) fails { Error } {
+    let name = p.ast.locals[id.ix.to_u64()].name
+    let before = p.local_of[name.sym.to_u64()]
+    if before != 0 && p.local_scopes[(before - 1).to_u64()] == p.scopes.len() {
+        let text = text_of(p, name.span)
+        let e = error_at(name.span, "redefinition of `$text`", "redefinition of `$text`")
+        let old = p.ast.locals[(before - 1).to_u64()].name.span
+        e.labels.push(Label { span: old, text: "previous definition of `$text`" })
+        fail e
+    }
+    p.undo.push(Shadowed { sym: name.sym, before })
+    p.local_of[name.sym.to_u64()] = id.ix + 1
+    p.local_scopes[id.ix.to_u64()] = p.scopes.len()
+}
+
+/// The local `w` names here. Any other name becomes a dependency of the current declaration.
+priv fn resolve(mut p: Parser, w: Word) -> Option<LocalId> {
+    let local = p.local_of[w.sym.to_u64()]
+    if local != 0 { return .Some(LocalId { ix: local - 1 }) }
+    let decl = p.ast.decls.len().to_u32() + 1
+    if p.listed_by[w.sym.to_u64()] != decl {
+        p.listed_by[w.sym.to_u64()] = decl
+        p.ast.deps.push(w)
+    }
+    .None
+}

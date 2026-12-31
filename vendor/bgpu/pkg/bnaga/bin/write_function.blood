@@ -1,0 +1,572 @@
+/// A function: its expressions and statements.
+namespace bnaga.bin
+
+fn Encoder.literal(mut e: Encoder, l: bnaga.Literal) {
+    match l {
+        .F64(v) => {
+            e.number(0)
+            e.float64(v)
+        }
+        .F32(v) => {
+            e.number(1)
+            e.float32(v)
+        }
+        .F16(bits) => {
+            e.number(2)
+            e.number(bits.to_u64())
+        }
+        .U16(v) => {
+            e.number(3)
+            e.number(v.to_u64())
+        }
+        .I16(v) => {
+            e.number(4)
+            e.signed(v.to_i64())
+        }
+        .U32(v) => {
+            e.number(5)
+            e.small(v)
+        }
+        .I32(v) => {
+            e.number(6)
+            e.signed(v.to_i64())
+        }
+        .U64(v) => {
+            e.number(7)
+            e.number(v)
+        }
+        .I64(v) => {
+            e.number(8)
+            e.signed(v)
+        }
+        .Bool(v) => {
+            e.number(9)
+            e.boolean(v)
+        }
+        .AbstractInt(v) => {
+            e.number(10)
+            e.signed(v)
+        }
+        .AbstractFloat(v) => {
+            e.number(11)
+            e.float64(v)
+        }
+    }
+}
+
+fn Encoder.expr_list(mut e: Encoder, all: bnaga.Exprs, run: bnaga.Run) {
+    e.small(run.len)
+    for k in 0..run.len { e.expr_id(all.item(run, k)) }
+}
+
+fn Encoder.component(mut e: Encoder, c: bnaga.Component) { e.variant(COMPONENT[0..COMPONENT.len()], c) }
+
+fn Encoder.cooperative_data(mut e: Encoder, d: bnaga.CooperativeData) {
+    e.expr_id(d.pointer)
+    e.expr_id(d.stride)
+    e.boolean(d.row_major)
+}
+
+fn Encoder.expr(mut e: Encoder, all: bnaga.Exprs, x: bnaga.Expr) {
+    match x {
+        .Literal(l) => {
+            e.number(0)
+            e.literal(l)
+        }
+        .Constant(c) => {
+            e.number(1)
+            e.small(c.ix)
+        }
+        .Override(o) => {
+            e.number(2)
+            e.small(o.ix)
+        }
+        .ZeroValue(t) => {
+            e.number(3)
+            e.type_id(t)
+        }
+        .Compose { ty, components } => {
+            e.number(4)
+            e.type_id(ty)
+            e.expr_list(all, components)
+        }
+        .Access { base, index } => {
+            e.number(5)
+            e.expr_id(base)
+            e.expr_id(index)
+        }
+        .AccessIndex { base, index } => {
+            e.number(6)
+            e.expr_id(base)
+            e.small(index)
+        }
+        .Splat { size, value } => {
+            e.number(7)
+            e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], size)
+            e.expr_id(value)
+        }
+        .Swizzle { size, vector, pattern } => {
+            e.number(8)
+            e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], size)
+            e.expr_id(vector)
+            e.component(pattern.x)
+            e.component(pattern.y)
+            e.component(pattern.z)
+            e.component(pattern.w)
+        }
+        .FunctionArgument(i) => {
+            e.number(9)
+            e.small(i)
+        }
+        .GlobalVariable(g) => {
+            e.number(10)
+            e.small(g.ix)
+        }
+        .LocalVariable(l) => {
+            e.number(11)
+            e.small(l.ix)
+        }
+        .Load { pointer } => {
+            e.number(12)
+            e.expr_id(pointer)
+        }
+        .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            e.number(13)
+            e.expr_id(image)
+            e.expr_id(sampler)
+            if gather is .Some(c) {
+                e.byte(1)
+                e.component(c)
+            } else {
+                e.byte(0)
+            }
+            e.expr_id(coordinate)
+            e.optional_expr(array_index)
+            e.optional_expr(offset)
+            match level {
+                .Auto => e.number(0)
+                .Zero => e.number(1)
+                .Exact(v) => {
+                    e.number(2)
+                    e.expr_id(v)
+                }
+                .Bias(v) => {
+                    e.number(3)
+                    e.expr_id(v)
+                }
+                .Gradient { x: dx, y: dy } => {
+                    e.number(4)
+                    e.expr_id(dx)
+                    e.expr_id(dy)
+                }
+            }
+            e.optional_expr(depth_ref)
+            e.boolean(clamp_to_edge)
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            e.number(14)
+            e.expr_id(image)
+            e.expr_id(coordinate)
+            e.optional_expr(array_index)
+            e.optional_expr(sample)
+            e.optional_expr(level)
+        }
+        .ImageQuery { image, query } => {
+            e.number(15)
+            e.expr_id(image)
+            match query {
+                .Size { level } => {
+                    e.number(0)
+                    e.optional_expr(level)
+                }
+                .NumLevels => e.number(1)
+                .NumLayers => e.number(2)
+                .NumSamples => e.number(3)
+            }
+        }
+        .Unary { op, expr } => {
+            e.number(16)
+            e.variant(UNARY_OP[0..UNARY_OP.len()], op)
+            e.expr_id(expr)
+        }
+        .Binary { op, left, right } => {
+            e.number(17)
+            e.variant(BINARY_OP[0..BINARY_OP.len()], op)
+            e.expr_id(left)
+            e.expr_id(right)
+        }
+        .Select { condition, accept, reject } => {
+            e.number(18)
+            e.expr_id(condition)
+            e.expr_id(accept)
+            e.expr_id(reject)
+        }
+        .Derivative { axis, ctrl, expr } => {
+            e.number(19)
+            e.variant(DERIVATIVE_AXIS[0..DERIVATIVE_AXIS.len()], axis)
+            e.variant(DERIVATIVE_CONTROL[0..DERIVATIVE_CONTROL.len()], ctrl)
+            e.expr_id(expr)
+        }
+        .Relational { fun, argument } => {
+            e.number(20)
+            e.variant(RELATIONAL_FUNCTION[0..RELATIONAL_FUNCTION.len()], fun)
+            e.expr_id(argument)
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            e.number(21)
+            e.variant(MATH_FUNCTION[0..MATH_FUNCTION.len()], fun)
+            e.expr_id(arg)
+            e.optional_expr(arg1)
+            e.optional_expr(arg2)
+            e.optional_expr(arg3)
+        }
+        .As { expr, target } => {
+            e.number(22)
+            e.expr_id(expr)
+            e.scalar(target)
+        }
+        .Bitcast { expr, ty } => {
+            e.number(23)
+            e.expr_id(expr)
+            e.type_id(ty)
+        }
+        .CallResult(f) => {
+            e.number(24)
+            e.small(f.ix)
+        }
+        .AtomicResult { ty, comparison } => {
+            e.number(25)
+            e.type_id(ty)
+            e.boolean(comparison)
+        }
+        .WorkGroupUniformLoadResult { ty } => {
+            e.number(26)
+            e.type_id(ty)
+        }
+        .ArrayLength(a) => {
+            e.number(27)
+            e.expr_id(a)
+        }
+        .RayQueryVertexPositions { query, committed } => {
+            e.number(28)
+            e.expr_id(query)
+            e.boolean(committed)
+        }
+        .RayQueryProceedResult => e.number(29)
+        .RayQueryGetIntersection { query, committed } => {
+            e.number(30)
+            e.expr_id(query)
+            e.boolean(committed)
+        }
+        .RayQueryGetCurrentTMax { query } => {
+            e.number(31)
+            e.expr_id(query)
+        }
+        .HitObjectQuery { hit_object, query } => {
+            e.number(32)
+            e.expr_id(hit_object)
+            e.variant(HIT_OBJECT_QUERY[0..HIT_OBJECT_QUERY.len()], query)
+        }
+        .SubgroupBallotResult => e.number(33)
+        .SubgroupOperationResult { ty } => {
+            e.number(34)
+            e.type_id(ty)
+        }
+        .CooperativeLoad { columns, rows, role, data } => {
+            e.number(35)
+            e.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()], columns)
+            e.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()], rows)
+            e.variant(COOPERATIVE_ROLE[0..COOPERATIVE_ROLE.len()], role)
+            e.cooperative_data(data)
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            e.number(36)
+            e.expr_id(a)
+            e.expr_id(b)
+            e.expr_id(c)
+        }
+    }
+}
+
+fn Encoder.expressions(mut e: Encoder, all: bnaga.Exprs) {
+    e.number(all.items.len())
+    for i in 0..all.items.len() { e.expr(all, all.items[i]) }
+}
+
+fn Encoder.block(mut e: Encoder, f: bnaga.Function, run: bnaga.Run) {
+    e.small(run.len)
+    for k in run.start.to_u64()..run.start.to_u64() + run.len.to_u64() { e.statement(f, f.body.stmts[f.body.lists[k].to_u64()]) }
+}
+
+fn Encoder.arguments(mut e: Encoder, f: bnaga.Function, run: bnaga.Run) {
+    e.small(run.len)
+    for k in 0..run.len { e.small(f.body.lists[(run.start + k).to_u64()]) }
+}
+
+fn Encoder.atomic_function(mut e: Encoder, fun: bnaga.AtomicFunction) {
+    match fun {
+        .Add => e.number(0)
+        .Subtract => e.number(1)
+        .And => e.number(2)
+        .ExclusiveOr => e.number(3)
+        .InclusiveOr => e.number(4)
+        .Min => e.number(5)
+        .Max => e.number(6)
+        .Exchange { compare } => {
+            e.number(7)
+            e.optional_expr(compare)
+        }
+    }
+}
+
+fn Encoder.trace_ray(mut e: Encoder, structure: bnaga.ExprId, descriptor: bnaga.ExprId, payload: bnaga.ExprId) {
+    e.number(0)
+    e.expr_id(structure)
+    e.expr_id(descriptor)
+    e.expr_id(payload)
+}
+
+fn Encoder.statement(mut e: Encoder, f: bnaga.Function, s: bnaga.Stmt) {
+    match s {
+        .Emit { start, end } => {
+            e.number(0)
+            e.small(start)
+            e.small(end)
+        }
+        .Block(b) => {
+            e.number(1)
+            e.block(f, b)
+        }
+        .If { condition, accept, reject } => {
+            e.number(2)
+            e.expr_id(condition)
+            e.block(f, accept)
+            e.block(f, reject)
+        }
+        .Switch { selector, cases } => {
+            e.number(3)
+            e.expr_id(selector)
+            e.small(cases.len)
+            for k in cases.start.to_u64()..cases.start.to_u64() + cases.len.to_u64() {
+                let c = f.body.cases[k]
+                match c.value {
+                    .I32(v) => {
+                        e.number(0)
+                        e.signed(v.to_i64())
+                    }
+                    .U32(v) => {
+                        e.number(1)
+                        e.small(v)
+                    }
+                    .Default => e.number(2)
+                }
+                e.block(f, c.body)
+                e.boolean(c.fall_through)
+            }
+        }
+        .Loop { body, continuing, break_if } => {
+            e.number(4)
+            e.block(f, body)
+            e.block(f, continuing)
+            e.optional_expr(break_if)
+        }
+        .Break => e.number(5)
+        .Continue => e.number(6)
+        .Return { value } => {
+            e.number(7)
+            e.optional_expr(value)
+        }
+        .Kill => e.number(8)
+        .ControlBarrier(flags) => {
+            e.number(9)
+            e.small(flags)
+        }
+        .MemoryBarrier(flags) => {
+            e.number(10)
+            e.small(flags)
+        }
+        .Store { pointer, value } => {
+            e.number(11)
+            e.expr_id(pointer)
+            e.expr_id(value)
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            e.number(12)
+            e.expr_id(image)
+            e.expr_id(coordinate)
+            e.optional_expr(array_index)
+            e.expr_id(value)
+        }
+        .Atomic { pointer, fun, value, result } => {
+            e.number(13)
+            e.expr_id(pointer)
+            e.atomic_function(fun)
+            e.expr_id(value)
+            e.optional_expr(result)
+        }
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            e.number(14)
+            e.expr_id(image)
+            e.expr_id(coordinate)
+            e.optional_expr(array_index)
+            e.atomic_function(fun)
+            e.expr_id(value)
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            e.number(15)
+            e.expr_id(pointer)
+            e.expr_id(result)
+        }
+        .Call { function, arguments, result } => {
+            e.number(16)
+            e.small(function.ix)
+            e.arguments(f, arguments)
+            e.optional_expr(result)
+        }
+        .RayQuery { query, fun } => {
+            e.number(17)
+            e.expr_id(query)
+            match fun {
+                .Initialize { acceleration_structure, descriptor } => {
+                    e.number(0)
+                    e.expr_id(acceleration_structure)
+                    e.expr_id(descriptor)
+                }
+                .Proceed { result } => {
+                    e.number(1)
+                    e.expr_id(result)
+                }
+                .GenerateIntersection { hit_t } => {
+                    e.number(2)
+                    e.expr_id(hit_t)
+                }
+                .ConfirmIntersection => e.number(3)
+                .Terminate => e.number(4)
+                .Begin => e.number(5)
+            }
+        }
+        .RayPipeline(fun) => {
+            e.number(18)
+            match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => e.trace_ray(acceleration_structure, descriptor, payload)
+                .ReorderThread { hint, bits } => {
+                    e.number(1)
+                    e.expr_id(hint)
+                    e.expr_id(bits)
+                }
+            }
+        }
+        .HitObject { hit_object, fun } => {
+            e.number(19)
+            e.expr_id(hit_object)
+            match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => e.trace_ray(acceleration_structure, descriptor, payload)
+                .RecordMiss { descriptor } => {
+                    e.number(1)
+                    e.expr_id(descriptor)
+                }
+                .RecordFromQuery { query } => {
+                    e.number(2)
+                    e.expr_id(query)
+                }
+                .RecordEmpty => e.number(3)
+                .ExecuteShader { payload } => {
+                    e.number(4)
+                    e.expr_id(payload)
+                }
+                .Reorder { hint } => {
+                    e.number(5)
+                    if hint is .Some(h) {
+                        e.byte(1)
+                        e.expr_id(h.hint)
+                        e.expr_id(h.bits)
+                    } else {
+                        e.byte(0)
+                    }
+                }
+            }
+        }
+        .SubgroupBallot { result, predicate } => {
+            e.number(20)
+            e.expr_id(result)
+            e.expr_id(predicate)
+        }
+        .SubgroupGather { mode, argument, result } => {
+            e.number(21)
+            match mode {
+                .BroadcastFirst => e.number(0)
+                .Broadcast(x) => e.gather(1, x)
+                .Shuffle(x) => e.gather(2, x)
+                .ShuffleDown(x) => e.gather(3, x)
+                .ShuffleUp(x) => e.gather(4, x)
+                .ShuffleXor(x) => e.gather(5, x)
+                .QuadBroadcast(x) => e.gather(6, x)
+                .QuadSwap(d) => {
+                    e.number(7)
+                    e.variant(DIRECTION[0..DIRECTION.len()], d)
+                }
+            }
+            e.expr_id(argument)
+            e.expr_id(result)
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            e.number(22)
+            e.variant(SUBGROUP_OPERATION[0..SUBGROUP_OPERATION.len()], op)
+            e.variant(COLLECTIVE_OPERATION[0..COLLECTIVE_OPERATION.len()], collective_op)
+            e.expr_id(argument)
+            e.expr_id(result)
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            e.number(23)
+            e.variant(BALLOT_FIND_BIT_ORDER[0..BALLOT_FIND_BIT_ORDER.len()], order)
+            e.expr_id(argument)
+            e.expr_id(result)
+        }
+        .CooperativeStore { target, data } => {
+            e.number(24)
+            e.expr_id(target)
+            e.cooperative_data(data)
+        }
+        .DebugPrintf { format, arguments } => {
+            e.number(25)
+            e.text(f.body.formats[format.to_u64()])
+            e.arguments(f, arguments)
+        }
+    }
+}
+
+fn Encoder.gather(mut e: Encoder, variant: u64, x: bnaga.ExprId) {
+    e.number(variant)
+    e.expr_id(x)
+}
+
+fn Encoder.function(mut e: Encoder, f: bnaga.Function) {
+    e.optional_text(f.name)
+    e.number(f.arguments.len())
+    for a in f.arguments {
+        e.optional_text(a.name)
+        e.type_id(a.ty)
+        e.binding(a.binding)
+    }
+    if f.result is .Some(r) {
+        e.byte(1)
+        e.type_id(r.ty)
+        e.binding(r.binding)
+    } else {
+        e.byte(0)
+    }
+    e.number(f.locals.len())
+    for i in 0..f.locals.len() {
+        e.optional_text(f.locals[i].name.clone())
+        e.type_id(f.locals[i].ty)
+        e.optional_expr(f.locals[i].init)
+    }
+    e.expressions(f.exprs)
+    e.number(f.named.len())
+    for n in f.named {
+        e.expr_id(n.expr)
+        e.text(n.name)
+    }
+    e.block(f, f.body.root)
+    e.optional_number(f.filter)
+}

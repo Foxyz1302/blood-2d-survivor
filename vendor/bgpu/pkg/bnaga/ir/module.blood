@@ -1,0 +1,325 @@
+/// IR statements, functions and modules.
+namespace bnaga
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SwitchValue {
+    I32(i32)
+    U32(u32)
+    Default
+}
+
+/// `body` is a block: statement indices in [[Body]]`.lists`.
+@derive(Copy, Eq, Show)
+pub struct SwitchCase {
+    pub value: SwitchValue
+    pub body: Run
+    pub fall_through: bool
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum AtomicFunction {
+    Add
+    Subtract
+    And
+    ExclusiveOr
+    InclusiveOr
+    Min
+    Max
+    Exchange { compare: Option<ExprId> }
+}
+
+pub const BARRIER_STORAGE: u32 = 1
+pub const BARRIER_WORK_GROUP: u32 = 2
+pub const BARRIER_SUB_GROUP: u32 = 4
+pub const BARRIER_TEXTURE: u32 = 8
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum RayQueryFunction {
+    Initialize { acceleration_structure: ExprId, descriptor: ExprId }
+    Proceed { result: ExprId }
+    GenerateIntersection { hit_t: ExprId }
+    ConfirmIntersection
+    Terminate
+    Begin
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum RayPipelineFunction {
+    TraceRay { acceleration_structure: ExprId, descriptor: ExprId, payload: ExprId }
+    ReorderThread { hint: ExprId, bits: ExprId }
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct ReorderHint {
+    pub hint: ExprId
+    pub bits: ExprId
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum HitObjectFunction {
+    TraceRay { acceleration_structure: ExprId, descriptor: ExprId, payload: ExprId }
+    RecordMiss { descriptor: ExprId }
+    RecordFromQuery { query: ExprId }
+    RecordEmpty
+    ExecuteShader { payload: ExprId }
+    Reorder { hint: Option<ReorderHint> }
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Direction { X, Y, Diagonal }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum GatherMode {
+    BroadcastFirst
+    Broadcast(ExprId)
+    Shuffle(ExprId)
+    ShuffleDown(ExprId)
+    ShuffleUp(ExprId)
+    ShuffleXor(ExprId)
+    QuadBroadcast(ExprId)
+    QuadSwap(Direction)
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SubgroupOperation { All, Any, Add, Mul, Min, Max, And, Or, Xor }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum CollectiveOperation { Reduce, InclusiveScan, ExclusiveScan }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum BallotFindBitOrder { Lsb, Msb }
+
+/// A block is a [[Run]] of statement indices in [[Body]]`.lists`.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Stmt {
+    /// Evaluates the expressions from `start` up to `end`.
+    Emit { start: u32, end: u32 }
+    Block(Run)
+    If { condition: ExprId, accept: Run, reject: Run }
+    /// `cases` lie in [[Body]]`.cases`.
+    Switch { selector: ExprId, cases: Run }
+    Loop { body: Run, continuing: Run, break_if: Option<ExprId> }
+    Break
+    Continue
+    Return { value: Option<ExprId> }
+    Kill
+    ControlBarrier(u32)
+    MemoryBarrier(u32)
+    Store { pointer: ExprId, value: ExprId }
+    ImageStore { image: ExprId, coordinate: ExprId, array_index: Option<ExprId>, value: ExprId }
+    Atomic { pointer: ExprId, fun: AtomicFunction, value: ExprId, result: Option<ExprId> }
+    ImageAtomic { image: ExprId, coordinate: ExprId, array_index: Option<ExprId>, fun: AtomicFunction, value: ExprId }
+    WorkGroupUniformLoad { pointer: ExprId, result: ExprId }
+    /// `arguments` are expression indices in [[Body]]`.lists`.
+    Call { function: FnId, arguments: Run, result: Option<ExprId> }
+    RayQuery { query: ExprId, fun: RayQueryFunction }
+    RayPipeline(RayPipelineFunction)
+    HitObject { hit_object: ExprId, fun: HitObjectFunction }
+    SubgroupBallot { result: ExprId, predicate: ExprId }
+    SubgroupGather { mode: GatherMode, argument: ExprId, result: ExprId }
+    SubgroupCollective { op: SubgroupOperation, collective_op: CollectiveOperation, argument: ExprId, result: ExprId }
+    SubgroupBallotFindBit { order: BallotFindBitOrder, argument: ExprId, result: ExprId }
+    CooperativeStore { target: ExprId, data: CooperativeData }
+    /// `format` indexes [[Body]]`.formats`.
+    DebugPrintf { format: u32, arguments: Run }
+}
+
+/// A function's statements.
+pub struct Body {
+    pub stmts: Vec<Stmt> = []
+    pub spans: Vec<Span> = []
+    pub lists: Vec<u32> = []
+    pub cases: Vec<SwitchCase> = []
+    pub formats: Vec<str> = []
+    /// The outermost block.
+    pub root: Run = Run {}
+}
+
+@derive(bind.Pack)
+pub struct FunctionArgument {
+    pub name: Option<str>
+    pub ty: TypeId
+    pub binding: Option<Binding>
+}
+
+@derive(Copy, bind.Pack)
+pub struct FunctionResult {
+    pub ty: TypeId
+    pub binding: Option<Binding>
+}
+
+pub struct LocalVariable {
+    pub name: Option<str>
+    pub ty: TypeId
+    pub init: Option<ExprId>
+    pub span: Span = Span {}
+}
+
+/// The source name of an expression's value.
+@derive(bind.Pack)
+pub struct NamedExpr {
+    pub expr: ExprId
+    pub name: str
+}
+
+pub struct Function {
+    pub name: Option<str> = .None
+    pub arguments: Vec<FunctionArgument> = []
+    pub result: Option<FunctionResult> = .None
+    pub locals: Vec<LocalVariable> = []
+    pub exprs: Exprs = Exprs {}
+    pub named: Vec<NamedExpr> = []
+    pub body: Body = Body {}
+    /// An index into [[Module]]`.filters`.
+    pub filter: Option<u32> = .None
+    pub span: Span = Span {}
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum MeshOutputTopology { Points, Lines, Triangles }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct MeshStageInfo {
+    pub topology: MeshOutputTopology
+    pub max_vertices: u32
+    pub max_vertices_override: Option<ExprId>
+    pub max_primitives: u32
+    pub max_primitives_override: Option<ExprId>
+    pub vertex_output_type: TypeId
+    pub primitive_output_type: TypeId
+    pub output_variable: GlobalId
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct WorkgroupSize { pub x: u32 = 0, pub y: u32 = 0, pub z: u32 = 0 }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct WorkgroupOverrides { pub x: Option<ExprId> = .None, pub y: Option<ExprId> = .None, pub z: Option<ExprId> = .None }
+
+pub struct EntryPoint {
+    pub name: str
+    pub stage: ShaderStage
+    pub early_depth_test: Option<EarlyDepthTest>
+    pub workgroup_size: WorkgroupSize
+    pub workgroup_overrides: Option<WorkgroupOverrides>
+    pub function: Function
+    pub mesh_info: Option<MeshStageInfo>
+    pub task_payload: Option<GlobalId>
+    pub incoming_ray_payload: Option<GlobalId>
+}
+
+pub struct Constant {
+    pub name: Option<str>
+    pub ty: TypeId
+    /// In [[Module]]`.global_exprs`, as every `init` outside a function is.
+    pub init: ExprId
+    pub span: Span = Span {}
+}
+
+pub struct Override {
+    pub name: Option<str>
+    pub id: Option<u16>
+    pub ty: TypeId
+    pub init: Option<ExprId>
+    pub span: Span = Span {}
+}
+
+pub const MEMORY_COHERENT: u8 = 1
+pub const MEMORY_VOLATILE: u8 = 2
+
+pub struct GlobalVariable {
+    pub name: Option<str>
+    pub space: AddressSpace
+    pub binding: Option<ResourceBinding>
+    pub ty: TypeId
+    pub init: Option<ExprId>
+    /// `MEMORY_*` bits.
+    pub memory: u8
+    pub span: Span = Span {}
+}
+
+/// A struct WGSL predeclares as the result of a builtin function.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum PredeclaredType {
+    AtomicCompareExchangeWeakResult(Scalar)
+    ModfResult { size: Option<VectorSize>, scalar: Scalar }
+    FrexpResult { size: Option<VectorSize>, scalar: Scalar }
+}
+
+@derive(Copy, bind.Pack)
+pub struct Predeclared { pub kind: PredeclaredType, pub ty: TypeId }
+
+@derive(bind.Pack)
+pub struct SpecialTypes {
+    pub ray_desc: Option<TypeId> = .None
+    pub ray_intersection: Option<TypeId> = .None
+    pub ray_vertex_return: Option<TypeId> = .None
+    pub external_texture_params: Option<TypeId> = .None
+    pub external_texture_transfer_function: Option<TypeId> = .None
+    pub predeclared: Vec<Predeclared> = []
+}
+
+@derive(Copy, bind.Pack)
+pub enum StandardRule { DerivativeUniformity }
+
+@derive(bind.Pack)
+pub enum FilterRule {
+    Standard(StandardRule)
+    Unknown(str)
+    User { owner: str, rule: str }
+}
+
+@derive(bind.Pack)
+pub struct DiagnosticFilter {
+    pub severity: Severity
+    pub rule: FilterRule
+    pub parent: Option<u32>
+}
+
+/// The doc comments of one item, as they are written.
+@derive(bind.Pack)
+pub struct TypeDoc { pub ty: TypeId, pub lines: Vec<str> }
+
+@derive(bind.Pack)
+pub struct MemberDoc { pub ty: TypeId, pub index: u64, pub lines: Vec<str> }
+
+@derive(bind.Pack)
+pub struct EntryPointDoc { pub index: u64, pub lines: Vec<str> }
+
+@derive(bind.Pack)
+pub struct FunctionDoc { pub function: FnId, pub lines: Vec<str> }
+
+@derive(bind.Pack)
+pub struct ConstantDoc { pub constant: ConstId, pub lines: Vec<str> }
+
+@derive(bind.Pack)
+pub struct GlobalDoc { pub global: GlobalId, pub lines: Vec<str> }
+
+/// What [[bnaga.wgsl.Options]]`.docs` keeps. naga holds each list but the last as a map in insertion order,
+/// so no item is listed twice.
+@derive(bind.Pack)
+pub struct DocComments {
+    pub types: Vec<TypeDoc> = []
+    pub struct_members: Vec<MemberDoc> = []
+    pub entry_points: Vec<EntryPointDoc> = []
+    pub functions: Vec<FunctionDoc> = []
+    pub constants: Vec<ConstantDoc> = []
+    pub global_variables: Vec<GlobalDoc> = []
+    /// Those at the top of the module.
+    pub module: Vec<str> = []
+}
+
+pub struct Module {
+    pub types: Types = Types {}
+    pub special: SpecialTypes = SpecialTypes {}
+    pub constants: Vec<Constant> = []
+    pub overrides: Vec<Override> = []
+    pub globals: Vec<GlobalVariable> = []
+    pub global_exprs: Exprs = Exprs {}
+    pub functions: Vec<Function> = []
+    pub entry_points: Vec<EntryPoint> = []
+    pub filters: Vec<DiagnosticFilter> = []
+    pub filter: Option<u32> = .None
+    /// `None` unless they were asked for and there are some.
+    pub doc_comments: Option<DocComments> = .None
+}

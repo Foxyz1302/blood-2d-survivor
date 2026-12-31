@@ -1,0 +1,514 @@
+/// Entry points.
+///
+/// Metal takes what the previous stage made in one struct, so an entry point has its varyings
+/// gathered in `NAMEInput`, takes everything else apart, and builds the arguments the shader declares
+/// from both.
+namespace bnaga.msl
+
+/// A parameter of the function Metal calls.
+priv struct Parameter { ty: str, name: str, attribute: str = "", init: Option<bnaga.ExprId> = .None }
+
+/// An argument, or a member of one that is a struct.
+@derive(Copy)
+priv struct Input {
+    /// The member's index in [[bnaga.Types]]`.members`, or the argument's in the function.
+    index: u64
+    member: bool
+    ty: bnaga.TypeId
+    binding: Option<bnaga.Binding>
+}
+
+/// What putting an entry point together takes.
+priv struct Assembly {
+    inputs: Vec<Input> = []
+    /// Members of argument structs by index, and what they are called as parameters. When two
+    /// arguments have the same type, the names of the second serve both, as in naga.
+    member_names: Map<u64, str> = Map.new()
+    varyings: str = ""
+    has_varyings: bool = false
+    pulls: bool = false
+    parameters: Vec<Parameter> = []
+    vertex_id: Option<str> = .None
+    instance_id: Option<str> = .None
+    local_index: Option<str> = .None
+}
+
+priv fn input_name(w: Writer, c: Ctx, a: Assembly, i: Input) -> str {
+    if i.member { a.member_names.lookup(i.index) ?? "" } else { w.names.of(c.owner).arguments[i.index].clone() }
+}
+
+priv fn is_frag_depth(b: Option<bnaga.Binding>) -> bool { b is .Some(.BuiltIn(.FragDepth)) }
+
+/// Whether the depth the shader writes cannot change what the rasterizer made.
+priv fn drops_depth(e: bnaga.EntryPoint) -> bool { e.stage is .Fragment && e.early_depth_test is .Some(.Force | .Allow { conservative: .Unchanged }) }
+
+/// Whether that depth is all the shader returns.
+priv fn returns_dropped_depth(m: bnaga.Module, e: bnaga.EntryPoint) -> bool {
+    if !drops_depth(e) { return false }
+    let .Some(r) = e.function.result else { return false }
+    if r.binding.is_none() && m.types.inner(r.ty) is .Struct { members, .. } {
+        for i in 0..members.len { if !is_frag_depth(m.types.member(members, i).binding) { return false } }
+        return true
+    }
+    is_frag_depth(r.binding)
+}
+
+/// What the pipeline leaves without a slot, when that matters.
+priv fn missing_binding(c: Ctx, e: bnaga.EntryPoint, sizes: bool) -> Option<EntryPointError> fails { Error } {
+    if c.o.fake_missing_bindings { return .None }
+    // naga lets this one hide the others.
+    if sizes && sizes_attribute(c.o, e).is_none() { return .Some(.MissingSizesBuffer) }
+    for i in 0..c.m.globals.len() {
+        if c.i.global_uses[i] == 0 { continue }
+        let v = c.m.globals[i]
+        match v.space {
+            .Uniform | .Storage { .. } | .Handle => {
+                let .Some(b) = v.binding else { return .Some(.MissingBinding(if v.name is .Some(n) { n.clone() } else { "" })) }
+                let .Some(t) = target_of(c.o, e, b) else { return .Some(.MissingBindTarget(b)) }
+                let there = match c.m.types.inner(v.ty) {
+                    .Image { class: .External, .. } => t.external_texture.is_some()
+                    .Image { .. } => t.texture.is_some()
+                    .Sampler { .. } => t.sampler.is_some()
+                    _ => t.buffer.is_some()
+                }
+                if !there { return .Some(.MissingBindTarget(b)) }
+            }
+            .Immediate => if immediates_attribute(c.o, e).is_none() { return .Some(.MissingImmediateData) }
+            .RayPayload | .IncomingRayPayload => fail unreachable("Metal has no ray tracing pipelines")
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Writes entry point `index`. Answers its name, or why it is left out.
+priv fn put_entry_point(mut w: Writer, mut p: Pulling, c: Ctx, index: u64) -> Result<str, EntryPointError> fails { Error } {
+    let e = c.m.entry_points[index]
+    put_helpers(mut w, c)?
+    let (stage, input, output) = match e.stage {
+        .Vertex => ("vertex ", Side.VertexInput, Side.VertexOutput)
+        .Fragment => ("fragment ", Side.FragmentInput, Side.FragmentOutput)
+        .Compute => ("kernel ", Side.Uniform, Side.Uniform)
+        .Task => ("", Side.Uniform, Side.Uniform)
+        .Mesh => ("", Side.Uniform, Side.MeshOutput)
+        _ => fail unreachable("Metal has no ray tracing pipelines")
+    }
+    let a = Assembly { pulls: e.stage is .Vertex && c.p.vertex_pulling_transform && !c.p.vertex_buffer_mappings.is_empty() }
+    let sizes = a.pulls
+    for i in 0..c.m.globals.len() { if c.i.global_uses[i] != 0 && needs_size(c.m.types, c.m.globals[i].ty) { sizes = true } }
+    if missing_binding(c, e, sizes)? is .Some(why) { return .Err(why) }
+    let name = w.names.entry_points[index].name.clone()
+    w.out.push("\n")
+    gather_inputs(mut w, mut a, c)
+    let input_struct = w.namer.call("${name}Input")
+    a.varyings = w.namer.call("varyings")
+    put_varyings(mut w, mut a, mut p, c, input_struct, input)?
+    let output_struct = w.namer.call("${name}Output")
+    let member = w.namer.call("member")
+    let result = put_result_type(mut w, c, e, output_struct, member, output)?
+    let mesh: Option<MeshNames> = if e.mesh_info is .Some(i) { .Some(put_mesh_types(mut w, c, i, name)?) } else { .None }
+    if a.pulls {
+        for k in 0..p.buffers.len() { w.out.push("struct ${p.buffers[k].ty} { metal::uchar data[${c.p.vertex_buffer_mappings[k].stride}]; };\n") }
+    }
+    let nested = e.stage is .Task | .Mesh
+    let inner_name = if nested { w.namer.call("_$name") } else { name.clone() }
+    if e.stage is .Compute && !older(c, 2, 1) {
+        w.out.push("[[max_total_threads_per_threadgroup(${e.workgroup_size.x * e.workgroup_size.y * e.workgroup_size.z})]] ")
+    }
+    if e.stage is .Fragment && e.early_depth_test is .Some(.Force) {
+        if older(c, 1, 2) { fail .UnsupportedAttribute("early_fragment_tests") }
+        w.out.push("[[early_fragment_tests]] ")
+    }
+    w.out.push("$stage$result $inner_name(\n")
+    if a.has_varyings { a.parameters.push(Parameter { ty: input_struct, name: a.varyings.clone(), attribute: " [[stage_in]]" }) }
+    add_built_ins(w, mut a, c, input)?
+    let zeros = needs_zeros(c, e)
+    if a.local_index.is_none() && (zeros || nested) {
+        a.parameters.push(Parameter { ty: "uint", name: "__local_invocation_index", attribute: " [[thread_index_in_threadgroup]]" })
+    }
+    for i in 0..c.m.globals.len() { if c.i.global_uses[i] != 0 && !(c.m.globals[i].space is .Private) { add_variable(w, mut a, c, e, i)? } }
+    if a.pulls { add_vertex_buffers(mut a, c, p) }
+    if sizes {
+        let .Some(slot) = sizes_attribute(c.o, e) else { fail unreachable("no slot for the sizes of buffers") }
+        let attribute = ""
+        put_attribute(mut attribute, c.o, slot)?
+        a.parameters.push(Parameter { ty: "constant _mslBufferSizes&", name: "_buffer_sizes", attribute })
+    }
+    put_parameters(mut w, c, a.parameters, !nested)?
+    if e.stage is .Mesh { put_group_parameters(mut w, c, a.parameters.is_empty())? }
+    w.out.push(") {\n")
+    if a.pulls { put_pulls(mut w, c, p, a.vertex_id ?? p.vertex_id, a.instance_id ?? p.instance_id)? }
+    put_resources(mut w, c, e)?
+    if zeros { put_zeroing(mut w, c, e, a.local_index ?? "__local_invocation_index")? }
+    put_arguments(mut w, a, c)?
+    w.result_struct = if e.stage is .Task { .None } else { .Some(output_struct) }
+    put_body(mut w, c)?
+    w.result_struct = .None
+    w.out.push(if index + 1 != c.m.entry_points.len() { "}\n\n" } else { "}\n" })
+    if nested { put_wrapper(mut w, c, e, a, mesh, inner_name, name)? }
+    .Ok(name)
+}
+
+/// Whether an argument of `f` is a struct with varyings.
+priv fn has_varying_members(m: bnaga.Module, f: bnaga.Function) -> bool {
+    for a in f.arguments {
+        let .Struct { members, .. } = m.types.inner(a.ty) else { continue }
+        for k in 0..members.len { if m.types.member(members, k).binding is .Some(.Location { .. }) { return true } }
+    }
+    false
+}
+
+/// What names the varyings of each entry point, which clash with the module's names but not with
+/// those the writer makes up. `namer` has just made `names`. Of [[PREFIXES]], naga has this one avoid
+/// the first alone, so it is only different when a name begins with another.
+priv fn varyings_namer(m: bnaga.Module, names: bnaga.back.Names, namer: bnaga.back.Namer) -> Option<bnaga.back.Namer> {
+    let needed = false
+    for e in m.entry_points { if has_varying_members(m, e.function) { needed = true } }
+    if !needed { return .None }
+    let differs = avoids_prefix(names.types) || avoids_prefix(names.members) || avoids_prefix(names.globals) || avoids_prefix(names.constants)
+        || avoids_prefix(names.overrides)
+    for f in names.functions { if f.name.starts_with("gen_") || avoids_prefix(f.arguments) || avoids_prefix(f.locals) { differs = true } }
+    for f in names.entry_points { if f.name.starts_with("gen_") || avoids_prefix(f.arguments) || avoids_prefix(f.locals) { differs = true } }
+    if !differs { return .Some(namer.clone()) }
+    let n = bnaga.back.Namer.new(.Metal, [PREFIXES[0].clone()])
+    let _ = n.name_module(m)
+    .Some(n)
+}
+
+/// Whether any of `names` was changed because of how it began.
+priv fn avoids_prefix(names: [str]) -> bool {
+    for n in names { if n.starts_with("gen_") { return true } }
+    false
+}
+
+/// Lists the arguments with structs taken apart, and names their members.
+priv fn gather_inputs(mut w: Writer, mut a: Assembly, c: Ctx) {
+    // Varyings are members of a struct, so their names only have to differ from each other.
+    let varyings = bnaga.back.Namer.plain()
+    if !a.pulls && has_varying_members(c.m, c.f) && w.varyings is .Some(n) { varyings = n.clone() }
+    for i in 0..c.f.arguments.len() {
+        let arg = c.f.arguments[i]
+        let .Struct { members, .. } = c.m.types.inner(arg.ty) else {
+            a.inputs.push(Input { index: i, member: false, ty: arg.ty, binding: arg.binding })
+            continue
+        }
+        for k in 0..members.len {
+            let index = (members.start + k).to_u64()
+            let f = c.m.types.members[index]
+            a.inputs.push(Input { index, member: true, ty: f.ty, binding: f.binding })
+            let label = w.names.members[index].clone()
+            let name = if f.binding is .Some(.Location { .. }) && !a.pulls { varyings.call(label) } else { w.namer.call(label) }
+            let _ = a.member_names.insert(index, name)
+        }
+    }
+}
+
+/// The struct with the varyings, or, with vertex pulling, what to look for in the buffers.
+priv fn put_varyings(mut w: Writer, mut a: Assembly, mut p: Pulling, c: Ctx, name: str, side: Side) fails { Error } {
+    if a.inputs.is_empty() { return }
+    if !a.pulls { w.out.push("struct $name {\n") }
+    for i in a.inputs {
+        let .Some(b) = i.binding else { continue }
+        let attribute = local_attribute(c.o, b, side)?
+        if b is .BuiltIn(x) && !(x is .Barycentric { .. }) { continue }
+        let label = input_name(w, c, a, i)
+        if a.pulls {
+            let .Location { location, .. } = b else { continue }
+            let ty = ""
+            put_type(mut ty, w.names, c.m, i.ty)?
+            let inner = c.m.types.inner(i.ty)
+            let .Some(scalar) = inner.scalar() else { fail unreachable("a vertex attribute that is not made of numbers") }
+            let size: Option<bnaga.VectorSize> = if inner is .Vector { size: n, .. } { .Some(n) } else { .None }
+            p.wanted.retain { want => want.location != location }
+            p.wanted.push(Wanted { location, ty, value: Shape { size, scalar }, name: label })
+            continue
+        }
+        a.has_varyings = true
+        w.out.push("    ")
+        if attribute is .Varying { location, how: .PerVertex } {
+            if older(c, 4, 0) { fail .PerVertexNotSupported }
+            let element = if c.m.types.inner(i.ty) is .Array { base, .. } { base } else { i.ty }
+            w.out.push("metal::vertex_value<")
+            put_type(mut w.out, w.names, c.m, element)?
+            w.out.push("> $label [[user(${if c.o.spirv_cross_compatibility { "locn" } else { "loc" }}$location)]]")
+        } else {
+            put_type(mut w.out, w.names, c.m, i.ty)?
+            w.out.push(" ")
+            w.out.push(label)
+            put_attribute(mut w.out, c.o, attribute)?
+        }
+        w.out.push(";\n")
+    }
+    if !a.pulls { w.out.push("};\n") }
+}
+
+/// The struct an entry point returns, unless it returns nothing or a number of mesh workgroups.
+/// Answers the return type.
+priv fn put_result_type(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, name: str, member: str, side: Side) -> str fails { Error } {
+    let .Some(r) = c.f.result else { return "void" }
+    if e.stage is .Task { return "metal::uint3" }
+    if returns_dropped_depth(c.m, e) { return "void" }
+    w.out.push("struct $name {\n")
+    let point_size = false
+    if c.m.types.inner(r.ty) is .Struct { members, .. } {
+        for i in 0..members.len {
+            let f = c.m.types.member(members, i)
+            let label = w.names.member(members, i).to_owned()
+            if put_output(mut w, c, e, label, f.ty, f.binding, side)? { point_size = true }
+        }
+    } else { point_size = put_output(mut w, c, e, member, r.ty, r.binding, side)? }
+    if c.p.allow_and_force_point_size && e.stage is .Vertex && !point_size { w.out.push("    float _point_size [[point_size]];\n") }
+    w.out.push("};\n")
+    name.clone()
+}
+
+/// One member of that struct. Answers whether it is the size of points.
+priv fn put_output(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, name: str, ty: bnaga.TypeId, binding: Option<bnaga.Binding>, side: Side) -> bool fails { Error } {
+    let .Some(b) = binding else { fail not_valid("Expected binding, got None") }
+    let point_size = b is .BuiltIn(.PointSize)
+    if point_size && !c.p.allow_and_force_point_size || drops_depth(e) && is_frag_depth(binding) { return point_size }
+    let attribute = local_attribute(c.o, b, side)?
+    if attribute is .BuiltIn(.FragDepth) && e.early_depth_test is .Some(.Allow { conservative }) { attribute = .Depth(conservative) }
+    put_member(mut w, c, name, ty, attribute)?
+    point_size
+}
+
+/// A member with an attribute. Arrays are bare here, not in structs.
+priv fn put_member(mut w: Writer, c: Ctx, name: str, ty: bnaga.TypeId, a: Attribute) fails { Error } {
+    w.out.push("    ")
+    put_inner(mut w.out, w.names, c.m, ty, 0)?
+    w.out.push(" ")
+    w.out.push(name)
+    put_attribute(mut w.out, c.o, a)?
+    if c.m.types.inner(ty) is .Array { size: .Constant(n), .. } { w.out.push(" [$n]") }
+    w.out.push(";\n")
+}
+
+/// Parameters for the values that the pipeline supplies. Barycentric coordinates are varyings.
+priv fn add_built_ins(w: Writer, mut a: Assembly, c: Ctx, side: Side) fails { Error } {
+    for i in a.inputs {
+        let .Some(b) = i.binding else { continue }
+        let .BuiltIn(x) = b else { continue }
+        if x is .Barycentric { .. } { continue }
+        let name = input_name(w, c, a, i)
+        match x {
+            .LocalInvocationIndex => a.local_index = .Some(name.clone())
+            .VertexIndex => a.vertex_id = .Some(name.clone())
+            .InstanceIndex => a.instance_id = .Some(name.clone())
+            _ => {}
+        }
+        let ty = ""
+        put_type(mut ty, w.names, c.m, i.ty)?
+        let attribute = ""
+        put_attribute(mut attribute, c.o, local_attribute(c.o, b, side)?)?
+        a.parameters.push(Parameter { ty, name, attribute })
+    }
+}
+
+/// A parameter for variable `i` of the module, or five for an external texture.
+priv fn add_variable(w: Writer, mut a: Assembly, c: Ctx, e: bnaga.EntryPoint, i: u64) fails { Error } {
+    let v = c.m.globals[i]
+    let inner = c.m.types.inner(v.ty)
+    check_variable(c, e, v, inner)?
+    let slot: Option<Attribute> = match v.space {
+        .Immediate => immediates_attribute(c.o, e)
+        .WorkGroup => .None
+        .TaskPayload => .Some(.Payload)
+        _ => {
+            let .Some(b) = v.binding else { fail unreachable("a resource without a binding") }
+            resource_attribute(c.o, e, b)
+        }
+    }
+    if slot is .Some(s) && inline_sampler(c.o, s)? is .Some(_) { return }
+    if inner.is_external_image() {
+        let target: Option<ExternalTextureTarget> = if slot is .Some(.Resource(t)) { t.external_texture } else { .None }
+        let .Some(names) = w.names.external_globals.lookup(i.to_u32()) else { fail unreachable("an external texture without names") }
+        let .Some(params) = c.m.special.external_texture_params else { fail unreachable("an external texture without its parameters") }
+        for k in 0..3u64 {
+            let attribute = if target is .Some(t) { " [[texture(${t.planes[k]})]]" } else { "" }
+            a.parameters.push(Parameter { ty: "metal::texture2d<float, metal::access::sample>", name: names[k].clone(), attribute })
+        }
+        let attribute = if target is .Some(t) { " [[buffer(${t.params})]]" } else { "" }
+        a.parameters.push(Parameter { ty: "constant ${w.names.ty(params)}&", name: names[3].clone(), attribute })
+        return
+    }
+    // The function that wraps a mesh shader declares these.
+    if v.space is .WorkGroup && e.stage is .Mesh { return }
+    let ty = ""
+    put_variable_type(mut ty, w.names, c.m, i, c.i.global_uses[i], true)?
+    let attribute = ""
+    if slot is .Some(s) { put_attribute(mut attribute, c.o, s)? }
+    a.parameters.push(Parameter { ty, name: w.names.globals[i].clone(), attribute, init: v.init })
+}
+
+/// Fails if the version of Metal does not let an entry point take the variable.
+priv fn check_variable(c: Ctx, e: bnaga.EntryPoint, v: bnaga.GlobalVariable, inner: bnaga.TypeInner) fails { Error } {
+    let both = bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE
+    if older(c, 1, 2) {
+        if v.space is .Storage { access } && access & bnaga.ACCESS_STORE != 0 && e.stage is .Fragment { fail .UnsupportedWritableStorageBuffer }
+        if v.space is .Handle && inner is .Image { class: .Storage { access, .. }, .. } {
+            if access & bnaga.ACCESS_STORE != 0 && e.stage is .Vertex | .Fragment { fail .UnsupportedWritableStorageTexture(e.stage) }
+            if access & both == both { fail .UnsupportedRWStorageTexture }
+        }
+    }
+    if !(v.space is .Handle) { return }
+    let .BindingArray { base, .. } = inner else { return }
+    let (what, major) = match c.m.types.inner(base) {
+        .Sampler { .. } => ("samplers", 2u8)
+        .Image { class: .External, .. } => fail .UnsupportedArrayOf("external textures")
+        .Image { class: .Storage { access, .. }, .. } => {
+            if access == bnaga.ACCESS_LOAD { ("textures", 2u8) } else if access == bnaga.ACCESS_STORE { ("write-only textures", 2u8) } else { ("read-write textures", 3u8) }
+        }
+        .Image { .. } => ("textures", 2u8)
+        _ => fail .UnsupportedArrayOfType(base)
+    }
+    if older(c, major, 0) { fail .UnsupportedArrayOf(what) }
+}
+
+priv fn add_vertex_buffers(mut a: Assembly, c: Ctx, p: Pulling) {
+    if p.needs_vertex_id && a.vertex_id.is_none() { a.parameters.push(Parameter { ty: "uint", name: p.vertex_id.clone(), attribute: " [[vertex_id]]" }) }
+    if p.needs_instance_id && a.instance_id.is_none() {
+        a.parameters.push(Parameter { ty: "uint", name: p.instance_id.clone(), attribute: " [[instance_id]]" })
+    }
+    for k in 0..p.buffers.len() {
+        let b = p.buffers[k]
+        a.parameters.push(Parameter { ty: "const device ${b.ty}*", name: b.parameter.clone(), attribute: " [[buffer(${c.p.vertex_buffer_mappings[k].id})]]" })
+    }
+}
+
+/// One parameter per line. `outermost` functions are the ones Metal gives attributes a meaning in.
+priv fn put_parameters(mut w: Writer, c: Ctx, list: Vec<Parameter>, outermost: bool) fails { Error } {
+    for i in 0..list.len() {
+        let p = list[i]
+        w.out.push(if i == 0 { "  " } else { ", " })
+        w.out.push(p.ty)
+        w.out.push(" ")
+        w.out.push(p.name)
+        if outermost { put_parameter_end(mut w, c, p)? }
+        w.out.push("\n")
+    }
+}
+
+priv fn put_parameter_end(mut w: Writer, c: Ctx, p: Parameter) fails { Error } {
+    w.out.push(p.attribute)
+    if p.init is .Some(e) {
+        w.out.push(" = ")
+        put_const(mut w, c, e)?
+    }
+}
+
+/// Declares what an entry point has instead of parameters: private variables, samplers written into
+/// the shader, and external textures put together.
+priv fn put_resources(mut w: Writer, c: Ctx, e: bnaga.EntryPoint) fails { Error } {
+    for i in 0..c.m.globals.len() {
+        if c.i.global_uses[i] == 0 { continue }
+        let v = c.m.globals[i]
+        if v.space is .Private {
+            w.out.push("    ")
+            put_variable_type(mut w.out, w.names, c.m, i, c.i.global_uses[i], false)?
+            w.out.push(" ${w.names.globals[i]} = ")
+            if v.init is .Some(x) { put_const(mut w, c, x)? } else { w.out.push("{}") }
+            w.out.push(";\n")
+            continue
+        }
+        let .Some(b) = v.binding else { continue }
+        let .Some(slot) = resource_attribute(c.o, e, b) else { fail unreachable("a resource without a slot") }
+        let name = w.names.globals[i].clone()
+        if inline_sampler(c.o, slot)? is .Some(s) { put_inline_sampler(mut w, s, name, c.o.lang_version) } else if c.m.types.inner(v.ty).is_external_image() {
+            let .Some(parts) = w.names.external_globals.lookup(i.to_u32()) else { fail unreachable("an external texture without names") }
+            w.out.push("    const NagaExternalTextureWrapper $name {\n")
+            for k in 0..3u64 { w.out.push("        .plane$k = ${parts[k]},\n") }
+            w.out.push("        .params = ${parts[3]},\n    };\n")
+        }
+    }
+}
+
+/// The arguments as the shader declares them, from the parameters.
+priv fn put_arguments(mut w: Writer, a: Assembly, c: Ctx) fails { Error } {
+    for i in 0..c.f.arguments.len() {
+        let arg = c.f.arguments[i]
+        let name = w.names.of(c.owner).arguments[i].clone()
+        if c.m.types.inner(arg.ty) is .Struct { members, .. } {
+            w.out.push("    const ${w.names.ty(arg.ty)} $name = { ")
+            for k in 0..members.len {
+                if k > 0 { w.out.push(", ") }
+                let index = (members.start + k).to_u64()
+                if w.pads[index] > 0 { w.out.push("{}, ") }
+                match c.m.types.members[index].binding {
+                    // naga names the argument here rather than the member.
+                    .Some(.Location { interpolation: .Some(.PerVertex), .. }) => {
+                        w.out.push("    ")
+                        put_each_vertex(mut w, "${a.varyings}.$name")
+                        w.out.push("\n")
+                        continue
+                    }
+                    .Some(.Location { .. }) if a.has_varyings => {
+                        w.out.push(a.varyings)
+                        w.out.push(".")
+                    }
+                    _ => {}
+                }
+                w.out.push(a.member_names.lookup(index) ?? "")
+            }
+            w.out.push(" };\n")
+            continue
+        }
+        match arg.binding {
+            .Some(.Location { interpolation: .Some(.PerVertex), .. }) => {
+                w.out.push("    const ")
+                put_type(mut w.out, w.names, c.m, arg.ty)?
+                w.out.push(" $name = ")
+                put_each_vertex(mut w, "${a.varyings}.$name")
+                w.out.push(";\n")
+            }
+            .Some(.Location { .. }) | .Some(.BuiltIn(.Barycentric { .. })) if a.has_varyings => w.out.push("    const auto $name = ${a.varyings}.$name;\n")
+            _ => {}
+        }
+    }
+}
+
+/// The value of a varying at each vertex of the triangle.
+priv fn put_each_vertex(mut w: Writer, varying: str) {
+    w.out.push("{ $varying.get(metal::vertex_index::first), $varying.get(metal::vertex_index::second), $varying.get(metal::vertex_index::third) }")
+}
+
+/// `return`, from an entry point with its value moved into the struct that Metal reads attributes from.
+priv fn put_return(mut w: Writer, c: Ctx, e: bnaga.ExprId, level: u32) fails { Error } {
+    indent(mut w.out, level)
+    let entry: Option<view bnaga.EntryPoint> = if c.owner is .Entry(i) { .Some(c.m.entry_points[i.to_u64()]) } else { .None }
+    if entry is .Some(p) && returns_dropped_depth(c.m, p) { return w.out.push("return;\n") }
+    let plain = w.result_struct.is_none()
+    if entry is .Some(p) && c.f.result is .Some(r) && !plain {
+        put_output_values(mut w, c, p, e, r.ty, level)?
+    } else { put_around(mut w, c, "return ", e, ";\n")? }
+}
+
+priv fn put_output_values(mut w: Writer, c: Ctx, p: bnaga.EntryPoint, e: bnaga.ExprId, ty: bnaga.TypeId, level: u32) fails { Error } {
+    let name = w.result_struct ?? ""
+    let point_size = false
+    if c.m.types.inner(ty) is .Struct { members, .. } {
+        let value = w.namer.call("_tmp")
+        put_around(mut w, c, "const auto $value = ", e, ";\n")?
+        indent(mut w.out, level)
+        w.out.push("return $name {")
+        let first = true
+        for i in 0..members.len {
+            let f = c.m.types.member(members, i)
+            if f.binding is .Some(.BuiltIn(.PointSize)) {
+                point_size = true
+                if !c.p.allow_and_force_point_size { continue }
+            }
+            if drops_depth(p) && is_frag_depth(f.binding) { continue }
+            w.out.push(if first { " " } else { ", " })
+            first = false
+            let part = "$value.${w.names.member(members, i)}"
+            if c.m.types.inner(f.ty) is .Array { size: .Constant(n), .. } {
+                w.out.push("{")
+                for k in 0..n { w.out.push("${if k > 0 { "," } else { "" }}$part.inner[$k]") }
+                w.out.push("}")
+            } else { w.out.push(part) }
+        }
+    } else { put_around(mut w, c, "return $name { ", e, "")? }
+    if c.p.allow_and_force_point_size && p.stage is .Vertex && !point_size { w.out.push(", 1.0") }
+    w.out.push(" };\n")
+}

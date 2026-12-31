@@ -1,0 +1,135 @@
+/// Where recorded commands go to run.
+namespace bgpu_hal
+
+/// The queue of a device. Any thread may submit. `Queue.close` it when the GPU has finished everything it was given.
+pub linear struct Queue {
+    priv backend: Backend
+    priv noop: Vec<bgpu_hal.noop.Queue>
+    priv vulkan: Vec<bgpu_hal.vulkan.Queue>
+    priv dx12: Vec<bgpu_hal.dx12.Queue>
+    priv gles: Vec<bgpu_hal.gles.Queue>
+    priv metal: Vec<bgpu_hal.metal.Queue>
+    priv web: Vec<bgpu_hal.web.Queue>
+}
+
+fn Queue.from_noop(move q: bgpu_hal.noop.Queue) -> Queue {
+    let one: Vec<bgpu_hal.noop.Queue> = Vec.new_linear()
+    one.push_linear(move q)
+    Queue { backend: .Noop, noop: move one, vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Queue.from_vulkan(move q: bgpu_hal.vulkan.Queue) -> Queue {
+    let one: Vec<bgpu_hal.vulkan.Queue> = Vec.new_linear()
+    one.push_linear(move q)
+    Queue { backend: .Vulkan, noop: Vec.new_linear(), vulkan: move one, dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Queue.from_dx12(move q: bgpu_hal.dx12.Queue) -> Queue {
+    let one: Vec<bgpu_hal.dx12.Queue> = Vec.new_linear()
+    one.push_linear(move q)
+    Queue { backend: .Dx12, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: move one, gles: Vec.new_linear(), metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Queue.from_gles(move q: bgpu_hal.gles.Queue) -> Queue {
+    let one: Vec<bgpu_hal.gles.Queue> = Vec.new_linear()
+    one.push_linear(move q)
+    Queue { backend: .Gles, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: move one, metal: Vec.new_linear(), web: Vec.new_linear() }
+}
+
+fn Queue.from_metal(move q: bgpu_hal.metal.Queue) -> Queue {
+    let one: Vec<bgpu_hal.metal.Queue> = Vec.new_linear()
+    one.push_linear(move q)
+    Queue { backend: .Metal, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: move one, web: Vec.new_linear() }
+}
+
+fn Queue.from_web(move q: bgpu_hal.web.Queue) -> Queue {
+    let one: Vec<bgpu_hal.web.Queue> = Vec.new_linear()
+    one.push_linear(move q)
+    Queue { backend: .Web, noop: Vec.new_linear(), vulkan: Vec.new_linear(), dx12: Vec.new_linear(), gles: Vec.new_linear(), metal: Vec.new_linear(), web: move one }
+}
+
+/// The queue of the Vulkan back end, which `q` must be of.
+fn Queue.as_vulkan(q: Queue) -> view bgpu_hal.vulkan.Queue { q.vulkan[0] }
+
+pub fn Queue.close(move q: Queue) needs { Gpu } {
+    let Queue { noop: n, vulkan: v, dx12: x, gles: g, metal: m, web: b, .. } = move q
+    n.drain_with(|move x: bgpu_hal.noop.Queue| { bgpu_hal.noop.Queue.close(move x) })
+    v.drain_with(|move x: bgpu_hal.vulkan.Queue| { bgpu_hal.vulkan.Queue.close(move x) })
+    x.drain_with(|move x: bgpu_hal.dx12.Queue| { bgpu_hal.dx12.Queue.close(move x) })
+    g.drain_with(|move x: bgpu_hal.gles.Queue| { bgpu_hal.gles.Queue.close(move x) })
+    m.drain_with(|move x: bgpu_hal.metal.Queue| { bgpu_hal.metal.Queue.close(move x) })
+    b.drain_with(|move x: bgpu_hal.web.Queue| { bgpu_hal.web.Queue.close(move x) })
+}
+
+pub fn Queue.backend(q: Queue) -> Backend { q.backend }
+
+/// WebGPU copies the slice before returning. The caller has validated this write and ruled out
+/// earlier copies to the same buffer that have not yet been submitted.
+pub fn Queue.web_write_buffer(q: Queue, buffer: Buffer, offset: u64, data: [u8]) needs { Gpu } {
+    if std.os.target() is .Wasm { bgpu_hal.web.Js.upload(q.web[0].device, buffer.raw.to_u32(), offset.to_f64(), data) }
+}
+
+/// Runs `command_buffers` in order, and sets `fence` to `value` when they are done.
+///
+/// What each buffer writes, the next ones see, and so do later submissions. Submissions from threads that do not agree
+/// on an order must use different fences.
+///
+/// - The command buffers must come from encoders of this queue's device, and they, their encoders and all they use must
+///   live until the GPU has finished.
+/// - `surface_textures` must name every surface texture they write, once each, and each needs a surface configured for
+///   this device.
+/// - Submissions that name one surface texture must all use the same fence.
+/// - `value` must be greater than any this fence was given before.
+pub fn Queue.submit(q: Queue, command_buffers: [CommandBuffer], surface_textures: [SurfaceTexture], fence: Fence, value: u64) needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if q.backend is .Web { q.web[0].submit(command_buffers, surface_textures, fence, value) } else { q.noop[0].submit(command_buffers, fence, value) } }
+    match q.backend {
+        .Noop | .Web => q.noop[0].submit(command_buffers, fence, value),
+        .Vulkan => q.vulkan[0].submit(command_buffers, surface_textures, fence, value)?,
+        .Dx12 => q.dx12[0].submit(command_buffers, fence, value)?,
+        .Gles => q.gles[0].submit(command_buffers, fence, value)?,
+        .Metal => q.metal[0].submit(command_buffers, fence, value)?,
+    }
+}
+
+/// Shows an acquired texture and gives it back to its surface.
+///
+/// `damage_rects` says what changed since the last one; none means everything.
+///
+/// - The texture must be in the `PRESENT` state, which a submission that names it leaves it in.
+/// - Commands that write it must have been submitted, though they need not have finished.
+/// - No other operation on this queue, nor `configure` or `unconfigure` of a surface of its device, may run meanwhile.
+/// - Each rectangle must have an area and lie within the surface.
+pub fn Queue.present(q: Queue, surface: Surface, texture: SurfaceTexture, damage_rects: [bgpu_types.Rect]) needs { Gpu, std.Log } fails { SurfaceError } {
+    if std.os.target() is .Wasm { return if q.backend is .Web { q.web[0].present() } else { () } }
+    match q.backend {
+        .Noop | .Web => (),
+        .Vulkan => q.vulkan[0].present(surface.vulkan[0], texture, damage_rects)?,
+        .Dx12 => surface.dx12[0].present()?,
+        .Gles => surface.gles[0].present(q.gles[0].common, damage_rects)?,
+        .Metal => surface.metal[0].present(q.metal[0]),
+    }
+}
+
+/// Blocks until the GPU has done everything this queue was given. Nothing else may use the queue meanwhile.
+pub fn Queue.wait_for_idle(q: Queue) needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if q.backend is .Web { q.web[0].wait_for_idle() } else { () } }
+    match q.backend {
+        .Noop | .Web => (),
+        .Vulkan => q.vulkan[0].wait_for_idle()?,
+        .Dx12 => q.dx12[0].wait_for_idle()?,
+        .Gles => q.gles[0].wait_for_idle(),
+        .Metal => q.metal[0].wait_for_idle(),
+    }
+}
+
+/// The nanoseconds in one unit of a timestamp query.
+pub fn Queue.get_timestamp_period(q: Queue) -> f32 {
+    if std.os.target() is .Wasm { return 1.0 }
+    match q.backend {
+        .Noop | .Web => 1.0,
+        .Vulkan => q.vulkan[0].get_timestamp_period(),
+        .Dx12 => q.dx12[0].timestamp_period,
+        .Gles => 1.0,
+        .Metal => q.metal[0].timestamp_period(),
+    }
+}

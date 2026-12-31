@@ -1,0 +1,85 @@
+/// Checks on the targets of render pipelines, as far as they need no shader.
+namespace bgpu_core
+
+/// What the color targets ask of the shaders.
+@derive(Copy) struct TargetNeeds { dual_source_blending: bool = false, is_specified: bool = false }
+
+/// The error of WebGPU's `INDEPENDENT_BLEND` if targets blend or write in different ways.
+fn check_independent_blend(s: State, targets: [Option<bgpu_types.ColorTargetState>]) fails { CreatePipelineError } {
+    let first: Option<bgpu_types.ColorTargetState> = .None
+    for i in 0..targets.len() {
+        let .Some(t) = targets[i] else { continue }
+        let .Some(f) = first else {
+            first = .Some(t)
+            continue
+        }
+        if t.write_mask != f.write_mask || t.blend != f.blend { return s.require_downlevel(bgpu_types.DownlevelFlags.INDEPENDENT_BLEND)? }
+    }
+}
+
+fn check_targets(s: State, targets: [Option<bgpu_types.ColorTargetState>], samples: u32) -> TargetNeeds needs { bgpu_hal.Gpu } fails { CreatePipelineError } {
+    let out = TargetNeeds {}
+    let formats: Vec<bgpu_types.TextureFormat> = []
+    for i in 0..targets.len() {
+        let .Some(t) = targets[i] else { continue }
+        out.is_specified = true
+        formats.push(t.format)
+        let target = i.to_u32()
+        check_target(s, target, t, samples)?
+        let .Some(blend) = t.blend else { continue }
+        for c in [blend.color, blend.alpha] {
+            for factor in [c.src_factor, c.dst_factor] {
+                if factor.uses_second_blend_source() {
+                    s.require(bgpu_types.Features.DUAL_SOURCE_BLENDING)?
+                    if i != 0 { fail bad_target(target, .BlendFactorOnUnsupportedTarget { factor, target }) }
+                    out.dual_source_blending = true
+                }
+                if c.operation is .Min | .Max && !(factor is .One) { fail bad_target(target, .InvalidMinMaxBlendFactor { factor, target }) }
+            }
+        }
+    }
+    if out.dual_source_blending && targets.len() > 1 { fail CreatePipelineError.Render(.DualSourceBlendingWithMultipleColorTargets { count: targets.len() }) }
+    try { check_color_attachment_bytes_per_sample(formats, s.facts.limits.max_color_attachment_bytes_per_sample)? } catch { e => fail CreatePipelineError.Render(.ColorAttachment(e)) }
+    out
+}
+
+priv fn bad_target(i: u32, move e: ColorStateError) -> CreatePipelineError { CreatePipelineError.Render(.ColorState(i.to_u8(), move e)) }
+
+/// What a color target has without looking at how it blends.
+priv fn check_target(s: State, i: u32, t: bgpu_types.ColorTargetState, samples: u32) needs { bgpu_hal.Gpu } fails { CreatePipelineError } {
+    if t.write_mask & ~bgpu_types.ColorWrites.ALL_BITS != 0 { fail bad_target(i, .InvalidWriteMask(t.write_mask)) }
+    let f = try { s.describe_format(t.format)? } catch { e => fail CreatePipelineError.MissingFeatures(e) }
+    if f.allowed_usages & bgpu_types.TextureUsages.RENDER_ATTACHMENT == 0 { fail bad_target(i, .FormatNotRenderable(t.format)) }
+    if t.blend.is_some() && f.flags & bgpu_types.TextureFormatFeatureFlags.BLENDABLE == 0 { fail bad_target(i, .FormatNotBlendable(t.format)) }
+    if bgpu_hal.FormatAspects.of(t.format) & bgpu_hal.FormatAspects.COLOR == 0 { fail bad_target(i, .FormatNotColor(t.format)) }
+    if samples > 1 && !bgpu_types.TextureFormatFeatureFlags.sample_count_supported(f.flags, samples) {
+        let (guaranteed, supported) = s.sample_counts(t.format)
+        fail bad_target(i, .InvalidSampleCount { count: samples, format: t.format, guaranteed, supported })
+    }
+}
+
+/// <https://gpuweb.github.io/gpuweb/#abstract-opdef-validating-gpudepthstencilstate>. It answers whether there is depth.
+fn check_depth_stencil(s: State, d: bgpu_types.DepthStencilState, topology: bgpu_types.PrimitiveTopology, samples: u32) -> bool needs { bgpu_hal.Gpu } fails { CreatePipelineError } {
+    let format = d.format
+    if !format.is_depth_stencil_format() { fail bad_depth(.FormatNotDepthOrStencil(format)) }
+    let f = try { s.describe_format(format)? } catch { e => fail CreatePipelineError.MissingFeatures(e) }
+    if f.allowed_usages & bgpu_types.TextureUsages.RENDER_ATTACHMENT == 0 { fail bad_depth(.FormatNotRenderable(format)) }
+    let aspects = bgpu_hal.FormatAspects.of(format)
+    let has_depth = aspects & bgpu_hal.FormatAspects.DEPTH != 0
+    if !has_depth && d.is_depth_enabled() { fail bad_depth(.FormatNotDepth(format)) }
+    if has_depth {
+        let .Some(writes) = d.depth_write_enabled else { fail bad_depth(.MissingDepthWriteEnabled(format)) }
+        let compares = writes || !(d.stencil.front.depth_fail_op is .Keep) || !(d.stencil.back.depth_fail_op is .Keep)
+        if compares && d.depth_compare.is_none() { fail bad_depth(.MissingDepthCompare(format)) }
+    }
+    if d.stencil.is_enabled() && aspects & bgpu_hal.FormatAspects.STENCIL == 0 { fail bad_depth(.FormatNotStencil(format)) }
+    if samples > 1 && !bgpu_types.TextureFormatFeatureFlags.sample_count_supported(f.flags, samples) {
+        let (guaranteed, supported) = s.sample_counts(format)
+        fail bad_depth(.InvalidSampleCount(samples, format, guaranteed, supported))
+    }
+    if d.bias.clamp != 0.0 { s.require_downlevel(bgpu_types.DownlevelFlags.DEPTH_BIAS_CLAMP)? }
+    if (d.bias.is_enabled() || d.bias.clamp != 0.0) && !topology.is_triangles() { fail bad_depth(.DepthBiasWithIncompatibleTopology(topology)) }
+    has_depth
+}
+
+priv fn bad_depth(move e: DepthStencilStateError) -> CreatePipelineError { CreatePipelineError.Render(.DepthStencilState(move e)) }

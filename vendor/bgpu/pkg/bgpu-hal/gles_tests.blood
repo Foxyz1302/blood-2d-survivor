@@ -1,0 +1,205 @@
+/// Tests of the OpenGL back end that need no OpenGL.
+namespace bgpu_hal.gles
+
+priv fn is_version(got: Option<(u32, u32)>, major: u32, minor: u32) -> bool { if got is .Some((a, b)) { a == major && b == minor } else { false } }
+
+/// Those of wgpu-hal's own test.
+test "versions of OpenGL ES are read as wgpu-hal reads them" {
+    for bad in ["1", "1.", "1 h3l1o. W0rld", "1. h3l1o. W0rld", "1.2.3"] { assert parse_es_version(bad) is .None }
+    assert is_version(parse_es_version("OpenGL ES 3.1"), 3, 1)
+    assert is_version(parse_es_version("OpenGL ES 2.0 Google Nexus"), 2, 0)
+    assert is_version(parse_es_version("GLSL ES 1.1"), 1, 1)
+    assert is_version(parse_es_version("OpenGL ES GLSL ES 3.20"), 3, 2)
+    assert is_version(parse_es_version("WebGL 2.0 (OpenGL ES 3.0 Chromium)"), 3, 0)
+    assert is_version(parse_es_version("WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)"), 3, 0)
+}
+
+test "a context must be new enough, and its shading language is written up to 450" {
+    let .Some(desktop) = ContextVersion.parse("4.6.0 NVIDIA 595.10") else { return assert false }
+    assert desktop == ContextVersion { major: 4, minor: 6 }
+    assert desktop.has((9, 9), (4, 6)) && !desktop.has((3, 0), (4, 7))
+    assert desktop.shading_language("4.60 NVIDIA") is .Some(.Desktop(450))
+    let .Some(es) = ContextVersion.parse("OpenGL ES 3.2 Mesa 25.2.8") else { return assert false }
+    assert es.is_es && es.has((3, 2), (9, 9)) && !es.at_least(3, 3)
+    assert es.shading_language("OpenGL ES GLSL ES 3.20") is .Some(.Embedded { version: 320, is_webgl: false })
+    assert ContextVersion.parse("3.2.0") is .None && ContextVersion.parse("OpenGL ES 2.0") is .None && ContextVersion.parse("none") is .None
+}
+
+test "names of GPUs tell their makers and their kinds" {
+    let nvidia = guess_info("NVIDIA Corporation", "NVIDIA GeForce RTX 5080/PCIe/SSE2", "4.6.0 NVIDIA")
+    assert nvidia.vendor == 0x10DE && nvidia.device_type is .Other && nvidia.driver_info == "4.6.0 NVIDIA" && nvidia.queue_families.len() == 1
+    let soft = guess_info("Mesa", "llvmpipe (LLVM 20.1.2, 256 bits)", "")
+    assert soft.vendor == 0x10005 && soft.device_type is .Cpu
+    let intel = guess_info("Intel", "Mesa Intel(R) UHD Graphics 620 (KBL GT2)", "")
+    assert intel.vendor == 0x8086 && intel.device_type is .IntegratedGpu
+    assert guess_info("Apple", "ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)", "").device_type is .IntegratedGpu
+    // The space keeps "Express" out.
+    assert guess_info("ATI", "Radeon Express", "").device_type is .Other && guess_info("ATI", "Radeon Xpress 200", "").device_type is .IntegratedGpu
+    assert is_skylake("mesa intel(r) hd graphics 520 (skl gt2)") && !is_skylake("mesa intel(r) xe graphics (tgl-h gt1)")
+}
+
+test "a handle has all that recording must know of a texture" {
+    let t = TextureBits { name: 0xFFFF_FFFF, target: bgpu_gl.TEXTURE_CUBE_MAP_ARRAY, kind: KIND_FRAMEBUFFER, is_borrowed: true, mip_levels: 16 }
+    assert TextureBits.of(t.pack()) == t
+    let small = TextureBits { name: 7, target: bgpu_gl.TEXTURE_2D, mip_levels: 1 }
+    assert TextureBits.of(small.pack()) == small
+    assert buffer_target(BUFFER_IS_INDEX | 5) == bgpu_gl.ELEMENT_ARRAY_BUFFER && buffer_target(5) == bgpu_gl.ARRAY_BUFFER
+}
+
+test "every format but those with planes has one in OpenGL" {
+    for f in bgpu_types.TextureFormat.all_formats() {
+        if f.is_multi_planar_format() { continue }
+        let d = describe_texture_format(f)
+        assert d.internal != 0 && d.external != 0 && (d.data_type == 0) == f.is_compressed()
+    }
+}
+
+/// What `choose_platform` gives for a display where EGL has these extensions: its kind and its platform.
+priv fn chosen(display: Option<bgpu_types.RawDisplayHandle>, extensions: str, is_1_5: bool) -> str {
+    let .Some(c) = choose_platform(display, extensions.split(" "), is_1_5, true) else { return "default" }
+    "${c.name} 0x${hex(c.platform)} ${c.native} ${c.attributes.len()}"
+}
+
+test "the window system and the extensions choose the platform of EGL" {
+    let mesa = "EGL_EXT_platform_wayland EGL_EXT_platform_x11 EGL_EXT_platform_xcb EGL_MESA_platform_surfaceless"
+    assert chosen(.Some(.Wayland { display: 5 }), mesa, true) == "Wayland 0x31d8 5 1"
+    assert chosen(.Some(.Xlib { display: 6, screen: 0 }), mesa, true) == "X11 0x31d5 6 1"
+    assert chosen(.Some(.Xcb { connection: 7, screen: 2 }), mesa, true) == "XCB 0x31dc 7 3"
+    assert chosen(.None, mesa, true) == "MESA surfaceless 0x31dd 0 1"
+    // ANGLE has X11 in its own way, and without a platform there is only the default.
+    assert chosen(.Some(.Xlib { display: 6, screen: 0 }), "EGL_ANGLE_platform_angle", true) == "Angle 0x3202 6 5"
+    assert chosen(.Some(.Wayland { display: 5 }), "EGL_EXT_platform_x11", true) == "default" && chosen(.None, mesa, false) == "default"
+}
+
+test "messages of the driver say how bad they are and where they are from" {
+    let line = debug_line(bgpu_gl.DEBUG_SOURCE_API, bgpu_gl.DEBUG_TYPE_ERROR, 1282, bgpu_gl.DEBUG_SEVERITY_HIGH, "bad")
+    assert line == "ERROR GLES: [API/Error] ID 1282 : bad\n"
+}
+
+test "the types of uniforms are told apart" {
+    assert uniform_type(0, 4, 4) == 0x440 && uniform_type(2, 1, 1) == 0x112 && uniform_type(1, 3, 1) == 0x131
+}
+
+test "slots are given by kind and in order, however high the numbers of the bindings are" {
+    let last = u32.MAX - 1
+    let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
+    let storage = bgpu_types.BindingType.Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: .None }
+    let entry = bgpu_types.BindGroupLayoutEntry { binding: last - 1, visibility: bgpu_types.ShaderStages.COMPUTE, ty: uniform }
+    let p = SlotPlan {}
+    p.add_group(2, [entry, bgpu_types.BindGroupLayoutEntry { binding: last, ty: storage, ..entry }, bgpu_types.BindGroupLayoutEntry { binding: u32.MAX, ..entry }])
+    p.add_group(0, [entry])
+    assert p.words.len() == 12 && p.words[2] == 8 && p.words[0] == 11 && p.words[1] == NO_SLOT
+    assert p.words[8] == 0 && p.words[9] == 0 && p.words[10] == 1 && p.words[11] == 2
+    let l = LayoutOptions { shaders: bnaga.glsl_out.Options { version: .Desktop(450), binding_map: p.map.clone() } }
+    assert l.slot(bnaga.ResourceBinding { group: 2, binding: u32.MAX }) == 1 && l.slot(bnaga.ResourceBinding { group: 0, binding: last - 1 }) == 2
+}
+
+// ---------------------------------------------------------------- recording
+
+/// An encoder as a device makes it, for a context with `caps`.
+priv fn encoder(caps: u32) -> CommandEncoder { CommandEncoder { caps, recorded: .Some(std.sync.Shared.new_mutex(bgpu_hal.Slab.new<Recorded>())) } }
+
+/// A pipeline's block, with one vertex buffer that goes on by vertices and one that does by instances, and one immediate.
+priv fn pipeline_words(program: u32) -> Vec<u32> {
+    let w: Vec<u32> = Vec.filled(PIPELINE_WORDS, 0u32)
+    w[PROGRAM_NAME] = program
+    w[PROGRAM_FIRST_INSTANCE] = 3
+    w[PROGRAM_IMMEDIATES] = 1
+    for i in 0..MAX_TEXTURE_SLOTS { w[PROGRAM_SAMPLERS + i] = NO_SLOT }
+    w[PIPELINE_TOPOLOGY] = bgpu_gl.TRIANGLES
+    w[PIPELINE_COUNTS + 1] = 2
+    w[PIPELINE_COUNTS + 2] = 2
+    w.append_copy([9, uniform_type(0, 2, 1), 2, 2])
+    w.append_copy([1, 0, 8, 1, 1, 4])
+    w.append_copy([0, 0, 0, 2, bgpu_gl.FLOAT, 0, 1, 0, 1, 1, bgpu_gl.UNSIGNED_INT, 1])
+    w
+}
+
+/// The commands with this `op`, but their first word.
+priv fn found(e: CommandEncoder, op: u32) -> Vec<[u32; 4]> { [[c.with8(), c.a, c.b, c.c] for c in e.now.commands if c.op & 0xFF == op] }
+
+priv fn draw_with(mut e: CommandEncoder, pipeline: u64) needs { bgpu_hal.Gpu } {
+    e.begin_encoding(.None)
+    e.set_render_pipeline(bgpu_hal.RenderPipeline { raw: pipeline })
+    e.set_vertex_buffer(0, bgpu_hal.BufferBinding { buffer: bgpu_hal.Buffer { raw: 40 }, offset: 16, size: 100 })
+    e.set_vertex_buffer(1, bgpu_hal.BufferBinding { buffer: bgpu_hal.Buffer { raw: 41 }, size: 100 })
+    e.draw(0, 3, 0, 1)
+    e.draw(0, 3, 5, 1)
+    e.draw(0, 3, 5, 1)
+}
+
+test "a first instance moves the buffers of instances where draws take none" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+        let pipeline = keep_words(pipeline_words(1)) ?? 0
+        defer free_words(pipeline)
+        let e = encoder(PrivateCapabilities.VERTEX_BUFFER_LAYOUT)
+        draw_with(mut e, pipeline)
+        // Both once, and then only the second, 5 strides on.
+        assert found(e, OP_SET_VERTEX_BUFFER) == [[0, 40, 16, 8], [1, 41, 0, 4], [1, 41, 20, 4]]
+        assert found(e, OP_DRAW).len() == 3
+        CommandEncoder.close(move e)
+
+        // The oldest contexts bind each attribute with its buffer.
+        let old = encoder(0)
+        draw_with(mut old, pipeline)
+        assert found(old, OP_SET_ATTRIBUTE_BUFFER) == [[0, 16, 2, bgpu_gl.FLOAT], [1, 0, 1, bgpu_gl.UNSIGNED_INT], [1, 20, 1, bgpu_gl.UNSIGNED_INT]]
+        CommandEncoder.close(move old)
+
+        // The newest leave it to the draw.
+        let new = encoder(PrivateCapabilities.VERTEX_BUFFER_LAYOUT | PrivateCapabilities.FULLY_FEATURED_INSTANCING)
+        draw_with(mut new, pipeline)
+        assert found(new, OP_SET_VERTEX_BUFFER).len() == 2
+        CommandEncoder.close(move new)
+    } }
+}
+
+test "immediates outlive a pipeline, and only those that change are set again" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+        let first = keep_words(pipeline_words(1)) ?? 0
+        defer free_words(first)
+        let second = keep_words(pipeline_words(2)) ?? 0
+        defer free_words(second)
+        let e = encoder(PrivateCapabilities.VERTEX_BUFFER_LAYOUT)
+        e.begin_encoding(.None)
+        e.set_render_pipeline(bgpu_hal.RenderPipeline { raw: first })
+        let before = found(e, OP_SET_IMMEDIATE).len()
+        // The uniform has words 2 and 3.
+        e.set_immediates(0, [1, 2])
+        e.set_immediates(16, [1])
+        assert found(e, OP_SET_IMMEDIATE).len() == before
+        e.set_immediates(12, [77])
+        assert found(e, OP_SET_IMMEDIATE).len() == before + 1
+        e.set_render_pipeline(bgpu_hal.RenderPipeline { raw: second })
+        assert found(e, OP_SET_IMMEDIATE).len() == before + 2 && e.now.data[e.now.data.len() - 1] == 77
+        CommandEncoder.close(move e)
+    } }
+}
+
+test "recording asks for no memory once it has some, and command buffers are used again" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+        let pipeline = keep_words(pipeline_words(1)) ?? 0
+        defer free_words(pipeline)
+        let e = encoder(PrivateCapabilities.VERTEX_BUFFER_LAYOUT)
+        for round in 0..3 {
+            e.begin_encoding(.None)
+            e.set_render_pipeline(bgpu_hal.RenderPipeline { raw: pipeline })
+            let before = std.perf.heap_allocs()
+            for i in 0..10_000u32 { e.draw(i, 3, 0, 1) }
+            assert round == 0 || std.perf.heap_allocs() == before
+            let done = e.end_encoding()
+            assert e.made.len() == 1
+            e.reset_all([done])
+            assert e.made.is_empty()
+        }
+        assert std.mem.size_of<Command>() == 32
+        CommandEncoder.close(move e)
+    } }
+}
+
+test "GLSL image checks require both runtime checks and desktop GL 4.3" {
+    let desktop = ContextVersion { major: 4, minor: 3 }
+    let es = ContextVersion { is_es: true, major: 3, minor: 2 }
+    assert desktop.shader_bounds(bgpu_types.ShaderRuntimeChecks.checked()).image_load is .ReadZeroSkipWrite
+    assert desktop.shader_bounds(bgpu_types.ShaderRuntimeChecks.unchecked()).image_load is .Unchecked
+    assert es.shader_bounds(bgpu_types.ShaderRuntimeChecks.checked()).image_load is .Unchecked
+}

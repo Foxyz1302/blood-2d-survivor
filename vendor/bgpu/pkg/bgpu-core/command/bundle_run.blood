@@ -1,0 +1,119 @@
+/// Running a bundle in a pass. Everything was checked when it was made, so it only has to go through its calls.
+namespace bgpu_core
+
+fn run_bundle(mut s: State, mut g: Gear, mut w: Work, mut p: RenderProgress, i: u32) needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    if s.bundles.mark(i, s.mark) { w.held[0].bundles.push(i) }
+    let b = std.mem.replace(mut s.bundles.items[i.to_u64()], RenderBundle {})
+    let done = move try { run_bundle_calls(mut s, mut g, mut w, mut p, mut b, i)? }
+    s.bundles.items[i.to_u64()] = move b
+    if move done is .Err(e) { fail e }
+    // Nothing is set after it. The hal still knows the immediate data.
+    p.state.binder.reset()
+    p.pipeline = .None
+    p.index_format = .None
+    p.index_limit = 0
+    p.vertex.reset()
+    p.state.immediates_set = ImmediateSlots {}
+}
+
+priv fn bundle_name(b: RenderBundle) -> ResourceIdent { ResourceIdent { kind: .RenderBundle, label: b.label.clone() } }
+
+priv fn run_bundle_calls(mut s: State, mut g: Gear, mut w: Work, mut p: RenderProgress, mut b: RenderBundle, _i: u32) needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    if p.info.context != b.target.context { fail RenderPassErrorInner.IncompatibleBundleTargets(p.info.context.incompatibility(b.target.context, bundle_name(b))) }
+    if (p.info.is_depth_read_only && !b.target.is_depth_read_only) || (p.info.is_stencil_read_only && !b.target.is_stencil_read_only) {
+        fail RenderPassErrorInner.IncompatibleBundleReadOnlyDepthStencil {
+            pass_depth: p.info.is_depth_read_only, pass_stencil: p.info.is_stencil_read_only, bundle_depth: b.target.is_depth_read_only, bundle_stencil: b.target.is_stencil_read_only,
+        }
+    }
+    for a in b.buffer_inits { if s.buffers.items[a.index.to_u64()].init.check_action(a) is .Some(less) { w.buffer_inits.push(less) } }
+    for a in b.texture_inits {
+        let t = s.textures.items[a.index.to_u64()]
+        w.memory.register(mut p.state.discarded, t.init, a, t.desc.dimension is .D3, .None)
+    }
+    for t in b.tlases { w.rays.push(.Bind(t)) }
+    let end = b.calls.len()
+    if b.destroys != .Some(s.destroys) {
+        if s.is_any_gone(b.held) { end = s.whole_calls(b) }
+        if end == b.calls.len() { b.destroys = .Some(s.destroys) }
+    }
+    let e = w.encoder.to_u64()
+    let has_labels = s.has_hal_labels()
+    if has_labels && !b.label.is_empty() { g.encoders[e].begin_debug_marker(b.label) }
+    let offsets: u64 = 0
+    let words: u64 = 0
+    let text: u64 = 0
+    for k in 0..end {
+        match b.calls[k] {
+            .SetPipeline(raw) => g.encoders[e].set_render_pipeline(raw),
+            .SetGroup { layout, group, index, offsets: n, .. } => {
+                g.encoders[e].set_bind_group(layout, index, group, b.offsets.view_of()[offsets..offsets + n.to_u64()])
+                offsets += n.to_u64()
+            }
+            .SetVertexBuffer { slot, binding, .. } => g.encoders[e].set_vertex_buffer(slot, binding),
+            .SetIndexBuffer { format, binding, .. } => g.encoders[e].set_index_buffer(binding, format),
+            .SetImmediates { layout, words: n } => {
+                g.encoders[e].set_immediates(layout, 0, b.words.view_of()[words..words + n.to_u64()])
+                words += n.to_u64()
+            }
+            .Draw { first_vertex, vertices, first_instance, instances } => g.encoders[e].draw(first_vertex, vertices, first_instance, instances),
+            .DrawIndexed { first_index, indices, base_vertex, first_instance, instances } => g.encoders[e].draw_indexed(first_index, indices, base_vertex, first_instance, instances),
+            .DrawIndirect { at, offset, family, limit, instance_limit } => {
+                if s.checks_draws(family) {
+                    let place = add_checked_draw(mut s, g, mut w, mut p.draws, at, offset, family, limit, instance_limit)?
+                    record_indirect(mut g, e, family, w.draw_buffers[place.buffer.to_u64()].raw, place.offset, 1)
+                } else { record_indirect(mut g, e, family, s.buffers.items[at.to_u64()].raw, offset, 1) }
+            }
+            .PushGroup(n) => {
+                if has_labels { g.encoders[e].begin_debug_marker(text_of(b.text, text, n)) }
+                text += n.to_u64()
+            }
+            .PopGroup => if has_labels { g.encoders[e].end_debug_marker() },
+            .Marker(n) => {
+                if has_labels { g.encoders[e].insert_debug_marker(text_of(b.text, text, n)) }
+                text += n.to_u64()
+            }
+        }
+    }
+    if end < b.calls.len() { fail RenderPassErrorInner.RenderCommand(.DestroyedResource(s.what_is_gone(b.calls[end]))) }
+    if has_labels && !b.label.is_empty() { g.encoders[e].end_debug_marker() }
+    try {
+        p.state.buffers.merge_uses(b.buffers)?
+        p.state.textures.merge_uses(b.textures)?
+    } catch { x => fail RenderPassErrorInner.ResourceUsageCompatibility(s.usage_error(x)) }
+}
+
+priv fn text_of(all: str, from_: u64, n: u32) -> str { all[from_..from_ + n.to_u64()].clone() }
+
+/// Whether something that a bundle names was destroyed. It holds each thing once, however often it names it.
+priv fn State.is_any_gone(s: State, h: Held) -> bool {
+    for i in h.buffers { if s.buffers.is_destroyed(i) { return true } }
+    for i in h.groups { if move try { s.check_group_whole(i)? } is .Err(_) { return true } }
+    false
+}
+
+/// How many calls there are before the first that names something destroyed.
+@cold
+priv fn State.whole_calls(s: State, b: RenderBundle) -> u64 {
+    for k in 0..b.calls.len() {
+        match b.calls[k] {
+            .SetGroup { at, .. } => match try { s.check_group_whole(at)? } { .Ok(_) => (), .Err(_) => return k },
+            .SetVertexBuffer { at, .. } | .SetIndexBuffer { at, .. } => if s.buffers.is_destroyed(at) { return k },
+            // If its arguments are checked first, that is what fails, after the pass.
+            .DrawIndirect { at, family, .. } => if s.buffers.is_destroyed(at) && !s.checks_draws(family) { return k },
+            _ => (),
+        }
+    }
+    b.calls.len()
+}
+
+@cold
+priv fn State.what_is_gone(s: State, c: BundleCall) -> DestroyedResource {
+    match c {
+        .SetGroup { at, .. } => {
+            try { s.check_group_whole(at)? } catch { e => return e }
+            DestroyedResource { res: s.group_ident(at) }
+        }
+        .SetVertexBuffer { at, .. } | .SetIndexBuffer { at, .. } | .DrawIndirect { at, .. } => DestroyedResource { res: s.buffer_ident(at) },
+        _ => DestroyedResource { res: ResourceIdent { kind: .RenderBundle, label: "" } },
+    }
+}

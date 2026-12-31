@@ -1,0 +1,64 @@
+/// Writes a module as a Graphviz graph, for looking at its IR: ported from naga's `back/dot`.
+namespace bnaga.dot
+
+@derive(Copy)
+pub struct Options {
+    /// Only the statements of the functions, without their expressions.
+    pub cfg_only: bool = false
+}
+
+/// The set39 color scheme of Graphviz, whose colors are counted from one.
+priv const COLORS: [str; 10] = ["white", "#8dd3c7", "#ffffb3", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69", "#fccde5", "#d9d9d9"]
+
+/// The graph of `m`. With `info`, uniform expressions are filled.
+pub fn write(m: bnaga.Module, info: Option<bnaga.ModuleInfo>, options: Options) -> str {
+    let out = "digraph Module {\n"
+    if !options.cfg_only {
+        out.push("\tsubgraph cluster_globals {\n\t\tlabel=\"Globals\"\n")
+        for i in 0..m.globals.len() {
+            let v = m.globals[i]
+            let space = bnaga.rust_debug("${v.space}")
+            out.push("\t\tg$i [ shape=hexagon label=\"[$i] $space/'${v.name ?? ""}'\" ]\n")
+        }
+        out.push("\t}\n")
+    }
+    for i in 0..m.functions.len() {
+        let f = m.functions[i]
+        out.push("\tsubgraph cluster_f$i {\n\t\tlabel=\"Function[$i]/'${f.name ?? ""}'\"\n")
+        let found: Option<u64> = if info is .Some(v) && i < v.functions.len() { .Some(i) } else { .None }
+        if info is .Some(v) && found is .Some(k) { write_function(mut out, "f$i", f, v.functions[k].exprs, options) } else { write_function(mut out, "f$i", f, [], options) }
+        out.push("\t}\n")
+    }
+    for i in 0..m.entry_points.len() {
+        let e = m.entry_points[i]
+        let stage = bnaga.rust_debug("${e.stage}")
+        out.push("\tsubgraph cluster_ep$i {\n\t\tlabel=\"$stage/'${e.name}'\"\n")
+        if info is .Some(v) && i < v.entry_points.len() { write_function(mut out, "ep$i", e.function, v.entry_points[i].exprs, options) } else { write_function(mut out, "ep$i", e.function, [], options) }
+        out.push("\t}\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn write_function(mut out: str, prefix: str, f: bnaga.Function, info: [bnaga.ExprInfo], options: Options) {
+    out.push("\t\tnode [ style=filled ]\n")
+    if !options.cfg_only {
+        for i in 0..f.locals.len() { out.push("\t\t${prefix}_l$i [ shape=hexagon label=\"[$i] '${f.locals[i].name ?? ""}'\" ]\n") }
+        write_expressions(mut out, prefix, f, info)
+    }
+    let g = Graph { left: f.body.stmts.len() + f.exprs.items.len() }
+    let _ = add_block(mut g, f.body, f.body.root, Targets {})
+    for i in 0..g.nodes.len() { out.push("\t\t${prefix}_s$i [ shape=square label=\"${g.nodes[i]}\" ]\n") }
+    for e in g.flow { out.push("\t\t${prefix}_s${e.from} -> ${prefix}_s${e.to} [ arrowhead=tee label=\"${e.label}\" ]\n") }
+    for i in 0..g.jumps.len() {
+        let e = g.jumps[i]
+        let color = COLORS[if g.broken[i] { 7u64 } else { 5 }]
+        out.push("\t\t${prefix}_s${e.from} -> ${prefix}_s${e.to} [ arrowhead=tee style=dashed color=\"$color\" label=\"${e.label}\" ]\n")
+    }
+    if !options.cfg_only {
+        for u in g.uses { out.push("\t\t${prefix}_e${u.expr} -> ${prefix}_s${u.node} [ label=\"${u.label}\" ]\n") }
+        for u in g.emits { out.push("\t\t${prefix}_s${u.node} -> ${prefix}_e${u.expr} [ style=dotted ]\n") }
+    }
+    // From each call to the function it calls.
+    for c in g.calls { out.push("\t\t${prefix}_s${c.node} -> f${c.expr}_s0\n") }
+}

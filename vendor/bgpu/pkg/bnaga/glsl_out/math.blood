@@ -1,0 +1,255 @@
+/// Mathematical functions, and what stands in for those a version of GLSL lacks.
+namespace bnaga.glsl_out
+
+/// Writes `pattern` with `e` in the place of each `@`.
+priv fn put_pattern(mut w: Writer, c: Ctx, pattern: str, e: bnaga.ExprId) fails { Error } {
+    let start: u64 = 0
+    for i in 0..pattern.len() {
+        if pattern.byte(i) != '@' { continue }
+        w.out.push(pattern[start..i])
+        put_expr(mut w, c, e)?
+        start = i + 1
+    }
+    w.out.push(pattern[start..])
+}
+
+/// The functions that are one in GLSL too, whatever their arguments and the version.
+priv fn plain_name(f: bnaga.MathFunction) -> Option<view str> {
+    match f {
+        .Abs => .Some("abs")
+        .Min => .Some("min")
+        .Max => .Some("max")
+        .Clamp => .Some("clamp")
+        .Cos => .Some("cos")
+        .Cosh => .Some("cosh")
+        .Sin => .Some("sin")
+        .Sinh => .Some("sinh")
+        .Tan => .Some("tan")
+        .Tanh => .Some("tanh")
+        .Acos => .Some("acos")
+        .Asin => .Some("asin")
+        .Atan | .Atan2 => .Some("atan")
+        .Asinh => .Some("asinh")
+        .Acosh => .Some("acosh")
+        .Atanh => .Some("atanh")
+        .Radians => .Some("radians")
+        .Degrees => .Some("degrees")
+        .Ceil => .Some("ceil")
+        .Floor => .Some("floor")
+        .Round => .Some("roundEven")
+        .Fract => .Some("fract")
+        .Trunc => .Some("trunc")
+        .Modf => .Some("naga_modf")
+        .Frexp => .Some("naga_frexp")
+        .Ldexp => .Some("ldexp")
+        .Exp => .Some("exp")
+        .Exp2 => .Some("exp2")
+        .Log => .Some("log")
+        .Log2 => .Some("log2")
+        .Pow => .Some("pow")
+        .Dot => .Some("dot")
+        .Outer => .Some("outerProduct")
+        .Cross => .Some("cross")
+        .Distance => .Some("distance")
+        .Length => .Some("length")
+        .Normalize => .Some("normalize")
+        .FaceForward => .Some("faceforward")
+        .Reflect => .Some("reflect")
+        .Refract => .Some("refract")
+        .Sign => .Some("sign")
+        .Fma => .Some("fma")
+        .Mix => .Some("mix")
+        .Step => .Some("step")
+        .SmoothStep => .Some("smoothstep")
+        .Sqrt => .Some("sqrt")
+        .InverseSqrt => .Some("inversesqrt")
+        .Inverse => .Some("inverse")
+        .Transpose => .Some("transpose")
+        .Determinant => .Some("determinant")
+        .CountOneBits => .Some("bitCount")
+        .ReverseBits => .Some("bitfieldReverse")
+        .FirstTrailingBit => .Some("findLSB")
+        .FirstLeadingBit => .Some("findMSB")
+        .Pack4x8snorm => .Some("packSnorm4x8")
+        .Pack4x8unorm => .Some("packUnorm4x8")
+        .Pack2x16snorm => .Some("packSnorm2x16")
+        .Pack2x16unorm => .Some("packUnorm2x16")
+        .Pack2x16float => .Some("packHalf2x16")
+        .Unpack4x8snorm => .Some("unpackSnorm4x8")
+        .Unpack4x8unorm => .Some("unpackUnorm4x8")
+        .Unpack2x16snorm => .Some("unpackSnorm2x16")
+        .Unpack2x16unorm => .Some("unpackUnorm2x16")
+        .Unpack2x16float => .Some("unpackHalf2x16")
+        _ => .None
+    }
+}
+
+/// Whether the version has the function that packs or unpacks this.
+priv fn has_packing(v: Version, f: bnaga.MathFunction) -> bool {
+    match f {
+        .Pack4x8snorm | .Pack4x8unorm | .Unpack4x8snorm | .Unpack4x8unorm => v.has_gpu_shader5()
+        .Pack2x16snorm | .Pack2x16float | .Unpack2x16snorm | .Unpack2x16float => v.has_packed_2x16()
+        .Pack2x16unorm | .Unpack2x16unorm => v.at_least(400, 300)
+        _ => true
+    }
+}
+
+priv fn put_math(mut w: Writer, c: Ctx, f: bnaga.MathFunction, a: bnaga.ExprId, arg1: Option<bnaga.ExprId>, arg2: Option<bnaga.ExprId>, arg3: Option<bnaga.ExprId>) fails { Error } {
+    let v = c.o.version
+    let i = type_at(c, a)
+    let scalar = i.scalar() ?? bnaga.F32
+    if !has_packing(v, f) {
+        return match f {
+            .Unpack2x16snorm => put_pattern(mut w, c, "(vec2(ivec2(@ << 16, @) >> 16) / 32767.0)", a)?
+            .Unpack2x16unorm => put_pattern(mut w, c, "(vec2(@ & 0xFFFFu, @ >> 16) / 65535.0)", a)?
+            .Unpack4x8snorm => put_pattern(mut w, c, "(vec4(ivec4(@ << 24, @ << 16, @ << 8, @) >> 24) / 127.0)", a)?
+            .Unpack4x8unorm => put_pattern(mut w, c, "(vec4(@ & 0xFFu, @ >> 8 & 0xFFu, @ >> 16 & 0xFFu, @ >> 24) / 255.0)", a)?
+            _ => {
+                let name: view str = plain_name(f) ?? ""
+                fail .UnsupportedExternal(name.to_owned())
+            }
+        }
+    }
+    // GLSL's `clamp` leaves open what happens if the least value is above the greatest.
+    if f is .Clamp && !(scalar.kind is .Float) && arg1 is .Some(low) && arg2 is .Some(high) {
+        put_call(mut w, c, "min(max(", [a, low], "), ")?
+        return put_call(mut w, c, "", [high], ")")?
+    }
+    if f is .Dot && !(scalar.kind is .Float) && i is .Vector { size, .. } && arg1 is .Some(b) { return put_int_dot(mut w, c, a, b, size.count())? }
+    if f is .Dot4I8Packed | .Dot4U8Packed && arg1 is .Some(b) { return put_packed_dot(mut w, c, a, b, f is .Dot4I8Packed)? }
+    if f is .Fma && !v.at_least(400, 320) && arg1 is .Some(b) && arg2 is .Some(d) {
+        put_call(mut w, c, "(", [a], " * ")?
+        put_call(mut w, c, "", [b], " + ")?
+        return put_call(mut w, c, "", [d], ")")?
+    }
+    // Out of range, GLSL's are undefined: https://www.w3.org/TR/WGSL/#extractBits-unsigned-builtin
+    if f is .ExtractBits && arg1 is .Some(offset) && arg2 is .Some(count) {
+        put_call(mut w, c, "bitfieldExtract(", [a], ", ")?
+        return put_bit_range(mut w, c, offset, count, scalar.width.to_u32() * 8)?
+    }
+    if f is .InsertBits && arg1 is .Some(inserted) && arg2 is .Some(offset) && arg3 is .Some(count) {
+        put_call(mut w, c, "bitfieldInsert(", [a, inserted], ", ")?
+        return put_bit_range(mut w, c, offset, count, scalar.width.to_u32() * 8)?
+    }
+    match f {
+        .Saturate => {
+            put_call(mut w, c, "clamp(", [a], ", ")?
+            return w.out.push(match i {
+                .Vector { size: .Bi, .. } => "vec2(0.0), vec2(1.0))"
+                .Vector { size: .Tri, .. } => "vec3(0.0), vec3(1.0))"
+                .Vector { size: .Quad, .. } => "vec4(0.0), vec4(1.0))"
+                _ => "0.0, 1.0)"
+            })
+        }
+        .CountTrailingZeros => return put_trailing_zeros(mut w, c, a, i, scalar.kind is .Uint)?
+        .CountLeadingZeros => return put_leading_zeros(mut w, c, a, i, scalar.kind is .Uint)?
+        _ => {}
+    }
+    if polyfill(f, i) is .Some(pattern) { return put_pattern(mut w, c, pattern, a)? }
+    let .Some(name) = plain_name(f) else { fail unsupported("this function with these arguments") }
+    // These give signed integers whatever they are given, and `abs` takes only those.
+    let cast = scalar.kind is .Uint && f is .FirstTrailingBit | .FirstLeadingBit | .CountOneBits | .Abs && i is .Scalar(_) | .Vector { .. }
+    if cast { put_call(mut w, c, integers(i, true), [], "")? }
+    w.out.push(name)
+    w.out.push("(")
+    if cast && f is .Abs { put_call(mut w, c, integers(i, false), [a], ")")? } else { put_expr(mut w, c, a)? }
+    for next in [arg1, arg2, arg3] { if next is .Some(e) { put_call(mut w, c, ", ", [e], "")? } }
+    w.out.push(if cast { "))" } else { ")" })
+}
+
+/// How to do without a function that GLSL never has, given an argument of type `i`.
+priv fn polyfill(f: bnaga.MathFunction, i: bnaga.TypeInner) -> Option<view str> {
+    match f {
+        .QuantizeToF16 => .Some(match i {
+            .Vector { size: .Bi, .. } => "unpackHalf2x16(packHalf2x16(@))"
+            .Vector { size: .Tri, .. } => "vec3(unpackHalf2x16(packHalf2x16(@.xy)), unpackHalf2x16(packHalf2x16(@.zz)).x)"
+            .Vector { size: .Quad, .. } => "vec4(unpackHalf2x16(packHalf2x16(@.xy)), unpackHalf2x16(packHalf2x16(@.zw)))"
+            _ => "unpackHalf2x16(packHalf2x16(vec2(@))).x"
+        })
+        .Pack4xI8 => .Some("uint((@[0] & 0xFF) | ((@[1] & 0xFF) << 8) | ((@[2] & 0xFF) << 16) | ((@[3] & 0xFF) << 24))")
+        .Pack4xU8 => .Some("(@[0] & 0xFFu) | ((@[1] & 0xFFu) << 8) | ((@[2] & 0xFFu) << 16) | ((@[3] & 0xFFu) << 24)")
+        .Pack4xI8Clamp => .Some("uint((clamp(@, -128, 127)[0] & 0xFF) | ((clamp(@, -128, 127)[1] & 0xFF) << 8) | ((clamp(@, -128, 127)[2] & 0xFF) << 16) | ((clamp(@, -128, 127)[3] & 0xFF) << 24))")
+        .Pack4xU8Clamp => .Some("(clamp(@, 0u, 255u)[0] & 0xFFu) | ((clamp(@, 0u, 255u)[1] & 0xFFu) << 8) | ((clamp(@, 0u, 255u)[2] & 0xFFu) << 16) | ((clamp(@, 0u, 255u)[3] & 0xFFu) << 24)")
+        .Unpack4xI8 => .Some("ivec4(bitfieldExtract(int(@), 0, 8), bitfieldExtract(int(@), 8, 8), bitfieldExtract(int(@), 16, 8), bitfieldExtract(int(@), 24, 8))")
+        .Unpack4xU8 => .Some("uvec4(bitfieldExtract(@, 0, 8), bitfieldExtract(@, 8, 8), bitfieldExtract(@, 16, 8), bitfieldExtract(@, 24, 8))")
+        _ => .None
+    }
+}
+
+/// `uvec3(` and the like, for as many integers as `i` has components.
+priv fn integers(i: bnaga.TypeInner, unsigned: bool) -> view str {
+    match size_of(i) {
+        2 => if unsigned { "uvec2(" } else { "ivec2(" }
+        3 => if unsigned { "uvec3(" } else { "ivec3(" }
+        4 => if unsigned { "uvec4(" } else { "ivec4(" }
+        _ => if unsigned { "uint(" } else { "int(" }
+    }
+}
+
+/// GLSL's `dot` only takes floats.
+priv fn put_int_dot(mut w: Writer, c: Ctx, a: bnaga.ExprId, b: bnaga.ExprId, n: u32) fails { Error } {
+    w.out.push("(")
+    for k in 0..n {
+        w.out.push(" + ")
+        put_part(mut w, c, a, k)?
+        w.out.push(" * ")
+        put_part(mut w, c, b, k)?
+    }
+    w.out.push(")")
+}
+
+/// `bitfieldExtract` only extends the sign of signed numbers.
+priv fn put_packed_dot(mut w: Writer, c: Ctx, a: bnaga.ExprId, b: bnaga.ExprId, signed: bool) fails { Error } {
+    let name: view str = if signed { "bitfieldExtract(int(" } else { "bitfieldExtract((" }
+    let ends: [str; 4] = ["), 0, 8)", "), 8, 8)", "), 16, 8)", "), 24, 8)"]
+    w.out.push("(")
+    for k in 0..ends.len() {
+        if k > 0 { w.out.push(" + ") }
+        put_call(mut w, c, name, [a], ends[k])?
+        w.out.push(" * ")
+        put_call(mut w, c, name, [b], ends[k])?
+    }
+    w.out.push(")")
+}
+
+/// The offset and count of a range of bits that stays in `bits`, and what closes the call.
+priv fn put_bit_range(mut w: Writer, c: Ctx, offset: bnaga.ExprId, count: bnaga.ExprId, bits: u32) fails { Error } {
+    let width = "${bits}u"
+    put_call(mut w, c, "int(min(", [offset], ", ")?
+    w.out.push(width)
+    put_call(mut w, c, ")), int(min(", [count], ", ")?
+    w.out.push(width)
+    put_call(mut w, c, " - min(", [offset], ", ")?
+    w.out.push(width)
+    w.out.push("))))")
+}
+
+/// `findLSB` gives -1 for zero, which is more than 32 once unsigned.
+priv fn put_trailing_zeros(mut w: Writer, c: Ctx, a: bnaga.ExprId, i: bnaga.TypeInner, unsigned: bool) fails { Error } {
+    let to = integers(i, true)
+    if !unsigned { w.out.push(integers(i, false)) }
+    w.out.push("min(")
+    w.out.push(to)
+    put_call(mut w, c, "findLSB(", [a], ")), ")?
+    if i is .Vector { .. } {
+        w.out.push(to)
+        w.out.push("32u))")
+    } else { w.out.push("32u)") }
+    if !unsigned { w.out.push(")") }
+}
+
+priv fn put_leading_zeros(mut w: Writer, c: Ctx, a: bnaga.ExprId, i: bnaga.TypeInner, unsigned: bool) fails { Error } {
+    let exact = c.o.version.has_gpu_shader5()
+    let .Vector { size, .. } = i else {
+        return put_pattern(mut w, c, if exact {
+            if unsigned { "uint(31 - findMSB(@))" } else { "(@ < 0 ? 0 : 31 - findMSB(@))" }
+        } else if unsigned { "uint(31.0 - floor(log2(float(@) + 0.5)))" } else { "(@ < 0 ? 0 : int(31.0 - floor(log2(float(@) + 0.5))))" }, a)?
+    }
+    let n = size.count()
+    let pattern = if exact {
+        if unsigned { "uvec$n(ivec$n(31) - findMSB(@))" } else { "mix(ivec$n(31) - findMSB(@), ivec$n(0), lessThan(@, ivec$n(0)))" }
+    } else if unsigned { "uvec$n(vec$n(31.0) - floor(log2(vec$n(@) + 0.5)))" } else {
+        "ivec$n(mix(vec$n(31.0) - floor(log2(vec$n(@) + 0.5)), vec$n(0.0), lessThan(@, ivec$n(0u))))"
+    }
+    put_pattern(mut w, c, pattern, a)?
+}

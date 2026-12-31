@@ -1,0 +1,147 @@
+/// Usage scopes of textures.
+namespace bgpu_core
+
+/// The lanes of `bits` that are set.
+@inline(always) priv fn lanes8(bits: u64) -> simd<bool, 8> {
+    let each = std.simd.u32x8.from_array([1, 2, 4, 8, 16, 32, 64, 128])
+    (std.simd.u32x8.splat(bits.to_u32()) & each) == each
+}
+
+priv const NO_EXTENT: TextureExtent = TextureExtent { mips: 0, layers: 0 }
+
+/// Copies the extents that `bits` selects among 64.
+@inline priv fn keep_extents(mut to: [TextureExtent], from: [TextureExtent], at: u64, bits: u64) {
+    if bits == 0xFFFF_FFFF_FFFF_FFFF {
+        for i in at..at + 64 { to[i] = from[i] }
+        return
+    }
+    let left = bits
+    while left != 0 {
+        let i = at + left.trailing_zeros()
+        to[i] = from[i]
+        left &= left - 1
+    }
+}
+
+pub fn TextureScope.new() -> TextureScope { TextureScope {} }
+
+/// Makes room for textures up to `size`, to avoid growing little by little.
+pub fn TextureScope.reserve(mut s: TextureScope, size: u32) {
+    let words = (size.to_u64() + 63) / 64
+    grow(mut s.owned, words, 0)
+    grow(mut s.set.state, words * 64, 0)
+    grow(mut s.extents, words * 64, NO_EXTENT)
+}
+
+/// Forgets everything but keeps the memory. It costs what was in use, not the size.
+pub fn TextureScope.clear(mut s: TextureScope) {
+    for w in 0..s.owned.len() {
+        if s.owned[w] == 0 { continue }
+        s.owned[w] = 0
+        for k in 0..8 { std.simd.u32x8.store_slice(std.simd.u32x8.splat(0), mut s.set.state[..], w * 64 + k * 8) }
+    }
+    s.set.pool.clear()
+}
+
+pub fn TextureScope.is_empty(s: TextureScope) -> bool {
+    for w in s.owned { if w != 0 { return false } }
+    true
+}
+
+pub fn TextureScope.contains(s: TextureScope, index: u32) -> bool { has_bit(s.owned, index) }
+
+/// The textures in the scope, in ascending order.
+pub fn TextureScope.indices(s: TextureScope) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_bits(mut out, s.owned)
+    out
+}
+
+/// Adds a use of a part of a texture. Every layer already in the scope must be able to have both uses at once.
+@inline
+pub fn TextureScope.merge_single(mut s: TextureScope, use_: TextureUse) fails { UsageConflict } {
+    let i = use_.index.to_u64()
+    if i >= s.set.state.len() { s.reserve(use_.index + 1) }
+    let old = s.set.state[i]
+    let merged = old | use_.state
+    // Using only a part splits the texture even if the state is the same, as in wgpu.
+    let whole = use_.selector == use_.extent.selector()
+    // Most uses are of a kind that all of the texture has. A state that is not 0 is of a texture in use.
+    if whole && merged == old && old & SPLIT == 0 && old != 0 { return }
+    let bit = 1u64 << (use_.index % 64)
+    let new = s.owned[i / 64] & bit == 0
+    if !whole || old & SPLIT != 0 || (!new && texture_state_is_invalid(merged)) { return s.merge_part(use_, new)? }
+    s.set.state[i] = merged
+    if new {
+        s.owned[i / 64] |= bit
+        s.extents[i] = use_.extent
+    }
+}
+
+priv fn TextureScope.merge_part(mut s: TextureScope, use_: TextureUse, new: bool) fails { UsageConflict } {
+    let i = use_.index.to_u64()
+    let parts: [Part; 1] = [Part { selector: use_.selector, state: use_.state }]
+    let state = if use_.selector == use_.extent.selector() { use_.state } else { SPLIT }
+    if !new { return s.set.merge(i, use_.extent, state, parts)? }
+    s.set.insert(i, use_.extent, state, parts)
+    s.owned[i / 64] |= 1u64 << (use_.index % 64)
+    s.extents[i] = use_.extent
+}
+
+/// Adds what a bind group uses.
+pub fn TextureScope.merge_uses(mut s: TextureScope, uses: [TextureUse]) fails { UsageConflict } {
+    for u in uses { s.merge_single(u)? }
+}
+
+/// Adds what another scope uses. It stops at the first conflict.
+pub fn TextureScope.merge_scope(mut s: TextureScope, other: TextureScope) fails { UsageConflict } {
+    s.reserve((other.owned.len() * 64).to_u32())
+    for w in 0..other.owned.len() {
+        let bits = other.owned[w]
+        if bits == 0 { continue }
+        let new = bits & ~s.owned[w]
+        if bits.popcount() < DENSE || !merge_word32(mut s.set.state[..], other.set.state, w * 64) {
+            s.merge_each(other, w)?
+            continue
+        }
+        keep_extents(mut s.extents[..], other.extents, w * 64, new)
+        s.owned[w] |= bits
+    }
+}
+
+/// Merges the textures of word `w` one at a time.
+priv fn TextureScope.merge_each(mut s: TextureScope, other: TextureScope, w: u64) fails { UsageConflict } {
+    let left = other.owned[w]
+    while left != 0 {
+        let i = w * 64 + left.trailing_zeros()
+        left &= left - 1
+        let state = other.set.state[i]
+        if s.owned[w] & (1u64 << (i % 64)) == 0 {
+            s.set.insert_from(i, other.extents[i], other.set)
+            s.extents[i] = other.extents[i]
+            s.owned[w] |= 1u64 << (i % 64)
+            continue
+        }
+        if state & SPLIT != 0 { other.set.collect(i, other.extents[i], mut s.parts) }
+        s.set.merge(i, other.extents[i], if state & SPLIT != 0 { SPLIT } else { state }, s.parts)?
+    }
+}
+
+/// Merges 64 states, unless there may be a conflict or a texture is split: then it does nothing and answers false.
+@inline priv fn merge_word32(mut into: [u32], from: [u32], at: u64) -> bool {
+    let alone = std.simd.u32x8.splat(ALONE)
+    let split = std.simd.u32x8.splat(SPLIT)
+    let one = std.simd.u32x8.splat(1)
+    let zero = std.simd.u32x8.splat(0)
+    let bad = std.simd.boolx8.splat(false)
+    for k in 0..8 {
+        let v = std.simd.u32x8.load_slice(into, at + k * 8) | std.simd.u32x8.load_slice(from, at + k * 8)
+        bad = bad | (((v & alone) != zero) & ((v & std.simd.u32x8.sat_sub(v, one)) != zero)) | ((v & split) != zero)
+    }
+    if bad.any() { return false }
+    for k in 0..8 {
+        let v = std.simd.u32x8.load_slice(into, at + k * 8) | std.simd.u32x8.load_slice(from, at + k * 8)
+        std.simd.u32x8.store_slice(v, mut into, at + k * 8)
+    }
+    true
+}

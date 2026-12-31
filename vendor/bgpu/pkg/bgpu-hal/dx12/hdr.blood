@@ -1,0 +1,104 @@
+/// What the system says of the display a window is on.
+namespace bgpu_hal.dx12
+
+priv const REC709: [[f32; 2]; 3] = [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]]
+priv const DISPLAY_P3: [[f32; 2]; 3] = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]]
+priv const REC2020: [[f32; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]]
+
+priv fn distance(a: [[f32; 2]; 3], b: [[f32; 2]; 3]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..3 {
+        let dx = a[i][0] - b[i][0]
+        let dy = a[i][1] - b[i][1]
+        sum += dx * dx + dy * dy
+    }
+    sum
+}
+
+/// The standard gamut that the display's primaries are nearest to. Some displays say nothing of theirs.
+fn classify_gamut(measured: [[f32; 2]; 3]) -> Option<bgpu_types.DisplayGamut> {
+    let zero: [[f32; 2]; 3] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    if measured == zero { return .None }
+    let (srgb, p3, rec2020) = (distance(measured, REC709), distance(measured, DISPLAY_P3), distance(measured, REC2020))
+    if srgb <= p3 && srgb <= rec2020 { return .Some(.Srgb) }
+    if p3 <= rec2020 { .Some(.DisplayP3) } else { .Some(.Rec2020) }
+}
+
+fn Surface.display_hdr_info(s: Surface) -> Option<bgpu_types.DisplayHdrInfo> needs { bgpu_hal.Gpu } {
+    let hwnd = match s.target {
+        .WndHandle(h) | .VisualFromWndHandle(h) => h,
+        _ => return .None,
+    }
+    if s.user32.library == 0 { return .None }
+    let .Some(d) = std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> Option<bgpu_d3d12.DXGI_OUTPUT_DESC1> { s.find_output(mut state, hwnd) }) else { return .None }
+    let is_high = d.color_space == bgpu_d3d12.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || d.color_space == bgpu_d3d12.DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    .Some(bgpu_types.DisplayHdrInfo {
+        luminance: .Some(bgpu_types.DisplayLuminance {
+            max_nits: .Some(d.max_luminance), max_full_frame_nits: .Some(d.max_full_frame_luminance), min_nits: .Some(d.min_luminance), sdr_white_nits: sdr_white_nits(s.user32, d.monitor),
+        }),
+        chromaticity: .Some(bgpu_types.DisplayChromaticity { red: .Some(d.red_primary), green: .Some(d.green_primary), blue: .Some(d.blue_primary), white: .Some(d.white_point) }),
+        coarse: .Some(bgpu_types.DisplayCoarseRange { high_dynamic_range: .Some(is_high), gamut: classify_gamut([d.red_primary, d.green_primary, d.blue_primary]) }),
+        bits_per_color: if d.bits_per_color < 256 { .Some(d.bits_per_color.to_u8()) } else { .None },
+    })
+}
+
+/// The output that shows most of the window. A factory remembers the displays of when it was made, so it is made again when
+/// they change.
+priv fn Surface.find_output(s: Surface, mut state: SurfaceState, hwnd: bgpu_d3d12.HWND) -> Option<bgpu_d3d12.DXGI_OUTPUT_DESC1> needs { bgpu_hal.Gpu } {
+    if state.hdr_factory.is_null() || !state.hdr_factory.is_current() {
+        let fresh: bgpu_d3d12.IDXGIFactory1 = s.libraries.dxgi.create_dxgi_factory1() ?? bgpu_d3d12.IDXGIFactory1 {}
+        if fresh.is_null() { return .None }
+        release(state.hdr_factory.raw)
+        state.hdr_factory = fresh
+    }
+    let monitor = s.user32.monitor_from_window(hwnd, bgpu_d3d12.MONITOR_DEFAULTTONEAREST)
+    if monitor.is_null() { return .None }
+    let a: u32 = 0
+    loop {
+        let adapter = state.hdr_factory.enum_adapters1(a) ?? bgpu_d3d12.IDXGIAdapter1 {}
+        if adapter.is_null() { return .None }
+        a += 1
+        defer release(adapter.raw)
+        let o: u32 = 0
+        loop {
+            let output = adapter.as_adapter().enum_outputs(o) ?? bgpu_d3d12.IDXGIOutput {}
+            if output.is_null() { break () }
+            o += 1
+            defer release(output.raw)
+            let d = output.get_desc() ?? bgpu_d3d12.DXGI_OUTPUT_DESC {}
+            if d.monitor != monitor { continue }
+            let output6: bgpu_d3d12.IDXGIOutput6 = output.cast() ?? bgpu_d3d12.IDXGIOutput6 {}
+            if output6.is_null() { return .None }
+            defer release(output6.raw)
+            return try { .Some(output6.get_desc1()?) } catch { bgpu_d3d12.Error { .. } => .None }
+        }
+    }
+}
+
+/// How bright white is on a display while it shows no high dynamic range. Windows says it of the path to the display, which
+/// is found by the name GDI has for it.
+priv fn sdr_white_nits(u: bgpu_d3d12.User32Dll, monitor: bgpu_d3d12.HMONITOR) -> Option<f32> needs { bgpu_hal.Gpu } {
+    let info = bgpu_d3d12.MONITORINFOEXW { monitor_info: bgpu_d3d12.MONITORINFO { cb_size: std.mem.size_of<bgpu_d3d12.MONITORINFOEXW>().to_u32() } }
+    if System.get_monitor_info(u.get_monitor_info_w_fp, monitor, mut info) == 0 { return .None }
+    let (path_count, mode_count): (u32, u32) = (0, 0)
+    let active = bgpu_d3d12.QDC_ONLY_ACTIVE_PATHS
+    if u.get_display_config_buffer_sizes(active, mut path_count, mut mode_count) != bgpu_d3d12.ERROR_SUCCESS { return .None }
+    let paths = Vec.filled(path_count.to_u64(), bgpu_d3d12.DISPLAYCONFIG_PATH_INFO {})
+    let modes = Vec.filled(mode_count.to_u64(), bgpu_d3d12.DISPLAYCONFIG_MODE_INFO {})
+    if System.query_display_config(u.query_display_config_fp, active, mut path_count, mut paths, mut mode_count, mut modes, bgpu_d3d12.Ptr {}) != bgpu_d3d12.ERROR_SUCCESS { return .None }
+    for i in 0..path_count.to_u64() {
+        let source = bgpu_d3d12.DISPLAYCONFIG_SOURCE_DEVICE_NAME { header: bgpu_d3d12.DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: bgpu_d3d12.DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size: std.mem.size_of<bgpu_d3d12.DISPLAYCONFIG_SOURCE_DEVICE_NAME>().to_u32(),
+            adapter_id: paths[i].source_info.adapter_id, id: paths[i].source_info.id,
+        } }
+        if System.get_source_name(u.display_config_get_device_info_fp, mut source) != 0 { continue }
+        if source.view_gdi_device_name != info.sz_device { continue }
+        let white = bgpu_d3d12.DISPLAYCONFIG_SDR_WHITE_LEVEL { header: bgpu_d3d12.DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: bgpu_d3d12.DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, size: std.mem.size_of<bgpu_d3d12.DISPLAYCONFIG_SDR_WHITE_LEVEL>().to_u32(),
+            adapter_id: paths[i].target_info.adapter_id, id: paths[i].target_info.id,
+        } }
+        if System.get_white_level(u.display_config_get_device_info_fp, mut white) != 0 || white.sdr_white_level == 0 { return .None }
+        return .Some(white.sdr_white_level.to_f32() * 80.0 / 1000.0)
+    }
+    .None
+}

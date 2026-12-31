@@ -1,0 +1,313 @@
+/// Bind group layouts and pipeline layouts.
+namespace bgpu_core
+
+@derive(Copy) pub struct BindGroupLayoutDescriptor { pub label: view str = "", pub entries: [bgpu_types.BindGroupLayoutEntry] }
+
+@derive(Copy) pub struct PipelineLayoutDescriptor {
+    pub label: view str = ""
+    /// A group that no pipeline uses may be left out.
+    pub bind_group_layouts: [Option<BindGroupLayoutId>]
+    /// In bytes.
+    pub immediate_size: u32 = 0
+}
+
+/// Those of the user with the same entries are one, so that an index says whether two are the same.
+struct GroupLayout {
+    raw: bgpu_hal.BindGroupLayout = bgpu_hal.BindGroupLayout {}
+    label: str = ""
+    entries: LayoutEntries = LayoutEntries.new()
+    counts: BindingCounts = BindingCounts {}
+    /// The pipeline it was derived for. It goes with no other.
+    exclusive: Exclusive = .None
+    origin: LayoutOrigin = .Derived
+}
+
+/// `Empty` ones have the hal's layout of [[Internals]].
+@derive(Copy, Eq) enum LayoutOrigin { User, Derived, Empty }
+
+@derive(Copy, Eq) enum Exclusive { None, Render(WeakRef), Compute(WeakRef), RayTracing(WeakRef) }
+
+struct PipelineLayout {
+    raw: bgpu_hal.PipelineLayout = bgpu_hal.PipelineLayout {}
+    label: str = ""
+    /// The layouts, which are held. Those without entries are left out.
+    bound: BoundLayout = BoundLayout {}
+    /// How many the user gave.
+    group_count: u32 = 0
+    in_vertex_stage: u32 = 0
+}
+
+fn State.layout_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .BindGroupLayout, label: s.layouts.items[i.to_u64()].label.clone() } }
+fn State.pipeline_layout_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .PipelineLayout, label: s.pipeline_layouts.items[i.to_u64()].label.clone() } }
+
+/// The pipeline that a layout belongs to, as errors name it.
+fn State.exclusive_text(s: State, e: Exclusive) -> str {
+    match e {
+        .None => "None",
+        .Render(w) => if s.render_pipelines.is_there(w) { s.render_pipeline_ident(w.index).text() } else { "RenderPipeline" },
+        .Compute(w) => if s.compute_pipelines.is_there(w) { s.compute_pipeline_ident(w.index).text() } else { "ComputePipeline" },
+        .RayTracing(w) => if s.ray_pipelines.is_there(w) { s.ray_pipeline_ident(w.index).text() } else { "RayTracingPipeline" },
+    }
+}
+
+pub fn Device.create_bind_group_layout(d: Device, desc: BindGroupLayoutDescriptor) -> BindGroupLayoutId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BindGroupLayoutId {
+        let i = add_layout(mut l.state[0], l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_group_layout(i, desc) }
+        BindGroupLayoutId { at: l.state[0].layouts.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_layout(mut s: State, g: Gear, desc: BindGroupLayoutDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    try {
+        if !s.valid { fail CreateBindGroupLayoutError.Device(.Lost) }
+        let entries = try { LayoutEntries.from_slice(desc.entries)? } catch { e => fail CreateBindGroupLayoutError.ConflictBinding(e.binding) }
+        if s.layout_pool.find(entries) is .Some(i) {
+            // The same one, which may just have lost its last user.
+            s.layouts.slots[i.to_u64()].users += 1
+            s.layouts.slots[i.to_u64()].dropped_at = u64.MAX
+            return i
+        }
+        let i = make_layout(mut s, g, desc.label, move entries, .User)?
+        s.layout_pool.insert(s.layouts.items[i.to_u64()].entries.clone(), i)
+        i
+    } catch { e => {
+        s.handle_error(ErrorSource.CreateBindGroupLayout(move e), desc.label, "Device::create_bind_group_layout")
+        s.layouts.insert(GroupLayout { label: desc.label.to_owned() }, false)
+    } }
+}
+
+priv fn make_layout(mut s: State, g: Gear, label: view str, move entries: LayoutEntries, origin: LayoutOrigin) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreateBindGroupLayoutError } {
+    let counts = BindingCounts {}
+    for e in entries.entries() {
+        s.check_layout_entry(e)?
+        counts.add(e)
+    }
+    try { counts.check(s.facts.limits, s.facts.flags)? } catch { e => fail CreateBindGroupLayoutError.TooManyBindings(e) }
+    if counts.has_array {
+        if counts.dynamic_uniform_buffers > 0 || counts.dynamic_storage_buffers > 0 { fail CreateBindGroupLayoutError.ContainsBothBindingArrayAndDynamicOffsetArray }
+        if counts.uniform_buffers.most() > 0 { fail CreateBindGroupLayoutError.ContainsBothBindingArrayAndUniformBuffer }
+    }
+    let desc = bgpu_hal.BindGroupLayoutDescriptor { label: s.label(label), flags: bind_group_layout_flags(s.facts.features), entries: entries.entries() }
+    let raw = try { g.hal.create_bind_group_layout(desc)? } catch { e => fail CreateBindGroupLayoutError.Device(s.hal_error(e)) }
+    s.layouts.insert(GroupLayout { raw, label: label.to_owned(), entries: move entries, counts, origin }, true)
+}
+
+priv fn State.check_layout_entry(s: State, e: bgpu_types.BindGroupLayoutEntry) needs { bgpu_hal.Gpu } fails { CreateBindGroupLayoutError } {
+    let binding = e.binding
+    let maximum = s.facts.limits.max_bindings_per_bind_group
+    if binding >= maximum { fail CreateBindGroupLayoutError.InvalidBindingIndex { binding, maximum } }
+    let needed = bgpu_types.Features {}
+    let for_array: Option<bgpu_types.Features> = .Some(bgpu_types.Features.TEXTURE_BINDING_ARRAY)
+    let is_storage_buffer = false
+    let is_writable = false
+    match e.ty {
+        .Buffer { ty: .Uniform, .. } => for_array = .Some(bgpu_types.Features.BUFFER_BINDING_ARRAY),
+        .Buffer { ty: .Storage { read_only }, .. } => {
+            for_array = .Some(bgpu_types.Features.BUFFER_BINDING_ARRAY.union(bgpu_types.Features.STORAGE_RESOURCE_BINDING_ARRAY))
+            is_storage_buffer = true
+            is_writable = !read_only
+        }
+        .Sampler(_) => (),
+        .Texture { sample_type, view_dimension, multisampled } => {
+            if multisampled {
+                if sample_type is .Float { filterable: true } { fail CreateBindGroupLayoutError.Entry { binding, error: .SampleTypeFloatFilterableBindingMultisampled } }
+                if !(view_dimension is .D2) { fail CreateBindGroupLayoutError.Entry { binding, error: .Non2DMultisampled(view_dimension) } }
+            }
+        }
+        .StorageTexture { access, format, view_dimension } => {
+            s.check_storage_texture(binding, access, format, view_dimension)?
+            for_array = .Some(bgpu_types.Features.TEXTURE_BINDING_ARRAY.union(bgpu_types.Features.STORAGE_RESOURCE_BINDING_ARRAY))
+            is_writable = !(access is .ReadOnly)
+            if access is .Atomic { needed = needed.union(bgpu_types.Features.TEXTURE_ATOMIC) }
+        }
+        .AccelerationStructure { vertex_return } => {
+            if s.lacks_acceleration_structures() is .Some(m) { fail CreateBindGroupLayoutError.Entry { binding, error: .MissingFeatures(m) } }
+            if vertex_return && s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) is .Some(m) { fail CreateBindGroupLayoutError.Entry { binding, error: .MissingFeatures(m) } }
+            for_array = .Some(bgpu_types.Features.ACCELERATION_STRUCTURE_BINDING_ARRAY)
+        }
+        .ExternalTexture => {
+            if s.lacks(bgpu_types.Features.EXTERNAL_TEXTURE) is .Some(m) { fail CreateBindGroupLayoutError.Entry { binding, error: .MissingFeatures(m) } }
+            for_array = .None
+        }
+    }
+    if e.count.is_some() {
+        let .Some(f) = for_array else { fail CreateBindGroupLayoutError.Entry { binding, error: .ArrayUnsupported } }
+        needed = needed.union(f)
+    }
+    let sees = e.visibility
+    if sees & ~bgpu_types.ShaderStages.ALL_BITS != 0 { fail CreateBindGroupLayoutError.InvalidVisibility(sees) }
+    if sees & (bgpu_types.ShaderStages.TASK | bgpu_types.ShaderStages.MESH) != 0 { needed = needed.union(bgpu_types.Features.EXPERIMENTAL_MESH_SHADER) }
+    let ray_tracing = bgpu_types.ShaderStages.RAY_GENERATION | bgpu_types.ShaderStages.ANY_HIT | bgpu_types.ShaderStages.CLOSEST_HIT | bgpu_types.ShaderStages.MISS
+    if sees & ray_tracing != 0 { needed = needed.union(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) }
+    let flags: u32 = 0
+    if sees & bgpu_types.ShaderStages.VERTEX != 0 {
+        if is_writable { needed = needed.union(bgpu_types.Features.VERTEX_WRITABLE_STORAGE) }
+        if is_storage_buffer { flags = flags | bgpu_types.DownlevelFlags.VERTEX_STORAGE }
+    }
+    if is_writable && sees & bgpu_types.ShaderStages.FRAGMENT != 0 { flags = flags | bgpu_types.DownlevelFlags.FRAGMENT_WRITABLE_STORAGE }
+    if s.lacks(needed) is .Some(m) { fail CreateBindGroupLayoutError.Entry { binding, error: .MissingFeatures(m) } }
+    if s.lacks_downlevel(flags) is .Some(m) { fail CreateBindGroupLayoutError.Entry { binding, error: .MissingDownlevelFlags(m) } }
+}
+
+priv fn State.check_storage_texture(
+    s: State, binding: u32, access: bgpu_types.StorageTextureAccess, format: bgpu_types.TextureFormat, dimension: bgpu_types.TextureViewDimension,
+) needs { bgpu_hal.Gpu } fails { CreateBindGroupLayoutError } {
+    if dimension is .Cube | .CubeArray { fail CreateBindGroupLayoutError.Entry { binding, error: .StorageTextureCube } }
+    if access is .Atomic && !s.facts.features.contains(bgpu_types.Features.TEXTURE_ATOMIC) { fail CreateBindGroupLayoutError.Entry { binding, error: .StorageTextureAtomic } }
+    let features = try { s.describe_format(format)? } catch { e => fail CreateBindGroupLayoutError.Entry { binding, error: .MissingFeatures(e) } }
+    let needed = match access {
+        .WriteOnly => bgpu_types.TextureFormatFeatureFlags.STORAGE_WRITE_ONLY,
+        .ReadOnly => bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_ONLY,
+        .ReadWrite => bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_WRITE,
+        .Atomic => bgpu_types.TextureFormatFeatureFlags.STORAGE_ATOMIC,
+    }
+    if features.flags & needed == 0 { fail CreateBindGroupLayoutError.UnsupportedStorageTextureAccess { binding, access, format } }
+}
+
+fn State.layout_at(s: State, id: BindGroupLayoutId) -> Option<u32> { s.layouts.find(id.at, s.facts.tag, s.clock.now) }
+
+/// Gives up one hold of the caller. Layouts with the same entries are one, so an id may stay good for a while.
+pub fn Device.drop_bind_group_layout(d: Device, id: BindGroupLayoutId) needs { bgpu_hal.Gpu } { d.drop_resource(.BindGroupLayout, id.at) }
+
+fn free_layout(mut s: State, g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.layouts.is_valid(i)
+    let l = s.layouts.remove(i, GroupLayout {})
+    if !was_valid { return }
+    if l.origin is .User { s.layout_pool.remove(l.entries) }
+    if !(l.origin is .Empty) { g.hal.destroy_bind_group_layout(l.raw) }
+}
+
+pub fn Device.create_pipeline_layout(d: Device, desc: PipelineLayoutDescriptor) -> PipelineLayoutId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> PipelineLayoutId {
+        let i = add_pipeline_layout(mut l.state[0], l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_pipeline_layout(i, desc) }
+        PipelineLayoutId { at: l.state[0].pipeline_layouts.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_pipeline_layout(mut s: State, g: Gear, desc: PipelineLayoutDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    try {
+        s.check_pipeline_layout(desc.bind_group_layouts.len(), desc.immediate_size)?
+        let layouts: Vec<Option<u32>> = []
+        for i in 0..desc.bind_group_layouts.len() {
+            let .Some(id) = desc.bind_group_layouts[i] else {
+                layouts.push(.None)
+                continue
+            }
+            let .Some(at) = s.layout_at(id) else {
+                match s.bad_id(g, .BindGroupLayout, id.at, .None, false) {
+                    .Device(e) => fail CreatePipelineLayoutError.Device(e),
+                    .Invalid(e) => fail CreatePipelineLayoutError.InvalidResource(e),
+                    .Destroyed(e) => fail CreatePipelineLayoutError.InvalidResource(InvalidResource { res: e.res.clone() }),
+                }
+            }
+            let exclusive = s.layouts.items[at.to_u64()].exclusive
+            if exclusive != Exclusive.None { fail CreatePipelineLayoutError.BglHasExclusivePipeline { index: i, pipeline: s.exclusive_text(exclusive) } }
+            if !s.layouts.is_valid(at) { fail CreatePipelineLayoutError.InvalidResource(InvalidResource { res: s.layout_ident(at) }) }
+            layouts.push(.Some(at))
+        }
+        make_pipeline_layout(mut s, g, desc.label, layouts, desc.immediate_size)?
+    } catch { e => {
+        s.handle_error(ErrorSource.CreatePipelineLayout(move e), desc.label, "Device::create_pipeline_layout")
+        s.pipeline_layouts.insert(PipelineLayout { label: desc.label.to_owned() }, false)
+    } }
+}
+
+/// What does not depend on the layouts.
+priv fn State.check_pipeline_layout(s: State, groups: u64, immediate_size: u32) fails { CreatePipelineLayoutError } {
+    if !s.valid { fail CreatePipelineLayoutError.Device(.Lost) }
+    let max = std.num.min(s.facts.limits.max_bind_groups.to_u64(), bgpu_hal.MAX_BIND_GROUPS)
+    if groups > max { fail CreatePipelineLayoutError.TooManyGroups { actual: groups, max } }
+    if immediate_size != 0 && s.lacks(bgpu_types.Features.IMMEDIATES) is .Some(m) { fail CreatePipelineLayoutError.MissingFeatures(m) }
+    let most = s.facts.limits.max_immediate_size
+    if immediate_size > most { fail CreatePipelineLayoutError.ImmediateRangeTooLarge { size: immediate_size, max: most } }
+    if immediate_size % bgpu_types.IMMEDIATE_DATA_ALIGNMENT != 0 { fail CreatePipelineLayoutError.MisalignedImmediateSize { size: immediate_size } }
+}
+
+/// `layouts` are valid and no more than there can be.
+priv fn make_pipeline_layout(mut s: State, g: Gear, label: view str, layouts: Vec<Option<u32>>, immediate_size: u32) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineLayoutError } {
+    let counts = BindingCounts {}
+    let bound = BoundLayout { immediate_size }
+    let raws: Vec<Option<bgpu_hal.BindGroupLayout>> = []
+    for i in 0..layouts.len() {
+        raws.push(.None)
+        let .Some(at) = layouts[i] else { continue }
+        counts.merge(s.layouts.items[at.to_u64()].counts)
+        if s.layouts.items[at.to_u64()].entries.is_empty() { continue }
+        bound.groups[i] = .Some(at)
+        raws[i] = .Some(s.layouts.items[at.to_u64()].raw)
+    }
+    try { counts.check(s.facts.limits, s.facts.flags)? } catch { e => fail CreatePipelineLayoutError.TooManyBindings(e) }
+    let flags = bgpu_hal.PipelineLayoutFlags.FIRST_VERTEX_INSTANCE | bgpu_hal.PipelineLayoutFlags.NUM_WORK_GROUPS
+    if s.internals.indirect.is_some() { flags = flags | bgpu_hal.PipelineLayoutFlags.INDIRECT_BUILTIN_UPDATE }
+    let desc = bgpu_hal.PipelineLayoutDescriptor { label: s.label(label), flags, bind_group_layouts: raws, immediate_size }
+    let raw = try { g.hal.create_pipeline_layout(desc)? } catch { e => fail CreatePipelineLayoutError.Device(s.hal_error(e)) }
+    for l in bound.groups { if l is .Some(at) { s.layouts.hold(at) } }
+    s.pipeline_layouts.insert(PipelineLayout { raw, label: label.to_owned(), bound, group_count: layouts.len().to_u32(), in_vertex_stage: counts.in_vertex_stage() }, true)
+}
+
+/// The layout of a pipeline that was given none, from what its shaders need. Whoever asks is its user.
+fn derive_pipeline_layout(mut s: State, mut g: Gear, move derived: Vec<LayoutEntries>, immediate_size: u32) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { ImplicitLayoutError } {
+    while !derived.is_empty() && derived[derived.len() - 1].is_empty() { derived.truncate(derived.len() - 1) }
+    let made: Vec<u32> = []
+    match move try { derive_layouts(mut s, g, derived, immediate_size, mut made)? } {
+        .Ok(i) => {
+            for m in made { s.forget_layout(g, m) }
+            i
+        }
+        .Err(e) => {
+            for m in made { s.forget_layout(g, m) }
+            fail e
+        }
+    }
+}
+
+/// `made` gets the bind group layouts, which have a user each.
+priv fn derive_layouts(mut s: State, g: Gear, derived: Vec<LayoutEntries>, immediate_size: u32, mut made: Vec<u32>) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { ImplicitLayoutError } {
+    let layouts: Vec<Option<u32>> = []
+    for entries in derived {
+        let same: Option<u32> = .None
+        // Equal groups are one layout.
+        for m in made { if s.layouts.items[m.to_u64()].entries == entries { same = .Some(m) } }
+        if same.is_none() && !entries.is_empty() {
+            let i = try { make_layout(mut s, g, "", entries.clone(), .Derived)? } catch { e => fail ImplicitLayoutError.BindGroup(move e) }
+            made.push(i)
+            same = .Some(i)
+        }
+        layouts.push(same)
+    }
+    let size = bgpu_types.align_to(immediate_size.to_u64(), bgpu_types.IMMEDIATE_DATA_ALIGNMENT.to_u64()).to_u32()
+    try {
+        s.check_pipeline_layout(layouts.len(), size)?
+        make_pipeline_layout(mut s, g, "", layouts, size)?
+    } catch { e => fail ImplicitLayoutError.Pipeline(move e) }
+}
+
+/// Gives up the only user of a layout that nobody outside has heard of.
+priv fn State.forget_layout(mut s: State, g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    s.layouts.slots[i.to_u64()].users = 0
+    s.layouts.slots[i.to_u64()].dropped_at = 0
+    if s.layouts.slots[i.to_u64()].is_loose() { free_layout(mut s, g, i) }
+}
+
+fn State.pipeline_layout_at(s: State, id: PipelineLayoutId) -> Option<u32> { s.pipeline_layouts.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_pipeline_layout(d: Device, id: PipelineLayoutId) needs { bgpu_hal.Gpu } { d.drop_resource(.PipelineLayout, id.at) }
+
+fn free_pipeline_layout(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.pipeline_layouts.is_valid(i)
+    let l = s.pipeline_layouts.remove(i, PipelineLayout {})
+    if was_valid { g.hal.destroy_pipeline_layout(l.raw) }
+    for x in l.bound.groups { if x is .Some(at) { release(mut s, mut g, .BindGroupLayout, at) } }
+}
+
+/// The entries of a pipeline layout, for shaders to be checked against.
+fn State.layout_entries(s: State, i: u32) -> PipelineLayoutEntries {
+    let l = s.pipeline_layouts.items[i.to_u64()]
+    let out = PipelineLayoutEntries.new(l.bound.immediate_size)
+    for x in 0..l.group_count.to_u64() {
+        if l.bound.groups[x] is .Some(at) { out.push_group(s.layouts.items[at.to_u64()].entries) } else { out.push_group(LayoutEntries.new()) }
+    }
+    out
+}

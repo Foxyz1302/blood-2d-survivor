@@ -1,0 +1,182 @@
+/// `#if` and `#line` expressions, ported from `pp/if_parser.rs` of pp-rs 0.2.1.
+///
+/// pp-rs is Copyright (c) 2020, Corentin Wallez, under the BSD 3-Clause License (see `pp_lexer.blood`).
+///
+/// pp-rs reads a macro's end as the end of the line for one move; this does the same.
+namespace bnaga.glsl_in
+
+priv struct IfParser {
+    src: Source
+    expander: Expander = Expander {}
+    at: Location
+    /// Whether unknown names count as 0.
+    parsing_if: bool
+    carry: Option<PpToken> = .None
+    depth: u32 = 0
+}
+
+priv const MAX_IF_DEPTH: u32 = 300
+
+/// A token with no macro expanded.
+priv fn IfParser.raw_next(mut i: IfParser, mut p: Pp) -> Option<PpToken> {
+    if i.carry is .Some(t) {
+        i.carry = .None
+        return .Some(t)
+    }
+    if step_expander(mut p, mut i.expander, mut i.src) is .Token(t) { .Some(t) } else { .None }
+}
+
+priv fn IfParser.next(mut i: IfParser, mut p: Pp) -> Option<PpToken> fails { PpFail } {
+    loop {
+        let .Some(token) = i.raw_next(mut p) else { return .None }
+        if !(token.value is .Ident(_)) { return .Some(token) }
+        let .Ident(name) = token.value else { return .Some(token) }
+        if name == DEFINED_NAME { return .Some(token) }
+        if start_invocation(mut p, mut i.expander, mut i.src, name, token.at)? {
+            p.expanded += 1
+            if p.expanded > MAX_EXPANDED { fail PpFail { error: .RecursionLimitReached, at: token.at } }
+            continue
+        }
+        if !i.parsing_if { fail PpFail { error: .UnexpectedToken(token.value), at: token.at } }
+        return .Some(PpToken { value: .Integer { value: 0, signed: true, width: 64 }, at: token.at })
+    }
+}
+
+priv fn IfParser.peek(mut i: IfParser, mut p: Pp) -> Option<PpToken> fails { PpFail } {
+    i.carry = i.next(mut p)?
+    i.carry
+}
+
+priv fn if_peek(mut p: Pp, mut i: IfParser) -> Option<PpToken> fails { PpFail } { i.peek(mut p)? }
+
+priv fn IfParser.ends(i: IfParser) -> PpFail { PpFail { error: .UnexpectedEndOfInput, at: i.at } }
+
+priv fn IfParser.expect_next(mut i: IfParser, mut p: Pp) -> PpToken fails { PpFail } {
+    let .Some(t) = i.next(mut p)? else { fail i.ends() }
+    t
+}
+
+priv fn bad_token(t: PpToken) -> PpFail { PpFail { error: .UnexpectedToken(t.value), at: t.at } }
+
+priv fn defined_operand(mut p: Pp, mut i: IfParser) -> i64 fails { PpFail } {
+    let .Some(next) = i.raw_next(mut p) else { fail i.ends() }
+    if next.value is .Ident(name) { return if p.by_name.lookup(name).is_some() { 1 } else { 0 } }
+    if !(next.value is .Punct(.LeftParen)) { fail bad_token(next) }
+    let .Some(name_token) = i.raw_next(mut p) else { fail i.ends() }
+    let .Ident(name) = name_token.value else { fail bad_token(name_token) }
+    let close = i.expect_next(mut p)?
+    if !(close.value is .Punct(.RightParen)) { fail bad_token(close) }
+    if p.by_name.lookup(name).is_some() { 1 } else { 0 }
+}
+
+priv fn if_atom(mut p: Pp, mut i: IfParser) -> i64 fails { PpFail } {
+    let token = i.expect_next(mut p)?
+    match token.value {
+        .Ident(_) => defined_operand(mut p, mut i)?
+        .Integer { value, .. } => value.to_i64()
+        .Punct(.LeftParen) => {
+            let value = if_binary(mut p, mut i, 0)?
+            let close = i.expect_next(mut p)?
+            if !(close.value is .Punct(.RightParen)) { fail bad_token(close) }
+            value
+        }
+        _ => fail bad_token(token)
+    }
+}
+
+priv fn if_unary(mut p: Pp, mut i: IfParser) -> i64 fails { PpFail } {
+    let .Some(token) = i.peek(mut p)? else { fail i.ends() }
+    if i.depth >= MAX_IF_DEPTH { fail PpFail { error: .RecursionLimitReached, at: i.at } }
+    if token.value is .Punct(punct) && punct is .Plus | .Minus | .Bang | .Tilde {
+        let _ = i.next(mut p)?
+        i.depth += 1
+        let value = if_unary(mut p, mut i)?
+        i.depth -= 1
+        return match punct {
+            .Plus => value
+            .Minus => 0i64.wrapping_sub(value)
+            .Bang => if value == 0 { 1 } else { 0 }
+            _ => value ^ -1
+        }
+    }
+    i.depth += 1
+    let value = if_atom(mut p, mut i)?
+    i.depth -= 1
+    value
+}
+
+/// How tightly a binary operator binds, from 1 for `||`.
+priv fn if_power(p: Punct) -> u32 {
+    match p {
+        .LogicalOr => 1
+        .LogicalAnd => 2
+        .Pipe => 3
+        .Caret => 4
+        .Ampersand => 5
+        .EqualEqual | .NotEqual => 6
+        .LeftAngle | .RightAngle | .LessEqual | .GreaterEqual => 7
+        .LeftShift | .RightShift => 8
+        .Plus | .Minus => 9
+        .Star | .Slash | .Percent => 10
+        _ => 0
+    }
+}
+
+/// An expression of operators that bind tighter than `above`.
+priv fn if_binary(mut p: Pp, mut i: IfParser, above: u32) -> i64 fails { PpFail } {
+    let left = if_unary(mut p, mut i)?
+    loop {
+        let .Some(token) = i.peek(mut p)? else { return left }
+        let .Punct(punct) = token.value else { return left }
+        let power = if_power(punct)
+        if power <= above { return left }
+        let _ = i.next(mut p)?
+        let right = if_binary(mut p, mut i, power)?
+        left = if_apply(punct, left, right, i.at)?
+    }
+}
+
+priv fn if_apply(op: Punct, l: i64, r: i64, at: Location) -> i64 fails { PpFail } {
+    let overflow = PpFail { error: .IntegerOverflow, at }
+    let by_zero = PpFail { error: .DivisionByZero, at }
+    match op {
+        .Star => {
+            try { l.checked_mul(r)? } catch { e => fail overflow }
+        }
+        .Slash => {
+            if r == 0 || (r == -1 && l == std.i64.MIN) { fail by_zero }
+            l / r
+        }
+        .Percent => {
+            if r == 0 || (r == -1 && l == std.i64.MIN) { fail by_zero }
+            l % r
+        }
+        .Plus => {
+            try { l.checked_add(r)? } catch { e => fail overflow }
+        }
+        .Minus => {
+            try { l.checked_sub(r)? } catch { e => fail overflow }
+        }
+        .LeftShift => {
+            if r < 0 || r >= 64 { fail overflow }
+            l << r
+        }
+        .RightShift => {
+            if r < 0 || r >= 64 { fail overflow }
+            l >> r
+        }
+        .LeftAngle => if l < r { 1 } else { 0 }
+        .RightAngle => if l > r { 1 } else { 0 }
+        .LessEqual => if l <= r { 1 } else { 0 }
+        .GreaterEqual => if l >= r { 1 } else { 0 }
+        .EqualEqual => if l == r { 1 } else { 0 }
+        .NotEqual => if l != r { 1 } else { 0 }
+        .Ampersand => l & r
+        .Caret => l ^ r
+        .Pipe => l | r
+        .LogicalAnd => if l != 0 && r != 0 { 1 } else { 0 }
+        _ => if l != 0 || r != 0 { 1 } else { 0 }
+    }
+}
+
+priv fn evaluate_if(mut p: Pp, mut i: IfParser) -> i64 fails { PpFail } { if_binary(mut p, mut i, 0)? }

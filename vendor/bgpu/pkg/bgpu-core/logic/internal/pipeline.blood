@@ -1,0 +1,34 @@
+/// What it takes to make the compute pipelines that wgpu uses on its own. All have the entry point `main`.
+namespace bgpu_core
+
+/// A bind group layout with a storage buffer at binding 0.
+@derive(Eq) pub struct InternalGroup { pub label: str, pub entry: bgpu_types.BindGroupLayoutEntry }
+
+pub struct InternalPipeline {
+    pub wgsl: str
+    /// Values for the overrides of the shader.
+    pub constants: Vec<bnaga.PipelineConstant> = []
+    pub module_label: str
+    /// By index.
+    pub groups: Vec<InternalGroup>
+    pub layout_label: str
+    pub immediate_size: u32
+    pub pipeline_label: str
+}
+
+/// What its shaders may use: `CAP_*` bits.
+pub const INTERNAL_CAPABILITIES: u64 = bnaga.CAP_IMMEDIATES
+
+priv fn storage_group(label: str, read_only: bool, has_dynamic_offset: bool, size: u64) -> InternalGroup {
+    let ty = bgpu_types.BindingType.Buffer { ty: .Storage { read_only }, has_dynamic_offset, min_binding_size: .Some(size) }
+    InternalGroup { label: label.clone(), entry: bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.COMPUTE, ty } }
+}
+
+/// The shader of `p`, specialized, ready for a back end. A failure is a bug here.
+pub fn InternalPipeline.compile(p: InternalPipeline) -> bnaga.Specialized fails { bnaga.wgsl.Error, bnaga.ValidationError, bnaga.PipelineConstantError } {
+    let m = bnaga.lower(bnaga.wgsl.parse(p.wgsl, bnaga.wgsl.Options { capabilities: INTERNAL_CAPABILITIES })?)?
+    let info = bnaga.validate(m, bnaga.ValidationOptions { capabilities: INTERNAL_CAPABILITIES })?
+    let entry = bnaga.EntryPointName { stage: .Compute, name: "main" }
+    if bnaga.specialize(m, .Some(entry), p.constants)? is .Some(s) { return s }
+    bnaga.Specialized { module: m, info }
+}

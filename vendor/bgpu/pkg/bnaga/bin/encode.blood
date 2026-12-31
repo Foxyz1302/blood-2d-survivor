@@ -1,0 +1,55 @@
+/// `bincode`'s standard configuration as it encodes what `serde` derives: numbers of more than a byte take
+/// as many as their size needs, a variant is its number, and a list its length and its items.
+namespace bnaga.bin
+
+struct Encoder { out: Vec<u8> = [] }
+
+fn Encoder.byte(mut e: Encoder, b: u8) { e.out.push(b) }
+
+/// An unsigned number: itself below 251, or a byte that says how many bytes follow.
+fn Encoder.number(mut e: Encoder, n: u64) {
+    if n < 251 { return e.out.push(n.to_u8()) }
+    let (mark, bytes): (u8, u32) = if n <= 0xFFFF { (251, 2) } else if n <= 0xFFFF_FFFF { (252, 4) } else { (253, 8) }
+    e.out.push(mark)
+    for i in 0..bytes { e.out.push((n >> (8 * i) & 0xFF).to_u8()) }
+}
+
+/// A signed number goes as `0, -1, 1, -2, ..` are numbered.
+fn Encoder.signed(mut e: Encoder, n: i64) {
+    e.number(if n < 0 { (-(n + 1)).to_u64() * 2 + 1 } else { n.to_u64() * 2 })
+}
+
+fn Encoder.small(mut e: Encoder, n: u32) { e.number(n.to_u64()) }
+
+fn Encoder.boolean(mut e: Encoder, b: bool) { e.byte(if b { 1 } else { 0 }) }
+
+fn Encoder.float32(mut e: Encoder, v: f32) {
+    let bits = v.to_bits()
+    for i in 0..4u32 { e.out.push((bits >> (8 * i) & 0xFF).to_u8()) }
+}
+
+fn Encoder.float64(mut e: Encoder, v: f64) {
+    let bits = v.to_bits()
+    for i in 0..8u32 { e.out.push((bits >> (8 * i) & 0xFF).to_u8()) }
+}
+
+fn Encoder.text(mut e: Encoder, s: str) {
+    e.number(s.len())
+    for i in 0..s.len() { e.out.push(s.byte(i)) }
+}
+
+/// The number of a variant without payload: its place in `table`.
+fn Encoder.variant<T: Copy + Eq>(mut e: Encoder, table: [T], x: T) {
+    for i in 0..table.len() {
+        if table[i] == x { return e.number(i) }
+    }
+}
+
+fn Encoder.optional_number(mut e: Encoder, n: Option<u32>) {
+    if n is .Some(v) {
+        e.byte(1)
+        e.small(v)
+    } else {
+        e.byte(0)
+    }
+}

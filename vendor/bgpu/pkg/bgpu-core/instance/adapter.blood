@@ -1,0 +1,209 @@
+/// Adapters, and the devices they open.
+namespace bgpu_core
+
+/// A GPU, or something that acts like one.
+pub linear struct Adapter {
+    priv exposed: bgpu_hal.ExposedAdapter
+    priv instance: std.sync.Shared<std.sync.Mutex<InstanceState>>
+    /// It gave a device already. An instance that must comply with WebGPU allows no more than one.
+    priv consumed: std.sync.Atomic<bool>
+}
+
+pub fn Adapter.close(move a: Adapter) needs { bgpu_hal.Gpu, std.Log } {
+    let Adapter { instance, .. } = move a
+    close_instance(move instance)
+}
+
+pub fn Adapter.backend(a: Adapter) -> bgpu_types.Backend { a.exposed.adapter.backend().to_types() }
+pub fn Adapter.info(a: Adapter) -> view bgpu_types.AdapterInfo from { a } { a.exposed.info }
+pub fn Adapter.features(a: Adapter) -> bgpu_types.Features { a.exposed.features }
+pub fn Adapter.limits(a: Adapter) -> view bgpu_types.Limits from { a } { a.exposed.capabilities.limits }
+/// Takes flags (`DownlevelFlags` bits) from what the adapter says it can, to try how a program does on a lesser one.
+/// It can only be made to say less, so its devices still never ask the back end for something it lacks.
+pub fn Adapter.remove_downlevel_flags(mut a: Adapter, flags: u32) { a.exposed.capabilities.downlevel.flags = a.exposed.capabilities.downlevel.flags & ~flags }
+pub fn Adapter.downlevel_capabilities(a: Adapter) -> view bgpu_types.DownlevelCapabilities from { a } { a.exposed.capabilities.downlevel }
+pub fn Adapter.cooperative_matrix_properties(a: Adapter) -> [bgpu_types.CooperativeMatrixProperties] from { a } {
+    a.exposed.capabilities.cooperative_matrix_properties
+}
+pub fn Adapter.ray_tracing_invocation_reorder_mode(a: Adapter) -> bgpu_types.RayTracingInvocationReorderMode {
+    a.exposed.capabilities.ray_tracing_invocation_reorder_mode
+}
+pub fn Adapter.get_presentation_timestamp(a: Adapter) -> bgpu_types.PresentationTimestamp needs { bgpu_hal.Gpu } {
+    a.exposed.adapter.get_presentation_timestamp()
+}
+
+/// What textures of `format` can be used for on this adapter, which may be more than WebGPU promises.
+pub fn Adapter.get_texture_format_features(a: Adapter, format: bgpu_types.TextureFormat) -> bgpu_types.TextureFormatFeatures needs { bgpu_hal.Gpu } {
+    format_features_of(a.exposed.adapter, format)
+}
+
+fn format_features_of(adapter: bgpu_hal.Adapter, format: bgpu_types.TextureFormat) -> bgpu_types.TextureFormatFeatures needs { bgpu_hal.Gpu } {
+    let caps = adapter.texture_format_capabilities(format)
+    let storage = bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY | bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY
+        | bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE | bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC
+    if format.is_multi_planar_format() { caps = caps & ~storage }
+    let attachment = bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT | bgpu_hal.TextureFormatCapabilities.DEPTH_STENCIL_ATTACHMENT
+
+    let usages: u32 = 0
+    if caps & bgpu_hal.TextureFormatCapabilities.COPY_SRC != 0 { usages = usages | bgpu_types.TextureUsages.COPY_SRC }
+    if caps & bgpu_hal.TextureFormatCapabilities.COPY_DST != 0 { usages = usages | bgpu_types.TextureUsages.COPY_DST }
+    if caps & bgpu_hal.TextureFormatCapabilities.SAMPLED != 0 { usages = usages | bgpu_types.TextureUsages.TEXTURE_BINDING }
+    if caps & storage != 0 { usages = usages | bgpu_types.TextureUsages.STORAGE_BINDING }
+    if caps & attachment != 0 { usages = usages | bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT }
+    if caps & bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC != 0 { usages = usages | bgpu_types.TextureUsages.STORAGE_ATOMIC }
+
+    let flags: u32 = 0
+    for i in 0..FORMAT_FLAGS.len() {
+        let (cap, flag) = FORMAT_FLAGS[i]
+        if caps & cap != 0 { flags = flags | flag }
+    }
+    bgpu_types.TextureFormatFeatures { allowed_usages: usages, flags }
+}
+
+/// What the hal calls what a format can do, and what everyone else does.
+priv const FORMAT_FLAGS: [(u32, u32); 11] = [
+    (bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY, bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_ONLY),
+    (bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY, bgpu_types.TextureFormatFeatureFlags.STORAGE_WRITE_ONLY),
+    (bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE, bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_WRITE),
+    (bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC, bgpu_types.TextureFormatFeatureFlags.STORAGE_ATOMIC),
+    (bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR, bgpu_types.TextureFormatFeatureFlags.FILTERABLE),
+    (bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT_BLEND, bgpu_types.TextureFormatFeatureFlags.BLENDABLE),
+    (bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X2, bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X2),
+    (bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X4, bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4),
+    (bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X8, bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X8),
+    (bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X16, bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X16),
+    (bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_RESOLVE, bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE),
+]
+
+pub enum RequestDeviceError {
+    Device(DeviceError),
+    TimestampNormalizerInitFailed(TimestampNormalizerInitError),
+    LimitsExceeded { name: str, requested: u64, allowed: u64 },
+    UnsupportedFeature(bgpu_types.Features),
+    ExperimentalFeaturesNotEnabled(bgpu_types.Features),
+    AdapterConsumed,
+}
+
+pub fn RequestDeviceError.text(e: RequestDeviceError) -> str {
+    match e {
+        .Device(d) => d.text(),
+        .TimestampNormalizerInitFailed(_) => "Failed to initialize Timestamp Normalizer",
+        .LimitsExceeded { name, requested, allowed } => "Limit '$name' value $requested is better than allowed $allowed",
+        .UnsupportedFeature(f) => {
+            let names = f.text()
+            "Unsupported features were requested: $names"
+        }
+        .ExperimentalFeaturesNotEnabled(f) => {
+            let names = f.text()
+            "Some experimental features, $names, were requested, but experimental features are not enabled"
+        }
+        .AdapterConsumed => "The adapter has already been consumed.",
+    }
+}
+
+/// Why what turns timestamps into nanoseconds could not be made.
+pub enum TimestampNormalizerInitError {
+    BindGroupLayout(DeviceError),
+    CreateShaderModule(CreateShaderModuleError),
+    PipelineLayout(DeviceError),
+    ComputePipeline(CreatePipelineError),
+}
+
+pub fn TimestampNormalizerInitError.text(e: TimestampNormalizerInitError) -> str {
+    match e {
+        .BindGroupLayout(_) => "Failed to initialize bind group layout",
+        .CreateShaderModule(_) => "Failed to create shader module",
+        .PipelineLayout(_) => "Failed to create pipeline layout",
+        .ComputePipeline(_) => "Failed to create compute pipeline",
+    }
+}
+
+/// Checks `desc` as [[Adapter.request_device]] does, and answers the features and limits that the device would have. This is for
+/// a device that is opened by other means: see [[Adapter.create_device_from_hal]].
+pub fn Adapter.validate_device_descriptor(a: Adapter, desc: bgpu_types.DeviceDescriptor) -> (bgpu_types.Features, bgpu_types.Limits) needs { std.Log } fails { RequestDeviceError } {
+    let flags = std.sync.Shared.with_mutex(a.instance, |mut s: InstanceState| -> u32 { s.flags })
+    let features = desc.required_features
+    let limits = desc.required_limits.clone()
+    check_request(mut features, mut limits, a, desc.experimental_features.is_enabled(), flags)?
+    (features, limits)
+}
+
+/// Opens a device with what `desc` asks for, and nothing more.
+pub fn Adapter.request_device(a: Adapter, desc: bgpu_types.DeviceDescriptor) -> Device needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
+    let (features, limits) = a.validate_device_descriptor(desc)?
+    let open = try { a.exposed.adapter.open(features, limits, desc.memory_hints, 0)? } catch { e => fail RequestDeviceError.Device(DeviceError.from_hal(e)) }
+    a.device_of(move open, desc, features, move limits)?
+}
+
+/// Makes a device of what the hal opened. The features and limits are settled.
+fn Adapter.device_of(a: Adapter, move open: bgpu_hal.OpenDevice, desc: bgpu_types.DeviceDescriptor, features: bgpu_types.Features, move limits: bgpu_types.Limits) -> Device needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
+    let flags = std.sync.Shared.with_mutex(a.instance, |mut s: InstanceState| -> u32 { s.flags })
+    if flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE != 0 && a.consumed.load(.SeqCst) {
+        close_open_device(move open)
+        fail RequestDeviceError.AdapterConsumed
+    }
+    let facts = Facts {
+        tag: std.sync.next_unique_id().to_u32(),
+        label: desc.label.clone(),
+        queue_label: desc.default_queue.label.clone(),
+        features,
+        limits: move limits,
+        flags,
+        downlevel: a.exposed.capabilities.downlevel.flags,
+        alignments: a.exposed.capabilities.alignments,
+        adapter: a.exposed.adapter.clone(),
+        info: a.exposed.info.clone(),
+        adapter_limits: a.exposed.capabilities.limits.clone(),
+        matrices: a.exposed.capabilities.cooperative_matrix_properties.clone(),
+        ordered_buffer_uses: a.exposed.adapter.get_ordered_buffer_usages(),
+        ordered_texture_uses: a.exposed.adapter.get_ordered_texture_usages(),
+        needs_structure_dependencies: a.exposed.capabilities.needs_structure_dependencies,
+    }
+    let device = open_device(move open, move facts, a.instance)?
+    a.consumed.store(true, .SeqCst)
+    if !(desc.trace is .Off) { std.sync.Shared.with_mutex(device.link.locked, |mut l: Locked| { l.state[0].start_trace(desc) }) }
+    device
+}
+
+/// Checks that the adapter has what is asked for, and settles what the device will have.
+priv fn check_request(mut features: bgpu_types.Features, mut limits: bgpu_types.Limits, a: Adapter, experimental: bool, flags: u32) needs { std.Log } fails { RequestDeviceError } {
+    filter_features_and_limits(mut features, mut limits, flags)
+    let has = a.exposed.features
+    if !has.contains(features) { fail RequestDeviceError.UnsupportedFeature(features.difference(has)) }
+    let risky = features.intersection(bgpu_types.Features.all_experimental_mask())
+    if !risky.is_empty() && !experimental { fail RequestDeviceError.ExperimentalFeaturesNotEnabled(risky) }
+    let caps = a.exposed.capabilities
+    if bgpu_types.Backends.PRIMARY & bgpu_types.Backends.from_backend(a.backend()) != 0 && !caps.downlevel.is_webgpu_compliant() {
+        let missing = rust_downlevel(bgpu_types.DownlevelFlags.compliant() & ~caps.downlevel.flags)
+        std.Log.warn("Missing downlevel flags: $missing")
+    }
+    if features.contains(bgpu_types.Features.MAPPABLE_PRIMARY_BUFFERS) && a.exposed.info.device_type == bgpu_types.DeviceType.DiscreteGpu {
+        std.Log.warn("Feature MAPPABLE_PRIMARY_BUFFERS enabled on a discrete gpu. This is a massive performance footgun and likely not what you wanted")
+    }
+    let failed: Option<RequestDeviceError> = .None
+    limits.check_limits_with_fail_fn(caps.limits, false, |name: str, requested: u64, allowed: u64| {
+        failed = .Some(RequestDeviceError.LimitsExceeded { name: name.clone(), requested, allowed })
+    })
+    if move failed is .Some(e) { fail e }
+    if has.contains(bgpu_types.Features.CORE_FEATURES_AND_LIMITS) {
+        features = features.union(bgpu_types.Features.CORE_FEATURES_AND_LIMITS)
+        if flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE != 0 {
+            let least = bgpu_types.Limits.defaults()
+            least.zero_native_only()
+            limits = least.or_better_values_from(limits)
+        }
+    }
+    normalize_per_stage_limits(mut limits)
+}
+
+/// The limits of each stage are the same, and that of all of them is no lower.
+priv fn normalize_per_stage_limits(mut limits: bgpu_types.Limits) {
+    let buffers = std.num.max(limits.max_storage_buffers_per_shader_stage, std.num.max(limits.max_storage_buffers_in_vertex_stage, limits.max_storage_buffers_in_fragment_stage))
+    limits.max_storage_buffers_per_shader_stage = buffers
+    limits.max_storage_buffers_in_vertex_stage = buffers
+    limits.max_storage_buffers_in_fragment_stage = buffers
+    let textures = std.num.max(limits.max_storage_textures_per_shader_stage, std.num.max(limits.max_storage_textures_in_vertex_stage, limits.max_storage_textures_in_fragment_stage))
+    limits.max_storage_textures_per_shader_stage = textures
+    limits.max_storage_textures_in_vertex_stage = textures
+    limits.max_storage_textures_in_fragment_stage = textures
+}

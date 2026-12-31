@@ -1,0 +1,174 @@
+/// Copies between buffers, textures and images, and where the bytes of a copy are.
+namespace bgpu_types
+
+@derive(Copy, Eq) pub struct TexelCopyBufferLayout {
+    pub offset: u64 = 0
+    pub bytes_per_row: Option<u32> = .None
+    pub rows_per_image: Option<u32> = .None
+}
+
+pub fn TexelCopyBufferLayout.default() -> TexelCopyBufferLayout { TexelCopyBufferLayout {} }
+
+@derive(Copy) pub struct TexelCopyBufferInfo<B> { pub buffer: B, pub layout: TexelCopyBufferLayout = TexelCopyBufferLayout {} }
+
+@derive(Copy) pub struct TexelCopyTextureInfo<T> {
+    pub texture: T
+    pub mip_level: u32 = 0
+    pub origin: Origin3d = Origin3d { x: 0, y: 0, z: 0 }
+    pub aspect: TextureAspect = .All
+}
+
+pub fn TexelCopyTextureInfo.to_tagged<T>(move info: TexelCopyTextureInfo<T>, color_space: PredefinedColorSpace, premultiplied_alpha: bool) -> CopyExternalImageDestInfo<T> {
+    let TexelCopyTextureInfo { texture, mip_level, origin, aspect } = move info
+    CopyExternalImageDestInfo { texture, mip_level, origin, aspect, color_space, premultiplied_alpha }
+}
+
+@derive(Copy, Eq, Show) pub enum PredefinedColorSpace { Srgb, DisplayP3 }
+
+@derive(Copy) pub struct CopyExternalImageDestInfo<T> {
+    pub texture: T
+    pub mip_level: u32
+    pub origin: Origin3d
+    pub aspect: TextureAspect
+    pub color_space: PredefinedColorSpace
+    pub premultiplied_alpha: bool
+}
+
+pub fn CopyExternalImageDestInfo.to_untagged<T>(move info: CopyExternalImageDestInfo<T>) -> TexelCopyTextureInfo<T> {
+    let CopyExternalImageDestInfo { texture, mip_level, origin, aspect, .. } = move info
+    TexelCopyTextureInfo { texture, mip_level, origin, aspect }
+}
+
+@derive(Copy, Eq) pub struct ImageSubresourceRange {
+    pub aspect: TextureAspect = .All
+    pub base_mip_level: u32 = 0
+    pub mip_level_count: Option<u32> = .None
+    pub base_array_layer: u32 = 0
+    pub array_layer_count: Option<u32> = .None
+}
+
+pub fn ImageSubresourceRange.default() -> ImageSubresourceRange { ImageSubresourceRange {} }
+
+/// Whether the range covers all of a texture with these many mip levels and layers.
+pub fn ImageSubresourceRange.is_full_resource(r: ImageSubresourceRange, format: TextureFormat, mip_levels: u32, array_layers: u32) -> bool {
+    (r.mip_level_count ?? mip_levels) == mip_levels
+        && (r.array_layer_count ?? array_layers) == array_layers
+        && format.aspect_specific_format(r.aspect) == .Some(format)
+        && r.base_mip_level == 0
+        && r.base_array_layer == 0
+}
+
+pub fn ImageSubresourceRange.mip_range(r: ImageSubresourceRange, mip_level_count: u32) -> MipRange {
+    MipRange { start: r.base_mip_level, end: if r.mip_level_count is .Some(n) { r.base_mip_level.saturating_add(n) } else { mip_level_count } }
+}
+
+pub fn ImageSubresourceRange.layer_range(r: ImageSubresourceRange, array_layer_count: u32) -> MipRange {
+    MipRange { start: r.base_array_layer, end: if r.array_layer_count is .Some(n) { r.base_array_layer.saturating_add(n) } else { array_layer_count } }
+}
+
+/// Everything about where the bytes of a copy between a buffer and a texture are.
+@derive(Eq) pub struct BufferTextureCopyInfo {
+    pub copy_width: u64
+    pub copy_height: u64
+    pub depth_or_array_layers: u64
+    pub offset: u64
+    pub block_size_bytes: u64
+    pub block_width_texels: u64
+    pub block_height_texels: u64
+    pub width_blocks: u64
+    pub height_blocks: u64
+    pub row_bytes_dense: u64
+    pub row_stride_bytes: u64
+    pub image_stride_rows: u64
+    pub image_stride_bytes: u64
+    pub image_rows_dense: u64
+    pub image_bytes_dense: u64
+    pub bytes_in_copy: u64
+}
+
+/// In the overflows, `false` is the multiplication and `true` the addition.
+@derive(Copy, Eq) pub enum BufferTextureCopyInfoError {
+    InvalidBytesPerRow,
+    InvalidRowsPerImage,
+    ImageStrideOverflow,
+    ImageBytesOverflow(bool),
+    ArraySizeOverflow(bool),
+}
+
+/// The aspect of the format must be one a copy can name: it has a block size.
+pub fn TexelCopyBufferLayout.get_buffer_texture_copy_info(
+    layout: TexelCopyBufferLayout,
+    format: TextureFormat,
+    aspect: TextureAspect,
+    copy_size: Extent3d,
+) -> Result<BufferTextureCopyInfo, BufferTextureCopyInfoError> {
+    let copy_width = copy_size.width.to_u64()
+    let copy_height = copy_size.height.to_u64()
+    let depth_or_array_layers = copy_size.depth_or_array_layers.to_u64()
+    let block = format.block_copy_size(.Some(aspect))
+    assert block.is_some()
+    let block_size_bytes = (block ?? 0).to_u64()
+    let (block_width, block_height) = format.block_dimensions()
+    let block_width_texels = block_width.to_u64()
+    let block_height_texels = block_height.to_u64()
+
+    let width_blocks = div_ceil_u64(copy_width, block_width_texels)
+    let height_blocks = div_ceil_u64(copy_height, block_height_texels)
+    let row_bytes_dense = width_blocks * block_size_bytes
+
+    let row_stride_bytes = row_bytes_dense
+    if layout.bytes_per_row is .Some(n) {
+        if n.to_u64() < row_bytes_dense { return .Err(.InvalidBytesPerRow) }
+        row_stride_bytes = n.to_u64()
+    }
+    let image_rows_dense = height_blocks
+    let image_stride_rows = image_rows_dense
+    if layout.rows_per_image is .Some(n) {
+        if n.to_u64() < image_rows_dense { return .Err(.InvalidRowsPerImage) }
+        image_stride_rows = n.to_u64()
+    }
+
+    let image_bytes_dense: u64 = 0
+    if image_rows_dense > 0 {
+        let .Some(rows) = times_checked(image_rows_dense - 1, row_stride_bytes) else { return .Err(.ImageBytesOverflow(false)) }
+        let .Some(total) = plus_checked(rows, row_bytes_dense) else { return .Err(.ImageBytesOverflow(true)) }
+        image_bytes_dense = total
+    }
+    let .Some(image_stride_bytes) = times_checked(row_stride_bytes, image_stride_rows) else { return .Err(.ImageStrideOverflow) }
+
+    let bytes_in_copy: u64 = 0
+    if depth_or_array_layers <= 1 {
+        bytes_in_copy = depth_or_array_layers * image_bytes_dense
+    } else {
+        let .Some(layers) = times_checked(depth_or_array_layers - 1, image_stride_bytes) else { return .Err(.ArraySizeOverflow(false)) }
+        let .Some(total) = plus_checked(layers, image_bytes_dense) else { return .Err(.ArraySizeOverflow(true)) }
+        bytes_in_copy = total
+    }
+
+    .Ok(BufferTextureCopyInfo {
+        copy_width,
+        copy_height,
+        depth_or_array_layers,
+        offset: layout.offset,
+        block_size_bytes,
+        block_width_texels,
+        block_height_texels,
+        width_blocks,
+        height_blocks,
+        row_bytes_dense,
+        row_stride_bytes,
+        image_stride_rows,
+        image_stride_bytes,
+        image_rows_dense,
+        image_bytes_dense,
+        bytes_in_copy,
+    })
+}
+
+priv fn times_checked(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+priv fn plus_checked(a: u64, b: u64) -> Option<u64> {
+    if a > u64.MAX - b { .None } else { .Some(a + b) }
+}

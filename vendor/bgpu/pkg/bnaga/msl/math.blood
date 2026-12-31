@@ -1,0 +1,253 @@
+/// Calls to the functions of WGSL.
+namespace bnaga.msl
+
+/// What Metal calls `fun`, when it has it.
+priv fn math_name(fun: bnaga.MathFunction) -> str {
+    match fun {
+        .Abs => "abs"
+        .Min => "min"
+        .Max => "max"
+        .Clamp => "clamp"
+        .Saturate => "saturate"
+        .Cos => "cos"
+        .Cosh => "cosh"
+        .Sin => "sin"
+        .Sinh => "sinh"
+        .Tan => "tan"
+        .Tanh => "tanh"
+        .Acos => "acos"
+        .Asin => "asin"
+        .Atan => "atan"
+        .Atan2 => "atan2"
+        .Asinh => "asinh"
+        .Acosh => "acosh"
+        .Atanh => "atanh"
+        .Ceil => "ceil"
+        .Floor => "floor"
+        .Round => "rint"
+        .Fract => "fract"
+        .Trunc => "trunc"
+        .Ldexp => "ldexp"
+        .Exp => "exp"
+        .Exp2 => "exp2"
+        .Log => "log"
+        .Log2 => "log2"
+        .Pow => "pow"
+        .Dot => "dot"
+        .Cross => "cross"
+        .Distance => "distance"
+        .Length => "length"
+        .Normalize => "normalize"
+        .FaceForward => "faceforward"
+        .Reflect => "reflect"
+        .Refract => "refract"
+        .Sign => "sign"
+        .Fma => "fma"
+        .Mix => "mix"
+        .Step => "step"
+        .SmoothStep => "smoothstep"
+        .Sqrt => "sqrt"
+        .InverseSqrt => "rsqrt"
+        .Transpose => "transpose"
+        .Determinant => "determinant"
+        .CountTrailingZeros => "ctz"
+        .CountLeadingZeros => "clz"
+        .CountOneBits => "popcount"
+        .ReverseBits => "reverse_bits"
+        .Pack4x8snorm => "pack_float_to_snorm4x8"
+        .Pack4x8unorm => "pack_float_to_unorm4x8"
+        .Pack2x16snorm => "pack_float_to_snorm2x16"
+        .Pack2x16unorm => "pack_float_to_unorm2x16"
+        .Unpack4x8snorm => "unpack_snorm4x8_to_float"
+        .Unpack4x8unorm => "unpack_unorm4x8_to_float"
+        .Unpack2x16snorm => "unpack_snorm2x16_to_float"
+        .Unpack2x16unorm => "unpack_unorm2x16_to_float"
+        _ => ""
+    }
+}
+
+/// `id`, which validation makes sure is there.
+priv fn given(id: Option<bnaga.ExprId>) -> bnaga.ExprId fails { Error } { if id is .Some(e) { e } else { fail unreachable("a missing argument") } }
+
+/// `open`, `e` and `close`.
+priv fn put_around(mut w: Writer, c: Ctx, open: str, e: bnaga.ExprId, close: str) fails { Error } {
+    w.out.push(open)
+    put_expr(mut w, c, e, true)?
+    w.out.push(close)
+}
+
+@inline(never)
+priv fn put_math(
+    mut w: Writer, c: Ctx, fun: bnaga.MathFunction,
+    arg: bnaga.ExprId, arg1: Option<bnaga.ExprId>, arg2: Option<bnaga.ExprId>, arg3: Option<bnaga.ExprId>,
+) fails { Error } {
+    let inner = type_at(c, arg)
+    let kind = kind_at(c, arg)
+    let width: u32 = if inner.scalar() is .Some(s) { s.width.to_u32() } else { 0 }
+    match fun {
+        .Dot => match inner {
+            .Vector { size, scalar } if scalar.kind is .Sint | .Uint => {
+                put_dot_name(mut w.out, scalar, size)?
+                return put_call(mut w, c, "(", [arg, given(arg1)?])?
+            }
+            .Vector { scalar, .. } if scalar.kind is .Float => {}
+            _ => fail unreachable("dot products are of vectors of numbers")
+        }
+        .Dot4I8Packed | .Dot4U8Packed => return put_packed_dot(mut w, c, fun is .Dot4I8Packed, arg, given(arg1)?)?
+        .Outer | .Inverse => fail .UnsupportedCall(bnaga.rust_debug("$fun"))
+        .Sign if kind is .Some(.Sint) => return put_sign(mut w, c, arg, inner)?
+        .Length if inner is .Scalar(_) => return put_call(mut w, c, "metal::abs(", [arg])?
+        .ReverseBits | .ExtractBits | .InsertBits => if older(c, 1, 2) { fail .UnsupportedFunction(math_name(fun)) }
+        _ => {}
+    }
+    match fun {
+        .Abs if kind is .Some(.Sint) => put_call(mut w, c, "naga_abs(", [arg])?
+        .Distance if inner is .Scalar(_) => {
+            w.out.push("metal::abs(")
+            put_expr(mut w, c, arg, false)?
+            w.out.push(" - ")
+            put_expr(mut w, c, given(arg1)?, false)?
+            w.out.push(")")
+        }
+        .FirstTrailingBit => {
+            // `ctz` of zero is the number of bits, and this turns it into -1.
+            put_around(mut w, c, "(((metal::ctz(", arg, ") + 1) % ")?
+            number(mut w.out, width * 8 + 1)
+            w.out.push(") - 1)")
+        }
+        .FirstLeadingBit => put_first_leading_bit(mut w, c, arg, inner, width)?
+        .Unpack2x16float | .Pack2x16float => {
+            w.out.push(if fun is .Unpack2x16float { "float2(as_type<half2>(" } else { "as_type<uint>(half2(" })
+            put_expr(mut w, c, arg, false)?
+            w.out.push("))")
+        }
+        .ExtractBits | .InsertBits => {
+            // Out of range, the result of Metal's functions is undefined.
+            let insert = fun is .InsertBits
+            let offset = given(if insert { arg2 } else { arg1 })?
+            let count = given(if insert { arg3 } else { arg2 })?
+            put_around(mut w, c, if insert { "metal::insert_bits(" } else { "metal::extract_bits(" }, arg, ", ")?
+            if insert { put_around(mut w, c, "", given(arg1)?, ", ")? }
+            put_around(mut w, c, "metal::min(", offset, ", ${width * 8}u), ")?
+            put_around(mut w, c, "metal::min(", count, ", ${width * 8}u - ")?
+            put_around(mut w, c, "metal::min(", offset, ", ${width * 8}u)))")?
+        }
+        .Radians | .Degrees => {
+            w.out.push("((")
+            put_expr(mut w, c, arg, false)?
+            w.out.push(if fun is .Radians { ") * 0.017453292519943295474)" } else { ") * 57.295779513082322865)" })
+        }
+        .Modf => put_call(mut w, c, "naga_modf(", [arg])?
+        .Frexp => put_call(mut w, c, "naga_frexp(", [arg])?
+        .Pack4xI8 | .Pack4xU8 | .Pack4xI8Clamp | .Pack4xU8Clamp => put_pack(mut w, c, fun, arg)?
+        .Unpack4xI8 | .Unpack4xU8 => {
+            let u = if fun is .Unpack4xU8 { "u" } else { "" }
+            if !older(c, 2, 1) { return put_around(mut w, c, "${u}int4(as_type<packed_${u}char4>(", arg, "))")? }
+            put_around(mut w, c, "(${u}int4(", arg, ", ")?
+            put_around(mut w, c, "", arg, " >> 8, ")?
+            put_around(mut w, c, "", arg, " >> 16, ")?
+            put_around(mut w, c, "", arg, " >> 24) << 24 >> 24)")?
+        }
+        .QuantizeToF16 => {
+            let open = if inner is .Vector { size, .. } { "metal::float${size.count()}(metal::half${size.count()}(" } else { "float(half(" }
+            put_around(mut w, c, open, arg, "))")?
+        }
+        _ => {
+            w.out.push("metal::")
+            w.out.push(math_name(fun))
+            w.out.push("(")
+            put_expr(mut w, c, arg, true)?
+            for part in [arg1, arg2, arg3] {
+                let .Some(e) = part else { continue }
+                w.out.push(", ")
+                put_expr(mut w, c, e, true)?
+            }
+            w.out.push(")")
+        }
+    }
+}
+
+/// Metal has dot products of floats only.
+priv fn put_dot_name(mut out: str, s: bnaga.Scalar, size: bnaga.VectorSize) fails { Error } {
+    out.push("naga_dot_")
+    out.push(scalar_name(s)?)
+    out.push(size_digit(size.count()))
+}
+
+priv fn put_first_leading_bit(mut w: Writer, c: Ctx, arg: bnaga.ExprId, inner: bnaga.TypeInner, width: u32) fails { Error } {
+    let .Some(scalar) = inner.scalar() else { fail unreachable("bits of something that has none") }
+    let signed = scalar.kind is .Sint
+    w.out.push("metal::select(${width * 8 - 1} - metal::clz(")
+    if signed {
+        // The first bit that differs from the sign.
+        put_around(mut w, c, "metal::select(", arg, ", ~")?
+        put_around(mut w, c, "", arg, ", ")?
+        put_around(mut w, c, "", arg, " < 0)")?
+    } else { put_expr(mut w, c, arg, true)? }
+    w.out.push("), ")
+    w.out.push(scalar_name(scalar)?)
+    if inner is .Vector { size, .. } { w.out.push(size_digit(size.count())) }
+    put_around(mut w, c, "(-1), ", arg, " == 0")?
+    if signed { put_around(mut w, c, " || ", arg, " == -1")? }
+    w.out.push(")")
+}
+
+/// The sign of integers, which Metal only has for floats.
+priv fn put_sign(mut w: Writer, c: Ctx, arg: bnaga.ExprId, inner: bnaga.TypeInner) fails { Error } {
+    let .Some(scalar) = inner.scalar() else { fail unreachable("the sign of something that has none") }
+    let name = scalar_name(scalar)?
+    let n = if inner is .Vector { size, .. } { size_digit(size.count()) } else { "" }
+    w.out.push("metal::select(metal::select($name$n(-1), $name$n(1), (")
+    put_expr(mut w, c, arg, true)?
+    w.out.push(" > 0)), $name(0), (")
+    put_expr(mut w, c, arg, true)?
+    w.out.push(" == 0))")
+}
+
+/// The dot product of four bytes. [[put_packed_operands]] has reinterpreted the operands if it can.
+priv fn put_packed_dot(mut w: Writer, c: Ctx, signed: bool, a: bnaga.ExprId, b: bnaga.ExprId) fails { Error } {
+    let packed = !older(c, 2, 1)
+    w.out.push("(")
+    for i in 0..4u32 {
+        w.out.push(" + ")
+        for side in 0..2 {
+            let e = if side == 0 { a } else { b }
+            if packed {
+                w.out.push(if signed { "reinterpreted_packed_char4_e" } else { "reinterpreted_packed_uchar4_e" })
+                number(mut w.out, e.ix)
+                w.out.push("[")
+                number(mut w.out, i)
+                w.out.push("]")
+            } else {
+                put_around(mut w, c, if signed { "(int(" } else { "((" }, e, if i == 3 { ") >> 24)" } else { ") << ${(3 - i) * 8} >> 24)" })?
+            }
+            if side == 0 { w.out.push(" * ") }
+        }
+    }
+    w.out.push(")")
+}
+
+/// The variables that [[put_packed_dot]] reads.
+priv fn put_packed_operands(mut w: Writer, c: Ctx, signed: bool, operands: [bnaga.ExprId; 2], level: u32) fails { Error } {
+    let ty = if signed { "packed_char4" } else { "packed_uchar4" }
+    for e in operands {
+        indent(mut w.out, level)
+        put_around(mut w, c, "$ty reinterpreted_${ty}_e${e.ix} = as_type<$ty>(", e, ");\n")?
+    }
+}
+
+priv fn put_pack(mut w: Writer, c: Ctx, fun: bnaga.MathFunction, arg: bnaga.ExprId) fails { Error } {
+    let signed = fun is .Pack4xI8 | .Pack4xI8Clamp
+    let clamped = fun is .Pack4xI8Clamp | .Pack4xU8Clamp
+    let open = if clamped { "metal::clamp(" } else { "" }
+    let close = if !clamped { "" } else if signed { ", -128, 127)" } else { ", 0, 255)" }
+    if !older(c, 2, 1) {
+        put_around(mut w, c, "as_type<uint>(packed_${if signed { "" } else { "u" }}char4($open", arg, "$close))")?
+        return
+    }
+    put_around(mut w, c, "${if signed { "uint(" } else { "" }}($open", arg, "$close[0] & 0xFF) | ((")?
+    put_around(mut w, c, open, arg, "$close[1] & 0xFF) << 8) | ((")?
+    put_around(mut w, c, open, arg, "$close[2] & 0xFF) << 16) | ((")?
+    put_around(mut w, c, open, arg, "$close[3] & 0xFF) << 24)")?
+    if signed { w.out.push(")") }
+}

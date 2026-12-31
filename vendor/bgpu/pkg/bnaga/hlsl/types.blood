@@ -1,0 +1,269 @@
+/// Types and literals.
+namespace bnaga.hlsl
+
+priv fn scalar_text(s: bnaga.Scalar) -> str fails { Error } {
+    match s.kind {
+        .Sint => match s.width { 2 => "int16_t", 4 => "int", 8 => "int64_t", _ => fail .UnsupportedScalar(s) }
+        .Uint => match s.width { 2 => "uint16_t", 4 => "uint", 8 => "uint64_t", _ => fail .UnsupportedScalar(s) }
+        .Float => match s.width { 2 => "half", 4 => "float", 8 => "double", _ => fail .UnsupportedScalar(s) }
+        .Bool => "bool"
+        _ => fail .UnsupportedScalar(s)
+    }
+}
+
+/// The function that reinterprets 32 bits as `kind`.
+priv fn cast_text(kind: bnaga.ScalarKind) -> str fails { Error } {
+    match kind {
+        .Float => "asfloat"
+        .Sint => "asint"
+        .Uint => "asuint"
+        _ => fail unsupported("The bits of a boolean")
+    }
+}
+
+/// The same for 16 bits.
+priv fn cast_text_16(kind: bnaga.ScalarKind) -> str fails { Error } {
+    match kind {
+        .Float => "asfloat16"
+        .Sint => "asint16"
+        .Uint => "asuint16"
+        _ => fail unsupported("The bits of a boolean")
+    }
+}
+
+priv fn put_scalar(mut w: Writer, s: bnaga.Scalar) fails { Error } { w.out.push(scalar_text(s)?) }
+
+priv fn put_vector(mut w: Writer, size: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    put_scalar(mut w, s)?
+    number(mut w, size.count())
+}
+
+priv fn put_matrix(mut w: Writer, columns: bnaga.VectorSize, rows: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    put_vector(mut w, columns, s)?
+    put(mut w, "x")
+    number(mut w, rows.count())
+}
+
+/// Writes a type, up to the lengths of an array.
+priv fn put_type(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    match c.m.types.inner(ty) {
+        .Struct { .. } => put(mut w, c.names.ty(ty))
+        .Array { base, .. } => put_type(mut w, c, base)?
+        .BindingArray { base, .. } => put_type(mut w, c, base)?
+        i => put_inner(mut w, c, i)?
+    }
+}
+
+priv fn put_inner(mut w: Writer, c: Ctx, i: bnaga.TypeInner) fails { Error } {
+    match i {
+        .Scalar(s) => put_scalar(mut w, s)?
+        .Atomic(s) => put_scalar(mut w, s)?
+        .Vector { size, scalar } => put_vector(mut w, size, scalar)?
+        .Matrix { columns, rows, scalar } => put_matrix(mut w, columns, rows, scalar)?
+        .Image { dim, arrayed, class } => put_image_type(mut w, dim, arrayed, class)?
+        .Sampler { comparison } => put(mut w, if comparison { "SamplerComparisonState" } else { "SamplerState" })
+        .Array { base, size, .. } => put_array_size(mut w, c, base, size)?
+        .BindingArray { base, size } => put_array_size(mut w, c, base, size)?
+        .AccelerationStructure { .. } => put(mut w, "RaytracingAccelerationStructure")
+        .RayQuery { .. } => put(mut w, "RayQuery<RAY_FLAG_NONE>")
+        _ => fail .Unimplemented("write_value_type ${c.m.type_debug(i)}")
+    }
+}
+
+priv fn put_resolution(mut w: Writer, c: Ctx, r: bnaga.Resolution) fails { Error } {
+    match r {
+        .Stored(ty) => put_type(mut w, c, ty)?
+        .Value(i) => put_inner(mut w, c, i)?
+    }
+}
+
+/// Writes the lengths of an array of `base`, and of the arrays in it.
+priv fn put_array_size(mut w: Writer, c: Ctx, base: bnaga.TypeId, size: bnaga.ArraySize) fails { Error } {
+    let .Some(n) = array_length(c, size)? else { fail unsupported("An array of any length outside of a buffer") }
+    put(mut w, "[")
+    number(mut w, n)
+    put(mut w, "]")
+    put_lengths(mut w, c, base)?
+}
+
+/// Writes the lengths of `ty` if it is an array.
+priv fn put_lengths(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    if c.m.types.inner(ty) is .Array { base, size, .. } { put_array_size(mut w, c, base, size)? }
+}
+
+/// Writes a type for memory shared with the host, where matrices keep the layout of WGSL.
+priv fn put_host_type(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    if matrix_in(c, ty) is .Some(k) {
+        if k.rows is .Bi { return put_split_matrix(mut w, k) }
+        put(mut w, "row_major ")
+    }
+    put_type(mut w, c, ty)?
+}
+
+/// Writes `(T)0`.
+priv fn put_default(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    put(mut w, "(")
+    put_type(mut w, c, ty)?
+    put_lengths(mut w, c, ty)?
+    put(mut w, ")0")
+}
+
+/// Writes what helpers for a type have in their names.
+priv fn put_type_id(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    match c.m.types.inner(ty) {
+        .Scalar(s) => put_scalar(mut w, s)?
+        .Vector { size, scalar } => put_vector(mut w, size, scalar)?
+        .Matrix { columns, rows, scalar } => put_matrix(mut w, columns, rows, scalar)?
+        .Array { base, size: .Constant(n), .. } => {
+            put(mut w, "array")
+            number(mut w, n)
+            put(mut w, "_")
+            put_type_id(mut w, c, base)?
+            put(mut w, "_")
+        }
+        .Struct { .. } => put(mut w, c.names.ty(ty))
+        _ => fail unsupported("Building a value of this type")
+    }
+}
+
+// ---------------------------------------------------------------- matrices with two rows
+
+/// A matrix. HLSL aligns columns of two rows as if they had four, so in memory shared with the host
+/// those matrices are split into a member for each column.
+@derive(Copy)
+priv struct MatrixType { columns: bnaga.VectorSize, rows: bnaga.VectorSize, width: u8 }
+
+/// The matrix `ty` is or has as elements.
+priv fn matrix_in(c: Ctx, ty: bnaga.TypeId) -> Option<MatrixType> {
+    match c.m.types.inner(ty) {
+        .Matrix { columns, rows, scalar } => .Some(MatrixType { columns, rows, width: scalar.width })
+        .Array { base, .. } => matrix_in(c, base)
+        _ => .None
+    }
+}
+
+priv fn has_split_matrices(m: bnaga.Module) -> bool {
+    for t in m.types.items { if t.inner is .Matrix { rows: .Bi, .. } { return true } }
+    false
+}
+
+priv fn only_split(k: Option<MatrixType>) -> Option<MatrixType> { if k is .Some(x) && x.rows is .Bi { k } else { .None } }
+
+/// Writes `4x2_f32`.
+priv fn put_split_suffix(mut w: Writer, k: MatrixType) {
+    number(mut w, k.columns.count())
+    put(mut w, "x2_f")
+    number(mut w, k.width.to_u32() * 8)
+}
+
+/// Writes the name of the struct that stands for a split matrix.
+priv fn put_split_matrix(mut w: Writer, k: MatrixType) {
+    put(mut w, "__mat")
+    put_split_suffix(mut w, k)
+}
+
+/// Whether `ty` is a matrix that is split when it is a member of a struct.
+priv fn splits(c: Ctx, member: bnaga.StructMember) -> bool { member.binding.is_none() && c.m.types.inner(member.ty) is .Matrix { rows: .Bi, .. } }
+
+/// The split matrix that `pointer` points at or into, inside an array that is a member of a struct.
+/// Unless `direct`, also the one that the array it points at is made of.
+priv fn matrix_of_member(c: Ctx, pointer: bnaga.ExprId, direct: bool) -> Option<MatrixType> {
+    if !c.has_split { return .None }
+    let matrix: Option<MatrixType> = .None
+    let elements: Option<bnaga.TypeId> = .None
+    let at = pointer
+    loop {
+        match target_type(c, at) {
+            .Matrix { columns, rows, scalar } => matrix = .Some(MatrixType { columns, rows, width: scalar.width })
+            .Array { base, .. } => elements = .Some(base)
+            .Struct { .. } => {
+                let .Some(base) = elements else { return .None }
+                return only_split(if direct { matrix } else { matrix_in(c, base) })
+            }
+            _ => return .None
+        }
+        match c.f.exprs.get(at) {
+            .Access { base, .. } => at = base
+            .AccessIndex { base, .. } => at = base
+            _ => return .None
+        }
+    }
+}
+
+/// The same for a uniform buffer that is a matrix or an array.
+priv fn matrix_of_uniform(c: Ctx, pointer: bnaga.ExprId, direct: bool) -> Option<MatrixType> {
+    let matrix: Option<MatrixType> = .None
+    let elements: Option<bnaga.TypeId> = .None
+    let at = pointer
+    loop {
+        match target_type(c, at) {
+            .Matrix { columns, rows, scalar } => matrix = .Some(MatrixType { columns, rows, width: scalar.width })
+            .Array { base, .. } => if !direct { elements = .Some(base) }
+            _ => return .None
+        }
+        match c.f.exprs.get(at) {
+            .Access { base, .. } => at = base
+            .AccessIndex { base, .. } => at = base
+            .GlobalVariable(g) => {
+                if !(c.m.globals[g.ix.to_u64()].space is .Uniform) { return .None }
+                if matrix.is_some() { return only_split(matrix) }
+                return if elements is .Some(base) { only_split(matrix_in(c, base)) } else { .None }
+            }
+            _ => return .None
+        }
+    }
+}
+
+priv fn split_matrix_at(c: Ctx, pointer: bnaga.ExprId, direct: bool) -> Option<MatrixType> {
+    if !c.has_split { return .None }
+    let in_member = matrix_of_member(c, pointer, direct)
+    if in_member.is_some() { in_member } else { matrix_of_uniform(c, pointer, direct) }
+}
+
+// ---------------------------------------------------------------- literals
+
+priv fn put_literal(mut w: Writer, l: bnaga.Literal) fails { Error } {
+    match l {
+        .F64(v) => {
+            bnaga.back.push_f64_debug(mut w.out, v)
+            put(mut w, "L")
+        }
+        .F32(v) => bnaga.back.push_f32_debug(mut w.out, v)
+        .F16(v) => {
+            bnaga.back.push_f32_debug(mut w.out, std.f16.from_bits(v).to_f32())
+            put(mut w, "h")
+        }
+        .U16(v) => {
+            put(mut w, "uint16_t(")
+            number(mut w, v.to_u32())
+            put(mut w, ")")
+        }
+        .I16(v) => {
+            put(mut w, "int16_t(")
+            std.text.push_i64(mut w.out, v.to_i64())
+            put(mut w, ")")
+        }
+        .U32(v) => {
+            number(mut w, v)
+            put(mut w, "u")
+        }
+        .I32(v) => {
+            // There are no negative literals, and the opposite of this one does not fit.
+            if v == -2147483648 { return put(mut w, "int(-2147483647 - 1)") }
+            put(mut w, "int(")
+            std.text.push_i64(mut w.out, v.to_i64())
+            put(mut w, ")")
+        }
+        .U64(v) => {
+            std.text.push_u64(mut w.out, v)
+            put(mut w, "ULL")
+        }
+        .I64(v) => {
+            if v == -9223372036854775808 { return put(mut w, "(-9223372036854775807LL - 1LL)") }
+            std.text.push_i64(mut w.out, v)
+            put(mut w, "LL")
+        }
+        .Bool(v) => put(mut w, if v { "true" } else { "false" })
+        .AbstractInt(_) | .AbstractFloat(_) => fail .Custom("Abstract types should not appear in IR presented to backends")
+    }
+}

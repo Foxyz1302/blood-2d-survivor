@@ -1,0 +1,62 @@
+/// Which of the immediate data a pipeline uses.
+namespace bgpu_core
+
+/// A bit for each 4 bytes of immediate data, up to 256 bytes.
+@derive(Copy, Eq, Show) pub struct ImmediateSlots { pub bits: u64 = 0 }
+
+/// What shaders use of the immediate data. `size` is in bytes. `slots` is `None` if that is more than slots can say.
+@derive(Copy, Eq, Show) pub struct ImmediateUsage { pub size: u32 = 0, pub slots: Option<ImmediateSlots> = .Some(ImmediateSlots {}) }
+
+/// The slots of the bytes from `offset`, or `None` if they go beyond the last.
+pub fn ImmediateSlots.from_range(offset: u32, size: u32) -> Option<ImmediateSlots> {
+    if offset.to_u64() + size.to_u64() > 256 { return .None }
+    if size == 0 { return .Some(ImmediateSlots {}) }
+    let first = offset / 4
+    let count = (offset + size + 3) / 4 - first
+    .Some(ImmediateSlots { bits: low_bits(count) << first })
+}
+
+pub fn ImmediateSlots.union(a: ImmediateSlots, b: ImmediateSlots) -> ImmediateSlots { ImmediateSlots { bits: a.bits | b.bits } }
+pub fn ImmediateSlots.contains(a: ImmediateSlots, b: ImmediateSlots) -> bool { b.bits & ~a.bits == 0 }
+pub fn ImmediateSlots.difference(a: ImmediateSlots, b: ImmediateSlots) -> ImmediateSlots { ImmediateSlots { bits: a.bits & ~b.bits } }
+
+/// The ranges of bytes, as in `0..4, 16..32`.
+pub fn ImmediateSlots.text(s: ImmediateSlots) -> str {
+    if s.bits == 0 { return "(none)" }
+    let parts: Vec<str> = []
+    let bit: u32 = 0
+    while bit < 64 {
+        let start = bit
+        while bit < 64 && (s.bits >> bit) & 1 == 1 { bit += 1 }
+        if bit > start { parts.push("${start * 4}..${bit * 4}") } else { bit += 1 }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// The slots of a value of type `ty` at `offset`, without the padding in it.
+priv fn slots_of(m: bnaga.Module, layouts: Vec<bnaga.Layout>, ty: bnaga.TypeId, offset: u32) -> Option<ImmediateSlots> {
+    let all = ImmediateSlots {}
+    match m.types.inner(ty) {
+        .Matrix { columns, rows, scalar } => {
+            let width = scalar.width.to_u32()
+            let stride = (if rows is .Bi { 2u32 } else { 4 }) * width
+            for c in 0..columns.count() { all = all.union(ImmediateSlots.from_range(offset + c * stride, rows.count() * width)?) }
+        }
+        .Struct { members, .. } => for k in 0..members.len {
+            let member = m.types.member(members, k)
+            all = all.union(slots_of(m, layouts, member.ty, offset + member.offset)?)
+        },
+        _ => return ImmediateSlots.from_range(offset, layouts[ty.ix.to_u64()].size),
+    }
+    .Some(all)
+}
+
+fn ImmediateUsage.from_type(m: bnaga.Module, layouts: Vec<bnaga.Layout>, ty: bnaga.TypeId) -> ImmediateUsage {
+    ImmediateUsage { size: layouts[ty.ix.to_u64()].size, slots: slots_of(m, layouts, ty, 0) }
+}
+
+/// What two stages use together.
+pub fn ImmediateUsage.merge(a: ImmediateUsage, b: ImmediateUsage) -> ImmediateUsage {
+    let slots: Option<ImmediateSlots> = if a.slots is .Some(x) && b.slots is .Some(y) { .Some(x.union(y)) } else { .None }
+    ImmediateUsage { size: std.num.max(a.size, b.size), slots }
+}

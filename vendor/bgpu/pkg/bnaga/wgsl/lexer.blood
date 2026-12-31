@@ -1,0 +1,265 @@
+/// The WGSL lexer: source text to a flat token list, with template brackets already told apart from
+/// comparisons.
+namespace bnaga.wgsl
+
+/// Lexes all of `src`. It never fails: bad input becomes `Unknown`, `UnterminatedComment` or an
+/// error number, and the parser reports it. `docs` keeps doc comments, which are dropped otherwise.
+pub fn lex(src: str, docs: bool) -> Tokens requires src.len() < 0xFFFF_FFFF {
+    let b: [u8] = src
+    let n = b.len()
+    let out = Tokens { toks: Vec.with_capacity<Token>(n / 3 + 8), numbers: [], symbols: new_symbols(n / 32), docs: [] }
+    let tl = Templates { pending: [] }
+    let at: u64 = 0
+    while at < n {
+        let c = b[at]
+        if is_word_start_ascii(c) {
+            at = lex_word(src, b, at, at, HASH_SEED, mut out)
+            tl.after_word = true
+            continue
+        }
+        if c == ' ' || (c >= '\t' && c <= '\r') {
+            at += 1
+            continue
+        }
+        if c >= 128 {
+            at = lex_wide(src, b, at, mut out, mut tl)
+            continue
+        }
+        if c == '/' && at + 1 < n && (b[at + 1] == '/' || b[at + 1] == '*') {
+            at = lex_comment(b, at, docs, mut out)
+            continue
+        }
+        if is_dec(c) || (c == '.' && is_dec(byte_at(b, at + 1))) {
+            let s = scan_number(b, at)
+            out.toks.push(Token { kind: .Number, start: at.to_u32(), end: s.end.to_u32(), aux: out.numbers.len().to_u32() })
+            out.numbers.push(s.num)
+            tl.after_word = false
+            at = s.end
+            continue
+        }
+        if c == '"' {
+            at = lex_string(b, at, mut out)
+            tl.after_word = false
+            continue
+        }
+        let p = punct(b, at, c, tl.wants_end())
+        out.toks.push(Token { kind: p.kind, op: c, start: at.to_u32(), end: (at + p.len).to_u32() })
+        tl.note(p.kind, c, mut out.toks)
+        at += p.len
+    }
+    out.toks.push(Token { kind: .End, start: n.to_u32(), end: n.to_u32() })
+    out
+}
+
+// ---------------------------------------------------------------- template lists
+
+/// A `<` that may yet open a template list, and the bracket depth it sits at.
+@derive(Copy)
+priv struct Candidate { tok: u64, depth: u64 }
+
+/// WGSL's template list discovery, run as tokens arrive:
+/// https://www.w3.org/TR/WGSL/#template-list-discovery
+priv struct Templates {
+    pending: Vec<Candidate>
+    depth: u64 = 0
+    /// Whether the last token was a word, comments and blanks aside.
+    after_word: bool = false
+}
+
+/// Whether a `>` here closes a template list, whatever follows it.
+priv fn Templates.wants_end(t: Templates) -> bool {
+    let n = t.pending.len()
+    n > 0 && t.pending[n - 1].depth == t.depth
+}
+
+/// Drops candidates at the current depth or deeper.
+priv fn Templates.close_level(mut t: Templates) {
+    let n = t.pending.len()
+    while n > 0 && t.pending[n - 1].depth >= t.depth { n -= 1 }
+    t.pending.truncate(n)
+}
+
+/// Accounts for the punctuation just pushed onto `toks`.
+priv fn Templates.note(mut t: Templates, kind: TokenKind, c: u8, mut toks: Vec<Token>) {
+    let after_word = t.after_word
+    t.after_word = false
+    match kind {
+        .TemplateEnd => {
+            let last = t.pending.len() - 1
+            toks[t.pending[last].tok].kind = .TemplateStart
+            t.pending.truncate(last)
+        }
+        .Paren => match c {
+            '<' => if after_word { t.pending.push(Candidate { tok: toks.len() - 1, depth: t.depth }) }
+            '(' | '[' => t.depth += 1
+            ')' | ']' => {
+                t.close_level()
+                if t.depth > 0 { t.depth -= 1 }
+            }
+            '{' => t.reset()
+            _ => {}
+        }
+        .Operation if c == '=' => t.reset()
+        .Separator if c == ':' || c == ';' => t.reset()
+        .Logical if c == '&' || c == '|' => t.close_level()
+        _ => {}
+    }
+}
+
+priv fn Templates.reset(mut t: Templates) {
+    t.pending.clear()
+    t.depth = 0
+}
+
+// ---------------------------------------------------------------- punctuation
+
+@derive(Copy)
+priv struct Punct { kind: TokenKind, len: u64 }
+
+/// The longest operator at `at`, which starts with `c`.
+priv fn punct(b: [u8], at: u64, c: u8, template_end: bool) -> Punct {
+    let next = byte_at(b, at + 1)
+    match c {
+        ':' | ';' | ',' | '.' => Punct { kind: .Separator, len: 1 }
+        '@' => Punct { kind: .Attribute, len: 1 }
+        '(' | ')' | '{' | '}' | '[' | ']' => Punct { kind: .Paren, len: 1 }
+        '<' | '>' => {
+            if c == '>' && template_end { return Punct { kind: .TemplateEnd, len: 1 } }
+            if next == '=' { return Punct { kind: .Logical, len: 2 } }
+            if next != c { return Punct { kind: .Paren, len: 1 } }
+            if byte_at(b, at + 2) == '=' { Punct { kind: .Assign, len: 3 } } else { Punct { kind: .Shift, len: 2 } }
+        }
+        '-' if next == '>' => Punct { kind: .Arrow, len: 2 }
+        '-' if next == '-' => Punct { kind: .Decrement, len: 2 }
+        '+' if next == '+' => Punct { kind: .Increment, len: 2 }
+        '+' | '-' | '*' | '/' | '%' | '^' => or_equals(next, .Assign)
+        '=' | '!' => or_equals(next, .Logical)
+        '&' | '|' => if next == c { Punct { kind: .Logical, len: 2 } } else { or_equals(next, .Assign) }
+        '~' => Punct { kind: .Operation, len: 1 }
+        _ => Punct { kind: .Unknown, len: 1 }
+    }
+}
+
+/// `with_equals` when an `=` follows, else a plain operator.
+priv fn or_equals(next: u8, with_equals: TokenKind) -> Punct {
+    if next == '=' { Punct { kind: with_equals, len: 2 } } else { Punct { kind: .Operation, len: 1 } }
+}
+
+// ---------------------------------------------------------------- words
+
+priv fn is_word_start_ascii(c: u8) -> bool {
+    let low = c | 32
+    (low >= 'a' && low <= 'z') || c == '_'
+}
+
+/// Pushes the word that starts at `start`. Its bytes up to `from` are known to belong to it and
+/// hash to `h`; answers its end.
+priv fn lex_word(src: str, b: [u8], start: u64, from: u64, h: u32, mut out: Tokens) -> u64 {
+    let i = from
+    let hash = h
+    while i < b.len() {
+        let c = b[i]
+        if is_word_start_ascii(c) || is_dec(c) {
+            hash = hash_step(hash, c)
+            i += 1
+            continue
+        }
+        if c < 128 { break }
+        let d = std.text.decode_char(src, i)
+        if !xid_continue(d.c) { break }
+        for k in i..i + d.len { hash = hash_step(hash, b[k]) }
+        i += d.len
+    }
+    let sym = intern(mut out.symbols, b, start, i, hash)
+    out.toks.push(Token { kind: .Word, start: start.to_u32(), end: i.to_u32(), aux: sym })
+    i
+}
+
+/// A non-ASCII character: a word, a blank, or nothing WGSL knows.
+priv fn lex_wide(src: str, b: [u8], at: u64, mut out: Tokens, mut tl: Templates) -> u64 {
+    let d = std.text.decode_char(src, at)
+    if is_wide_blank(d.c) { return at + d.len }
+    if xid_start(d.c) {
+        tl.after_word = true
+        let from = at + d.len
+        return lex_word(src, b, at, from, hash_bytes(b[at..from]), mut out)
+    }
+    tl.after_word = false
+    out.toks.push(Token { kind: .Unknown, start: at.to_u32(), end: (at + d.len).to_u32() })
+    at + d.len
+}
+
+/// Unicode `Pattern_White_Space` past ASCII.
+priv fn is_wide_blank(c: u32) -> bool {
+    c == 0x85 || c == 0x200E || c == 0x200F || c == 0x2028 || c == 0x2029
+}
+
+// ---------------------------------------------------------------- strings and comments
+
+/// A string literal, or an `Unknown` quote when nothing closes it.
+priv fn lex_string(b: [u8], at: u64, mut out: Tokens) -> u64 {
+    let i = at + 1
+    while i < b.len() && b[i] != '"' {
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    if i >= b.len() {
+        out.toks.push(Token { kind: .Unknown, op: '"', start: at.to_u32(), end: (at + 1).to_u32() })
+        return at + 1
+    }
+    out.toks.push(Token { kind: .String, start: (at + 1).to_u32(), end: i.to_u32() })
+    i + 1
+}
+
+/// Skips the comment at `at`, or keeps it when it is a doc comment and `docs` asks for those.
+priv fn lex_comment(b: [u8], at: u64, docs: bool, mut out: Tokens) -> u64 {
+    let block = b[at + 1] == '*'
+    let end = if block { block_end(b, at) } else { line_end(b, at + 2) }
+    if end == UNCLOSED {
+        out.toks.push(Token { kind: .UnterminatedComment, start: at.to_u32(), end: b.len().to_u32() })
+        return b.len()
+    }
+    if !docs { return end }
+    let mark = byte_at(b, at + 2)
+    let before = out.toks.len().to_u32()
+    if mark != '!' && mark != b[at + 1] {
+        out.commented = before
+    } else {
+        let span = bnaga.Span { start: at.to_u32(), end: end.to_u32() }
+        out.docs.push(Doc { span, module: mark == '!', before, cut: out.commented == before })
+    }
+    end
+}
+
+priv const UNCLOSED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Past the `*/` matching the `/*` at `at`; comments nest.
+priv fn block_end(b: [u8], at: u64) -> u64 {
+    let depth: u64 = 1
+    let i = at + 2
+    while i + 1 < b.len() {
+        if b[i] == '*' && b[i + 1] == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else if b[i] == '/' && b[i + 1] == '*' {
+            depth += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    UNCLOSED
+}
+
+/// The next WGSL line break: U+000A to U+000D, U+0085, U+2028 or U+2029.
+priv fn line_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c >= '\n' && c <= '\r' { break }
+        if c == 0xC2 && byte_at(b, i + 1) == 0x85 { break }
+        if c == 0xE2 && byte_at(b, i + 1) == 0x80 && (byte_at(b, i + 2) | 1) == 0xA9 { break }
+        i += 1
+    }
+    i
+}

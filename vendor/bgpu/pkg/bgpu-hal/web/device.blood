@@ -1,0 +1,171 @@
+/// Making things in a browser.
+namespace bgpu_hal.web
+
+/// Handles to one device are the same number.
+struct Device { id: u32, counts: std.sync.Shared<std.sync.Mutex<bgpu_hal.MemoryCount>> }
+
+fn Device.close(move d: Device) {
+    let Device { counts, .. } = move d
+    std.sync.Shared.release_mutex(move counts)
+}
+fn Device.share(d: Device) -> Device { Device { id: d.id, counts: d.counts.share() } }
+
+/// WebGPU does not expose allocations. Count the live objects, as in OpenGL.
+fn Device.count_memory(d: Device) -> bgpu_hal.MemoryCount { std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| -> bgpu_hal.MemoryCount { m }) }
+
+fn Device.make(d: Device, kind: Kind, j: Json) -> u32 needs { bgpu_hal.Gpu } {
+    let json = std.bytes.of_str(j.done())
+    Js.make(d.id, kind.number(), json)
+}
+
+/// Lets go of what has a number. Closing a surface gets here on every system, if only by its type.
+fn let_go(id: u64) needs { bgpu_hal.Gpu } { if std.os.target() is .Wasm { if id != 0 { Js.drop(id.to_u32()) } } }
+
+/// A buffer that can be mapped has a copy in the memory of the program, at `memory`, since a browser gives no address: what is
+/// written there goes to the GPU when it is flushed, and what the GPU wrote comes when it is invalidated.
+fn Device.create_buffer(d: Device, desc: bgpu_hal.BufferDescriptor) -> (bgpu_hal.Buffer, u64) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let size = (std.num.max(desc.size, 4) + 3) & ~3u64
+    let usage = buffer_usage(desc.usage)
+    let memory: u64 = 0
+    if desc.usage & (bgpu_types.BufferUses.MAP_READ | bgpu_types.BufferUses.MAP_WRITE) != 0 {
+        memory = bgpu_vk.Ptr.alloc_zeroed(size).addr
+        if memory == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    }
+    let j = Json.new(desc.label)
+    j.number("size", size)
+    j.number("usage", usage.to_u64())
+    let raw = d.make(.Buffer, j).to_u64()
+    std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { m.buffers += 1 })
+    (bgpu_hal.Buffer { raw, memory: memory.to_u32() }, size)
+}
+
+/// `GPUBufferUsage` bits. To write what is mapped is a copy to the buffer here.
+priv fn buffer_usage(uses: u16) -> u32 {
+    let out: u32 = 0
+    if uses & bgpu_types.BufferUses.MAP_READ != 0 { out = out | 1 }
+    if uses & bgpu_types.BufferUses.COPY_SRC != 0 { out = out | 4 }
+    if uses & (bgpu_types.BufferUses.COPY_DST | bgpu_types.BufferUses.MAP_WRITE) != 0 { out = out | 8 }
+    if uses & bgpu_types.BufferUses.INDEX != 0 { out = out | 0x10 }
+    if uses & bgpu_types.BufferUses.VERTEX != 0 { out = out | 0x20 }
+    if uses & bgpu_types.BufferUses.UNIFORM != 0 { out = out | 0x40 }
+    if uses & (bgpu_types.BufferUses.STORAGE_READ_ONLY | bgpu_types.BufferUses.STORAGE_READ_WRITE) != 0 { out = out | 0x80 }
+    if uses & bgpu_types.BufferUses.INDIRECT != 0 { out = out | 0x100 }
+    if uses & bgpu_types.BufferUses.QUERY_RESOLVE != 0 { out = out | 0x200 }
+    out
+}
+
+fn Device.destroy_buffer(d: Device, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { m.buffers -= 1 })
+    let_go(buffer.raw)
+    if buffer.memory != 0 { bgpu_vk.Ptr { addr: buffer.memory.to_u64() }.free_heap() }
+}
+
+fn Device.map_buffer(_d: Device, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping {
+    bgpu_hal.BufferMapping { ptr: bgpu_vk.Ptr { addr: buffer.memory.to_u64() + range.start }, is_coherent: false }
+}
+
+/// WebGPU copies whole words.
+priv fn whole(r: bgpu_hal.MemoryRange) -> (u64, u32) {
+    let start = r.start & ~3u64
+    (start, (((r.end + 3) & ~3u64) - start).to_u32())
+}
+
+fn Device.flush_mapped_ranges(d: Device, buffer: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) needs { bgpu_hal.Gpu } {
+    for r in ranges {
+        let (start, size) = whole(r)
+        if size != 0 { Js.write_buffer(d.id, buffer.raw.to_u32(), start.to_f64(), buffer.memory + start.to_u32(), size) }
+    }
+}
+
+fn Device.read_range(_d: Device, buffer: bgpu_hal.Buffer, r: bgpu_hal.MemoryRange) -> bool needs { bgpu_hal.Gpu } {
+    let (start, size) = whole(r)
+    size == 0 || Js.read_buffer(buffer.raw.to_u32(), start.to_f64(), buffer.memory + start.to_u32(), size) != 0
+}
+
+fn Device.invalidate_mapped_ranges(d: Device, buffer: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) needs { bgpu_hal.Gpu } {
+    for r in ranges { let _ = d.read_range(buffer, r) }
+}
+
+fn Device.create_texture(d: Device, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.raw("size", "[${desc.size.width},${desc.size.height},${desc.size.depth_or_array_layers}]")
+    j.number("mipLevelCount", desc.mip_level_count.to_u64())
+    j.number("sampleCount", desc.sample_count.to_u64())
+    j.word("dimension", dimension_name(desc.dimension))
+    j.word("format", desc.format.name())
+    j.number("usage", texture_usage(desc.usage).to_u64())
+    j.list("viewFormats", ["\"${f.name()}\"" for f in desc.view_formats])
+    let id = d.make(.Texture, j).to_u64()
+    std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { m.images += 1 })
+    bgpu_hal.Texture { raw: id, id, format: desc.format, copy_size: desc.copy_extent() }
+}
+
+/// `GPUTextureUsage` bits.
+fn texture_usage(uses: u32) -> u32 {
+    let out: u32 = 0
+    if uses & bgpu_types.TextureUses.COPY_SRC != 0 { out = out | 1 }
+    if uses & bgpu_types.TextureUses.COPY_DST != 0 { out = out | 2 }
+    if uses & bgpu_types.TextureUses.RESOURCE != 0 { out = out | 4 }
+    if uses & (bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE) != 0 { out = out | 8 }
+    if uses & (bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE) != 0 { out = out | 0x10 }
+    out
+}
+
+fn Device.destroy_texture(d: Device, texture: bgpu_hal.Texture) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { m.images -= 1 })
+    let_go(texture.raw)
+}
+
+fn Device.create_texture_view(d: Device, texture: bgpu_hal.Texture, desc: bgpu_hal.TextureViewDescriptor) -> bgpu_hal.TextureView needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.thing("texture", texture.raw)
+    // Of depth and stencil, the aspect says which is meant.
+    if !texture.format.is_depth_stencil_format() { j.word("format", desc.format.name()) }
+    j.word("dimension", view_name(desc.dimension))
+    j.number("usage", texture_usage(desc.usage).to_u64())
+    j.word("aspect", kebab(bnaga.rust_debug("${desc.range.aspect}")))
+    j.number("baseMipLevel", desc.range.base_mip_level.to_u64())
+    if desc.range.mip_level_count is .Some(n) { j.number("mipLevelCount", n.to_u64()) }
+    j.number("baseArrayLayer", desc.range.base_array_layer.to_u64())
+    if desc.range.array_layer_count is .Some(n) { j.number("arrayLayerCount", n.to_u64()) }
+    let id = d.make(.View, j).to_u64()
+    bgpu_hal.TextureView { raw: id, id, texture: texture.raw, texture_id: texture.id, format: desc.format, base_mip_level: desc.range.base_mip_level, dimension: desc.dimension }
+}
+fn Device.destroy_texture_view(_d: Device, view_: bgpu_hal.TextureView) needs { bgpu_hal.Gpu } { let_go(view_.raw) }
+
+fn Device.create_sampler(d: Device, desc: bgpu_hal.SamplerDescriptor) -> bgpu_hal.Sampler needs { bgpu_hal.Gpu } {
+    let j = Json.new(desc.label)
+    j.word("addressModeU", kebab(bnaga.rust_debug("${desc.address_modes[0]}")))
+    j.word("addressModeV", kebab(bnaga.rust_debug("${desc.address_modes[1]}")))
+    j.word("addressModeW", kebab(bnaga.rust_debug("${desc.address_modes[2]}")))
+    j.word("magFilter", kebab(bnaga.rust_debug("${desc.mag_filter}")))
+    j.word("minFilter", kebab(bnaga.rust_debug("${desc.min_filter}")))
+    j.word("mipmapFilter", kebab(bnaga.rust_debug("${desc.mipmap_filter}")))
+    j.float("lodMinClamp", desc.lod_min_clamp.to_f64())
+    j.float("lodMaxClamp", desc.lod_max_clamp.to_f64())
+    if desc.compare is .Some(c) { j.word("compare", kebab(bnaga.rust_debug("$c"))) }
+    j.number("maxAnisotropy", desc.anisotropy_clamp.to_u64())
+    bgpu_hal.Sampler { raw: d.make(.Sampler, j).to_u64() }
+}
+fn Device.destroy_sampler(_d: Device, sampler: bgpu_hal.Sampler) needs { bgpu_hal.Gpu } { let_go(sampler.raw) }
+
+fn Device.create_query_set(d: Device, desc: bgpu_types.QuerySetDescriptor) -> bgpu_hal.QuerySet needs { bgpu_hal.Gpu } {
+    let j = Json.new()
+    j.text("label", desc.label)
+    j.word("type", if desc.ty is .Occlusion { "occlusion" } else { "timestamp" })
+    j.number("count", desc.count.to_u64())
+    bgpu_hal.QuerySet { raw: d.make(.QuerySet, j).to_u64() }
+}
+fn Device.destroy_query_set(_d: Device, set: bgpu_hal.QuerySet) needs { bgpu_hal.Gpu } { let_go(set.raw) }
+
+fn Device.create_command_encoder(d: Device, _label: Option<view str>) -> bgpu_hal.CommandEncoder { bgpu_hal.CommandEncoder.from_web(CommandEncoder { device: d.id }) }
+
+fn Device.create_fence(_d: Device) -> bgpu_hal.Fence needs { bgpu_hal.Gpu } { bgpu_hal.Fence { raw: Js.fence().to_u64() } }
+fn Device.destroy_fence(_d: Device, fence: bgpu_hal.Fence) needs { bgpu_hal.Gpu } { let_go(fence.raw) }
+fn Device.get_fence_value(_d: Device, fence: bgpu_hal.Fence) -> u64 needs { bgpu_hal.Gpu } { Js.fence_value(fence.raw.to_u32()).to_u64() }
+
+/// Without a time limit it waits for as long as it takes.
+fn Device.wait(_d: Device, fence: bgpu_hal.Fence, value: u64, timeout: Option<std.time.Duration>) -> bool needs { bgpu_hal.Gpu } {
+    let limit = if timeout is .Some(t) { (t.ns.to_u64()).to_f64() / 1_000_000.0 } else { -1.0 }
+    Js.wait(fence.raw.to_u32(), value.to_f64(), limit) != 0
+}

@@ -1,0 +1,283 @@
+/// Descriptor sets, and the pools they come from. Layouts with as many descriptors of each type share pools.
+namespace bgpu_hal.vulkan
+
+const POOL_MIN_SETS: u32 = 64
+const POOL_MAX_SETS: u32 = 512
+
+@derive(Copy, Eq, Hash) struct DescriptorCounts {
+    sampler: u32 = 0
+    sampled_image: u32 = 0
+    storage_image: u32 = 0
+    uniform_buffer: u32 = 0
+    uniform_buffer_dynamic: u32 = 0
+    storage_buffer: u32 = 0
+    storage_buffer_dynamic: u32 = 0
+    acceleration_structure: u32 = 0
+}
+
+fn DescriptorCounts.total(c: DescriptorCounts) -> u32 {
+    c.sampler + c.sampled_image + c.storage_image + c.uniform_buffer + c.uniform_buffer_dynamic + c.storage_buffer + c.storage_buffer_dynamic + c.acceleration_structure
+}
+
+@derive(Copy, Eq, Hash) struct BucketKey { counts: DescriptorCounts, update_after_bind: bool }
+
+/// Sets of one size. `fragmented` is a pool that failed to give a set although it had some.
+@derive(Copy) struct Pool { raw: bgpu_vk.DescriptorPool = bgpu_vk.DescriptorPool {}, bucket: u32 = 0, capacity: u32 = 0, available: u32 = 0, fragmented: bool = false }
+
+/// The pools of the layouts with one key. `pools` has places in the list of them all.
+struct Bucket { key: BucketKey, layouts: u32 = 0, pools: Vec<u32> = [], available_sets: u32 = 0, allocated_sets: u32 = 0 }
+
+/// What binding of the interface a binding of Vulkan is for.
+@derive(Copy) struct LayoutBinding { binding: u32, ty: bgpu_types.BindingType, target: bnaga.spv.BindingTarget }
+
+struct LayoutEntry { bucket: u32, bindings: Vec<LayoutBinding> }
+
+struct DescriptorAllocator {
+    keys: Map<BucketKey, u32>
+    /// A bucket without layouts is a free place.
+    buckets: Vec<Bucket> = []
+    free_buckets: Vec<u32> = []
+    /// A pool without capacity is a free place.
+    pools: Vec<Pool> = []
+    free_pools: Vec<u32> = []
+    layouts: bgpu_hal.Slab<LayoutEntry>
+    max_update_after_bind: u32
+    update_after_bind: u32 = 0
+}
+
+/// `max_update_after_bind` is how many descriptors that can change while bound all the pools together may have.
+fn DescriptorAllocator.new(max_update_after_bind: u32) -> DescriptorAllocator {
+    let keys: Map<BucketKey, u32> = Map.new()
+    DescriptorAllocator { keys: move keys, layouts: bgpu_hal.Slab.new<LayoutEntry>(), max_update_after_bind }
+}
+
+priv fn create_pool(c: Context, key: BucketKey, capacity_hint: u32) -> Pool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let n = key.counts
+    let all: [(bgpu_vk.DescriptorType, u32); 8] = [
+        (bgpu_vk.DescriptorType.SAMPLER, n.sampler),
+        (bgpu_vk.DescriptorType.SAMPLED_IMAGE, n.sampled_image),
+        (bgpu_vk.DescriptorType.STORAGE_IMAGE, n.storage_image),
+        (bgpu_vk.DescriptorType.UNIFORM_BUFFER, n.uniform_buffer),
+        (bgpu_vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, n.uniform_buffer_dynamic),
+        (bgpu_vk.DescriptorType.STORAGE_BUFFER, n.storage_buffer),
+        (bgpu_vk.DescriptorType.STORAGE_BUFFER_DYNAMIC, n.storage_buffer_dynamic),
+        (bgpu_vk.DescriptorType.ACCELERATION_STRUCTURE_KHR, n.acceleration_structure),
+    ]
+    // The next power of two.
+    let capacity = POOL_MIN_SETS
+    while capacity < std.num.min(capacity_hint, POOL_MAX_SETS) { capacity *= 2 }
+    for i in 0..8 {
+        let (_, count) = all[i]
+        capacity = std.num.min(u32.MAX / std.num.max(count, 1), capacity)
+    }
+    let sizes: [bgpu_vk.DescriptorPoolSize; 8] = [bgpu_vk.DescriptorPoolSize {}; 8]
+    let used: u64 = 0
+    for i in 0..8 {
+        let (ty, count) = all[i]
+        if count == 0 { continue }
+        sizes[used] = bgpu_vk.DescriptorPoolSize { ty, descriptor_count: count * capacity }
+        used += 1
+    }
+    // Before 1.3.215, Vulkan did not allow a pool without descriptors.
+    if used == 0 {
+        sizes[0] = bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: 1 }
+        used = 1
+    }
+    let info = bgpu_vk.DescriptorPoolCreateInfo {
+        flags: bgpu_vk.DescriptorPoolCreateFlags.FREE_DESCRIPTOR_SET, max_sets: capacity, pool_size_count: used.to_u32(), p_pool_sizes: bgpu_vk.At.descriptor_pool_size_slice(sizes),
+    }
+    if key.update_after_bind { info.flags = info.flags.or(bgpu_vk.DescriptorPoolCreateFlags.UPDATE_AFTER_BIND) }
+    let raw = try { c.raw.create_descriptor_pool(info)? } catch {
+        e => {
+            if e.result == bgpu_vk.VkResult.ERROR_FRAGMENTATION { fail bgpu_hal.DeviceError.OutOfMemory }
+            fail oom_error(e)
+        }
+    }
+    Pool { raw, capacity, available: capacity }
+}
+
+/// Makes a pool for a bucket, and gives its place in the list.
+priv fn DescriptorAllocator.add_pool(mut a: DescriptorAllocator, c: Context, bucket: u32, capacity_hint: u32) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let b = bucket.to_u64()
+    let pool = create_pool(c, a.buckets[b].key, capacity_hint)?
+    pool.bucket = bucket
+    let at: u32 = 0
+    if a.free_pools.try_pop() is .Some(place) {
+        a.pools[place.to_u64()] = pool
+        at = place
+    } else {
+        a.pools.push(pool)
+        at = a.pools.len().to_u32() - 1
+    }
+    a.buckets[b].pools.push(at)
+    a.buckets[b].available_sets += pool.capacity
+    at
+}
+
+/// Destroys the last pool of a bucket.
+priv fn DescriptorAllocator.drop_pool(mut a: DescriptorAllocator, c: Context, bucket: u32) needs { bgpu_hal.Gpu } {
+    let .Some(at) = a.buckets[bucket.to_u64()].pools.try_pop() else { return }
+    c.raw.destroy_descriptor_pool(a.pools[at.to_u64()].raw)
+    a.pools[at.to_u64()] = Pool {}
+    a.free_pools.push(at)
+}
+
+/// Remembers a layout, and makes sure there are pools for it. Gives the number it goes by.
+fn DescriptorAllocator.register(mut a: DescriptorAllocator, c: Context, key: BucketKey, move bindings: Vec<LayoutBinding>) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if a.keys.lookup(key) is .Some(bucket) {
+        a.buckets[bucket.to_u64()].layouts += 1
+        return a.layouts.insert(LayoutEntry { bucket, bindings: move bindings })
+    }
+    let bucket: u32 = 0
+    if a.free_buckets.try_pop() is .Some(place) {
+        a.buckets[place.to_u64()] = Bucket { key }
+        bucket = place
+    } else {
+        a.buckets.push(Bucket { key })
+        bucket = a.buckets.len().to_u32() - 1
+    }
+    let _ = try { a.add_pool(c, bucket, POOL_MIN_SETS)? } catch {
+        e => {
+            a.free_buckets.push(bucket)
+            fail e
+        }
+    }
+    a.buckets[bucket.to_u64()].layouts = 1
+    a.keys.insert(key, bucket)
+    a.layouts.insert(LayoutEntry { bucket, bindings: move bindings })
+}
+
+/// Forgets a layout, and with the last of its bucket the pools. None of its sets may be left.
+fn DescriptorAllocator.unregister(mut a: DescriptorAllocator, c: Context, entry: u32) needs { bgpu_hal.Gpu } {
+    let .Some(l) = a.layouts.remove(entry) else { return }
+    let b = l.bucket.to_u64()
+    a.buckets[b].layouts -= 1
+    if a.buckets[b].layouts > 0 { return }
+    while !a.buckets[b].pools.is_empty() {
+        let last = a.pools[a.buckets[b].pools[a.buckets[b].pools.len() - 1].to_u64()]
+        // The pool must be empty: every set must have been freed.
+        assert last.available == last.capacity
+        a.drop_pool(c, l.bucket)
+    }
+    let _ = a.keys.remove(a.buckets[b].key)
+    a.free_buckets.push(l.bucket)
+}
+
+/// The first pool of a bucket that can give a set.
+priv fn DescriptorAllocator.candidate(a: DescriptorAllocator, bucket: u64) -> Option<u32> {
+    for at in a.buckets[bucket].pools {
+        let p = a.pools[at.to_u64()]
+        if !p.fragmented && p.available != 0 { return .Some(at) }
+    }
+    .None
+}
+
+/// A set, and the pool it is in, plus one.
+@derive(Copy) struct Set { raw: bgpu_vk.DescriptorSet, pool: u32 }
+
+priv fn is_pool_exhausted(e: bgpu_vk.Error) -> bool {
+    e.result == bgpu_vk.VkResult.ERROR_FRAGMENTED_POOL || e.result == bgpu_vk.VkResult.ERROR_OUT_OF_POOL_MEMORY
+}
+
+/// A set from this pool, or `.None` if it cannot give one.
+priv fn try_pool(c: Context, pool: bgpu_vk.DescriptorPool, layout: bgpu_vk.DescriptorSetLayout) -> Option<bgpu_vk.DescriptorSet> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let layouts: [bgpu_vk.DescriptorSetLayout; 1] = [layout]
+    let sets: [bgpu_vk.DescriptorSet; 1] = [bgpu_vk.DescriptorSet {}]
+    let info = bgpu_vk.DescriptorSetAllocateInfo { descriptor_pool: pool, descriptor_set_count: 1, p_set_layouts: bgpu_vk.At.descriptor_set_layout_slice(layouts) }
+    try { c.raw.allocate_descriptor_sets(info, mut sets)? } catch {
+        e => {
+            if is_pool_exhausted(e) { return .None }
+            fail oom_error(e)
+        }
+    }
+    .Some(sets[0])
+}
+
+fn DescriptorAllocator.allocate(mut a: DescriptorAllocator, c: Context, layout: bgpu_vk.DescriptorSetLayout, entry: u32) -> Set needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(l) = a.layouts.items[entry.to_u64() - 1] else { fail bgpu_hal.DeviceError.Unexpected }
+    let bucket = l.bucket
+    let b = bucket.to_u64()
+    let key = a.buckets[b].key
+    let total = key.counts.total()
+    if key.update_after_bind && a.max_update_after_bind - a.update_after_bind < total { fail bgpu_hal.DeviceError.OutOfMemory }
+
+    let hint = a.buckets[b].allocated_sets
+    let found = a.candidate(b)
+    let raw = bgpu_vk.DescriptorSet {}
+    let at: u64 = 0
+    loop {
+        let is_new = found is .None
+        at = (found ?? a.add_pool(c, bucket, hint)?).to_u64()
+        let pool = a.pools[at]
+        if try_pool(c, pool.raw, layout)? is .Some(set) {
+            raw = set
+            break ()
+        }
+        if is_new {
+            a.buckets[b].available_sets -= pool.capacity
+            a.drop_pool(c, bucket)
+            std.Log.error("descriptor set allocation from a fresh pool failed unexpectedly")
+            fail bgpu_hal.DeviceError.OutOfMemory
+        }
+        // Vulkan promises that pools like these do not fail so, but some drivers do once a pool has given many sets, and
+        // only a reset mends it. That frees its sets, so it must have none. See https://github.com/gfx-rs/wgpu/pull/10264
+        if pool.available == pool.capacity {
+            let reset = try {
+                c.raw.reset_descriptor_pool(pool.raw, bgpu_vk.DescriptorPoolResetFlags {})?
+                true
+            } catch { bgpu_vk.Error { .. } => false }
+            if reset {
+                if try_pool(c, pool.raw, layout)? is .Some(set) {
+                    raw = set
+                    break ()
+                }
+            }
+        }
+        a.pools[at].fragmented = true
+        a.buckets[b].available_sets -= pool.available
+        std.Log.debug("Retiring fragmented descriptor pool (${pool.available}/${pool.capacity} sets free), retrying on another pool")
+        found = a.candidate(b)
+    }
+    a.pools[at].available -= 1
+    a.buckets[b].available_sets -= 1
+    a.buckets[b].allocated_sets += 1
+    if key.update_after_bind { a.update_after_bind += total }
+    Set { raw, pool: at.to_u32() + 1 }
+}
+
+fn DescriptorAllocator.release(mut a: DescriptorAllocator, c: Context, set: Set) needs { bgpu_hal.Gpu } {
+    let at = set.pool.to_u64() - 1
+    let pool = a.pools[at]
+    let b = pool.bucket.to_u64()
+    let sets: [bgpu_vk.DescriptorSet; 1] = [set.raw]
+    let freed = try {
+        c.raw.free_descriptor_sets(pool.raw, sets)?
+        true
+    } catch { bgpu_vk.Error { .. } => false }
+    // The only errors Vulkan has for this are unknown ones and those of validation.
+    assert freed
+    pool.available += 1
+    if !pool.fragmented {
+        a.buckets[b].available_sets += 1
+    } else if pool.available == pool.capacity {
+        let reset = try {
+            c.raw.reset_descriptor_pool(pool.raw, bgpu_vk.DescriptorPoolResetFlags {})?
+            true
+        } catch { bgpu_vk.Error { .. } => false }
+        if reset {
+            pool.fragmented = false
+            a.buckets[b].available_sets += pool.capacity
+        }
+    }
+    a.pools[at] = pool
+    a.buckets[b].allocated_sets -= 1
+    if a.buckets[b].key.update_after_bind { a.update_after_bind -= a.buckets[b].key.counts.total() }
+
+    // The last pool goes when it is empty and the others have sets to spare.
+    let last = a.pools[a.buckets[b].pools[a.buckets[b].pools.len() - 1].to_u64()]
+    let contribution = if last.fragmented { 0u32 } else { last.capacity }
+    if last.available == last.capacity && a.buckets[b].available_sets - contribution > last.capacity / 4 {
+        a.drop_pool(c, pool.bucket)
+        a.buckets[b].available_sets -= contribution
+    }
+}

@@ -1,0 +1,347 @@
+/// Names for everything a shader declares, in back ends that write text.
+namespace bnaga.back
+
+/// A language that a back end writes. Each has words that nothing may be called.
+@derive(Copy, Eq)
+pub enum Language { Glsl, Hlsl, Metal, Wgsl }
+
+/// A name that has been handed out, and how many times it has been asked for again.
+priv struct Taken { name: str, hash: u32, again: u32 = 0 }
+
+/// The names handed out so far. A few are found by reading them all, as the members of most structs
+/// are; past that by open addressing, where `slots` holds a place in `all` plus one.
+priv struct Used {
+    all: Vec<Taken> = []
+    slots: Vec<u32> = []
+}
+
+priv const FEW: u64 = 8
+
+/// FNV-1a.
+priv fn name_hash(name: str) -> u32 {
+    let h: u32 = 0x811C_9DC5
+    let bytes: [u8] = name
+    for c in bytes { h = (h ^ c.to_u32()).wrapping_mul(0x0100_0193) }
+    h
+}
+
+/// Where `name`, whose hash is `hash`, is in `all`.
+priv fn Used.find(u: Used, name: str, hash: u32) -> Option<u64> {
+    if u.slots.len() == 0 {
+        for i in 0..u.all.len() { if u.all[i].hash == hash && u.all[i].name == name { return .Some(i) } }
+        return .None
+    }
+    let mask = u.slots.len() - 1
+    let s = hash.to_u64() & mask
+    while u.slots[s] != 0 {
+        let i = u.slots[s].to_u64() - 1
+        if u.all[i].hash == hash && u.all[i].name == name { return .Some(i) }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+/// Adds a name that [[Used.find]] did not find.
+priv fn Used.add(mut u: Used, move name: str, hash: u32) {
+    u.all.push(Taken { name, hash })
+    let n = u.all.len()
+    if n <= FEW { return }
+    if n * 2 <= u.slots.len() {
+        u.place(n - 1)
+        return
+    }
+    u.slots = Vec.filled(if u.slots.len() == 0 { 64 } else { u.slots.len() * 2 }, 0u32)
+    for i in 0..n { u.place(i) }
+}
+
+priv fn Used.place(mut u: Used, i: u64) {
+    let mask = u.slots.len() - 1
+    let s = u.all[i].hash.to_u64() & mask
+    while u.slots[s] != 0 { s = (s + 1) & mask }
+    u.slots[s] = i.to_u32() + 1
+}
+
+/// Makes names unique, and valid in a language.
+pub struct Namer {
+    priv language: Option<Language>
+    /// Nothing may begin like these.
+    priv prefixes: Vec<str>
+    priv used: Used = Used {}
+    priv in_struct: bool = false
+}
+
+pub struct FunctionNames {
+    pub name: str
+    pub arguments: Vec<str> = []
+    pub locals: Vec<str> = []
+    /// By argument, for external textures: three planes and the parameters.
+    pub external: Map<u32, [str; 4]> = Map.new()
+}
+
+/// The names of a module's things, each list in the order of the module's.
+pub struct Names {
+    pub types: Vec<str> = []
+    /// In the order of [[bnaga.Types]]`.members`.
+    pub members: Vec<str> = []
+    pub functions: Vec<FunctionNames> = []
+    pub entry_points: Vec<FunctionNames> = []
+    pub globals: Vec<str> = []
+    /// By variable.
+    pub external_globals: Map<u32, [str; 4]> = Map.new()
+    pub constants: Vec<str> = []
+    pub overrides: Vec<str> = []
+}
+
+pub fn Names.ty(n: Names, id: bnaga.TypeId) -> view str { n.types[id.ix.to_u64()] }
+pub fn Names.global(n: Names, id: bnaga.GlobalId) -> view str { n.globals[id.ix.to_u64()] }
+pub fn Names.constant(n: Names, id: bnaga.ConstId) -> view str { n.constants[id.ix.to_u64()] }
+/// The name of member `i` of a struct, whose members are `members`.
+pub fn Names.member(n: Names, members: bnaga.Run, i: u32) -> view str { n.members[(members.start + i).to_u64()] }
+
+pub fn Names.of(n: Names, o: Owner) -> view FunctionNames {
+    match o {
+        .Function(f) => n.functions[f.ix.to_u64()]
+        .Entry(i) => n.entry_points[i.to_u64()]
+    }
+}
+
+// Hardly any name is a reserved word, so a small filter answers for most: a word is not in the list if
+// its bit is not set.
+priv const GLSL_FILTER: [u64; 256] = filter_of(bnaga.glsl_out.RESERVED)
+priv const HLSL_FILTER: [u64; 256] = filter_of(bnaga.hlsl.RESERVED)
+priv const METAL_FILTER: [u64; 256] = filter_of(bnaga.msl.RESERVED)
+priv const WGSL_FILTER: [u64; 256] = filter_of(bnaga.wgsl_out.RESERVED)
+priv const WGSL_BUILTIN_FILTER: [u64; 256] = filter_of(bnaga.wgsl_out.BUILTIN_IDENTIFIERS)
+
+priv fn filter_of(list: [str]) -> [u64; 256] {
+    let out: [u64; 256] = [0; 256]
+    for word in list {
+        let bit = filter_bit(word)
+        out[bit / 64] |= 1u64 << (bit % 64)
+    }
+    out
+}
+
+/// Where a word goes in a filter, which depends on some of its bytes and its length.
+@inline
+priv fn filter_bit(word: str) -> u64 {
+    let n = word.len()
+    if n == 0 { return 0 }
+    let seen = word.byte(0).to_u64() | word.byte(n / 2).to_u64() << 8 | word.byte(n - 1).to_u64() << 16 | n << 24
+    seen.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50
+}
+
+/// Whether `list`, which is in the order of `<` and whose filter is `filter`, has `word`.
+priv fn has_word(list: [str], filter: [u64], word: str) -> bool {
+    let bit = filter_bit(word)
+    if filter[bit / 64] >> (bit % 64) & 1 == 0 { return false }
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle] < word { low = middle + 1 } else { high = middle }
+    }
+    low < list.len() && list[low] == word
+}
+
+priv fn is_word_byte(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `u` and `n` in at least four hexadecimal digits, then an underscore.
+priv fn push_code(mut out: std.text.Builder, n: u32) {
+    out.push_byte('u')
+    let shift: u32 = if n > 0xFFFFF { 20 } else if n > 0xFFFF { 16 } else { 12 }
+    loop {
+        let d = (n >> shift & 15).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push_byte('_')
+}
+
+/// `label` as an identifier that does not end in an underscore, which is how numbers are added.
+priv fn sanitize(label: str, prefixes: [str]) -> str {
+    let start: u64 = 0
+    let end = label.len()
+    while start < end && is_digit(label.byte(start)) { start += 1 }
+    while end > start && label.byte(end - 1) == '_' { end -= 1 }
+    let clean = end > start
+    for i in start..end {
+        let c = label.byte(i)
+        if !is_word_byte(c) || c == '_' && i + 1 < end && label.byte(i + 1) == '_' { clean = false }
+    }
+    let rest: view str = label[start..end]
+    let made = if clean { rest.to_owned() } else { spell(rest) }
+    for p in prefixes { if p.byte(0) == made.byte(0) && made.starts_with(p) { return "gen_$made" } }
+    made
+}
+
+/// `label` with the bytes no identifier has replaced.
+@cold
+priv fn spell(label: str) -> str {
+    let out = std.text.Builder.new()
+    for c in label.chars() {
+        let n: u32 = c
+        let at_underscore = out.len() > 0 && out.byte(out.len() - 1) == '_'
+        if n == ':' || n == '<' || n == '>' || n == ',' || n == '_' {
+            if !at_underscore { out.push_byte('_') }
+        } else if n < 0x80 && is_word_byte(n.to_u8()) { out.push_byte(n.to_u8()) } else {
+            if out.len() > 0 && !at_underscore { out.push_byte('_') }
+            push_code(mut out, n)
+        }
+    }
+    let last = out.len()
+    while last > 0 && out.byte(last - 1) == '_' { last -= 1 }
+    out.truncate(last)
+    if last == 0 { "unnamed" } else { out.finish() }
+}
+
+pub fn Namer.new(language: Language, move prefixes: Vec<str>) -> Namer { Namer { language: .Some(language), prefixes } }
+
+/// For names that only have to differ from each other.
+pub fn Namer.plain() -> Namer { Namer { language: .None, prefixes: [] } }
+
+/// A name like `label` that nothing else has.
+pub fn Namer.call(mut n: Namer, label: str) -> str {
+    let base = sanitize(label, n.prefixes)
+    let hash = name_hash(base)
+    if n.used.find(base, hash) is .Some(i) {
+        let again = n.used.all[i].again + 1
+        n.used.all[i].again = again
+        return "${base}_$again"
+    }
+    let name = if n.taken(base) { "${base}_" } else { base.clone() }
+    n.used.add(base, hash)
+    name
+}
+
+priv fn in_any_case(list: [str], name: str) -> bool {
+    for word in list { if word.len() == name.len() && std.text.eq_ignore_ascii_case(word, name) { return true } }
+    false
+}
+
+/// Whether `name` cannot be used as it is.
+priv fn Namer.taken(n: Namer, name: str) -> bool {
+    // A number at the end could be mistaken for one of ours.
+    if is_digit(name.byte(name.len() - 1)) { return true }
+    let .Some(language) = n.language else { return false }
+    match language {
+        .Glsl => has_word(bnaga.glsl_out.RESERVED, GLSL_FILTER, name)
+        // FXC reserves some words however they are capitalized.
+        .Hlsl => has_word(bnaga.hlsl.RESERVED, HLSL_FILTER, name) || in_any_case(bnaga.hlsl.RESERVED_IN_ANY_CASE, name)
+        .Metal => has_word(bnaga.msl.RESERVED, METAL_FILTER, name)
+        // Members of a struct may be called what WGSL predeclares.
+        .Wgsl => has_word(bnaga.wgsl_out.RESERVED, WGSL_FILTER, name)
+            || !n.in_struct && has_word(bnaga.wgsl_out.BUILTIN_IDENTIFIERS, WGSL_BUILTIN_FILTER, name)
+    }
+}
+
+pub fn Namer.call_or(mut n: Namer, label: Option<str>, fallback: str) -> str {
+    if label is .Some(l) { n.call(l) } else { n.call(fallback) }
+}
+
+priv fn Namer.external(mut n: Namer, base: str) -> [str; 4] {
+    let y = n.call("${base}__plane0")
+    let u = n.call("${base}__plane1")
+    let v = n.call("${base}__plane2")
+    let params = n.call("${base}__params")
+    [y, u, v, params]
+}
+
+priv fn Namer.function(mut n: Namer, m: bnaga.Module, f: bnaga.Function, move name: str, entry: bool) -> FunctionNames {
+    let out = FunctionNames { name }
+    for i in 0..f.arguments.len() {
+        let a = f.arguments[i]
+        out.arguments.push(n.call_or(a.name, "param"))
+        if !entry && m.types.inner(a.ty).is_external_image() { let _ = out.external.insert(i.to_u32(), n.external(a.name ?? "param")) }
+    }
+    for v in f.locals { out.locals.push(n.call_or(v.name, "local")) }
+    out
+}
+
+/// What the result type of an entry point is called if it has no name.
+priv fn result_label(m: bnaga.Module, ty: bnaga.TypeId) -> view str {
+    let label: view str = "type"
+    if !(m.types.inner(ty) is .Struct { .. }) { return label }
+    for e in m.entry_points {
+        if !(e.function.result is .Some(r) && r.ty == ty) { continue }
+        match e.stage {
+            .Vertex => label = "VertexOutput"
+            .Fragment => label = "FragmentOutput"
+            .Compute => label = "ComputeOutput"
+            _ => {}
+        }
+    }
+    label
+}
+
+/// Names everything in `m`.
+pub fn Namer.name_module(mut n: Namer, m: bnaga.Module) -> Names {
+    let out = Names { members: Vec.filled(m.types.members.len(), "") }
+    n.used = Used {}
+    for i in 0..m.types.items.len() {
+        let t = m.types.items[i]
+        out.types.push(if t.name is .Some(name) { n.call(name) } else { n.call(result_label(m, bnaga.TypeId { ix: i.to_u32() })) })
+        let .Struct { members, .. } = t.inner else { continue }
+        // Members only have to differ from each other.
+        let outer = std.mem.replace(mut n.used, Used {})
+        n.in_struct = true
+        for k in 0..members.len { out.members[(members.start + k).to_u64()] = n.call_or(m.types.member(members, k).name, "member") }
+        n.in_struct = false
+        n.used = outer
+    }
+    for e in m.entry_points {
+        let name = n.call(e.name)
+        out.entry_points.push(n.function(m, e.function, name, true))
+    }
+    for f in m.functions {
+        let name = n.call_or(f.name, "function")
+        out.functions.push(n.function(m, f, name, false))
+    }
+    for i in 0..m.globals.len() {
+        let v = m.globals[i]
+        out.globals.push(n.call_or(v.name, "global"))
+        if m.types.inner(v.ty).is_external_image() { let _ = out.external_globals.insert(i.to_u32(), n.external(v.name ?? "global")) }
+    }
+    for c in m.constants { out.constants.push(if c.name is .Some(name) { n.call(name) } else { n.call("const_${out.ty(c.ty)}") }) }
+    for o in m.overrides { out.overrides.push(if o.name is .Some(name) { n.call(name) } else { n.call("override_${out.ty(o.ty)}") }) }
+    out
+}
+
+test "names stay unique past the few that are read one by one" {
+    let n = Namer.plain()
+    for i in 0..200 { assert n.call("name$i") == "name${i}_" }
+    for i in 0..200 { assert n.call("name$i") == "name${i}_1" }
+    assert n.used.all.len() == 200
+}
+
+test "names are unique and valid" {
+    let n = Namer.new(.Hlsl, ["gl_"])
+    assert n.call("x") == "x"
+    assert n.call("x") == "x_1"
+    assert n.call("x1") == "x1_"
+    assert n.call("__x") == "_x"
+    assert n.call("1___x") == "_x_1"
+    assert n.call("float") == "float_"
+    assert n.call("PaSs") == "PaSs_"
+    assert n.call("gl_x") == "gen_gl_x"
+    assert n.call("a::b<c, d>") == "a_b_c_u0020_d"
+    assert n.call("___") == "unnamed"
+    assert n.call("é") == "u00e9_"
+    let plain = Namer.plain()
+    assert plain.call("float") == "float" && plain.call("float") == "float_1"
+}
+
+priv fn finds_all(list: [str], filter: [u64]) -> bool {
+    for i in 0..list.len() { if !has_word(list, filter, list[i]) || i > 0 && !(list[i - 1] < list[i]) { return false } }
+    !has_word(list, filter, "Zorblax")
+}
+
+test "every reserved word is found" {
+    assert finds_all(bnaga.glsl_out.RESERVED, GLSL_FILTER)
+    assert finds_all(bnaga.hlsl.RESERVED, HLSL_FILTER)
+    assert finds_all(bnaga.msl.RESERVED, METAL_FILTER)
+    assert finds_all(bnaga.wgsl_out.RESERVED, WGSL_FILTER)
+    assert finds_all(bnaga.wgsl_out.BUILTIN_IDENTIFIERS, WGSL_BUILTIN_FILTER)
+}

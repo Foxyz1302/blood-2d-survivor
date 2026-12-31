@@ -1,0 +1,227 @@
+/// naga's `tests/naga/validation.rs`: the modules it builds by hand. Those it writes in WGSL are
+/// compared with naga itself, by `naga-oracle diag`.
+namespace bnaga
+
+priv fn naga_ty(mut m: Module, inner: TypeInner) -> TypeId { m.types.insert(.None, inner, Span {}) }
+
+priv fn naga_push(mut f: Function, e: Expr) -> ExprId { f.exprs.push(e, Span {}) }
+
+priv fn naga_statements(mut f: Function, stmts: Vec<Stmt>) {
+    for i in 0..stmts.len() {
+        f.body.stmts.push(stmts[i])
+        f.body.spans.push(Span {})
+        f.body.lists.push(i.to_u32())
+    }
+    f.body.root = Run { start: 0, len: stmts.len().to_u32() }
+}
+
+priv fn naga_emit(e: ExprId) -> Stmt { .Emit { start: e.ix, end: e.ix + 1 } }
+
+/// What is wrong with the module, from the outside in; empty if nothing is.
+priv fn naga_said(m: Module, capabilities: u64) -> str {
+    try {
+        let _ = validate(m, ValidationOptions { capabilities })?
+        ""
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+priv fn naga_valid_one(mut m: Module, move f: Function) -> str {
+    m.functions.push(f)
+    naga_said(m, CAP_ALL)
+}
+
+// ------------------------------------------------ results that a statement must fill in
+
+priv fn naga_atomic_case(statement: u32) -> str {
+    let m = Module {}
+    let word = naga_ty(mut m, .Scalar(U32))
+    let atomic = naga_ty(mut m, .Atomic(U32))
+    m.globals.push(GlobalVariable { name: .Some("atomic_global"), space: .WorkGroup, binding: .None, ty: atomic, init: .None, memory: 0 })
+    let f = Function {}
+    let pointer = naga_push(mut f, .GlobalVariable(GlobalId { ix: 0 }))
+    let value = naga_push(mut f, .Literal(.U32(42)))
+    let result = naga_push(mut f, .AtomicResult { ty: word, comparison: false })
+    if statement == 0 { naga_statements(mut f, [.Atomic { pointer, fun: .Add, value, result: .Some(result) }]) }
+    if statement == 1 { naga_statements(mut f, [naga_emit(result)]) }
+    naga_valid_one(mut m, move f)
+}
+
+test "populate_atomic_result" {
+    assert naga_atomic_case(0) == ""
+    assert naga_atomic_case(1) != ""
+    assert naga_atomic_case(2) != ""
+}
+
+priv fn naga_call_case(statement: u32) -> str {
+    let m = Module {}
+    let word = naga_ty(mut m, .Scalar(U32))
+    let callee = Function { result: .Some(FunctionResult { ty: word, binding: .None }) }
+    let value = naga_push(mut callee, .Literal(.U32(42)))
+    naga_statements(mut callee, [.Return { value: .Some(value) }])
+    m.functions.push(callee)
+    let f = Function {}
+    let result = naga_push(mut f, .CallResult(FnId { ix: 0 }))
+    if statement == 0 { naga_statements(mut f, [.Call { function: FnId { ix: 0 }, arguments: Run {}, result: .Some(result) }]) }
+    if statement == 1 { naga_statements(mut f, [naga_emit(result)]) }
+    naga_valid_one(mut m, move f)
+}
+
+test "populate_call_result" {
+    assert naga_call_case(0) == ""
+    assert naga_call_case(1) != ""
+    assert naga_call_case(2) != ""
+}
+
+priv fn naga_uniform_load_case(loads: bool) -> str {
+    let m = Module {}
+    let word = naga_ty(mut m, .Scalar(U32))
+    m.globals.push(GlobalVariable { name: .Some("workgroup_global"), space: .WorkGroup, binding: .None, ty: word, init: .None, memory: 0 })
+    let f = Function {}
+    let pointer = naga_push(mut f, .GlobalVariable(GlobalId { ix: 0 }))
+    let result = naga_push(mut f, .WorkGroupUniformLoadResult { ty: word })
+    if loads { naga_statements(mut f, [.WorkGroupUniformLoad { pointer, result }]) } else { naga_statements(mut f, [naga_emit(result)]) }
+    naga_valid_one(mut m, move f)
+}
+
+test "emit_workgroup_uniform_load_result" {
+    assert naga_uniform_load_case(true) == ""
+    assert naga_uniform_load_case(false) != ""
+}
+
+// ------------------------------------------------ builtins and bitcasts
+
+/// A function that returns `fun` of zeros of type `of`, given `arity` times.
+priv fn naga_math_of(mut m: Module, fun: MathFunction, of: TypeId, returns: TypeId, arg1: bool, arg2: bool, arg3: bool) -> str {
+    let f = Function { result: .Some(FunctionResult { ty: returns, binding: .None }) }
+    let zero = naga_push(mut f, .ZeroValue(of))
+    let value = naga_push(mut f, .Math {
+        fun, arg: zero,
+        arg1: if arg1 { .Some(zero) } else { .None },
+        arg2: if arg2 { .Some(zero) } else { .None },
+        arg3: if arg3 { .Some(zero) } else { .None },
+    })
+    naga_statements(mut f, [naga_emit(value), .Return { value: .Some(value) }])
+    naga_valid_one(mut m, move f)
+}
+
+priv fn naga_cross(size: VectorSize, arity: u32) -> str {
+    let m = Module {}
+    let three = naga_ty(mut m, .Vector { size: .Tri, scalar: F32 })
+    let other = naga_ty(mut m, .Vector { size, scalar: F32 })
+    naga_math_of(mut m, .Cross, other, three, arity >= 2, arity >= 3, arity >= 4)
+}
+
+test "builtin_cross_product_args" {
+    assert naga_cross(.Bi, 2) != ""
+    assert naga_cross(.Tri, 1) != ""
+    assert naga_cross(.Tri, 2) == ""
+    assert naga_cross(.Tri, 3) != ""
+    assert naga_cross(.Tri, 4) != ""
+    assert naga_cross(.Quad, 2) != ""
+}
+
+priv fn naga_sign_of(scalar: Scalar) -> str {
+    let m = Module {}
+    let four = naga_ty(mut m, .Vector { size: .Quad, scalar })
+    naga_math_of(mut m, .Sign, four, four, false, false, false)
+}
+
+test "builtin_sign_unsigned_arg" {
+    assert naga_sign_of(I32) == ""
+    assert naga_sign_of(U32).contains("Call to builtin Sign has incorrect or ambiguous arguments")
+}
+
+priv fn naga_of_scalar(fun: MathFunction, scalar: Scalar) -> str {
+    let m = Module {}
+    let t = naga_ty(mut m, .Scalar(scalar))
+    naga_math_of(mut m, fun, t, t, fun is .Atan2 | .Pow, false, false)
+}
+
+test "builtin_transcendental_f64_arg" {
+    assert naga_of_scalar(.Sqrt, F64) == ""
+    let funs: [MathFunction; 20] = [.Sin, .Cos, .Tan, .Asin, .Acos, .Atan, .Sinh, .Cosh, .Tanh, .Asinh, .Acosh, .Atanh, .Atan2, .Radians, .Degrees, .Exp, .Exp2, .Log, .Log2, .Pow]
+    for fun in funs {
+        assert naga_of_scalar(fun, F32) == ""
+        assert naga_of_scalar(fun, F64).contains("has incorrect or ambiguous arguments")
+    }
+}
+
+priv fn naga_bitcast(from: TypeInner, to: TypeInner) -> str {
+    let m = Module {}
+    let source = naga_ty(mut m, from)
+    let target = naga_ty(mut m, to)
+    let f = Function { result: .Some(FunctionResult { ty: target, binding: .None }) }
+    let zero = naga_push(mut f, .ZeroValue(source))
+    let value = naga_push(mut f, .Bitcast { expr: zero, ty: target })
+    naga_statements(mut f, [naga_emit(value), .Return { value: .Some(value) }])
+    naga_valid_one(mut m, move f)
+}
+
+priv fn naga_vec(size: VectorSize, scalar: Scalar) -> TypeInner { .Vector { size, scalar } }
+
+test "bitcast_operand_and_result_types" {
+    let good: [(TypeInner, TypeInner); 13] = [
+        (.Scalar(U32), .Scalar(F32)), (.Scalar(F32), .Scalar(I32)), (.Scalar(U64), .Scalar(I64)),
+        (naga_vec(.Tri, U32), naga_vec(.Tri, F32)), (naga_vec(.Bi, F16), .Scalar(U32)), (.Scalar(I32), naga_vec(.Bi, F16)),
+        (naga_vec(.Quad, F16), naga_vec(.Bi, F32)), (naga_vec(.Bi, U32), naga_vec(.Quad, F16)), (.Scalar(F16), .Scalar(I16)),
+        (.Scalar(U16), .Scalar(F16)), (naga_vec(.Bi, F16), naga_vec(.Bi, U16)), (naga_vec(.Tri, I16), naga_vec(.Tri, F16)),
+        (.Scalar(U32), .Scalar(U32)),
+    ]
+    for (from, to) in good { assert naga_bitcast(from, to) == "" }
+    let bad: [(TypeInner, TypeInner); 9] = [
+        (.Scalar(U32), .Scalar(BOOL)), (.Scalar(BOOL), .Scalar(U32)), (.Scalar(U32), .Scalar(U64)),
+        (naga_vec(.Bi, U32), naga_vec(.Tri, U32)), (naga_vec(.Tri, F16), .Scalar(U32)), (naga_vec(.Bi, F16), .Scalar(U64)),
+        (.Scalar(F16), .Scalar(I32)), (naga_vec(.Bi, I16), naga_vec(.Quad, F16)),
+        (.Matrix { columns: .Bi, rows: .Bi, scalar: F32 }, naga_vec(.Quad, F32)),
+    ]
+    for (from, to) in bad { assert naga_bitcast(from, to).contains("Unable to bitcast the argument to ") }
+}
+
+priv fn naga_arity(fun: MathFunction, arg1: bool, arg3: bool) -> str {
+    let m = Module {}
+    let t = naga_ty(mut m, .Scalar(F32))
+    naga_math_of(mut m, fun, t, t, arg1, false, arg3)
+}
+
+test "arity_check" {
+    assert naga_arity(.Sin, false, false) == ""
+    assert naga_arity(.Sin, true, false) != ""
+    assert naga_arity(.Sin, false, true) != ""
+    assert naga_arity(.Pow, true, false) == ""
+    assert naga_arity(.Pow, false, true) != ""
+}
+
+/// A module with one constant, or one function, that is the `f64` literal.
+priv fn naga_f64_literal(constant: bool) -> Module {
+    let m = Module {}
+    let x: Expr = .Literal(.F64(0.5772156649))
+    if constant {
+        let ty = m.types.insert(.None, .Scalar(F64), Span {})
+        let init = m.global_exprs.push(x, Span {})
+        m.constants.push(Constant { name: .Some("c"), ty, init })
+    } else {
+        let f = Function {}
+        let _ = f.exprs.push(x, Span {})
+        m.functions.push(move f)
+    }
+    m
+}
+
+/// naga's tests in `src/valid/expression.rs`.
+test "f64_literals_need_float64" {
+    for constant in [false, true] {
+        let m = naga_f64_literal(constant)
+        assert naga_said(m, 0).contains("FLOAT64")
+        assert naga_said(m, CAP_FLOAT64) == ""
+    }
+}
+
+/// naga's tests of its arenas, in `src/arena/mod.rs`: here only types are unique.
+test "types_are_unique_and_expressions_are_not" {
+    let m = Module {}
+    let a = m.types.insert(.None, .Scalar(U32), Span {})
+    assert m.types.insert(.None, .Scalar(U32), Span {}) == a
+    assert m.types.insert(.None, .Scalar(I32), Span {}) != a
+    let x = m.global_exprs.push(.Literal(.U32(0)), Span {})
+    assert m.global_exprs.push(.Literal(.U32(0)), Span {}) != x
+}

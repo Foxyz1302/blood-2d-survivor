@@ -1,0 +1,245 @@
+/// The adapters of an instance, and what each is good for.
+namespace bgpu_hal.vulkan
+
+/// It uses the instance's functions, so the instance must outlive it.
+struct Adapter {
+    raw: bgpu_vk.PhysicalDevice
+    instance: InstanceShared
+    properties: PhysicalDeviceProperties
+    features: PhysicalDeviceFeatures
+    /// `DownlevelFlags` bits.
+    downlevel: u32
+    private_caps: PrivateCapabilities
+    workarounds: Workarounds
+}
+
+/// The rest of an `ExposedAdapter`.
+struct Described { info: bgpu_types.AdapterInfo, features: bgpu_types.Features, capabilities: bgpu_hal.Capabilities }
+
+priv fn map_device_type(ty: bgpu_vk.PhysicalDeviceType) -> bgpu_types.DeviceType {
+    if ty == bgpu_vk.PhysicalDeviceType.INTEGRATED_GPU { return .IntegratedGpu }
+    if ty == bgpu_vk.PhysicalDeviceType.DISCRETE_GPU { return .DiscreteGpu }
+    if ty == bgpu_vk.PhysicalDeviceType.VIRTUAL_GPU { return .VirtualGpu }
+    if ty == bgpu_vk.PhysicalDeviceType.CPU { return .Cpu }
+    .Other
+}
+
+/// `n` in hexadecimal, with zeros in front up to `digits`.
+priv fn hex(n: u32, digits: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n.to_u64(), digits, std.enc.Case.Lower)
+    out.to_str() ?? ""
+}
+
+priv fn PhysicalDeviceProperties.adapter_info(p: PhysicalDeviceProperties, saves_transient: bool) -> bgpu_types.AdapterInfo {
+    let core = p.properties
+    let info = bgpu_types.AdapterInfo.new(map_device_type(core.device_type), .Vulkan)
+    info.name = bgpu_vk.text(core.device_name)
+    info.vendor = core.vendor_id
+    info.device = core.device_id
+    let bus = p.pci_bus_info
+    if bus.pci_bus != 0 || bus.pci_device != 0 {
+        info.device_pci_bus_id = "${hex(bus.pci_domain, 4)}:${hex(bus.pci_bus, 2)}:${hex(bus.pci_device, 2)}.${bus.pci_function}"
+    }
+    info.driver = if present(p.driver.s_type) { bgpu_vk.text(p.driver.driver_name) } else { "?" }
+    info.driver_info = if present(p.driver.s_type) { bgpu_vk.text(p.driver.driver_info) } else { "?" }
+    let sizes = p.subgroup_size_control
+    info.subgroup_min_size = if present(sizes.s_type) { sizes.min_subgroup_size } else { bgpu_types.MINIMUM_SUBGROUP_MIN_SIZE }
+    info.subgroup_max_size = if present(sizes.s_type) { sizes.max_subgroup_size } else { bgpu_types.MAXIMUM_SUBGROUP_MAX_SIZE }
+    info.transient_saves_memory = .Some(saves_transient)
+    info
+}
+
+priv fn PhysicalDeviceProperties.workarounds(p: PhysicalDeviceProperties, driver_info: str) -> Workarounds {
+    let vendor = p.properties.vendor_id
+    Workarounds {
+        empty_resolve_attachment_lists: vendor == bgpu_hal.VENDOR_QUALCOMM,
+        force_fill_buffer_with_size_greater_4096_aligned_offset_16: vendor == bgpu_hal.VENDOR_NVIDIA,
+        polyfill_mesh_task_workgroup_zero_init: p.is_driver(bgpu_vk.DriverId.AMD_PROPRIETARY),
+        disable_timeline_semaphores: p.is_driver(bgpu_vk.DriverId.ARM_PROPRIETARY) && arm_driver_leaks_timeline_semaphores(driver_info),
+    }
+}
+
+/// Whether the adapter can be used at all.
+priv fn PhysicalDeviceProperties.is_usable(p: PhysicalDeviceProperties, flags: u32, name: str) -> bool needs { std.Log } {
+    if present(p.driver.s_type) && p.driver.conformance_version.major == 0 {
+        if p.is_driver(bgpu_vk.DriverId.MOLTENVK) {
+            std.Log.debug("Adapter is not Vulkan compliant, but is MoltenVK, continuing")
+        } else if flags & bgpu_types.InstanceFlags.ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER != 0 {
+            std.Log.debug("Adapter is not Vulkan compliant: $name")
+        } else {
+            std.Log.debug("Adapter is not Vulkan compliant, hiding adapter: $name")
+            return false
+        }
+    }
+    if p.device_api_version == bgpu_vk.API_VERSION_1_0 && !p.supports(bgpu_vk.KHR_STORAGE_BUFFER_STORAGE_CLASS_NAME) {
+        std.Log.debug("SPIR-V storage buffer class is not supported, hiding adapter: $name")
+        return false
+    }
+    if !p.supports(bgpu_vk.KHR_MAINTENANCE1_NAME) && p.device_api_version < bgpu_vk.API_VERSION_1_1 {
+        std.Log.debug("VK_KHR_maintenance1 is not supported, hiding adapter: $name")
+        return false
+    }
+    true
+}
+
+priv fn map_queue_families(families: Vec<bgpu_vk.QueueFamilyProperties>) -> Vec<bgpu_types.QueueFamilyInfo> {
+    let out: Vec<bgpu_types.QueueFamilyInfo> = []
+    for i in 0..families.len() {
+        let f = families[i].queue_flags
+        let capabilities: u32 = 0
+        if f.contains(bgpu_vk.QueueFlags.GRAPHICS) { capabilities = capabilities | bgpu_types.QueueFlags.GRAPHICS }
+        if f.contains(bgpu_vk.QueueFlags.COMPUTE) { capabilities = capabilities | bgpu_types.QueueFlags.COMPUTE }
+        if f.intersects(bgpu_vk.QueueFlags.TRANSFER.or(bgpu_vk.QueueFlags.GRAPHICS).or(bgpu_vk.QueueFlags.COMPUTE)) { capabilities = capabilities | bgpu_types.QueueFlags.TRANSFER }
+        out.push(bgpu_types.QueueFamilyInfo { capabilities, num_queues: families[i].queue_count })
+    }
+    out
+}
+
+/// What the interface has no name for. `alignments` are those of the adapter.
+priv fn InstanceShared.private_capabilities(i: InstanceShared, physical: bgpu_vk.PhysicalDevice, p: PhysicalDeviceProperties, f: PhysicalDeviceFeatures, w: Workarounds, alignments: bgpu_hal.Alignments) -> PrivateCapabilities needs { bgpu_hal.Gpu } {
+    let v = p.device_api_version
+    let limits = p.properties.limits
+    PrivateCapabilities {
+        image_view_usage: v >= bgpu_vk.API_VERSION_1_1 || p.supports(bgpu_vk.KHR_MAINTENANCE2_NAME),
+        timeline_semaphores: p.properties.vendor_id != bgpu_hal.VENDOR_VERISILICON && !p.is_driver(bgpu_vk.DriverId.IMAGINATION_PROPRIETARY)
+            && !w.disable_timeline_semaphores && f.timeline_semaphore.timeline_semaphore != 0,
+        texture_d24: supports_depth_format(i, physical, bgpu_vk.Format.X8_D24_UNORM_PACK32),
+        texture_d24_s8: supports_depth_format(i, physical, bgpu_vk.Format.D24_UNORM_S8_UINT),
+        texture_s8: supports_depth_format(i, physical, bgpu_vk.Format.S8_UINT),
+        multi_draw_indirect: f.core.multi_draw_indirect != 0,
+        max_draw_indirect_count: limits.max_draw_indirect_count,
+        non_coherent_map_mask: limits.non_coherent_atom_size - 1,
+        device_luid: if p.id.device_luid_valid == 1 { .Some(p.id.device_luid) } else { .None },
+        robust_buffer_access: f.core.robust_buffer_access != 0,
+        robust_image_access: f.robustness2.robust_image_access2 != 0 || f.image_robustness.robust_image_access != 0,
+        robust_buffer_access2: f.robustness2.robust_buffer_access2 == 1,
+        robust_image_access2: f.robustness2.robust_image_access2 == 1,
+        zero_initialize_workgroup_memory: f.zero_initialize_workgroup_memory.shader_zero_initialize_workgroup_memory == 1,
+        image_format_list: v >= bgpu_vk.API_VERSION_1_2 || p.supports(bgpu_vk.KHR_IMAGE_FORMAT_LIST_NAME),
+        maximum_samplers: limits.max_sampler_allocation_count,
+        shader_integer_dot_product: f.shader_integer_dot_product.shader_integer_dot_product != 0,
+        shader_int8: f.shader_float16_int8.shader_int8 != 0,
+        multiview_instance_index_limit: p.multiview.max_multiview_instance_index,
+        scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
+        depth_stencil_swizzle_one_support: p.maintenance_5.depth_stencil_swizzle_one_support == 1,
+        ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+        shader_binding_table_alignment: alignments.ray_tracing_pipeline_data_offset_alignment,
+        store_op_none: v >= bgpu_vk.API_VERSION_1_3 || (v >= bgpu_vk.API_VERSION_1_2 && p.supports(bgpu_vk.KHR_DYNAMIC_RENDERING_NAME))
+            || p.supports(bgpu_vk.KHR_LOAD_STORE_OP_NONE_NAME) || p.supports(bgpu_vk.QCOM_RENDER_PASS_STORE_OPS_NAME) || p.supports(bgpu_vk.EXT_LOAD_STORE_OP_NONE_NAME),
+        incremental_present: p.supports(bgpu_vk.KHR_INCREMENTAL_PRESENT_NAME),
+    }
+}
+
+priv fn reorder_mode(p: PhysicalDeviceProperties, features: bgpu_types.Features) -> bgpu_types.RayTracingInvocationReorderMode {
+    if !has(features, bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) { return .None }
+    let hint = p.ray_tracing_invocation_reorder.ray_tracing_invocation_reorder_reordering_hint
+    if hint == bgpu_vk.RayTracingInvocationReorderModeEXT.REORDER { .Reorder } else { .None }
+}
+
+/// All there is to say of an adapter, or `.None` if it cannot be used.
+fn InstanceShared.expose_adapter(i: InstanceShared, physical: bgpu_vk.PhysicalDevice) -> Option<(Adapter, Described)> needs { bgpu_hal.Gpu, std.Log } {
+    let p = try { PhysicalDeviceProperties.query(i, physical)? } catch {
+        e => {
+            let name = e.result.name()
+            std.Log.error("enumerate_device_extension_properties() failed: $name")
+            return .None
+        }
+    }
+    let f = PhysicalDeviceFeatures.query(i, physical, p)
+    let memory = i.raw.get_physical_device_memory_properties(physical)
+    let saves_transient = false
+    for k in 0..memory.memory_type_count.to_u64() {
+        if memory.memory_types[k].property_flags.contains(bgpu_vk.MemoryPropertyFlags.LAZILY_ALLOCATED) { saves_transient = true }
+    }
+    let info = p.adapter_info(saves_transient)
+    let workarounds = p.workarounds(info.driver_info)
+    if !p.is_usable(i.flags, info.name) { return .None }
+
+    let families = i.raw.get_physical_device_queue_family_properties(physical)
+    if families.is_empty() { return .None }
+    if !families[0].queue_flags.contains(bgpu_vk.QueueFlags.GRAPHICS) {
+        std.Log.debug("The first queue only exposes ${families[0].queue_flags.bits}")
+        return .None
+    }
+    info.queue_families = map_queue_families(families)
+
+    let exposed = f.to_wgpu(i, physical, p, families[0].timestamp_valid_bits)
+    let features = exposed.features
+    let downlevel = exposed.downlevel
+    if has(features, bgpu_types.Features.TEXTURE_COMPRESSION_BC) || has(features, bgpu_types.Features.TEXTURE_COMPRESSION_ETC2.union(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC)) {
+        downlevel = downlevel | bgpu_types.DownlevelFlags.TEXTURE_COMPRESSION
+    }
+    let alignments = p.to_hal_alignments(f.robustness2.robust_buffer_access2 == 1)
+    let private_caps = i.private_capabilities(physical, p, f, workarounds, alignments)
+    let capabilities = bgpu_hal.Capabilities {
+        limits: p.to_wgpu_limits(),
+        alignments,
+        downlevel: bgpu_types.DownlevelCapabilities { flags: downlevel, shader_model: .Sm5 },
+        cooperative_matrix_properties: p.cooperative_matrix_properties.clone(),
+        ray_tracing_invocation_reorder_mode: reorder_mode(p, features),
+    }
+    if bgpu_hal.supports_core_features_and_limits(capabilities.limits, capabilities.downlevel) {
+        features = features.union(bgpu_types.Features.CORE_FEATURES_AND_LIMITS)
+    }
+    let adapter = Adapter { raw: physical, instance: i.clone(), properties: move p, features: move f, downlevel, private_caps, workarounds }
+    .Some((move adapter, Described { info: move info, features, capabilities: move capabilities }))
+}
+
+/// `TextureFormatCapabilities` bits.
+fn Adapter.texture_format_capabilities(a: Adapter, format: bgpu_types.TextureFormat) -> u32 needs { bgpu_hal.Gpu } {
+    let f = a.instance.raw.get_physical_device_format_properties(a.raw, a.private_caps.map_texture_format(format)).optimal_tiling_features
+    let flags: u32 = 0
+    if f.contains(bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE) { flags = flags | bgpu_hal.TextureFormatCapabilities.SAMPLED }
+    if f.contains(bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE_FILTER_LINEAR) { flags = flags | bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR }
+    if f.contains(bgpu_vk.FormatFeatureFlags.STORAGE_IMAGE) {
+        flags = flags | bgpu_hal.TextureFormatCapabilities.STORAGE_READ_WRITE | bgpu_hal.TextureFormatCapabilities.STORAGE_WRITE_ONLY | bgpu_hal.TextureFormatCapabilities.STORAGE_READ_ONLY
+    }
+    if f.contains(bgpu_vk.FormatFeatureFlags.STORAGE_IMAGE_ATOMIC) { flags = flags | bgpu_hal.TextureFormatCapabilities.STORAGE_ATOMIC }
+    if f.contains(bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT) { flags = flags | bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT }
+    if f.contains(bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT_BLEND) { flags = flags | bgpu_hal.TextureFormatCapabilities.COLOR_ATTACHMENT_BLEND }
+    if f.contains(bgpu_vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT) { flags = flags | bgpu_hal.TextureFormatCapabilities.DEPTH_STENCIL_ATTACHMENT }
+    if f.contains(bgpu_vk.FormatFeatureFlags.TRANSFER_SRC) { flags = flags | bgpu_hal.TextureFormatCapabilities.COPY_SRC }
+    if f.contains(bgpu_vk.FormatFeatureFlags.TRANSFER_DST) { flags = flags | bgpu_hal.TextureFormatCapabilities.COPY_DST }
+
+    if format.is_multi_planar_format() && flags != 0 {
+        let planes = a.plane_capabilities(format, .Plane0) & a.plane_capabilities(format, .Plane1) & bgpu_hal.TextureFormatCapabilities.VALID_FOR_MULTI_PLANAR
+        return flags & (bgpu_hal.TextureFormatCapabilities.COPY_SRC | bgpu_hal.TextureFormatCapabilities.COPY_DST) | planes
+    }
+    if !format.is_compressed() { flags = flags | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_RESOLVE }
+
+    let counts = a.sample_counts(format)
+    if counts.contains(bgpu_vk.SampleCountFlags.TYPE_2) { flags = flags | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X2 }
+    if counts.contains(bgpu_vk.SampleCountFlags.TYPE_4) { flags = flags | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X4 }
+    if counts.contains(bgpu_vk.SampleCountFlags.TYPE_8) { flags = flags | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X8 }
+    if counts.contains(bgpu_vk.SampleCountFlags.TYPE_16) { flags = flags | bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X16 }
+    flags
+}
+
+priv fn Adapter.plane_capabilities(a: Adapter, format: bgpu_types.TextureFormat, plane: bgpu_types.TextureAspect) -> u32 needs { bgpu_hal.Gpu } {
+    let .Some(f) = format.aspect_specific_format(plane) else { return 0 }
+    a.texture_format_capabilities(f)
+}
+
+/// The counts of samples a texture of `format` can have, both to draw on and to read.
+priv fn Adapter.sample_counts(a: Adapter, format: bgpu_types.TextureFormat) -> bgpu_vk.SampleCountFlags {
+    let l = a.properties.properties.limits
+    let aspects = bgpu_hal.FormatAspects.of(format)
+    if aspects & bgpu_hal.FormatAspects.DEPTH != 0 { return least_counts(l.framebuffer_depth_sample_counts, l.sampled_image_depth_sample_counts) }
+    if aspects & bgpu_hal.FormatAspects.STENCIL != 0 { return least_counts(l.framebuffer_stencil_sample_counts, l.sampled_image_stencil_sample_counts) }
+    match format.sample_type(.Some(.All), .None) {
+        .Some(.Sint | .Uint) => l.sampled_image_integer_sample_counts,
+        _ => least_counts(l.framebuffer_color_sample_counts, l.sampled_image_color_sample_counts),
+    }
+}
+
+/// The set with the lesser number, as in the original: what both have, as long as neither has gaps.
+priv fn least_counts(a: bgpu_vk.SampleCountFlags, b: bgpu_vk.SampleCountFlags) -> bgpu_vk.SampleCountFlags { if a.bits < b.bits { a } else { b } }
+
+/// The time on the clock that presentation times are read from.
+fn Adapter.get_presentation_timestamp(_a: Adapter) -> bgpu_types.PresentationTimestamp needs { bgpu_hal.Gpu } {
+    match monotonic_time() {
+        .Some(low) => bgpu_types.PresentationTimestamp { high: 0, low },
+        .None => bgpu_types.PresentationTimestamp.INVALID_TIMESTAMP,
+    }
+}

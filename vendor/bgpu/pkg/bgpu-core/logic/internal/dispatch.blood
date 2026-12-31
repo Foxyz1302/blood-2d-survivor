@@ -1,0 +1,131 @@
+/// Validation of indirect dispatches: a shader copies the arguments to a buffer of wgpu's, as zeros if there are too
+/// many workgroups, and the dispatch reads that one.
+///
+/// It needs `DownlevelFlags.INDIRECT_EXECUTION`, which implies the limits that it takes.
+namespace bgpu_core
+
+/// The three numbers of a dispatch, in bytes.
+pub const INDIRECT_DISPATCH_SRC_SIZE: u64 = 12
+
+/// A pipeline that validates, and the buffer it writes the arguments to, at offset 0. The group 0 is that buffer and the
+/// group 1 the source, with a dynamic offset. The immediate is what is left of the offset, in `u32`s.
+pub struct IndirectDispatchValidation {
+    pub pipeline: InternalPipeline
+    pub dst_buffer_label: str
+    pub dst_buffer_size: u64
+    pub dst_bind_group_label: str
+}
+
+/// `BufferUses` bits of the buffer.
+pub const INDIRECT_DISPATCH_DST_USES: u16 = bgpu_types.BufferUses.INDIRECT | bgpu_types.BufferUses.STORAGE_READ_WRITE
+pub const INDIRECT_DISPATCH_SRC_BIND_GROUP_LABEL: str = "(wgpu internal) Indirect dispatch validation source bind group"
+
+priv fn dispatch_like(name: str, move wgsl: str, dst_buffer_size: u64) -> IndirectDispatchValidation {
+    let of = "(wgpu internal) Indirect $name validation"
+    let dst_label = "$of destination bind group layout"
+    IndirectDispatchValidation {
+        pipeline: InternalPipeline {
+            wgsl,
+            module_label: "$of shader module",
+            groups: [
+                storage_group(dst_label, false, false, dst_buffer_size),
+                // Both kinds share it.
+                storage_group("(wgpu internal) Indirect dispatch validation source bind group layout", true, true, INDIRECT_DISPATCH_SRC_SIZE),
+            ],
+            layout_label: "$of pipeline layout",
+            immediate_size: 4,
+            pipeline_label: "$of pipeline",
+        },
+        dst_buffer_label: "$of destination buffer",
+        dst_buffer_size,
+        dst_bind_group_label: "$of destination bind group",
+    }
+}
+
+/// It writes the arguments twice: D3D12 wants them once more, for `num_workgroups`.
+pub fn IndirectDispatchValidation.for_dispatch(limits: bgpu_types.Limits) -> IndirectDispatchValidation {
+    let max = limits.max_compute_workgroups_per_dimension
+    dispatch_like("dispatch", """
+@group(0) @binding(0)
+var<storage, read_write> dst: array<u32, 6>;
+@group(1) @binding(0)
+var<storage, read> src: array<u32>;
+struct OffsetPc {
+    inner: u32,
+}
+var<immediate> offset: OffsetPc;
+
+@compute @workgroup_size(1)
+fn main() {
+    let src = vec3(src[offset.inner], src[offset.inner + 1], src[offset.inner + 2]);
+    let max_compute_workgroups_per_dimension = ${max}u;
+    if (
+        src.x > max_compute_workgroups_per_dimension ||
+        src.y > max_compute_workgroups_per_dimension ||
+        src.z > max_compute_workgroups_per_dimension
+    ) {
+        dst = array(0u, 0u, 0u, 0u, 0u, 0u);
+    } else {
+        dst = array(src.x, src.y, src.z, src.x, src.y, src.z);
+    }
+}
+""", INDIRECT_DISPATCH_SRC_SIZE * 2)
+}
+
+/// For `Features.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT`.
+pub fn IndirectDispatchValidation.for_trace_rays(limits: bgpu_types.Limits) -> IndirectDispatchValidation {
+    let most = max_trace_rays_dimensions(limits)
+    let max_total = limits.max_ray_dispatch_count
+    dispatch_like("trace rays", """
+@group(0) @binding(0)
+var<storage, read_write> dst: array<u32, 3>;
+@group(1) @binding(0)
+var<storage, read> src: array<u32>;
+struct OffsetPc {
+    inner: u32,
+}
+var<immediate> offset: OffsetPc;
+
+@compute @workgroup_size(1)
+fn main() {
+    let src = vec3(src[offset.inner], src[offset.inner + 1], src[offset.inner + 2]);
+    let max_total = ${max_total}u;
+    var valid = all(src <= vec3(${most[0]}u, ${most[1]}u, ${most[2]}u));
+    // Check `src.x * src.y * src.z <= max_total` without overflowing.
+    if (valid && src.x != 0u) {
+        valid = src.y <= max_total / src.x;
+    }
+    if (valid && src.x * src.y != 0u) {
+        valid = src.z <= max_total / (src.x * src.y);
+    }
+    if (valid) {
+        dst = array(src.x, src.y, src.z);
+    } else {
+        dst = array(0u, 0u, 0u);
+    }
+}
+""", INDIRECT_DISPATCH_SRC_SIZE)
+}
+
+/// How many rays there may be in each dimension, which is what Vulkan asks for.
+pub fn max_trace_rays_dimensions(limits: bgpu_types.Limits) -> [u32; 3] {
+    let n = limits.max_compute_workgroups_per_dimension
+    [limits.max_compute_workgroup_size_x.saturating_mul(n), limits.max_compute_workgroup_size_y.saturating_mul(n), limits.max_compute_workgroup_size_z.saturating_mul(n)]
+}
+
+/// Where to bind the source: a dynamic offset, and what is left of the offset for the immediate, both in bytes.
+@derive(Copy, Eq, Show) pub struct IndirectDispatchOffsets { pub aligned_offset: u64, pub offset_remainder: u64 }
+
+/// How much of a buffer to bind so that, with an aligned offset, any 12 bytes in a row can be reached: two alignments,
+/// and what the size of the buffer goes over a multiple of it. 0 only if the buffer is empty.
+pub fn indirect_dispatch_binding_size(buffer_size: u64, limits: bgpu_types.Limits) -> u64 {
+    let align = limits.min_storage_buffer_offset_alignment.to_u64()
+    std.num.min(2 * align + buffer_size % align, buffer_size)
+}
+
+/// `offset` is a multiple of 4, and the arguments fit in the buffer.
+pub fn IndirectDispatchOffsets.new(limits: bgpu_types.Limits, offset: u64, buffer_size: u64) -> IndirectDispatchOffsets {
+    let align = limits.min_storage_buffer_offset_alignment.to_u64()
+    let aligned_offset = std.num.min(offset - offset % align, buffer_size - indirect_dispatch_binding_size(buffer_size, limits))
+    IndirectDispatchOffsets { aligned_offset, offset_remainder: offset - aligned_offset }
+}

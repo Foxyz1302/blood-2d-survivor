@@ -1,0 +1,235 @@
+/// Where errors go: the error scopes of each thread, or a list.
+namespace bgpu_core
+
+/// An error of a call.
+pub struct ContextError {
+    /// The function, as wgpu names it.
+    pub fn_ident: str
+    /// The label of what was being made or used.
+    pub label: str
+    pub source: ErrorSource
+}
+
+/// The error that a function gives.
+pub enum ErrorSource {
+    Device(DeviceError),
+    InvalidResource(InvalidResource),
+    CreateBuffer(CreateBufferError),
+    BufferAccess(BufferAccessError),
+    CreateTexture(CreateTextureError),
+    CreateTextureView(CreateTextureViewError),
+    CreateSampler(CreateSamplerError),
+    CreateExternalTexture(CreateExternalTextureError),
+    CreateShaderModule(CreateShaderModuleError),
+    CreateBindGroupLayout(CreateBindGroupLayoutError),
+    CreatePipelineLayout(CreatePipelineLayoutError),
+    CreateBindGroup(CreateBindGroupError),
+    CreatePipeline(CreatePipelineError),
+    CreatePipelineCache(CreatePipelineCacheError),
+    CreateRenderBundle(CreateRenderBundleError),
+    RenderBundle(RenderBundleError),
+    GetBindGroupLayout(GetBindGroupLayoutError),
+    CreateQuerySet(CreateQuerySetError),
+    CreateBlas(CreateBlasError),
+    CreateTlas(CreateTlasError),
+    PrepareCompact(BlasPrepareCompactError),
+    CompactBlas(CompactBlasError),
+    EncoderState(EncoderStateError),
+    CommandEncoder(CommandEncoderError),
+    PassState(PassStateError),
+    QueueWrite(QueueWriteError),
+    QueueSubmit(QueueSubmitError),
+    Surface(SurfaceError),
+    ConfigureSurface(ConfigureSurfaceError),
+    /// What the caller found by itself: see [[Device.report_error]].
+    Caller(str),
+}
+
+pub fn ContextError.error_type(e: ContextError) -> bgpu_types.ErrorType { e.source.error_type() }
+
+/// What went wrong and why, line by line.
+pub fn ContextError.text(e: ContextError) -> str {
+    if e.error_type() == bgpu_types.ErrorType.OutOfMemory { return "Out of Memory" }
+    let r = Report {}
+    r.line(if e.label.is_empty() { "In ${e.fn_ident}" } else { "In ${e.fn_ident}, label = '${e.label}'" })
+    r.enter()
+    e.source.report(mut r)
+    r.text()
+}
+
+fn ErrorSource.report(e: ErrorSource, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .InvalidResource(x) => x.report(mut r),
+        .CreateBuffer(x) => x.report(mut r),
+        .BufferAccess(x) => x.report(mut r),
+        .CreateTexture(x) => x.report(mut r),
+        .CreateTextureView(x) => x.report(mut r),
+        .CreateSampler(x) => x.report(mut r),
+        .CreateExternalTexture(x) => x.report(mut r),
+        .CreateShaderModule(x) => x.report(mut r),
+        .CreateBindGroupLayout(x) => x.report(mut r),
+        .CreatePipelineLayout(x) => x.report(mut r),
+        .CreateBindGroup(x) => x.report(mut r),
+        .CreatePipeline(x) => x.report(mut r),
+        .CreatePipelineCache(x) => x.report(mut r),
+        .CreateRenderBundle(x) => x.report(mut r),
+        .RenderBundle(x) => x.report(mut r),
+        .GetBindGroupLayout(x) => x.report(mut r),
+        .CreateQuerySet(x) => x.report(mut r),
+        .CreateBlas(x) => x.report(mut r),
+        .CreateTlas(x) => x.report(mut r),
+        .PrepareCompact(x) => x.report(mut r),
+        .CompactBlas(x) => x.report(mut r),
+        .EncoderState(x) => x.report(mut r),
+        .CommandEncoder(x) => x.report(mut r),
+        .PassState(x) => x.report(mut r),
+        .QueueWrite(x) => x.report(mut r),
+        .QueueSubmit(x) => x.report(mut r),
+        .Surface(x) => x.report(mut r),
+        .ConfigureSurface(x) => x.report(mut r),
+        .Caller(x) => r.line(x.clone()),
+    }
+}
+
+fn ErrorSource.error_type(e: ErrorSource) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .InvalidResource(_) => .Validation,
+        .CreateBuffer(x) => x.error_type(),
+        .BufferAccess(x) => x.error_type(),
+        .CreateTexture(x) => x.error_type(),
+        .CreateTextureView(x) => x.error_type(),
+        .CreateSampler(x) => x.error_type(),
+        .CreateExternalTexture(x) => x.error_type(),
+        .CreateShaderModule(x) => x.error_type(),
+        .CreateBindGroupLayout(x) => x.error_type(),
+        .CreatePipelineLayout(x) => x.error_type(),
+        .CreateBindGroup(x) => x.error_type(),
+        .CreatePipeline(x) => x.error_type(),
+        .CreatePipelineCache(x) => x.error_type(),
+        .CreateRenderBundle(x) => x.error_type(),
+        .RenderBundle(x) => x.error_type(),
+        .GetBindGroupLayout(x) => x.error_type(),
+        .CreateQuerySet(x) => x.error_type(),
+        .CreateBlas(x) => x.error_type(),
+        .CreateTlas(x) => x.error_type(),
+        .PrepareCompact(x) => x.error_type(),
+        .CompactBlas(x) => x.error_type(),
+        .EncoderState(x) => x.error_type(),
+        .CommandEncoder(x) => x.error_type(),
+        .PassState(_) => .Validation,
+        .QueueWrite(x) => x.error_type(),
+        .QueueSubmit(x) => x.error_type(),
+        .Surface(x) => x.error_type(),
+        .ConfigureSurface(x) => x.error_type(),
+        .Caller(_) => .Validation,
+    }
+}
+
+struct ErrorScope { filter: bgpu_types.ErrorFilter, error: Option<ContextError> }
+struct ThreadScopes { thread: u64, stack: Vec<ErrorScope> }
+
+struct ErrorSink {
+    threads: Vec<ThreadScopes> = []
+    uncaptured: Vec<ContextError> = []
+    /// Whoever uses the device asks for them, and nobody has to stop.
+    are_kept: bool = false
+}
+
+/// The place of this thread's scopes, which it makes if there are none.
+priv fn ErrorSink.here(mut k: ErrorSink) -> u64 {
+    let thread = std.perf.thread_id()
+    for i in 0..k.threads.len() { if k.threads[i].thread == thread { return i } }
+    k.threads.push(ThreadScopes { thread, stack: [] })
+    k.threads.len() - 1
+}
+
+/// Gives an error to the innermost scope that wants its kind, which only keeps the first. That a device is lost is not an
+/// error of the call.
+@cold
+fn State.handle_error(mut s: State, move source: ErrorSource, label: view str, fn_ident: str) {
+    let filter: bgpu_types.ErrorFilter = match source.error_type() {
+        .Internal => .Internal,
+        .OutOfMemory => .OutOfMemory,
+        .Validation => .Validation,
+        .DeviceLost => return,
+    }
+    let error = ContextError { fn_ident: fn_ident.clone(), label: label.to_owned(), source: move source }
+    let t = s.errors.here()
+    let i = s.errors.threads[t].stack.len()
+    while i > 0 {
+        i -= 1
+        if s.errors.threads[t].stack[i].filter != filter { continue }
+        if s.errors.threads[t].stack[i].error is .None { s.errors.threads[t].stack[i].error = .Some(move error) }
+        return
+    }
+    s.errors.uncaptured.push(move error)
+}
+
+@derive(Copy, Eq) pub enum ErrorScopeError {
+    /// There is no scope to end.
+    Empty,
+    /// There is none on this thread.
+    NoScopeHere,
+    /// Not the last one that was started.
+    WrongOrder,
+}
+
+pub fn ErrorScopeError.text(e: ErrorScopeError) -> str {
+    match e {
+        .Empty => "Error scope stack is empty",
+        .NoScopeHere => "Mismatched pop_error_scope call: no error scope for this thread. Error scopes are thread-local.",
+        .WrongOrder => "Mismatched pop_error_scope call: error scopes must be popped in reverse order.",
+    }
+}
+
+/// From now on, errors of this kind on this thread go to a new scope. The answer is for [[Device.pop_error_scope_checked]].
+pub fn Device.push_error_scope(d: Device, filter: bgpu_types.ErrorFilter) -> u32 {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u32 {
+        let t = l.state[0].errors.here()
+        l.state[0].errors.threads[t].stack.push(ErrorScope { filter, error: .None })
+        (l.state[0].errors.threads[t].stack.len() - 1).to_u32()
+    })
+}
+
+/// Ends the last scope of this thread, and gives the first error it got. A device that is lost has nothing to say.
+pub fn Device.pop_error_scope(d: Device) -> Option<ContextError> fails { ErrorScopeError } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<ContextError> {
+        if !l.state[0].valid { return .None }
+        let t = l.state[0].errors.here()
+        let .Some(scope) = l.state[0].errors.threads[t].stack.try_pop() else { fail ErrorScopeError.Empty }
+        let ErrorScope { error, .. } = move scope
+        error
+    })
+}
+
+/// The same, for the scope that [[Device.push_error_scope]] numbered so.
+pub fn Device.pop_error_scope_checked(d: Device, index: u32) -> Option<ContextError> fails { ErrorScopeError } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<ContextError> {
+        let t = l.state[0].errors.here()
+        let depth = l.state[0].errors.threads[t].stack.len()
+        if depth == 0 { fail ErrorScopeError.NoScopeHere }
+        if index.to_u64() != depth - 1 { fail ErrorScopeError.WrongOrder }
+        let .Some(scope) = l.state[0].errors.threads[t].stack.try_pop() else { fail ErrorScopeError.NoScopeHere }
+        let ErrorScope { error, .. } = move scope
+        error
+    })
+}
+
+/// The errors that no scope wanted since the last time. Where nobody asks for them wgpu stops the program, so do ask.
+pub fn Device.take_uncaptured_errors(d: Device) -> Vec<ContextError> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Vec<ContextError> { std.mem.take(mut l.state[0].errors.uncaptured) })
+}
+
+/// Says that [[Device.take_uncaptured_errors]] will be called, so that [[Device.take_fatal_error]] finds nothing.
+pub fn Device.keep_uncaptured_errors(d: Device, kept: bool) { std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { l.state[0].errors.are_kept = kept }) }
+
+/// The first error that no scope wanted, unless they are kept. Whoever calls the core should stop the program with it.
+pub fn Device.take_fatal_error(d: Device) -> Option<ContextError> {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<ContextError> {
+        if l.state[0].errors.are_kept || l.state[0].errors.uncaptured.is_empty() { return .None }
+        let all = std.mem.take(mut l.state[0].errors.uncaptured)
+        .Some(all[0].clone())
+    })
+}

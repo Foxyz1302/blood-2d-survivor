@@ -1,0 +1,72 @@
+/// What the host must know to bind anything to the shader.
+namespace bnaga.glsl_out
+
+priv fn reflect(mut w: Writer, c: Ctx) -> Reflection fails { Error } {
+    let out = Reflection { clip_distance_count: w.clip_distances }
+    // By variable: the sampler each texture is used with.
+    let samplers: Vec<Option<bnaga.GlobalId>> = Vec.filled(c.m.globals.len(), Option<bnaga.GlobalId>.None)
+    for s in uses(c).sampling_set {
+        let i = s.image.ix.to_u64()
+        if samplers[i] is .Some(other) {
+            if other != s.sampler { fail .ImageMultipleSamplers }
+            continue
+        }
+        samplers[i] = .Some(s.sampler)
+        out.textures.push(TextureMapping { name: w.global_names[i].clone(), texture: s.image, sampler: .Some(s.sampler) })
+    }
+    for i in 0..c.m.globals.len() {
+        if uses(c).global_uses[i] == 0 { continue }
+        let v = c.m.globals[i]
+        let id = bnaga.GlobalId { ix: i.to_u32() }
+        if c.m.types.inner(v.ty) is .Image { .. } {
+            if samplers[i].is_none() { out.textures.push(TextureMapping { name: w.global_names[i].clone(), texture: id, sampler: .None }) }
+            continue
+        }
+        match v.space {
+            .Uniform | .Storage { .. } => out.uniforms.push(Uniform { global: id, name: w.global_names[i].clone() })
+            .Immediate => {
+                let .Some(layouts) = c.m.type_layouts() else { fail unsupported("types this large") }
+                let path = std.text.Builder.from_str(w.global_names[i])
+                let _ = put_items(mut out.immediates, mut path, w, c, layouts, v.ty, 0)?
+            }
+            _ => {}
+        }
+    }
+    out.varyings = std.mem.take(mut w.varyings)
+    out
+}
+
+/// Adds every scalar, vector and matrix in `ty`, which `path` leads to and which starts at `offset` or
+/// soon after. Answers where it ends.
+priv fn put_items(mut items: Vec<ImmediateItem>, mut path: std.text.Builder, w: Writer, c: Ctx, layouts: Vec<bnaga.Layout>, ty: bnaga.TypeId, offset: u32) -> u32 fails { Error } {
+    let l = layouts[ty.ix.to_u64()]
+    let at = bnaga.round_up(l.align, offset)
+    let i = c.m.types.inner(ty)
+    let keep = path.len()
+    match i {
+        .Scalar(_) | .Vector { .. } | .Matrix { .. } => {
+            items.push(ImmediateItem { access_path: path.to_str(), ty: i, offset: at, size: l.size })
+            at + l.size
+        }
+        .Array { base, size: .Constant(n), .. } => {
+            for k in 0..n {
+                path.push_str("[")
+                path.push_u64(k.to_u64())
+                path.push_str("]")
+                at = put_items(mut items, mut path, w, c, layouts, base, at)?
+                path.truncate(keep)
+            }
+            bnaga.round_up(l.align, at)
+        }
+        .Struct { members, .. } => {
+            for k in 0..members.len {
+                path.push_str(".")
+                path.push_str(w.names.member(members, k))
+                at = put_items(mut items, mut path, w, c, layouts, c.m.types.member(members, k).ty, at)?
+                path.truncate(keep)
+            }
+            bnaga.round_up(l.align, at)
+        }
+        _ => fail unsupported("this type of immediate data")
+    }
+}

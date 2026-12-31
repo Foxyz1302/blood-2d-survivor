@@ -1,0 +1,160 @@
+/// Layouts and bind groups. OpenGL numbers the things of each kind from zero, for all groups together: a layout gives each
+/// binding its number, its slot.
+namespace bgpu_hal.gles
+
+priv fn layout_entries(d: Device, entry: u32) -> std.sync.Shared<Vec<bgpu_types.BindGroupLayoutEntry>> {
+    std.sync.Shared.with_mutex(d.group_layouts, |mut t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> std.sync.Shared<Vec<bgpu_types.BindGroupLayoutEntry>> { t.get(entry) })
+}
+
+fn Device.create_bind_group_layout(d: Device, desc: bgpu_hal.BindGroupLayoutDescriptor) -> bgpu_hal.BindGroupLayout {
+    let entries = desc.entries.to_vec()
+    bgpu_hal.BindGroupLayout { entry: std.sync.Shared.with_mutex(d.group_layouts, |mut t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> u32 { t.insert(move entries) }) }
+}
+
+fn Device.destroy_bind_group_layout(d: Device, layout: bgpu_hal.BindGroupLayout) {
+    std.sync.Shared.with_mutex(d.group_layouts, |mut t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| { t.remove(layout.entry) })
+}
+
+// ---------------------------------------------------------------- pipeline layouts
+
+/// In place of a slot or of a group: there is none.
+const NO_SLOT: u32 = 0xFFFF_FFFF
+
+/// What a pipeline layout says of its shaders. For recording there is also a block, with the slots: first where those of each of
+/// the 8 groups start, and then the slot of each binding of a group, in the order of its layout. The numbers of bindings may be
+/// as high as they can be, so there is no place for each number.
+struct LayoutOptions { shaders: bnaga.glsl_out.Options }
+
+fn LayoutOptions.slot(l: LayoutOptions, b: bnaga.ResourceBinding) -> u32 {
+    for r in l.shaders.binding_map { if r.from == b { return r.to.to_u32() } }
+    // The layout must have all the shaders use.
+    assert false
+    NO_SLOT
+}
+
+@derive(Copy) priv enum Kind { Sampler, Texture, Image, UniformBuffer, StorageBuffer }
+
+priv fn kind_of(ty: bgpu_types.BindingType) -> Kind {
+    match ty {
+        .Buffer { ty: .Uniform, .. } => .UniformBuffer,
+        .Buffer { .. } => .StorageBuffer,
+        .Sampler(_) => .Sampler,
+        .Texture { .. } => .Texture,
+        .StorageTexture { .. } => .Image,
+        // Nothing here has the feature either needs.
+        .AccelerationStructure { .. } | .ExternalTexture => {
+            assert false
+            .Texture
+        }
+    }
+}
+
+priv fn number_of(k: Kind) -> u32 {
+    match k { .Sampler => 0, .Texture => 1, .Image => 2, .UniformBuffer => 3, .StorageBuffer => 4 }
+}
+
+/// The block of a pipeline layout, and the same for the shaders.
+struct SlotPlan {
+    words: Vec<u32> = Vec.filled(bgpu_hal.MAX_BIND_GROUPS, NO_SLOT)
+    map: Vec<bnaga.glsl_out.Remapping> = []
+    next: [u32; 5] = [0; 5]
+}
+
+fn SlotPlan.add_group(mut p: SlotPlan, group: u32, entries: Vec<bgpu_types.BindGroupLayoutEntry>) {
+    p.words[group.to_u64()] = p.words.len().to_u32()
+    for e in entries {
+        let k = number_of(kind_of(e.ty)).to_u64()
+        p.words.push(p.next[k])
+        p.map.push(bnaga.glsl_out.Remapping { from: bnaga.ResourceBinding { group, binding: e.binding }, to: p.next[k].to_u8() })
+        p.next[k] += e.count ?? 1
+    }
+}
+
+fn Device.create_pipeline_layout(d: Device, desc: bgpu_hal.PipelineLayoutDescriptor) -> bgpu_hal.PipelineLayout needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let c = d.base()
+    // The size of points is ignored for all else, so it is always written.
+    let flags = bnaga.glsl_out.ADJUST_COORDINATE_SPACE | bnaga.glsl_out.FORCE_POINT_SIZE
+    if c.can(PrivateCapabilities.SHADER_TEXTURE_SHADOW_LOD) { flags |= bnaga.glsl_out.TEXTURE_SHADOW_LOD }
+    if c.can(PrivateCapabilities.FULLY_FEATURED_INSTANCING) { flags |= bnaga.glsl_out.DRAW_PARAMETERS }
+    let plan = SlotPlan {}
+    for group in 0..desc.bind_group_layouts.len() {
+        let .Some(layout) = desc.bind_group_layouts[group] else { continue }
+        let shared = layout_entries(d, layout.entry)
+        std.sync.Shared.with(shared, |entries: Vec<bgpu_types.BindGroupLayoutEntry>| { plan.add_group(group.to_u32(), entries) })
+        std.sync.Shared.release(move shared)
+    }
+    let SlotPlan { words, map, .. } = move plan
+    let raw = keep_words(words)?
+    let o = LayoutOptions { shaders: bnaga.glsl_out.Options { version: c.glsl, writer_flags: flags, binding_map: move map, zero_initialize_workgroup_memory: true } }
+    bgpu_hal.PipelineLayout { raw, entry: std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: bgpu_hal.dx12.SharedTable<LayoutOptions>| -> u32 { t.insert(move o) }) }
+}
+
+fn Device.destroy_pipeline_layout(d: Device, layout: bgpu_hal.PipelineLayout) needs { bgpu_hal.Gpu } {
+    if layout.raw == 0 { return }
+    free_words(layout.raw)
+    std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: bgpu_hal.dx12.SharedTable<LayoutOptions>| { t.remove(layout.entry) })
+}
+
+// ---------------------------------------------------------------- bind groups
+
+// A bind group is a block of `ITEM_WORDS` words for each thing in it, in the order of its layout:
+//
+// - what it is, one of the `ITEM_*`, and `ITEM_DYNAMIC` if its offset changes when it is bound
+// - its binding, and its name
+// - of a buffer: its offset and its size
+// - of a texture: its target, its aspects, and its first and last level
+// - of an image: its level, its layer or `NO_LAYER` for all, what shaders do to it, and its format
+
+const ITEM_WORDS: u64 = 7
+const ITEM_UNIFORM_BUFFER: u32 = 0
+const ITEM_STORAGE_BUFFER: u32 = 1
+const ITEM_SAMPLER: u32 = 2
+const ITEM_TEXTURE: u32 = 3
+const ITEM_IMAGE: u32 = 4
+const ITEM_KIND: u32 = 0xFF
+const ITEM_DYNAMIC: u32 = 0x100
+const NO_LAYER: u32 = 0xFFFF_FFFF
+
+fn Device.create_bind_group(d: Device, desc: bgpu_hal.BindGroupDescriptor) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let shared = layout_entries(d, desc.layout.entry)
+    let words = std.sync.Shared.with(shared, |entries: Vec<bgpu_types.BindGroupLayoutEntry>| -> Vec<u32> { group_words(desc, entries) })
+    std.sync.Shared.release(move shared)
+    bgpu_hal.BindGroup { raw: keep_words(words)? }
+}
+
+priv fn group_words(desc: bgpu_hal.BindGroupDescriptor, entries: Vec<bgpu_types.BindGroupLayoutEntry>) -> Vec<u32> needs { std.Log } {
+    let words: Vec<u32> = []
+    for e in entries {
+        let found: Option<bgpu_hal.BindGroupEntry> = .None
+        for i in 0..desc.entries.len() { if desc.entries[i].binding == e.binding { found = .Some(desc.entries[i]) } }
+        let .Some(entry) = found else {
+            bgpu_hal.vulkan.usage_error("a bind group has nothing for binding ${e.binding}")
+            continue
+        }
+        let at = entry.resource_index.to_u64()
+        words.append_copy(match e.ty {
+            .Buffer { ty, has_dynamic_offset, .. } => {
+                let b = desc.buffers[at]
+                let kind = if ty is .Uniform { ITEM_UNIFORM_BUFFER } else { ITEM_STORAGE_BUFFER }
+                [kind | if has_dynamic_offset { ITEM_DYNAMIC } else { 0 }, e.binding, buffer_name(b.buffer), b.offset.to_u32(), b.size.to_u32(), 0, 0]
+            }
+            .Sampler(_) => [ITEM_SAMPLER, e.binding, desc.samplers[at].raw.to_u32(), 0, 0, 0, 0],
+            .Texture { .. } => {
+                let v = ViewParts.of(desc.textures[at].view)
+                if v.first_layer != 0 { std.Log.error("Unable to create a sampled texture binding for non-zero array layer") }
+                assert v.texture.kind == KIND_TEXTURE
+                [ITEM_TEXTURE, e.binding, v.texture.name, v.texture.target, v.aspects.to_u32(), v.first_mip, v.end_mip - 1]
+            }
+            .StorageTexture { access, format, view_dimension } => {
+                let v = ViewParts.of(desc.textures[at].view)
+                assert v.texture.kind == KIND_TEXTURE
+                let layer = if view_dimension is .D2Array | .CubeArray { NO_LAYER } else { v.first_layer }
+                [ITEM_IMAGE, e.binding, v.texture.name, v.first_mip, layer, map_storage_access(access), describe_texture_format(format).internal]
+            }
+            .AccelerationStructure { .. } | .ExternalTexture => [],
+        })
+    }
+    words
+}
+
+fn Device.destroy_bind_group(_d: Device, g: bgpu_hal.BindGroup) needs { bgpu_hal.Gpu } { free_words(g.raw) }

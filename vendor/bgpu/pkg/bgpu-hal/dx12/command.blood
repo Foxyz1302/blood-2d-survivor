@@ -1,0 +1,306 @@
+/// Recording: command lists, barriers, copies and queries.
+namespace bgpu_hal.dx12
+
+@derive(Copy, Eq) enum PassKind { Transfer, Render, Compute }
+
+/// What a root parameter holds, by which it is set again when it must be.
+@derive(Copy, Eq) enum Element { Empty, Immediates, SpecialConstants, Table, UniformBuffer, StorageOffsets, Samplers }
+
+/// A texture to resolve at the end of the pass, and to where.
+@derive(Copy) struct PassResolve { src: u64, src_subresource: u32, dst: u64, dst_subresource: u32, format: bgpu_d3d12.DXGI_FORMAT }
+
+/// What the pass has been told. Direct3D forgets all root parameters when the root signature changes, and the interface
+/// does not, so they are kept here and set right before a draw or a dispatch.
+struct PassState {
+    kind: PassKind = .Transfer
+    has_label: bool = false
+    resolves: Vec<PassResolve> = []
+    layout: LayoutShared = LayoutShared {}
+    elements: [Element; 64] = [.Empty; 64]
+    /// The table or the buffer of each element that is one.
+    addresses: [u64; 64] = [0; 64]
+    /// A bit for each element that the command list has not been told of.
+    dirty: u64 = 0
+    immediates: [u32; 32] = [0; 32]
+    special: [u32; 3] = [0; 3]
+    /// Of all the groups' storage buffers. `group_offsets` has the first and the end of those of each element.
+    storage_offsets: Vec<u32> = []
+    offsets_start: [u32; 64] = [0; 64]
+    offsets_end: [u32; 64] = [0; 64]
+    vertex_buffers: [bgpu_d3d12.D3D12_VERTEX_BUFFER_VIEW; 16] = [bgpu_d3d12.D3D12_VERTEX_BUFFER_VIEW {}; 16]
+    dirty_vertex_buffers: u32 = 0
+}
+
+/// One thread records with it. It has its own copy of the device's objects, so that no draw takes a lock.
+linear struct CommandEncoder {
+    c: Context = Context {}
+    /// `.None` in an encoder of another back end.
+    refs: Option<Refs> = .None
+    allocator: bgpu_d3d12.ID3D12CommandAllocator = bgpu_d3d12.ID3D12CommandAllocator {}
+    /// The list being recorded, or null.
+    list: bgpu_d3d12.ID3D12GraphicsCommandList = bgpu_d3d12.ID3D12GraphicsCommandList {}
+    /// Closed lists to record on.
+    free: Vec<bgpu_d3d12.ID3D12GraphicsCommandList> = []
+    pass: PassState = PassState {}
+    end_of_pass_query: Option<(bgpu_hal.QuerySet, u32)> = .None
+    /// Views of slices of volumes, and buffers for copies that are not aligned. The GPU may use them until the next reset.
+    slices: Vec<Handle> = []
+    intermediates: Vec<bgpu_hal.Buffer> = []
+    /// The last layout and the last group read, for the same ones are often set over and over. Their handles stay good as
+    /// long as this command list does.
+    layout_raw: u64 = 0
+    layout: LayoutRecord = LayoutRecord {}
+    group_raw: u64 = 0
+    group: GroupRecord = GroupRecord {}
+    calls: Calls = Calls {}
+    /// Room that is used again and again.
+    marker: bgpu_d3d12.WideStr
+    barriers: Vec<bgpu_d3d12.D3D12_RESOURCE_BARRIER> = []
+}
+
+/// What an encoder of another back end holds.
+fn CommandEncoder.empty() -> CommandEncoder { CommandEncoder { marker: bgpu_d3d12.WideStr.new("") } }
+
+fn Device.create_command_encoder(d: Device, label: Option<view str>) -> CommandEncoder needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let allocator: bgpu_d3d12.ID3D12CommandAllocator = try { d.c.raw.create_command_allocator(bgpu_d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT)? } catch { e => fail d.c.failed("Command allocator creation", e) }
+    try { d.c.set_name(allocator.raw, label)? } catch {
+        e => {
+            release(allocator.raw)
+            fail e
+        }
+    }
+    CommandEncoder { c: d.c, refs: .Some(d.refs.share()), allocator, marker: bgpu_d3d12.WideStr.new("") }
+}
+
+fn CommandEncoder.close(move e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.refs is .Some {
+        e.discard_encoding()
+        e.free_temporaries()
+    }
+    let CommandEncoder { c, refs, allocator, free, .. } = move e
+    let .Some(r) = move refs else { return }
+    for list in free { release(list.raw) }
+    release(allocator.raw)
+    Refs.release(move r, c)
+}
+
+/// Gives back what only the last commands used, now that the GPU has finished with them.
+priv fn CommandEncoder.free_temporaries(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    let .Some(r) = e.refs else { return }
+    for b in e.intermediates { e.c.free_resource(r, b.raw, b.memory) }
+    if !e.slices.is_empty() { std.sync.Shared.with_mutex(r.rtvs, |mut p: CpuPool| { for h in e.slices { p.give(h) } }) }
+    e.intermediates.clear()
+    e.slices.clear()
+}
+
+fn CommandEncoder.begin_encoding(mut e: CommandEncoder, label: Option<view str>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let list = bgpu_d3d12.ID3D12GraphicsCommandList {}
+    let nothing = bgpu_d3d12.ID3D12PipelineState {}
+    while list.is_null() && e.free.try_pop() is .Some(old) {
+        list = try {
+            old.reset(e.allocator, nothing)?
+            old
+        } catch {
+            bgpu_d3d12.Error { .. } => {
+                release(old.raw)
+                bgpu_d3d12.ID3D12GraphicsCommandList {}
+            }
+        }
+    }
+    if list.is_null() {
+        list = try { e.c.raw.create_command_list(0, bgpu_d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, e.allocator, nothing)? } catch { x => fail e.c.failed("Create command list", x) }
+    }
+    try { e.c.set_name(list.raw, label)? } catch {
+        x => {
+            release(list.raw)
+            fail x
+        }
+    }
+    e.barriers.clear()
+    e.clear_pass()
+    e.end_of_pass_query = .None
+    e.layout_raw = 0
+    e.group_raw = 0
+    e.list = list
+}
+
+fn CommandEncoder.discard_encoding(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.list.is_null() { return }
+    let list = e.list
+    e.list = bgpu_d3d12.ID3D12GraphicsCommandList {}
+    try {
+        list.close()?
+        e.free.push(list)
+    } catch { bgpu_d3d12.Error { .. } => release(list.raw) }
+}
+
+fn CommandEncoder.end_encoding(mut e: CommandEncoder) -> bgpu_hal.CommandBuffer needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let list = e.list
+    assert !list.is_null()
+    e.list = bgpu_d3d12.ID3D12GraphicsCommandList {}
+    try { list.close()? } catch {
+        x => {
+            release(list.raw)
+            fail e.c.failed("GraphicsCommandList::close", x)
+        }
+    }
+    bgpu_hal.CommandBuffer { raw: list.raw }
+}
+
+fn CommandEncoder.reset_all(mut e: CommandEncoder, command_buffers: [bgpu_hal.CommandBuffer]) needs { bgpu_hal.Gpu } {
+    e.free_temporaries()
+    for i in 0..command_buffers.len() { e.free.push(bgpu_d3d12.ID3D12GraphicsCommandList { raw: command_buffers[i].raw }) }
+    // It only fails if the device is lost.
+    e.allocator.reset() ?? ()
+}
+
+fn transition_barrier(raw: u64, subresource: u32, before: bgpu_d3d12.D3D12_RESOURCE_STATES, after: bgpu_d3d12.D3D12_RESOURCE_STATES) -> bgpu_d3d12.D3D12_RESOURCE_BARRIER {
+    bgpu_d3d12.D3D12_RESOURCE_BARRIER {
+        r#type: bgpu_d3d12.D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        anonymous: bgpu_d3d12.D3D12_RESOURCE_BARRIER_0 { transition: bgpu_d3d12.D3D12_RESOURCE_TRANSITION_BARRIER { p_resource: resource(raw), subresource, state_before: before, state_after: after } },
+    }
+}
+
+/// Orders writes by shaders to a resource, or to any if `raw` is zero.
+fn uav_barrier(raw: u64) -> bgpu_d3d12.D3D12_RESOURCE_BARRIER {
+    bgpu_d3d12.D3D12_RESOURCE_BARRIER {
+        r#type: bgpu_d3d12.D3D12_RESOURCE_BARRIER_TYPE_UAV, anonymous: bgpu_d3d12.D3D12_RESOURCE_BARRIER_0 { uav: bgpu_d3d12.D3D12_RESOURCE_UAV_BARRIER { p_resource: resource(raw) } },
+    }
+}
+
+const ALL_SUBRESOURCES: u32 = bgpu_d3d12.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+
+fn CommandEncoder.transition_buffers(mut e: CommandEncoder, barriers: [bgpu_hal.BufferBarrier]) needs { bgpu_hal.Gpu } {
+    e.barriers.clear()
+    for i in 0..barriers.len() {
+        let b = barriers[i]
+        let s0 = map_buffer_usage_to_state(b.usage.from)
+        let s1 = map_buffer_usage_to_state(b.usage.to)
+        if s0 != s1 { e.barriers.push(transition_barrier(b.buffer.raw, ALL_SUBRESOURCES, s0, s1)) } else if buffer_usage_needs_uav(b.usage.from) { e.barriers.push(uav_barrier(b.buffer.raw)) }
+    }
+    e.flush_barriers()
+}
+
+priv fn CommandEncoder.flush_barriers(e: CommandEncoder) needs { bgpu_hal.Gpu } { if !e.barriers.is_empty() { e.list.resource_barrier(e.barriers) } }
+
+/// The planes that an aspect of a format is in: from one up to another.
+priv fn planes_of(format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect) -> bgpu_hal.IndexRange {
+    if format.is_combined_depth_stencil_format() || format.planes() is .Some {
+        return match aspect {
+            .All => bgpu_hal.IndexRange { start: 0, end: format.planes() ?? 2 },
+            .DepthOnly | .Plane0 => bgpu_hal.IndexRange { start: 0, end: 1 },
+            .StencilOnly | .Plane1 => bgpu_hal.IndexRange { start: 1, end: 2 },
+            .Plane2 => bgpu_hal.IndexRange { start: 2, end: 3 },
+        }
+    }
+    match format {
+        .Stencil8 => bgpu_hal.IndexRange { start: 1, end: 2 },
+        // Its format has stencil too.
+        .Depth24Plus => bgpu_hal.IndexRange { start: 0, end: 2 },
+        _ => bgpu_hal.IndexRange { start: 0, end: 1 },
+    }
+}
+
+priv fn CommandEncoder.push_barrier(mut e: CommandEncoder, b: bgpu_hal.TextureBarrier) needs { bgpu_hal.Gpu } {
+    let s0 = map_texture_usage_to_state(b.usage.from)
+    let s1 = map_texture_usage_to_state(b.usage.to)
+    if s0 == s1 {
+        if b.usage.from == bgpu_types.TextureUses.STORAGE_READ_WRITE { e.barriers.push(uav_barrier(b.texture.raw)) }
+        return
+    }
+    let shape = shape_of(b.texture.raw)
+    if b.range.is_full_resource(b.texture.format, shape.mip_levels, shape.layers) {
+        e.barriers.push(transition_barrier(b.texture.raw, ALL_SUBRESOURCES, s0, s1))
+        return
+    }
+    let planes = planes_of(b.texture.format, b.range.aspect)
+    let mips = b.range.mip_range(shape.mip_levels)
+    let layers = b.range.layer_range(shape.layers)
+    for mip in mips.start..mips.end {
+        for layer in layers.start..layers.end {
+            for plane in planes.start..planes.end { e.barriers.push(transition_barrier(b.texture.raw, shape.subresource(mip, layer, plane), s0, s1)) }
+        }
+    }
+}
+
+/// The uses of one aspect of a texture with depth and stencil. While one is written shaders read the other, so `RESOURCE`
+/// is not of this one if `written` and `read` are both there.
+priv fn aspect_usage(usage: u32, written: u32, read: u32, others: u32) -> u32 {
+    let both = written | read
+    let kept = if usage & both == both { usage & ~bgpu_types.TextureUses.RESOURCE } else { usage }
+    kept & ~others
+}
+
+fn CommandEncoder.transition_textures(mut e: CommandEncoder, barriers: [bgpu_hal.TextureBarrier]) needs { bgpu_hal.Gpu } {
+    e.barriers.clear()
+    for i in 0..barriers.len() {
+        let b = barriers[i]
+        if (b.usage.from | b.usage.to) & DEPTH_STENCIL_USES == 0 {
+            e.push_barrier(b)
+            continue
+        }
+        // Depth and stencil are subresources of their own, and the barrier is for both. Each must get only its own uses, or
+        // the pass is not valid.
+        let depth = bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.DEPTH_WRITE
+        let stencil = bgpu_types.TextureUses.STENCIL_READ | bgpu_types.TextureUses.STENCIL_WRITE
+        if b.texture.format.has_stencil_aspect() {
+            let s = b
+            s.range.aspect = .StencilOnly
+            s.usage.from = aspect_usage(b.usage.from, bgpu_types.TextureUses.STENCIL_WRITE, bgpu_types.TextureUses.DEPTH_READ, depth)
+            s.usage.to = aspect_usage(b.usage.to, bgpu_types.TextureUses.STENCIL_WRITE, bgpu_types.TextureUses.DEPTH_READ, depth)
+            e.push_barrier(s)
+        }
+        if b.texture.format.has_depth_aspect() {
+            let x = b
+            x.range.aspect = .DepthOnly
+            x.usage.from = aspect_usage(b.usage.from, bgpu_types.TextureUses.DEPTH_WRITE, bgpu_types.TextureUses.STENCIL_READ, stencil)
+            x.usage.to = aspect_usage(b.usage.to, bgpu_types.TextureUses.DEPTH_WRITE, bgpu_types.TextureUses.STENCIL_READ, stencil)
+            e.push_barrier(x)
+        }
+    }
+    e.flush_barriers()
+}
+
+/// Direct3D has no command that fills a buffer, so zeros are copied to it.
+fn CommandEncoder.clear_buffer(e: CommandEncoder, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) needs { bgpu_hal.Gpu } {
+    let at = range.start
+    while at < range.end {
+        let size = std.num.min(ZERO_BUFFER_SIZE, range.end - at)
+        e.list.copy_buffer_region(resource(buffer.raw), at, e.c.zero_buffer, 0, size)
+        at += size
+    }
+}
+
+fn CommandEncoder.copy_buffer_to_buffer(e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferCopy]) needs { bgpu_hal.Gpu } {
+    for i in 0..regions.len() {
+        let r = regions[i]
+        e.list.copy_buffer_region(resource(dst.raw), r.dst_offset, resource(src.raw), r.src_offset, r.size)
+    }
+}
+
+fn CommandEncoder.begin_query(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } { e.list.begin_query(query_heap(set), query_type(set), index) }
+fn CommandEncoder.end_query(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } { e.list.end_query(query_heap(set), query_type(set), index) }
+fn CommandEncoder.write_timestamp(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } { e.list.end_query(query_heap(set), bgpu_d3d12.D3D12_QUERY_TYPE_TIMESTAMP, index) }
+
+/// Results are always 8 bytes apart.
+fn CommandEncoder.copy_query_results(e: CommandEncoder, set: bgpu_hal.QuerySet, range: bgpu_hal.IndexRange, buffer: bgpu_hal.Buffer, offset: u64) needs { bgpu_hal.Gpu } {
+    e.list.resolve_query_data(query_heap(set), query_type(set), range.start, range.end - range.start, resource(buffer.raw), offset)
+}
+
+/// The text of a label, and its size in bytes, for a call that comes right after.
+priv fn CommandEncoder.prepare_marker(mut e: CommandEncoder, label: str) -> (bgpu_d3d12.Ptr, u32) needs { bgpu_hal.Gpu } {
+    e.marker.set(label)
+    (bgpu_d3d12.Ptr { addr: e.marker.ptr().addr }, e.marker.len().to_u32() * 2)
+}
+
+fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) needs { bgpu_hal.Gpu } {
+    let (text, bytes) = e.prepare_marker(label)
+    e.list.set_marker(0, text, bytes)
+}
+
+fn CommandEncoder.begin_debug_marker(mut e: CommandEncoder, label: str) needs { bgpu_hal.Gpu } {
+    let (text, bytes) = e.prepare_marker(label)
+    e.list.begin_event(0, text, bytes)
+}
+
+fn CommandEncoder.end_debug_marker(e: CommandEncoder) needs { bgpu_hal.Gpu } { e.list.end_event() }

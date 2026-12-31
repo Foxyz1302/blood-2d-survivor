@@ -1,0 +1,162 @@
+/// Orders that naga does not choose, but that show in its IR.
+///
+/// Every function starts with an expression for each global variable and constant, in the order that
+/// naga's hash maps go through them. That depends on `hashbrown` and on the hash of `rustc-hash` 1, so
+/// this repeats what they do on a 64-bit machine with SSE2.
+namespace bnaga.spv_in
+
+/// How many control bytes `hashbrown` looks at together.
+priv const GROUP_WIDTH: u64 = 16
+
+@overflow(wrap)
+priv fn hash_of(key: u32) -> u64 { key.to_u64() * 0x517C_C1B7_2722_0A95 }
+
+/// How many buckets it takes to have room for `items`.
+priv fn buckets_for(items: u64) -> u64 {
+    if items < 4 { return 4 }
+    if items < 8 { return 8 }
+    if items < 15 { return 16 }
+    let least = items * 8 / 7
+    let n: u64 = 16
+    while n < least { n *= 2 }
+    n
+}
+
+/// How many items fit in this many buckets before the table grows.
+priv fn room_in(buckets: u64) -> u64 { if buckets < 8 { buckets - 1 } else if buckets == 8 { 7 } else { buckets / 8 * 7 } }
+
+/// Finds `key` in `table`, which holds indices of `keys` plus one, or else the first free place for it.
+priv fn place_of(table: Vec<u32>, keys: [u32], key: u32) -> u64 {
+    let mask = table.len() - 1
+    let start = hash_of(key) & mask
+    let stride: u64 = 0
+    loop {
+        for k in 0..GROUP_WIDTH {
+            let i = (start + k) & mask
+            if table[i] == 0 || keys[(table[i] - 1).to_u64()] == key { return i }
+        }
+        stride += GROUP_WIDTH
+        start = (start + stride) & mask
+    }
+}
+
+/// The indices of `keys` in the order in which a `HashMap` that got them one by one goes through them.
+/// Of those that are equal, only the last counts.
+priv fn hash_order(keys: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if keys.len() == 0 { return out }
+    let table: Vec<u32> = Vec.filled(4, 0)
+    let items: u64 = 0
+    for i in 0..keys.len() {
+        if items == room_in(table.len()) {
+            let larger: Vec<u32> = Vec.filled(buckets_for(items + 1), 0)
+            for old in table {
+                if old != 0 {
+                    let to = place_of(larger, keys, keys[(old - 1).to_u64()])
+                    larger[to] = old
+                }
+            }
+            table = larger
+        }
+        let to = place_of(table, keys, keys[i])
+        if table[to] == 0 { items += 1 }
+        table[to] = i.to_u32() + 1
+    }
+    for t in table { if t != 0 { out.push(t - 1) } }
+    out
+}
+
+/// The call graph's nodes, each a function's id, callers first. Fails if a function can call itself.
+/// This goes through them as `petgraph` does, whose order the IR's functions follow.
+priv fn call_order(graph: Vec<Call>) -> Vec<u32> fails { Error } {
+    let ids: Vec<u32> = []
+    let numbers: Map<u32, u32> = Map.new()
+    let callees: Vec<Vec<u32>> = []
+    let callers: Vec<Vec<u32>> = []
+    let edges: Map<u64, bool> = Map.new()
+    for c in graph {
+        let from = node(mut ids, mut numbers, mut callees, mut callers, c.from)
+        let .Some(id) = c.to else { continue }
+        let to = node(mut ids, mut numbers, mut callees, mut callers, id)
+        let key = from.to_u64() << 32 | to.to_u64()
+        if edges.contains(key) { continue }
+        let _ = edges.insert(key, true)
+        callees[from.to_u64()].push(to)
+        if from != to { callers[to.to_u64()].push(from) }
+    }
+    let seen: Vec<bool> = Vec.filled(ids.len(), false)
+    let finished: Vec<bool> = Vec.filled(ids.len(), false)
+    let order: Vec<u32> = []
+    let stack: Vec<u32> = []
+    for i in 0..ids.len() {
+        if seen[i] { continue }
+        stack.push(i.to_u32())
+        while stack.len() > 0 {
+            let n = stack[stack.len() - 1]
+            if seen[n.to_u64()] {
+                stack.truncate(stack.len() - 1)
+                if !finished[n.to_u64()] {
+                    finished[n.to_u64()] = true
+                    order.push(n)
+                }
+                continue
+            }
+            seen[n.to_u64()] = true
+            for next_ in callees[n.to_u64()] {
+                if next_ == n { fail .FunctionCallCycle(ids[n.to_u64()]) }
+                if !seen[next_.to_u64()] { stack.push(next_) }
+            }
+        }
+    }
+    order.reverse()
+    // Each must find all its callers already visited.
+    let visited: Vec<bool> = Vec.filled(ids.len(), false)
+    for i in order {
+        let first = true
+        stack.push(i)
+        while stack.len() > 0 {
+            let n = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if visited[n.to_u64()] { continue }
+            visited[n.to_u64()] = true
+            for caller in callers[n.to_u64()] { if !visited[caller.to_u64()] { stack.push(caller) } }
+            if !first { fail .FunctionCallCycle(ids[n.to_u64()]) }
+            first = false
+        }
+    }
+    [ids[n.to_u64()] for n in order]
+}
+
+/// The number of the node `id`, which is added if it is new.
+priv fn node(mut ids: Vec<u32>, mut numbers: Map<u32, u32>, mut callees: Vec<Vec<u32>>, mut callers: Vec<Vec<u32>>, id: u32) -> u32 {
+    if numbers.lookup(id) is .Some(n) { return n }
+    let n = ids.len().to_u32()
+    ids.push(id)
+    callees.push([])
+    callers.push([])
+    let _ = numbers.insert(id, n)
+    n
+}
+
+test "small tables go by the low bits of the hash" {
+    // The lowest bits of the hashes of 0, 1 and 2 are 0, 1 and 2, and those of 5 are 1.
+    assert hash_order([0, 1, 2]) == [0, 1, 2] && hash_order([1, 0]) == [1, 0]
+    assert hash_order([1, 5]) == [0, 1] && hash_order([5, 1]) == [0, 1]
+    assert hash_order([]) == [] && hash_order([7, 7]) == [1]
+}
+
+test "tables keep every key as they grow" {
+    let keys: Vec<u32> = [i.to_u32() * 7 for i in 0..1000u64]
+    let order = hash_order(keys)
+    assert order.len() == 1000
+    order.sort()
+    for i in 0..1000u64 { assert order[i] == i.to_u32() }
+}
+
+test "callers come before what they call" {
+    let graph: Vec<Call> = [Call { from: 9, to: .None }, Call { from: 3, to: .Some(9) }, Call { from: 3, to: .Some(4) }, Call { from: 4, to: .Some(9) }]
+    let order = try { call_order(graph)? } catch { _ => return assert false }
+    assert order == [3, 4, 9]
+    let cycle: Vec<Call> = [Call { from: 1, to: .Some(2) }, Call { from: 2, to: .Some(1) }]
+    assert try { call_order(cycle)?.len() == 0 } catch { e => e is .FunctionCallCycle(_) }
+}

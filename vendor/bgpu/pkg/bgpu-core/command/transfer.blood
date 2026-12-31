@@ -1,0 +1,228 @@
+/// Copies.
+namespace bgpu_core
+
+/// The buffer of a copy, if it is there and has the usage.
+priv fn State.copied_buffer(s: State, i: u32, usage: u64) -> bgpu_hal.Buffer fails { CommandEncoderError } {
+    if s.buffers.is_destroyed(i) { fail CommandEncoderError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    try { s.check_buffer_usage(i, usage)? } catch { e => fail CommandEncoderError.Transfer(.MissingBufferUsage(move e)) }
+    s.buffers.items[i.to_u64()].raw
+}
+
+priv fn State.copied_texture(s: State, i: u32, usage: u32) -> bgpu_hal.Texture fails { CommandEncoderError } {
+    if s.textures.is_destroyed(i) { fail CommandEncoderError.DestroyedResource(DestroyedResource { res: s.texture_ident(i) }) }
+    try { s.check_texture_usage(i, usage)? } catch { e => fail CommandEncoderError.Transfer(.MissingTextureUsage(move e)) }
+    s.textures.items[i.to_u64()].raw
+}
+
+priv fn State.copy_target(s: State, g: Gear, m: Tape, kind: ResourceKind, n: Name) -> u32 fails { CommandEncoderError } {
+    try { s.here(g, m, kind, n)? } catch { e => fail CommandEncoderError.Device(move e) }
+}
+
+fn copy_buffers(s: State, mut g: Gear, mut w: Work, m: Tape, src: Name, dst: Name, src_offset: u64, dst_offset: u64, asked: Option<u64>) needs { bgpu_hal.Gpu } fails { CommandEncoderError } {
+    if m.ref_of(src, s.facts.tag) == m.ref_of(dst, s.facts.tag) { fail CommandEncoderError.Transfer(.SameSourceDestinationBuffer) }
+    let a = s.copy_target(g, m, .Buffer, src)?
+    let from_ = s.copied_buffer(a, bgpu_types.BufferUsages.COPY_SRC)?
+    let b = s.copy_target(g, m, .Buffer, dst)?
+    let to = s.copied_buffer(b, bgpu_types.BufferUsages.COPY_DST)?
+    let size = try { check_buffer_copy(s, a, src_offset, b, dst_offset, asked)? } catch { e => fail CommandEncoderError.Transfer(move e) }
+    // Even a copy of nothing leaves them in these states.
+    let barriers: [Option<BufferBarrier>; 2] = [w.buffers.set_single(a, bgpu_types.BufferUses.COPY_SRC), w.buffers.set_single(b, bgpu_types.BufferUses.COPY_DST)]
+    if size == 0 { return }
+    w.note_init(s, b, dst_offset, dst_offset + size, .ImplicitlyInitialized)
+    w.note_init(s, a, src_offset, src_offset + size, .NeedsInitializedMemory)
+    w.buffer_barriers.clear()
+    for x in barriers { if x is .Some(barrier) { w.buffer_barriers.push(s.hal_buffer_barrier(barrier)) } }
+    let e = w.encoder.to_u64()
+    if !w.buffer_barriers.is_empty() { g.encoders[e].transition_buffers(w.buffer_barriers) }
+    g.encoders[e].copy_buffer_to_buffer(from_, to, [bgpu_hal.BufferCopy { src_offset, dst_offset, size }])
+}
+
+/// The size of the copy.
+priv fn check_buffer_copy(s: State, a: u32, src_offset: u64, b: u32, dst_offset: u64, asked: Option<u64>) -> u64 fails { TransferError } {
+    let src_size = s.buffers.items[a.to_u64()].size
+    let dst_size = s.buffers.items[b.to_u64()].size
+    if src_offset > src_size { fail TransferError.BufferStartOffsetOverrun { start_offset: src_offset, buffer_size: src_size, side: .Source } }
+    let size = asked ?? src_size - src_offset
+    let align = bgpu_types.COPY_BUFFER_ALIGNMENT
+    if size % align != 0 { fail TransferError.UnalignedCopySize(size) }
+    if src_offset % align != 0 { fail TransferError.UnalignedBufferOffset(src_offset) }
+    if dst_offset % align != 0 { fail TransferError.UnalignedBufferOffset(dst_offset) }
+    if s.lacks_downlevel(bgpu_types.DownlevelFlags.UNRESTRICTED_INDEX_BUFFER) is .Some(m) {
+        let usages = s.buffers.items[a.to_u64()].usage | s.buffers.items[b.to_u64()].usage
+        let others = bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.INDIRECT | bgpu_types.BufferUsages.STORAGE
+        if usages & bgpu_types.BufferUsages.INDEX != 0 && usages & others != 0 { fail TransferError.MissingDownlevelFlags(m) }
+    }
+    if size > src_size - src_offset { fail TransferError.BufferEndOffsetOverrun { start_offset: src_offset, size, buffer_size: src_size, side: .Source } }
+    if dst_offset > dst_size { fail TransferError.BufferStartOffsetOverrun { start_offset: dst_offset, buffer_size: dst_size, side: .Destination } }
+    if size > dst_size - dst_offset { fail TransferError.BufferEndOffsetOverrun { start_offset: dst_offset, size, buffer_size: dst_size, side: .Destination } }
+    size
+}
+
+/// Notes what a copy with a texture does to the contents of the buffer.
+priv fn Work.note_linear_init(mut w: Work, s: State, i: u32, offset: u64, c: LinearCopy, side: CopySide) {
+    let align = bgpu_types.COPY_BUFFER_ALIGNMENT
+    let end = offset + c.bytes
+    let start_down = offset & ~(align - 1)
+    let end_up = (end + align - 1) & ~(align - 1)
+    if !c.is_contiguous || side is .Source {
+        w.note_init(s, i, start_down, end_up, .NeedsInitializedMemory)
+        return
+    }
+    // Only the whole words are written from the first byte to the last.
+    let start_up = (offset + align - 1) & ~(align - 1)
+    let end_down = end & ~(align - 1)
+    if start_up != offset { w.note_init(s, i, start_up - align, start_up, .NeedsInitializedMemory) }
+    if start_up != end_down { w.note_init(s, i, start_up, end_down, .ImplicitlyInitialized) }
+    if end_down != end { w.note_init(s, i, end_down, end_down + align, .NeedsInitializedMemory) }
+}
+
+/// Notes what a copy does to the contents of a texture. What an earlier pass threw away and the copy needs is cleared.
+priv fn note_copy_init(mut s: State, mut g: Gear, mut w: Work, i: u32, place: TexturePlace, size: bgpu_types.Extent3d, kind: MemoryInitKind) needs { bgpu_hal.Gpu, std.Log } fails { CommandEncoderError } {
+    let is_3d = s.textures.items[i.to_u64()].desc.dimension is .D3
+    let slices = bgpu_hal.IndexRange { start: place.origin.z, end: place.origin.z + size.depth_or_array_layers }
+    let layers = if is_3d { bgpu_hal.IndexRange { start: 0, end: 1 } } else { slices }
+    let action = TextureInitAction { index: i, range: TextureInitRange { mips: bgpu_hal.IndexRange { start: place.mip, end: place.mip + 1 }, layers }, kind }
+    let clears: Vec<SurfaceDiscard> = []
+    w.memory.register(mut clears, s.textures.items[i.to_u64()].init, action, is_3d, if is_3d { .Some(slices) } else { .None })
+    try { clear_discarded(mut s, mut g, mut w, clears)? } catch { e => fail CommandEncoderError.Transfer(.MemoryInitFailure(move e)) }
+}
+
+/// One region for each layer.
+priv fn linear_regions(r: CopyRange, layout: bgpu_types.TexelCopyBufferLayout, layer_stride: u64) -> Vec<bgpu_hal.BufferTextureCopy> {
+    let out: Vec<bgpu_hal.BufferTextureCopy> = Vec.with_capacity(r.layers.to_u64())
+    for n in 0..r.layers {
+        out.push(bgpu_hal.BufferTextureCopy {
+            buffer_layout: bgpu_types.TexelCopyBufferLayout { offset: layout.offset + n.to_u64() * layer_stride, ..layout },
+            texture_base: bgpu_hal.TextureCopyBase { array_layer: r.base.array_layer + n, ..r.base }, size: r.extent,
+        })
+    }
+    out
+}
+
+priv const NO_PLACE: TexturePlace = TexturePlace { texture: Name { index: 0, epoch: 0 }, mip: 0, origin: bgpu_types.Origin3d { x: 0, y: 0, z: 0 }, aspect: .All }
+
+fn copy_buffer_to_texture(mut s: State, mut g: Gear, mut w: Work, m: Tape, c: TextureCopyCommand) needs { bgpu_hal.Gpu, std.Log } fails { CommandEncoderError } {
+    let place = c.dst ?? NO_PLACE
+    let t = s.copy_target(g, m, .Texture, place.texture)?
+    let b = s.copy_target(g, m, .Buffer, c.buffer)?
+    let desc = s.textures.items[t.to_u64()].desc
+    let range = try { check_copy_range(place, desc, .Destination, c.size)? } catch { e => fail CommandEncoderError.Transfer(move e) }
+    let from_ = s.copied_buffer(b, bgpu_types.BufferUsages.COPY_SRC)?
+    let to = s.copied_texture(t, bgpu_types.TextureUsages.COPY_DST)?
+    let linear = try {
+        check_copy_dst_format(desc.format, place.aspect)?
+        check_buffer_layout(s, place, range.base.aspect, desc, c.layout, true)?
+        let linear = check_linear_data(c.layout, desc.format, place.aspect, s.buffers.items[b.to_u64()].size, .Source, c.size)?
+        s.check_depth_copies(desc.format)?
+        linear
+    } catch { e => fail CommandEncoderError.Transfer(move e) }
+    if is_empty_copy(c.size) { return }
+    let kind: MemoryInitKind = if copy_is_partial(c.size, place.mip, place.aspect, desc) { .NeedsInitializedMemory } else { .ImplicitlyInitialized }
+    let extent = s.textures.items[t.to_u64()].extent()
+    note_copy_init(mut s, mut g, mut w, t, place, c.size, kind)?
+    let barrier = w.buffers.set_single(b, bgpu_types.BufferUses.COPY_SRC)
+    w.textures.set_single(TextureUse { index: t, extent, selector: range.selector, state: bgpu_types.TextureUses.COPY_DST })
+    w.note_linear_init(s, b, c.layout.offset, linear, .Source)
+    w.flush_barriers(s, mut g)
+    let e = w.encoder.to_u64()
+    if barrier is .Some(x) { g.encoders[e].transition_buffers([s.hal_buffer_barrier(x)]) }
+    g.encoders[e].copy_buffer_to_texture(from_, to, linear_regions(range, c.layout, linear.layer_stride))
+}
+
+fn copy_texture_to_buffer(mut s: State, mut g: Gear, mut w: Work, m: Tape, c: TextureCopyCommand) needs { bgpu_hal.Gpu, std.Log } fails { CommandEncoderError } {
+    let place = c.src ?? NO_PLACE
+    let t = s.copy_target(g, m, .Texture, place.texture)?
+    let b = s.copy_target(g, m, .Buffer, c.buffer)?
+    let desc = s.textures.items[t.to_u64()].desc
+    let range = try { check_copy_range(place, desc, .Source, c.size)? } catch { e => fail CommandEncoderError.Transfer(move e) }
+    let from_ = s.copied_texture(t, bgpu_types.TextureUsages.COPY_SRC)?
+    let linear = try {
+        check_copy_src_format(desc.format, place.aspect)?
+        check_buffer_layout(s, place, range.base.aspect, desc, c.layout, true)?
+        let linear = check_linear_data(c.layout, desc.format, place.aspect, s.buffers.items[b.to_u64()].size, .Destination, c.size)?
+        s.check_depth_copies(desc.format)?
+        linear
+    } catch { e => fail CommandEncoderError.Transfer(move e) }
+    let to = s.copied_buffer(b, bgpu_types.BufferUsages.COPY_DST)?
+    if is_empty_copy(c.size) { return }
+    let extent = s.textures.items[t.to_u64()].extent()
+    note_copy_init(mut s, mut g, mut w, t, place, c.size, .NeedsInitializedMemory)?
+    w.textures.set_single(TextureUse { index: t, extent, selector: range.selector, state: bgpu_types.TextureUses.COPY_SRC })
+    w.use_buffer(s, mut g, b, bgpu_types.BufferUses.COPY_DST)
+    w.note_linear_init(s, b, c.layout.offset, linear, .Destination)
+    w.flush_barriers(s, mut g)
+    g.encoders[w.encoder.to_u64()].copy_texture_to_buffer(from_, bgpu_types.TextureUses.COPY_SRC, to, linear_regions(range, c.layout, linear.layer_stride))
+}
+
+/// Requires the two sides to go together. Both ranges are right.
+priv fn check_texture_pair(src: TexturePlace, a: bgpu_types.TextureDescriptor, src_aspects: u8, dst: TexturePlace, b: bgpu_types.TextureDescriptor, dst_aspects: u8, layers: u32, is_same: bool) fails { TransferError } {
+    let (src_format, src_plain) = copy_format(a.format, src.aspect)
+    let (dst_format, dst_plain) = copy_format(b.format, dst.aspect)
+    if src_plain != dst_plain {
+        let src_multi_planar: Option<(bgpu_types.TextureFormat, u32)> = if src.aspect.to_plane() is .Some(p) { .Some((a.format, p)) } else { .None }
+        let dst_multi_planar: Option<(bgpu_types.TextureFormat, u32)> = if dst.aspect.to_plane() is .Some(p) { .Some((b.format, p)) } else { .None }
+        fail TransferError.TextureFormatsNotCopyCompatible { src_format, src_multi_planar, dst_format, dst_multi_planar }
+    }
+    if is_same { check_copy_within(src, dst, a.format, layers)? }
+    if a.format.is_depth_stencil_format() && src_aspects != bgpu_hal.FormatAspects.of(a.format) { fail TransferError.CopySrcMissingAspects }
+    if b.format.is_depth_stencil_format() && dst_aspects != bgpu_hal.FormatAspects.of(b.format) { fail TransferError.CopyDstMissingAspects }
+    if a.sample_count != b.sample_count { fail TransferError.SampleCountNotEqual { src_sample_count: a.sample_count, dst_sample_count: b.sample_count } }
+}
+
+fn copy_textures(mut s: State, mut g: Gear, mut w: Work, m: Tape, c: TextureCopyCommand) needs { bgpu_hal.Gpu, std.Log } fails { CommandEncoderError } {
+    let src = c.src ?? NO_PLACE
+    let dst = c.dst ?? NO_PLACE
+    let a = s.copy_target(g, m, .Texture, src.texture)?
+    let b = s.copy_target(g, m, .Texture, dst.texture)?
+    let src_desc = s.textures.items[a.to_u64()].desc
+    let dst_desc = s.textures.items[b.to_u64()].desc
+    let (from_range, to_range) = try {
+        let r = check_copy_range(src, src_desc, .Source, c.size)?
+        let q = check_copy_range(dst, dst_desc, .Destination, c.size)?
+        check_texture_pair(src, src_desc, r.base.aspect, dst, dst_desc, q.base.aspect, r.layers, a == b)?
+        (r, q)
+    } catch { e => fail CommandEncoderError.Transfer(move e) }
+    let from_ = s.copied_texture(a, bgpu_types.TextureUsages.COPY_SRC)?
+    let to = s.copied_texture(b, bgpu_types.TextureUsages.COPY_DST)?
+    if is_empty_copy(c.size) { return }
+    let kind: MemoryInitKind = if copy_is_partial(c.size, dst.mip, dst.aspect, dst_desc) { .NeedsInitializedMemory } else { .ImplicitlyInitialized }
+    let format = dst_desc.format
+    let src_extent = s.textures.items[a.to_u64()].extent()
+    let dst_extent = s.textures.items[b.to_u64()].extent()
+    note_copy_init(mut s, mut g, mut w, a, src, c.size, .NeedsInitializedMemory)?
+    note_copy_init(mut s, mut g, mut w, b, dst, c.size, kind)?
+    w.textures.set_single(TextureUse { index: a, extent: src_extent, selector: from_range.selector, state: bgpu_types.TextureUses.COPY_SRC })
+    w.textures.set_single(TextureUse { index: b, extent: dst_extent, selector: to_range.selector, state: bgpu_types.TextureUses.COPY_DST })
+    w.flush_barriers(s, mut g)
+    let regions = texture_regions(from_range, to_range, format, dst.aspect)
+    g.encoders[w.encoder.to_u64()].copy_texture_to_texture(from_, bgpu_types.TextureUses.COPY_SRC, to, regions)
+}
+
+/// One region for each layer and aspect. Planes with fewer texels take less.
+priv fn texture_regions(a: CopyRange, b: CopyRange, format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect) -> Vec<bgpu_hal.TextureCopy> {
+    let out: Vec<bgpu_hal.TextureCopy> = []
+    let size = a.extent.min(b.extent)
+    for n in 0..a.layers {
+        let src = bgpu_hal.TextureCopyBase { array_layer: a.base.array_layer + n, ..a.base }
+        let dst = bgpu_hal.TextureCopyBase { array_layer: b.base.array_layer + n, ..b.base }
+        if dst.aspect == bgpu_hal.FormatAspects.DEPTH_STENCIL {
+            for x in [bgpu_hal.FormatAspects.DEPTH, bgpu_hal.FormatAspects.STENCIL] {
+                out.push(bgpu_hal.TextureCopy { src_base: bgpu_hal.TextureCopyBase { aspect: x, ..src }, dst_base: bgpu_hal.TextureCopyBase { aspect: x, ..dst }, size })
+            }
+            continue
+        }
+        let planes: u32 = if aspect is .All { format.planes() ?? 0 } else { 0 }
+        if planes == 0 { out.push(bgpu_hal.TextureCopy { src_base: src, dst_base: dst, size }) }
+        for p in 0..planes {
+            let one = bgpu_hal.FormatAspects.new(format, bgpu_types.TextureAspect.from_plane(p) ?? .All)
+            let (x, y) = format.subsampling_factors(.Some(p))
+            let from_ = bgpu_types.Origin3d { x: src.origin.x / x, y: src.origin.y / y, z: src.origin.z }
+            let to = bgpu_types.Origin3d { x: dst.origin.x / x, y: dst.origin.y / y, z: dst.origin.z }
+            out.push(bgpu_hal.TextureCopy {
+                src_base: bgpu_hal.TextureCopyBase { aspect: one, origin: from_, ..src }, dst_base: bgpu_hal.TextureCopyBase { aspect: one, origin: to, ..dst },
+                size: bgpu_hal.CopyExtent { width: size.width / x, height: size.height / y, depth: size.depth },
+            })
+        }
+    }
+    out
+}

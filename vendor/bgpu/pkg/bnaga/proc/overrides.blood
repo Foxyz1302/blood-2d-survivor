@@ -1,0 +1,328 @@
+/// Pipeline-overridable constants: https://www.w3.org/TR/WGSL/#override-decls
+namespace bnaga
+
+/// The value a pipeline gives an override, by its id if it has one and else by its name.
+pub struct PipelineConstant { pub key: str, pub value: f64 }
+
+/// Picks one of a module's entry points.
+pub struct EntryPointName { pub stage: ShaderStage, pub name: str }
+
+pub enum PipelineConstantError {
+    /// No value was given for this override, and it has no default.
+    MissingValue(str)
+    /// The module has no such override.
+    NotFound(str)
+    NotFinite
+    OutOfRange
+    Evaluation(str)
+    Validation(ValidationError)
+    WorkgroupSize
+    MeshLimit
+}
+
+pub fn PipelineConstantError.text(e: PipelineConstantError) -> str {
+    match e {
+        .MissingValue(key) => "Missing value for pipeline-overridable constant with identifier string: '$key'"
+        .NotFound(key) => "pipeline-overridable constant '$key' not found in the shader"
+        .NotFinite => "Source f64 value needs to be finite (NaNs and Inifinites are not allowed) for number destinations"
+        .OutOfRange => "Source f64 value doesn't fit in destination"
+        .Evaluation(text) => text.clone()
+        .Validation(why) => std.text.join(why.chain, ": ")
+        .WorkgroupSize => "workgroup_size override isn't strictly positive"
+        .MeshLimit => "max vertices or max primitives is negative"
+    }
+}
+
+/// A module without overrides, and what validation found out about it.
+pub struct Specialized { pub module: Module, pub info: ModuleInfo }
+
+/// What naming an override's constant looks like.
+priv fn override_key(o: Override) -> str {
+    if o.id is .Some(id) { return "$id" }
+    if o.name is .Some(n) { n.clone() } else { "" }
+}
+
+/// Makes the overrides of `m` constants with the values `constants` gives them, and keeps only what
+/// `entry` needs. `None` means `m` can be used as it is.
+pub fn specialize(m: Module, entry: Option<EntryPointName>, constants: [PipelineConstant]) -> Option<Specialized> fails { PipelineConstantError } {
+    for c in constants {
+        let found = false
+        for o in m.overrides { if (o.id.is_some() || o.name.is_some()) && override_key(o) == c.key { found = true } }
+        if !found { fail .NotFound(c.key.clone()) }
+    }
+    if (entry.is_none() || m.entry_points.len() <= 1) && m.overrides.is_empty() { return .None }
+    let out = m.clone()
+    if entry is .Some(e) {
+        let kept_: Vec<EntryPoint> = []
+        for p in m.entry_points { if p.stage == e.stage && p.name == e.name { kept_.push(p.clone()) } }
+        out.entry_points = kept_
+    }
+    compact(mut out, false)
+    if !out.overrides.is_empty() { out = resolve_overrides(move out, constants)? }
+    let o = ValidationOptions { capabilities: CAP_ALL, overrides_resolved: true }
+    let info = try { validate(out, o)? } catch { e => fail .Validation(e) }
+    .Some(Specialized { module: out, info })
+}
+
+priv struct Specializer {
+    b: Builder
+    /// The constant that replaces each override so far.
+    constants: Vec<ConstId> = []
+    /// Whether the initial value of each constant has its new id.
+    adjusted: Vec<bool>
+    /// The new id of each module-scope expression, plus one.
+    exprs: Vec<u32> = []
+}
+
+priv fn new_id(ids: Vec<u32>, e: ExprId) -> ExprId { ExprId { ix: ids[e.ix.to_u64()] - 1 } }
+
+priv fn evaluated_again(mut b: Builder, x: Expr, span: Span) -> u32 fails { PipelineConstantError } {
+    try { evaluate(mut b, x, span)?.ix + 1 } catch { e => fail .Evaluation(e.text) }
+}
+
+/// `x`, whose components lie in `lists`, with its operands' new ids from `c.exprs`.
+priv fn moved(mut c: Compactor, mut b: Builder, m: Module, lists: Vec<ExprId>, x: Expr) -> Expr {
+    if x is .Compose { ty, components } {
+        let ids: Vec<ExprId> = [new_id(c.exprs, lists[i]) for i in components.start.to_u64()..(components.start + components.len).to_u64()]
+        return compose(mut b, ty, ids)
+    }
+    use_operands(mut c, m, x)
+}
+
+priv fn resolve_overrides(move m: Module, constants: [PipelineConstant]) -> Module fails { PipelineConstantError } {
+    let none = Module {}
+    let old = std.mem.replace(mut m.global_exprs, Exprs {})
+    let overrides = std.mem.replace(mut m.overrides, [])
+    let functions = std.mem.replace(mut m.functions, [])
+    let entries = std.mem.replace(mut m.entry_points, [])
+    let s = Specializer { adjusted: Vec.filled(m.constants.len(), false), b: Builder { m } }
+    let c = Compactor { done: true }
+    for i in 0..old.items.len() {
+        let x = old.items[i]
+        if x is .Override(o) {
+            while s.constants.len() <= o.ix { next_override(mut s, mut overrides, constants)? }
+            x = .Constant(s.constants[o.ix.to_u64()])
+        } else if x is .Constant(k) && !s.adjusted[k.ix.to_u64()] {
+            s.adjusted[k.ix.to_u64()] = true
+            s.b.m.constants[k.ix.to_u64()].init = new_id(s.exprs, s.b.m.constants[k.ix.to_u64()].init)
+        }
+        std.mem.swap(mut c.exprs, mut s.exprs)
+        let y = moved(mut c, mut s.b, none, old.lists, x)
+        std.mem.swap(mut c.exprs, mut s.exprs)
+        s.exprs.push(evaluated_again(mut s.b, y, old.spans[i])?)
+    }
+    while s.constants.len() < overrides.len() { next_override(mut s, mut overrides, constants)? }
+    for i in 0..s.adjusted.len() {
+        if !s.adjusted[i] { s.b.m.constants[i].init = new_id(s.exprs, s.b.m.constants[i].init) }
+    }
+    for v in mut s.b.m.globals {
+        if v.init is .Some(e) { v.init = .Some(new_id(s.exprs, e)) }
+    }
+    for f in mut functions { specialize_function(mut s, mut f)? }
+    for e in mut entries {
+        specialize_function(mut s, mut e.function)?
+        specialize_limits(s, mut e)?
+    }
+    s.b.m.functions = functions
+    s.b.m.entry_points = entries
+    s.b.m.overrides = overrides
+    s.b.m
+}
+
+/// Makes the next override a constant. An override without a name only gives an array its length,
+/// and stays.
+priv fn next_override(mut s: Specializer, mut overrides: Vec<Override>, constants: [PipelineConstant]) fails { PipelineConstantError } {
+    let i = s.constants.len()
+    let o = overrides[i].clone()
+    if o.id.is_none() && o.name.is_none() {
+        if o.init is .Some(e) && e.ix.to_u64() < s.exprs.len() { overrides[i].init = .Some(new_id(s.exprs, e)) }
+        s.constants.push(ConstId { ix: 0 })
+        return
+    }
+    let key = override_key(o)
+    let given: Option<f64> = .None
+    for c in constants { if c.key == key { given = .Some(c.value) } }
+    let init: ExprId = if given is .Some(v) {
+        let .Scalar(scalar) = s.b.m.types.inner(o.ty) else { fail .OutOfRange }
+        append(mut s.b, .Literal(override_literal(v, scalar)?), Span {}, .Const)
+    } else if o.init is .Some(e) { new_id(s.exprs, e) } else { fail .MissingValue(key) }
+    s.constants.push(ConstId { ix: s.b.m.constants.len().to_u32() })
+    s.b.m.constants.push(Constant { name: o.name, ty: o.ty, init, span: o.span })
+    s.adjusted.push(true)
+    overrides[i].init = .Some(init)
+}
+
+/// The value `v` has in the type `s`, rounded towards zero for integers.
+priv fn override_literal(v: f64, s: Scalar) -> Literal fails { PipelineConstantError } {
+    if s.kind is .Bool { return .Bool(v != 0.0 && !v.is_nan()) }
+    if !v.is_finite() { fail .NotFinite }
+    if s.kind is .Float {
+        let l = float_literal(s, v)
+        if !(literal_float(l) ?? 0.0).is_finite() { fail .OutOfRange }
+        return l
+    }
+    let whole = v.trunc()
+    let half: f64 = if s.width == 2 { 32768.0 } else { 2147483648.0 }
+    let least: f64 = if s.kind is .Sint { -half } else { 0.0 }
+    let most: f64 = if s.kind is .Sint { half - 1.0 } else { half * 2.0 - 1.0 }
+    if whole < least || whole > most { fail .OutOfRange }
+    int_literal(s, whole.to_i64().to_u64())
+}
+
+priv fn specialize_function(mut s: Specializer, mut f: Function) fails { PipelineConstantError } {
+    let none = Module {}
+    let old = std.mem.replace(mut f.exprs, Exprs {})
+    s.b.f = std.mem.replace(mut f, Function {})
+    s.b.local = Facts {}
+    s.b.mode = .Runtime
+    s.b.emit_from = .None
+    let c = Compactor { done: true, by_ends: true }
+    for i in 0..old.items.len() {
+        let x = old.items[i]
+        if x is .Override(o) { x = .Constant(s.constants[o.ix.to_u64()]) }
+        let y = moved(mut c, mut s.b, none, old.lists, x)
+        c.exprs.push(evaluated_again(mut s.b, y, old.spans[i])?)
+    }
+    s.b.mode = .Global
+    f = std.mem.replace(mut s.b.f, Function {})
+    rewrite_body(mut c, mut f.body)
+    f.body.root = split_emits(mut f.body, f.exprs, f.body.root)
+    for v in mut f.locals {
+        if v.init is .Some(e) { v.init = .Some(new_id(c.exprs, e)) }
+    }
+    let named: Vec<NamedExpr> = []
+    for n in f.named {
+        let id = new_id(c.exprs, n.expr)
+        let known_ = false
+        for k in mut named {
+            if k.expr == id {
+                k.name = n.name.clone()
+                known_ = true
+            }
+        }
+        if !known_ { named.push(NamedExpr { expr: id, name: n.name.clone() }) }
+    }
+    f.named = named
+}
+
+/// Leaves what is constant now out of the `Emit`s of `block`. Answers the new block.
+priv fn split_emits(mut b: Body, e: Exprs, block: Run) -> Run {
+    let items: Vec<u32> = []
+    for k in block.start.to_u64()..(block.start + block.len).to_u64() {
+        let at = b.lists[k].to_u64()
+        let span = b.spans[at]
+        match b.stmts[at] {
+            .Emit { start, end } => {
+                let from: Option<u32> = .None
+                for i in start..end + 1 {
+                    let stop = i == end || e.items[i.to_u64()].needs_no_emit()
+                    if !stop {
+                        if from.is_none() { from = .Some(i) }
+                        continue
+                    }
+                    if from is .Some(first) {
+                        items.push(b.stmts.len().to_u32())
+                        b.stmts.push(.Emit { start: first, end: i })
+                        b.spans.push(span)
+                    }
+                    from = .None
+                }
+                continue
+            }
+            .Block(run) => {
+                let r = split_emits(mut b, e, run)
+                b.stmts[at] = .Block(r)
+            }
+            .If { condition, accept, reject } => {
+                let a = split_emits(mut b, e, accept)
+                let r = split_emits(mut b, e, reject)
+                b.stmts[at] = .If { condition, accept: a, reject: r }
+            }
+            .Switch { cases, .. } => for i in cases.start.to_u64()..(cases.start + cases.len).to_u64() {
+                let r = split_emits(mut b, e, b.cases[i].body)
+                b.cases[i].body = r
+            }
+            .Loop { body, continuing, break_if } => {
+                let r = split_emits(mut b, e, body)
+                let n = split_emits(mut b, e, continuing)
+                b.stmts[at] = .Loop { body: r, continuing: n, break_if }
+            }
+            _ => {}
+        }
+        items.push(at.to_u32())
+    }
+    let start = b.lists.len().to_u32()
+    b.lists.append_copy(items)
+    Run { start, len: items.len().to_u32() }
+}
+
+/// The workgroup size and mesh limits that depend on overrides.
+priv fn specialize_limits(s: Specializer, mut e: EntryPoint) fails { PipelineConstantError } {
+    let m = s.b.m
+    if e.workgroup_overrides is .Some(w) {
+        let sizes: [u32; 3] = [e.workgroup_size.x, e.workgroup_size.y, e.workgroup_size.z]
+        let late: [Option<ExprId>; 3] = [w.x, w.y, w.z]
+        for i in 0..3u64 {
+            let .Some(x) = late[i] else { continue }
+            let .Ok(n) = const_u32_in(m, m.global_exprs, new_id(s.exprs, x)) else { fail .WorkgroupSize }
+            if n == 0 { fail .WorkgroupSize }
+            sizes[i] = n
+        }
+        e.workgroup_size = WorkgroupSize { x: sizes[0], y: sizes[1], z: sizes[2] }
+        e.workgroup_overrides = .None
+    }
+    let .Some(mesh) = e.mesh_info else { return }
+    if mesh.max_vertices_override is .Some(x) {
+        let .Ok(n) = const_u32_in(m, m.global_exprs, new_id(s.exprs, x)) else { fail .MeshLimit }
+        mesh.max_vertices = n
+    }
+    if mesh.max_primitives_override is .Some(x) {
+        let .Ok(n) = const_u32_in(m, m.global_exprs, new_id(s.exprs, x)) else { fail .MeshLimit }
+        mesh.max_primitives = n
+    }
+    e.mesh_info = .Some(mesh)
+}
+
+priv fn naga_value_of(v: f64, s: Scalar) -> str {
+    try { bnaga.txt.write(naga_one_literal(override_literal(v, s)?), .None) } catch {
+        e => e.text()
+    }
+}
+
+priv fn naga_one_literal(x: Literal) -> Module {
+    let m = Module {}
+    let _ = m.global_exprs.push(.Literal(x), Span {})
+    m
+}
+
+priv fn naga_shows(x: Literal) -> str { bnaga.txt.write(naga_one_literal(x), .None) }
+
+/// naga's test of `map_value_to_literal`, in `src/back/pipeline_constants.rs`.
+test "override_values_become_literals" {
+    let nan = f64.from_bits(0x7FF8_0000_0000_0000)
+    let huge = f64.from_bits(0x7FF0_0000_0000_0000)
+    for v in [0.0f64, -0.0, nan] { assert naga_value_of(v, BOOL) == naga_shows(.Bool(false)) }
+    for v in [1.0f64, huge, -huge] { assert naga_value_of(v, BOOL) == naga_shows(.Bool(true)) }
+    let not_finite = PipelineConstantError.NotFinite.text()
+    for s in [I32, U32, F32, F64] {
+        for v in [nan, huge, -huge] { assert naga_value_of(v, s) == not_finite }
+    }
+    let out = PipelineConstantError.OutOfRange.text()
+    assert naga_value_of(-2147483648.0, I32) == naga_shows(.I32(-2147483648))
+    assert naga_value_of(2147483647.0, I32) == naga_shows(.I32(2147483647))
+    assert naga_value_of(-2147483649.0, I32) == out && naga_value_of(2147483648.0, I32) == out
+    assert naga_value_of(0.0, U32) == naga_shows(.U32(0))
+    assert naga_value_of(4294967295.0, U32) == naga_shows(.U32(4294967295))
+    assert naga_value_of(-1.0, U32) == out && naga_value_of(4294967296.0, U32) == out
+    let most: f64 = f32.MAX.to_f64()
+    assert naga_value_of(-most, F32) == naga_shows(.F32(-f32.MAX))
+    assert naga_value_of(most, F32) == naga_shows(.F32(f32.MAX))
+    // The largest `f64` that rounds to the largest `f32`, and the next one.
+    let rounds = f64.from_bits(0x47EF_FFFF_EFFF_FFFF)
+    let over = f64.from_bits(0x47EF_FFFF_F000_0000)
+    assert naga_value_of(-rounds, F32) == naga_shows(.F32(-f32.MAX))
+    assert naga_value_of(rounds, F32) == naga_shows(.F32(f32.MAX))
+    assert naga_value_of(-over, F32) == out && naga_value_of(over, F32) == out
+    assert naga_value_of(f64.MAX, F64) == naga_shows(.F64(f64.MAX))
+    assert naga_value_of(-f64.MAX, F64) == naga_shows(.F64(-f64.MAX))
+}

@@ -1,0 +1,87 @@
+/// Ray tracing pipelines and passes. They need `Features.EXPERIMENTAL_RAY_TRACING_PIPELINES`.
+namespace bgpu
+
+/// The shaders that start rays, and that deal with what each hits or misses.
+@derive(Copy, Eq, Hash) pub struct RayTracingPipeline { priv id: bgpu_core.RayTracingPipelineId }
+
+/// One shader of a pipeline.
+pub struct RayTracingStage {
+    pub module: ShaderModule
+    /// May be left out if the module has only one for the stage.
+    pub entry_point: str = ""
+    pub constants: Vec<bnaga.PipelineConstant> = []
+}
+
+/// The shaders for what a ray hits.
+pub enum RayTracingIntersection {
+    /// `any_hit` can turn a hit down, and `closest_hit` gets the one that is left.
+    Triangle { closest_hit: RayTracingStage, any_hit: Option<RayTracingStage> },
+}
+
+/// What [[Device.create_ray_tracing_pipeline]] takes.
+pub struct RayTracingPipelineDescriptor {
+    pub label: str = ""
+    /// Without one, the layout is what the shaders need: see [[Device.get_bind_group_layout]].
+    pub layout: Option<PipelineLayout> = .None
+    pub ray_generation: RayTracingStage
+    pub miss: RayTracingStage
+    /// Each instance says which of these it takes: [[TlasInstance.intersection_index]].
+    pub intersections: Vec<RayTracingIntersection>
+    /// How many calls of `traceRay` may be within one another. The ray generation shader is at depth 0.
+    pub max_recursion_depth: u32 = 1
+    pub cache: Option<PipelineCache> = .None
+}
+
+priv fn ray_stage(s: RayTracingStage) -> bgpu_core.ProgrammableStage from { s } { stage(s.module, s.entry_point, s.constants, true) }
+priv fn core_intersection(x: RayTracingIntersection) -> bgpu_core.RayTracingIntersection from { x } {
+    match x {
+        .Triangle { closest_hit, any_hit } => {
+            let any: Option<bgpu_core.ProgrammableStage> = if any_hit is .Some(a) { .Some(stage(a.module, a.entry_point, a.constants, true)) } else { .None }
+            .Triangle { closest_hit: stage(closest_hit.module, closest_hit.entry_point, closest_hit.constants, true), any_hit: any }
+        }
+    }
+}
+
+/// Makes a ray tracing pipeline. Other threads can use the device meanwhile, as with [[Device.create_render_pipeline]].
+pub fn Device.create_ray_tracing_pipeline(d: Device, desc: RayTracingPipelineDescriptor) -> RayTracingPipeline needs { Gpu, std.Log } {
+    let hits: Vec<bgpu_core.RayTracingIntersection> = Vec.with_capacity(desc.intersections.len())
+    for i in 0..desc.intersections.len() { hits.push(core_intersection(desc.intersections[i])) }
+    let id = d.core.create_ray_tracing_pipeline(bgpu_core.RayTracingPipelineDescriptor {
+        label: desc.label, layout: layout_id(desc.layout), ray_generation: ray_stage(desc.ray_generation), miss: ray_stage(desc.miss), intersections: hits, max_recursion_depth: desc.max_recursion_depth,
+        cache: cache_id(desc.cache),
+    })
+    d.check()
+    RayTracingPipeline { id }
+}
+
+/// Takes down calls to trace rays. Its encoder takes nothing else until [[RayTracingPass.end]].
+pub linear struct RayTracingPass { priv core: bgpu_core.RayTracingPass }
+
+/// Begins a pass that traces rays.
+pub fn CommandEncoder.begin_ray_tracing_pass(mut e: CommandEncoder, label: str = "") -> RayTracingPass { RayTracingPass { core: e.core.begin_ray_tracing_pass(label) } }
+
+/// Ends the pass, and lets its encoder go on.
+pub fn RayTracingPass.end(move p: RayTracingPass, mut e: CommandEncoder) needs { Gpu, std.Log } {
+    let RayTracingPass { core } = move p
+    core.end(mut e.core)
+    bgpu_core.RayTracingPass.close(move core)
+}
+
+@inline pub fn RayTracingPass.set_pipeline(mut p: RayTracingPass, pipeline: RayTracingPipeline) { p.core.set_pipeline(pipeline.id) }
+/// `offsets` has one for each binding of the group with a dynamic offset, by increasing binding.
+@inline pub fn RayTracingPass.set_bind_group(mut p: RayTracingPass, index: u32, group: BindGroup, offsets: [u32] = NO_OFFSETS) { p.core.set_bind_group(index, .Some(group.id), offsets) }
+/// Leaves a group empty again.
+pub fn RayTracingPass.unset_bind_group(mut p: RayTracingPass, index: u32) { p.core.set_bind_group(index, .None, NO_OFFSETS) }
+/// `offset` and the length of `data` are multiples of 4.
+@inline pub fn RayTracingPass.set_immediates(mut p: RayTracingPass, offset: u32, data: [u8]) { p.core.set_immediates(offset, data) }
+/// Runs the ray generation shader once for each point of a grid.
+@inline pub fn RayTracingPass.trace_rays(mut p: RayTracingPass, x: u32, y: u32 = 1, z: u32 = 1) { p.core.trace_rays(x, y, z) }
+/// Takes the three numbers from a buffer. Needs `Features.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT`.
+pub fn RayTracingPass.trace_rays_indirect(mut p: RayTracingPass, buffer: Buffer, offset: u64 = 0) { p.core.trace_rays_indirect(buffer.id, offset) }
+
+/// Debuggers show what comes until [[RayTracingPass.pop_debug_group]] as one.
+pub fn RayTracingPass.push_debug_group(mut p: RayTracingPass, label: str) { p.core.push_debug_group(label) }
+/// Ends the last group that was begun.
+pub fn RayTracingPass.pop_debug_group(mut p: RayTracingPass) { p.core.pop_debug_group() }
+/// Leaves a note for debuggers.
+pub fn RayTracingPass.insert_debug_marker(mut p: RayTracingPass, label: str) { p.core.insert_debug_marker(label) }

@@ -1,0 +1,113 @@
+/// What the comparison with wgpu-core does not show well: the lists of ranges on their own, and reuse of memory.
+namespace bgpu_core
+
+priv fn list_of(p: RangePool, slot: u32) -> str {
+    let out = ""
+    let c = p.head(slot, 0)
+    while c != NIL {
+        let r = p.at(c)
+        out.push("${r.start}..${r.end}=${r.state} ")
+        c = r.next
+    }
+    out
+}
+
+/// 1..5 is 9, in two ranges, 5..7 is 1 and so is 8..9. Nothing is said of 7..8.
+priv fn sample(mut p: RangePool) -> u32 {
+    let slot = p.empty_slot()
+    let d = p.node(8, 9, 1, NIL)
+    let c = p.node(5, 7, 1, d)
+    let b = p.node(4, 5, 9, c)
+    let a = p.node(1, 4, 9, b)
+    p.link(slot, 0, NIL, a)
+    slot
+}
+
+priv fn isolated(start: u32, end: u32, missing: u32) -> str {
+    let p = RangePool {}
+    let slot = sample(mut p)
+    let part = p.isolate(slot, 0, start, end, missing)
+    let out = ""
+    let c = part.first
+    while c != part.after {
+        let r = p.at(c)
+        out.push("${r.start}..${r.end}=${r.state} ")
+        c = r.next
+    }
+    out
+}
+
+test "ranges join" {
+    let p = RangePool {}
+    let slot = sample(mut p)
+    p.coalesce(slot, 0)
+    assert list_of(p, slot) == "1..5=9 5..7=1 8..9=1 "
+}
+
+test "ranges split" {
+    assert isolated(4, 5, 0) == "4..5=9 "
+    assert isolated(0, 6, 0) == "0..1=0 1..4=9 4..5=9 5..6=1 "
+    assert isolated(8, 10, 1) == "8..9=1 9..10=1 "
+    assert isolated(6, 9, 0) == "6..7=1 7..8=0 8..9=1 "
+    assert isolated(2, 3, 0) == "2..3=9 " && isolated(20, 21, 5) == "20..21=5 "
+}
+
+test "states that cannot be" {
+    assert !buffer_state_is_invalid(0) && !buffer_state_is_invalid(bgpu_types.BufferUses.COPY_DST)
+    assert !buffer_state_is_invalid(bgpu_types.BufferUses.INCLUSIVE)
+    assert buffer_state_is_invalid(bgpu_types.BufferUses.COPY_DST | bgpu_types.BufferUses.COPY_SRC)
+    let depth = bgpu_types.TextureUses.DEPTH_WRITE
+    assert !texture_state_is_invalid(0) && !texture_state_is_invalid(depth) && !texture_state_is_invalid(bgpu_types.TextureUses.INCLUSIVE)
+    assert !texture_state_is_invalid(depth | bgpu_types.TextureUses.STENCIL_READ)
+    assert texture_state_is_invalid(depth | bgpu_types.TextureUses.DEPTH_READ)
+    assert texture_state_is_invalid(bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.RESOURCE)
+}
+
+test "a conflict leaves what was merged before it" {
+    let a = BufferScope.new()
+    let b = BufferScope.new()
+    a.merge_single(70, bgpu_types.BufferUses.COPY_DST)?
+    b.merge_single(3, bgpu_types.BufferUses.VERTEX)?
+    b.merge_single(70, bgpu_types.BufferUses.VERTEX)?
+    let failed = try { a.merge_scope(b)?; "" } catch { e => e.text("staging") }
+    assert failed == "Attempted to use Buffer with 'staging' label with conflicting usages. Current usage BufferUses(COPY_DST) and new usage BufferUses(VERTEX). BufferUses(COPY_DST) is an exclusive usage and cannot be used with any other usages within the usage scope (renderpass or compute dispatch)."
+    assert a.indices() == [3, 70] && a.get(70) == bgpu_types.BufferUses.COPY_DST
+    a.clear()
+    assert a.indices().is_empty() && a.get(3) == 0
+}
+
+test "split textures reuse their memory" {
+    let extent = TextureExtent { mips: 4, layers: 6 }
+    let part = bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: 1, end: 3 }, layers: bgpu_types.MipRange { start: 2, end: 4 } }
+    let t = TextureTracker.new(bgpu_types.TextureUses.INCLUSIVE)
+    for round in 0..50 {
+        t.set_single(TextureUse { index: 5, extent, selector: part, state: bgpu_types.TextureUses.COPY_DST })
+        t.set_single(TextureUse { index: 5, extent, selector: extent.selector(), state: bgpu_types.TextureUses.RESOURCE })
+        let found = t.barriers.len()
+        assert found == if round == 0 { 2 } else { 3 }
+        t.barriers.clear()
+    }
+    assert t.end.pool.nodes.len() < 40 && t.end.pool.heads.len() <= 32
+}
+
+test "whether all of a texture is in a state" {
+    let extent = TextureExtent { mips: 2, layers: 1 }
+    let first = bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: 0, end: 1 }, layers: bgpu_types.MipRange { start: 0, end: 1 } }
+    let t = DeviceTextureTracker.new(bgpu_types.TextureUses.INCLUSIVE)
+    t.insert(3, extent, bgpu_types.TextureUses.PRESENT)
+    assert t.is_all(3, bgpu_types.TextureUses.PRESENT) && !t.is_all(3, bgpu_types.TextureUses.COLOR_TARGET)
+    t.set_single(TextureUse { index: 3, extent, selector: first, state: bgpu_types.TextureUses.COLOR_TARGET })
+    assert !t.is_all(3, bgpu_types.TextureUses.PRESENT) && !t.is_all(3, bgpu_types.TextureUses.COLOR_TARGET)
+}
+
+test "sets of indices" {
+    let s = IndexSet {}
+    assert s.is_empty() && !s.contains(1000)
+    for i in [3u32, 64, 200, 3] { s.insert(i) }
+    s.remove(64)
+    s.remove(5000)
+    let other = IndexSet {}
+    other.insert(700)
+    s.union(other)
+    assert s.to_vec() == [3, 200, 700] && s.contains(200) && !s.contains(64)
+}

@@ -1,0 +1,278 @@
+/// Statements.
+namespace bnaga
+
+/// The block of the statements `run` lists.
+priv fn lower_block(mut l: Lower, run: Run, in_loop: bool) -> Run fails { bnaga.wgsl.Error } {
+    let base = l.b.scratch.len()
+    for i in 0..run.len { lower_stmt(mut l, l.a.stmts[l.a.item(run, i).to_u64()], in_loop)? }
+    close_block(mut l.b, base)
+}
+
+/// Evaluates `e` ahead of a statement that uses it.
+priv fn evaluated(mut l: Lower, e: bnaga.wgsl.ExprId) -> ExprId fails { bnaga.wgsl.Error } {
+    start_emit(mut l.b)
+    let id = expression(mut l, e)?
+    finish_emit(mut l.b)
+    id
+}
+
+priv fn lower_stmt(mut l: Lower, s: bnaga.wgsl.Stmt, in_loop: bool) fails { bnaga.wgsl.Error } {
+    match s.kind {
+        .Block(run) => {
+            let block = lower_block(mut l, run, in_loop)?
+            push_stmt(mut l.b, .Block(block), s.span)
+        }
+        .Local(id) => lower_local(mut l, id.ix.to_u64(), s.span, in_loop)?
+        .If { condition, accept, reject } => {
+            let c = evaluated(mut l, condition)?
+            let a = lower_block(mut l, accept, in_loop)?
+            let r = lower_block(mut l, reject, in_loop)?
+            push_stmt(mut l.b, .If { condition: c, accept: a, reject: r }, s.span)
+        }
+        .Switch { selector, cases } => lower_switch(mut l, selector, cases, s.span, in_loop)?
+        .Loop { body, continuing, break_if } => {
+            let b = lower_block(mut l, body, true)?
+            let base = l.b.scratch.len()
+            for i in 0..continuing.len { lower_stmt(mut l, l.a.stmts[l.a.item(continuing, i).to_u64()], true)? }
+            let until: Option<ExprId> = if break_if is .Some(e) { .Some(evaluated(mut l, e)?) } else { .None }
+            let c = close_block(mut l.b, base)
+            push_stmt(mut l.b, .Loop { body: b, continuing: c, break_if: until }, s.span)
+        }
+        .While { condition, head: at, body, block: braces } => {
+            let base = l.b.scratch.len()
+            break_unless(mut l, condition, at)?
+            let inner_ = lower_block(mut l, body, true)?
+            push_stmt(mut l.b, .Block(inner_), braces)
+            let b = close_block(mut l.b, base)
+            push_stmt(mut l.b, .Loop { body: b, continuing: Run {}, break_if: .None }, s.span)
+        }
+        .For { init, condition, head: at, update, body, block: braces } => {
+            if init is .Some(i) { lower_stmt(mut l, l.a.stmts[i.ix.to_u64()], in_loop)? }
+            let base = l.b.scratch.len()
+            if condition is .Some(c) { break_unless(mut l, c, at)? }
+            let inner_ = lower_block(mut l, body, true)?
+            push_stmt(mut l.b, .Block(inner_), braces)
+            let b = close_block(mut l.b, base)
+            if update is .Some(u) { lower_stmt(mut l, l.a.stmts[u.ix.to_u64()], true)? }
+            let c = close_block(mut l.b, base)
+            push_stmt(mut l.b, .Loop { body: b, continuing: c, break_if: .None }, s.span)
+        }
+        .Break => push_stmt(mut l.b, .Break, s.span)
+        .Continue => push_stmt(mut l.b, .Continue, s.span)
+        .Discard => push_stmt(mut l.b, .Kill, s.span)
+        .Return(value) => {
+            start_emit(mut l.b)
+            let out: Option<ExprId> = .None
+            if value is .Some(e) {
+                let id = abstract_expression(mut l, e)?
+                if l.b.f.result is .Some(r) { id = convert_to(mut l, id, .Stored(r.ty), ast_span(l, e))? }
+                out = .Some(id)
+            }
+            finish_emit(mut l.b)
+            push_stmt(mut l.b, .Return(out), s.span)
+        }
+        .Call { callee, args } => {
+            start_emit(mut l.b)
+            let _ = call(mut l, callee, args, s.span, true)?
+            finish_emit(mut l.b)
+        }
+        .Assign { target, op, value } => lower_assign(mut l, target, op, value, s.span)?
+        .Increment(e) => lower_step(mut l, .Add, e, s.span)?
+        .Decrement(e) => lower_step(mut l, .Subtract, e, s.span)?
+        .Phony(e) => {
+            let id = evaluated(mut l, e)?
+            name_expr(mut l, id, "phony", s.span)
+        }
+        .ConstAssert(e) => {
+            start_emit(mut l.b)
+            let old = enter_mode(mut l, .Const)
+            let id = expression(mut l, e)?
+            check_assertion(l, id)?
+            l.b.mode = old
+            finish_emit(mut l.b)
+        }
+    }
+}
+
+/// `if condition {} else { break; }`, which is how `while` and `for` stop.
+priv fn break_unless(mut l: Lower, condition: bnaga.wgsl.ExprId, span: Span) fails { bnaga.wgsl.Error } {
+    let c = evaluated(mut l, condition)?
+    let base = l.b.scratch.len()
+    push_stmt(mut l.b, .Break, span)
+    let reject = close_block(mut l.b, base)
+    push_stmt(mut l.b, .If { condition: c, accept: Run {}, reject }, span)
+}
+
+priv fn lower_local(mut l: Lower, index: u64, span: Span, in_loop: bool) fails { bnaga.wgsl.Error } {
+    let d = l.a.locals[index]
+    start_emit(mut l.b)
+    let old = enter_mode(mut l, .Const)
+    let explicit: Option<TypeId> = if d.ty is .Some(t) { .Some(lower_type(mut l, t, .None)?) } else { .None }
+    if d.kind is .Const {
+        let (_, init) = type_and_init(mut l, d.name, d.init, explicit, true)?
+        l.b.mode = old
+        finish_emit(mut l.b)
+        if init is .Some(id) { l.locals[index] = .Some(LocalValue { place: Place { expr: id }, constant: true }) }
+        return
+    }
+    l.b.mode = old
+    let (ty, init) = type_and_init(mut l, d.name, d.init, explicit, false)?
+    let i = l.b.m.types.inner(ty)
+    if d.kind is .Let {
+        if l.b.m.types.is_dynamically_sized(i) { fail not_constructible(l, d.name.span) }
+        let .Some(id) = init else { return }
+        // A `let` is not a constant, even when its value is.
+        l.b.local.known[id.ix.to_u64()] = .Runtime
+        finish_emit(mut l.b)
+        l.locals[index] = .Some(LocalValue { place: Place { expr: id } })
+        name_expr(mut l, id, word_text(l, d.name), d.name.span)
+        no_ray_initializer(l, i, id)?
+        return
+    }
+    // A value known in advance can initialize the variable itself, unless a loop must reset it.
+    let early = if init is .Some(id) { !in_loop && !(known(l.b, id) is .Runtime) } else { false }
+    let v = push_local(mut l, .Some(word_text(l, d.name)), ty, if early { init } else { .None }, span)
+    let id = add_apart(mut l, .LocalVariable(v), Span {})?
+    finish_emit(mut l.b)
+    l.locals[index] = .Some(LocalValue { place: Place { expr: id, reference: true } })
+    if i is .RayQuery(_) | .HitObject {
+        // Validation refuses the constant ones.
+        if init is .Some(e) && !early { no_ray_initializer(l, i, e)? }
+        if in_loop {
+            let reset: Stmt = if i is .HitObject { .HitObject { hit_object: id, fun: .RecordEmpty } } else { .RayQuery { query: id, fun: .Begin } }
+            push_stmt(mut l.b, reset, span)
+        }
+        return
+    }
+    let value = if early { Option<ExprId>.None } else { init }
+    if in_loop && value.is_none() { value = .Some(add(mut l, .ZeroValue(ty), span)?) }
+    if value is .Some(e) { push_stmt(mut l.b, .Store { pointer: id, value: e }, span) }
+}
+
+priv fn push_local(mut l: Lower, move name: Option<str>, ty: TypeId, init: Option<ExprId>, span: Span) -> LocalId {
+    l.b.f.locals.push(LocalVariable { name, ty, init, span })
+    LocalId { ix: (l.b.f.locals.len() - 1).to_u32() }
+}
+
+/// Ray queries and hit objects only come from builtins, never from a value.
+priv fn no_ray_initializer(l: Lower, i: TypeInner, id: ExprId) fails { bnaga.wgsl.Error } {
+    let span = l.b.f.exprs.span(id)
+    if i is .RayQuery(_) {
+        fail refusal(span, "Ray query with initialize", "variables with type `ray_query` are special and so cannot have initializers")
+    }
+    if i is .HitObject {
+        fail refusal(span, "Hit object with initialize", "variables with type `hit_object` are special and so cannot have initializers")
+    }
+}
+
+priv fn lower_switch(mut l: Lower, selector: bnaga.wgsl.ExprId, cases: Run, span: Span, in_loop: bool) fails { bnaga.wgsl.Error } {
+    start_emit(mut l.b)
+    let sources: Vec<bnaga.wgsl.ExprId> = [selector]
+    for i in 0..cases.len {
+        if l.a.cases[l.a.item(cases, i).to_u64()].value is .Some(e) { sources.push(e) }
+    }
+    let ids: Vec<ExprId> = []
+    for i in 0..sources.len() {
+        let id = abstract_expression(mut l, sources[i])?
+        let ty = inner(mut l, id)?
+        if !(ty is .Scalar(s) && (s == I32 || s == U32 || s == ABSTRACT_INT)) {
+            let at = ast_span(l, sources[i])
+            if i == 0 { fail refusal(at, "invalid `switch` selector", "`switch` selector must be a scalar integer") }
+            fail refusal(at, "invalid `switch` case selector value", "`switch` case selector must be a scalar integer const expression")
+        }
+        ids.push(id)
+    }
+    let goal = match consensus(mut l, .None, ids)? {
+        .Ok(s) => if s == ABSTRACT_INT { I32 } else { s }
+        .Err(i) => fail refusal(ast_span(l, sources[i]), "invalid `switch` case selector value", "`switch` case selector must have the same type as the `switch` selector expression")
+    }
+    for i in 0..ids.len() { ids[i] = force_scalars(mut l, ids[i], goal)? }
+    finish_emit(mut l.b)
+    let out: Vec<SwitchCase> = []
+    let next: u64 = 1
+    for i in 0..cases.len {
+        let c = l.a.cases[l.a.item(cases, i).to_u64()]
+        let value: SwitchValue = .Default
+        if c.value is .Some(e) {
+            value = match scalar_value(l.b, ids[next]) {
+                .Some(.I32(n)) => .I32(n)
+                .Some(.U32(n)) => .U32(n)
+                _ => fail refusal(ast_span(l, e), "invalid `switch` case selector value", "`switch` case selector must be a scalar integer const expression")
+            }
+            next += 1
+        }
+        out.push(SwitchCase { value, body: lower_block(mut l, c.body, in_loop)?, fall_through: c.fall_through })
+    }
+    let start = l.b.f.body.cases.len().to_u32()
+    l.b.f.body.cases.append_copy(out)
+    push_stmt(mut l.b, .Switch { selector: ids[0], cases: Run { start, len: cases.len } }, span)
+}
+
+priv fn lower_assign(mut l: Lower, target: bnaga.wgsl.ExprId, op: Option<BinaryOp>, value: bnaga.wgsl.ExprId, span: Span) fails { bnaga.wgsl.Error } {
+    start_emit(mut l.b)
+    let target_span = ast_span(l, target)
+    let place = reference(mut l, target)?
+    if !place.reference { fail bad_target(l, place.expr, target_span) }
+    let shift = if op is .Some(o) { o is .ShiftLeft | .ShiftRight } else { false }
+    let goal: Option<Scalar> = if shift { .Some(U32) } else {
+        let i = inner(mut l, place.expr)?
+        pointee_scalar(l.b.m.types, i)
+    }
+    let left: Option<ExprId> = if op.is_some() { .Some(load(mut l, place)?) } else { .None }
+    let v = abstract_expression(mut l, value)?
+    if goal is .Some(s) { v = convert_scalars(mut l, v, s, target_span)? }
+    if op is .Some(o) && left is .Some(a) {
+        let (x, y) = splat_operands(mut l, o, a, v)?
+        v = add(mut l, .Binary { op: o, left: x, right: y }, span)?
+    }
+    finish_emit(mut l.b)
+    push_stmt(mut l.b, .Store { pointer: place.expr, value: v }, span)
+}
+
+/// Why `id` cannot be assigned to.
+@cold
+priv fn bad_target(l: Lower, id: ExprId, span: Span) -> bnaga.wgsl.Error {
+    let e = refusal(span, "invalid left-hand side of assignment", "cannot assign to this expression")
+    let at = id
+    loop {
+        if l.named_ix.lookup(at.ix) is .Some(i) {
+            let where_ = l.named_at[i.to_u64()]
+            e.labels.push(bnaga.wgsl.Label { span: where_, text: "this is an immutable binding" })
+            e.notes.push("consider declaring `${l.a.text(where_)}` with `var` instead of `let`")
+            break
+        }
+        match l.b.f.exprs.get(at) {
+            .Access { base, .. } => at = base
+            .AccessIndex { base, .. } => at = base
+            .Swizzle { .. } => {
+                e.notes.push("WGSL does not support assignments to swizzles")
+                e.notes.push("consider assigning each component individually")
+                break
+            }
+            _ => break
+        }
+    }
+    e
+}
+
+/// `target++` and `target--`.
+priv fn lower_step(mut l: Lower, op: BinaryOp, target: bnaga.wgsl.ExprId, span: Span) fails { bnaga.wgsl.Error } {
+    start_emit(mut l.b)
+    let at = ast_span(l, target)
+    let place = reference(mut l, target)?
+    let scalar: Option<Scalar> = if !place.reference { .None } else {
+        match inner(mut l, place.expr)? {
+            .ValuePointer { size: .None, scalar, .. } => .Some(scalar)
+            .Pointer { base, .. } => if l.b.m.types.inner(base) is .Scalar(s) { .Some(s) } else { .None }
+            _ => .None
+        }
+    }
+    if !(scalar is .Some(k) && k.kind is .Sint | .Uint) {
+        fail refusal(at, "increment/decrement operation requires reference type to be one of i32 or u32", "must be a reference type of i32 or u32")
+    }
+    let one = add_apart(mut l, .Literal(small_literal(1, scalar ?? I32) ?? Literal.I32(1)), Span {})?
+    let old = append(mut l.b, .Load(place.expr), at, .Runtime)
+    let new = append(mut l.b, .Binary { op, left: old, right: one }, span, .Runtime)
+    finish_emit(mut l.b)
+    push_stmt(mut l.b, .Store { pointer: place.expr, value: new }, span)
+}

@@ -1,0 +1,357 @@
+/// Tests of what a comparison with wgpu cannot show of passes and bundles: ids that are no longer good, and what is left behind.
+namespace bgpu_core
+
+priv const DRAWN_SOURCE: str = "
+@group(0) @binding(0) var<uniform> u: vec4f;
+@vertex fn vs(@location(0) p: vec2f) -> @builtin(position) vec4f { return p.xyxy + u; }
+@fragment fn fs() -> @location(0) vec4f { return u; }
+"
+
+/// All that was made of each kind, whether it is still there or not.
+priv struct Stock {
+    buffers: Vec<BufferId> = []
+    views: Vec<TextureViewId> = []
+    groups: Vec<BindGroupId> = []
+    pipelines: Vec<RenderPipelineId> = []
+    bundles: Vec<RenderBundleId> = []
+    commands: Vec<CommandBufferId> = []
+    drawn: u64 = 0
+}
+
+/// A place among `count`: mostly one of the last, so that enough of what is there is still good.
+priv fn place(count: u64, mut seed: u64) -> u64 {
+    let near = std.num.min(count, if roll(mut seed, 8) == 0 { 1000 } else { 3 })
+    count - 1 - roll(mut seed, near)
+}
+
+priv fn new_buffer(d: Device) -> BufferId needs { bgpu_hal.Gpu, std.Log } {
+    let usage = bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.INDIRECT | bgpu_types.BufferUsages.COPY_DST
+    d.create_buffer(bgpu_types.BufferDescriptor { label: "", size: 256, usage, mapped_at_creation: false })
+}
+
+priv fn new_view(d: Device) -> TextureViewId needs { bgpu_hal.Gpu, std.Log } {
+    let size = bgpu_types.Extent3d { width: 4, height: 4 }
+    let t = d.create_texture(bgpu_types.TextureDescriptor { size, mip_level_count: 1, sample_count: 1, dimension: .D2, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT })
+    let v = d.create_view(t, bgpu_types.TextureViewDescriptor {})
+    d.drop_texture(t)
+    v
+}
+
+priv fn new_group(d: Device, layout: BindGroupLayoutId, buffer: BufferId) -> BindGroupId needs { bgpu_hal.Gpu, std.Log } {
+    let entries = [BindGroupEntry { binding: 0, resource: .Buffer(BufferBinding { buffer, size: .Some(16) }) }]
+    d.create_bind_group(BindGroupDescriptor { label: "", layout, entries })
+}
+
+priv fn new_pipeline(d: Device, layout: PipelineLayoutId) -> RenderPipelineId needs { bgpu_hal.Gpu, std.Log } {
+    let source = ShaderSource.Wgsl(DRAWN_SOURCE.clone())
+    let module = d.create_shader_module(ShaderModuleDescriptor { label: "" }, move source)
+    let attributes = [bgpu_types.VertexAttribute { format: .Float32x2, offset: 0, shader_location: 0 }]
+    let stage = ProgrammableStage { module, constants: [] }
+    let targets: [Option<bgpu_types.ColorTargetState>; 1] = [.Some(bgpu_types.ColorTargetState { format: .Rgba8Unorm })]
+    let buffers: [Option<VertexBufferLayout>; 1] = [.Some(VertexBufferLayout { array_stride: 8, step_mode: .Vertex, attributes })]
+    let desc = RenderPipelineDescriptor {
+        label: "", layout: .Some(layout), vertex: .Vertex(VertexState { stage, buffers }),
+        primitive: bgpu_types.PrimitiveState {}, fragment: .Some(FragmentState { stage, targets }),
+    }
+    let p = d.create_render_pipeline(desc)
+    d.drop_shader_module(module)
+    p
+}
+
+priv fn attachment(view_: TextureViewId) -> [Option<RenderPassColorAttachment>; 1] { [.Some(RenderPassColorAttachment { view: view_, load: .Load })] }
+
+priv fn new_bundle(d: Device, p: Stock, mut seed: u64) -> RenderBundleId needs { bgpu_hal.Gpu, std.Log } {
+    let formats: [Option<bgpu_types.TextureFormat>; 1] = [.Some(.Rgba8Unorm)]
+    let b = d.create_render_bundle_encoder(RenderBundleEncoderDescriptor { label: "", color_formats: formats })
+    b.set_pipeline(p.pipelines[place(p.pipelines.len(), mut seed)])
+    b.set_bind_group(0, .Some(p.groups[place(p.groups.len(), mut seed)]), [])
+    b.set_vertex_buffer(0, .Some(p.buffers[place(p.buffers.len(), mut seed)]), 0, .None)
+    b.draw(3, 1, 0, 0)
+    if roll(mut seed, 2) == 0 { b.draw_indirect(p.buffers[place(p.buffers.len(), mut seed)], 16) }
+    RenderBundleEncoder.finish(move b, "")
+}
+
+priv fn drop_one(d: Device, p: Stock, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    match roll(mut seed, 8) {
+        0 => d.drop_buffer(p.buffers[place(p.buffers.len(), mut seed)]),
+        1 => d.destroy_buffer(p.buffers[place(p.buffers.len(), mut seed)]),
+        2 => d.drop_view(p.views[place(p.views.len(), mut seed)]),
+        3 => d.drop_bind_group(p.groups[place(p.groups.len(), mut seed)]),
+        4 => d.drop_render_pipeline(p.pipelines[place(p.pipelines.len(), mut seed)]),
+        5 | 6 => d.drop_render_bundle(p.bundles[place(p.bundles.len(), mut seed)]),
+        _ => d.drop_command_buffer(p.commands[place(p.commands.len(), mut seed)]),
+    }
+}
+
+/// Records a pass, with something dropped halfway now and then, and sometimes leaves it without an end.
+priv fn record_one(d: Device, mut p: Stock, mut seed: u64) needs { bgpu_hal.Gpu, std.Log } {
+    let e = d.create_command_encoder("")
+    let colors = attachment(p.views[place(p.views.len(), mut seed)])
+    let r = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: colors })
+    r.set_pipeline(p.pipelines[place(p.pipelines.len(), mut seed)])
+    r.set_bind_group(0, .Some(p.groups[place(p.groups.len(), mut seed)]), [])
+    r.set_vertex_buffer(0, .Some(p.buffers[place(p.buffers.len(), mut seed)]), 0, .None)
+    r.draw(3, 1, 0, 0)
+    if roll(mut seed, 3) == 0 { r.draw_indirect(.Draw, p.buffers[place(p.buffers.len(), mut seed)], 0) }
+    if roll(mut seed, 12) == 0 { drop_one(d, p, mut seed) }
+    if roll(mut seed, 2) == 0 { r.execute_bundles([p.bundles[place(p.bundles.len(), mut seed)], p.bundles[place(p.bundles.len(), mut seed)]]) }
+    if roll(mut seed, 10) != 0 { r.end(mut e) }
+    RenderPass.close(move r)
+    if roll(mut seed, 12) == 0 { drop_one(d, p, mut seed) }
+    if roll(mut seed, 10) != 0 { p.commands.push(e.finish("")) }
+    CommandEncoder.close(move e)
+}
+
+/// The back end writes its calls down here, and stops if one names what is not there, or if something is left at the end.
+test "passes and bundles of whatever ids only give the back end what is there" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
+        let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, ty: uniform }
+        let layout = d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries: [entry] })
+        let pipeline_layout = d.create_pipeline_layout(PipelineLayoutDescriptor { label: "", bind_group_layouts: [.Some(layout)] })
+        let p = Stock { commands: [CommandBufferId {}] }
+        let seed: u64 = 20261223
+        let errors: u64 = 0
+        for n in 0u64..3000 {
+            if n % 8 == 0 { p.buffers.push(new_buffer(d)) }
+            if n % 8 == 1 || n == 0 { p.views.push(new_view(d)) }
+            if n % 8 == 2 || n == 0 { p.groups.push(new_group(d, layout, p.buffers[place(p.buffers.len(), mut seed)])) }
+            if n % 8 == 3 || n == 0 { p.pipelines.push(new_pipeline(d, pipeline_layout)) }
+            if n % 4 == 0 { p.bundles.push(new_bundle(d, p, mut seed)) }
+            record_one(d, mut p, mut seed)
+            if d.submit([p.commands[place(p.commands.len(), mut seed)]]).is_some() { p.drawn += 1 }
+            if n % 16 == 0 { let _ = d.poll(.Poll) ?? bgpu_types.PollStatus.Poll }
+            errors += d.take_uncaptured_errors().len()
+            let _ = d.take_hal_calls()
+        }
+        d.drop_pipeline_layout(pipeline_layout)
+        d.drop_bind_group_layout(layout)
+        let drawn = p.drawn
+        Device.close(move d)
+        Instance.close(move i)
+        assert drawn > 300 && errors > 300
+    } }
+}
+
+test "only a pass that needs a query reset gets a pre-pass command buffer" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let q = d.create_query_set(bgpu_types.QuerySetDescriptor { ty: .Occlusion, count: 1 })
+        let colors = attachment(new_view(d))
+        let submitted: Vec<str> = []
+        let recorded: Vec<Vec<str>> = []
+        let resets: u64 = 0
+        for query in [false, true] {
+            let _ = d.take_hal_calls()
+            let e = d.create_command_encoder("")
+            let r = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: colors, occlusion_query_set: .Some(q) })
+            if query {
+                r.begin_occlusion_query(0)
+                r.end_occlusion_query()
+            }
+            r.end(mut e)
+            RenderPass.close(move r)
+            let c = e.finish("")
+            CommandEncoder.close(move e)
+            let names: Vec<str> = []
+            for line in d.take_hal_calls() {
+                if line.contains(" end c") { names.push(std.text.split(line, " ")[2].clone()) }
+                if line.contains(" reset q") { resets += 1 }
+            }
+            recorded.push(move names)
+            let _ = d.submit([c])
+            for line in d.take_hal_calls() { if line.starts_with("submit ") { submitted.push(line.clone()) } }
+            d.drop_command_buffer(c)
+        }
+        let errors = d.take_uncaptured_errors().len()
+        Device.close(move d)
+        Instance.close(move i)
+        assert errors == 0 && resets == 1
+        assert recorded[0].len() == 1 && recorded[1].len() == 2
+        // The queue adds its own transit buffer. The last buffer recorded for the second pass must run first.
+        assert submitted.len() == 2 && submitted[0].contains(",${recorded[0][0]} as ")
+        assert submitted[1].contains(",${recorded[1][1]},${recorded[1][0]} as ")
+    } }
+}
+
+test "an empty compute pass records just the pass" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let _ = d.take_hal_calls()
+        let e = d.create_command_encoder("")
+        let p = e.begin_compute_pass(ComputePassDescriptor { label: "" })
+        p.end(mut e)
+        ComputePass.close(move p)
+        let c = e.finish("")
+        CommandEncoder.close(move e)
+        let recorded: u64 = 0
+        for line in d.take_hal_calls() { if line.contains(" end c") { recorded += 1 } }
+        let ran = d.submit([c]).is_some()
+        Device.close(move d)
+        Instance.close(move i)
+        assert ran && recorded == 1
+    } }
+}
+
+test "discarded attachments and buffer transitions run between passes" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let v = new_view(d)
+        let b = new_buffer(d)
+        let _ = d.take_hal_calls()
+        let e = d.create_command_encoder("")
+        let first = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: [.Some(RenderPassColorAttachment { view: v, load: .Clear(bgpu_types.Color {}), store: .Discard })] })
+        first.end(mut e)
+        RenderPass.close(move first)
+        let load = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: attachment(v) })
+        load.end(mut e)
+        RenderPass.close(move load)
+        e.clear_buffer(b, 0, .None)
+        let read = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: attachment(v) })
+        read.set_vertex_buffer(0, .Some(b), 0, .None)
+        read.end(mut e)
+        RenderPass.close(move read)
+        let c = e.finish("")
+        CommandEncoder.close(move e)
+        let names: Vec<str> = []
+        let passes: u64 = 0
+        let barriers: u64 = 0
+        for line in d.take_hal_calls() {
+            if line.contains(" end c") { names.push(std.text.split(line, " ")[2].clone()) }
+            if line.contains(" render ") { passes += 1 }
+            if line.contains(" buffers ") { barriers += 1 }
+        }
+        let ran = d.submit([c]).is_some()
+        let calls = std.text.join(d.take_hal_calls(), "\n")
+        Device.close(move d)
+        Instance.close(move i)
+        assert ran && passes == 4 && barriers == 1 && names.len() == 6
+        // Discard, clear, load, buffer write, transition, vertex read.
+        assert calls.contains(",${names[0]},${names[2]},${names[1]},${names[3]},${names[5]},${names[4]} as ")
+    } }
+}
+
+test "a checked draw alone schedules validation before the render pass" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
+        let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, ty: uniform }
+        let layout = d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries: [entry] })
+        let pipeline = new_pipeline(d, d.create_pipeline_layout(PipelineLayoutDescriptor { label: "", bind_group_layouts: [.Some(layout)] }))
+        let b = new_buffer(d)
+        let group = new_group(d, layout, b)
+        // First uses only, with no discarded attachments or queries to reset.
+        let colors: [Option<RenderPassColorAttachment>; 1] = [.Some(RenderPassColorAttachment { view: new_view(d), load: .Clear(bgpu_types.Color {}) })]
+        let _ = d.take_hal_calls()
+        let e = d.create_command_encoder("")
+        let r = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: colors })
+        r.set_pipeline(pipeline)
+        r.set_bind_group(0, .Some(group), [])
+        r.set_vertex_buffer(0, .Some(b), 0, .None)
+        r.draw_indirect(.Draw, b, 16)
+        r.end(mut e)
+        RenderPass.close(move r)
+        let c = e.finish("")
+        CommandEncoder.close(move e)
+        let names: Vec<str> = []
+        let draws: u64 = 0
+        let checks: u64 = 0
+        for line in d.take_hal_calls() {
+            if line.contains(" draw_indirect ") && names.is_empty() { draws += 1 }
+            if line.contains(" dispatch [1, 1, 1]") && names.len() == 1 { checks += 1 }
+            if line.contains(" end c") { names.push(std.text.split(line, " ")[2].clone()) }
+        }
+        let ran = d.submit([c]).is_some()
+        let calls = std.text.join(d.take_hal_calls(), "\n")
+        let errors = d.take_uncaptured_errors().len()
+        Device.close(move d)
+        Instance.close(move i)
+        assert ran && errors == 0 && draws == 1 && checks == 1 && names.len() == 2
+        assert calls.contains(",${names[1]},${names[0]} as ")
+    } }
+}
+
+test "a bundle keeps what it names, and gives it up when it goes" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
+        let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
+        let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, ty: uniform }
+        let layout = d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries: [entry] })
+        let pipeline_layout = d.create_pipeline_layout(PipelineLayoutDescriptor { label: "", bind_group_layouts: [.Some(layout)] })
+        let b = new_buffer(d)
+        let v = new_view(d)
+        let g = new_group(d, layout, b)
+        let r = new_pipeline(d, pipeline_layout)
+        let seed: u64 = 1
+        let id = new_bundle(d, Stock { buffers: [b], groups: [g], pipelines: [r] }, mut seed)
+        d.drop_buffer(b)
+        d.drop_bind_group(g)
+        d.drop_render_pipeline(r)
+        d.drop_pipeline_layout(pipeline_layout)
+        d.drop_bind_group_layout(layout)
+        let e = d.create_command_encoder("")
+        let colors = attachment(v)
+        let pass = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: colors })
+        pass.execute_bundles([id, id])
+        pass.end(mut e)
+        RenderPass.close(move pass)
+        let c = e.finish("")
+        CommandEncoder.close(move e)
+        d.drop_render_bundle(id)
+        d.drop_view(v)
+        let ran = d.submit([c]).is_some()
+        d.drop_command_buffer(c)
+        let _ = d.poll(bgpu_types.PollType.wait_indefinitely()) ?? bgpu_types.PollStatus.Poll
+        let errors = d.take_uncaptured_errors().len()
+        let left = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u32 {
+            let s = l.state[0]
+            s.buffers.size() - s.buffers.free.len().to_u32() + s.render_pipelines.size() - s.render_pipelines.free.len().to_u32() + s.bundles.size() - s.bundles.free.len().to_u32()
+        })
+        Device.close(move d)
+        Instance.close(move i)
+        assert ran && errors == 0 && left == 0
+    } }
+}
+
+test "counted draws check the alignment of the count independently of the arguments" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(bgpu_types.DeviceDescriptor { required_features: bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT })?
+        let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
+        let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, ty: uniform }
+        let layout = d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries: [entry] })
+        let pipeline_layout = d.create_pipeline_layout(PipelineLayoutDescriptor { label: "", bind_group_layouts: [.Some(layout)] })
+        let pipeline = new_pipeline(d, pipeline_layout)
+        let b = new_buffer(d)
+        let group = new_group(d, layout, b)
+        let colors = attachment(new_view(d))
+        let index = d.create_buffer(bgpu_types.BufferDescriptor { label: "", size: 16, usage: bgpu_types.BufferUsages.INDEX, mapped_at_creation: false })
+        let cases = [
+            (DrawCommandFamily.Draw, 2u64, "Indirect buffer offset 2 is not a multiple of 4"),
+            (.Draw, 4, ""),
+            (.DrawIndexed, 2, "Indirect buffer offset 2 is not a multiple of 4"),
+            (.DrawIndexed, 252, ""),
+            (.DrawIndexed, 253, "Indirect buffer offset 253 is not a multiple of 4"),
+            (.DrawIndexed, 256, "Indirect draw count of 4 bytes starting at 256 would overrun buffer of size 256"),
+        ]
+        let passed = true
+        for (family, offset, expected) in cases {
+            let e = d.create_command_encoder("")
+            let r = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: colors })
+            r.set_pipeline(pipeline)
+            r.set_bind_group(0, .Some(group), [])
+            r.set_vertex_buffer(0, .Some(b), 0, .None)
+            if family is .DrawIndexed { r.set_index_buffer(index, .Uint16, 0, .None) }
+            r.multi_draw_indirect_count(family, b, 16, b, offset, 1)
+            r.end(mut e)
+            RenderPass.close(move r)
+            d.drop_command_buffer(e.finish(""))
+            CommandEncoder.close(move e)
+            let errors = d.take_uncaptured_errors()
+            passed = passed && if expected.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].text().contains(expected) }
+        }
+        Device.close(move d)
+        Instance.close(move i)
+        assert passed
+    } }
+}

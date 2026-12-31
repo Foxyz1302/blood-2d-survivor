@@ -1,0 +1,136 @@
+/// The entry point naga writes around `main`: inputs into their private globals, the globals'
+/// initializers, the call, and the outputs back out. `add_entry_point` of `functions.rs`.
+namespace bnaga.glsl_in
+
+/// The flattened inputs or outputs.
+priv struct Interface {
+    input: bool
+    arguments: Vec<bnaga.FunctionArgument> = []
+    members: Vec<bnaga.StructMember> = []
+    components: Vec<bnaga.ExprId> = []
+    span: u64 = 0
+}
+
+/// A struct or argument list past this is not a real shader.
+priv const MAX_INTERFACE: u64 = 10000
+
+priv fn interface_leaf(mut p: Front, mut out: Interface, move name: Option<str>, pointer: bnaga.ExprId, ty: bnaga.TypeId,
+    binding: bnaga.Binding) fails { Error } {
+    if out.arguments.len() + out.members.len() >= MAX_INTERFACE { fail internal("Too many interface members", bnaga.Span {}) }
+    if out.input {
+        let index = out.arguments.len().to_u32()
+        out.arguments.push(bnaga.FunctionArgument { name, ty, binding: .Some(binding) })
+        let value = p.s.add_raw(.FunctionArgument(index), bnaga.Span {})
+        push_stmt(mut p, .Store { pointer, value }, bnaga.Span {})
+        return
+    }
+    out.members.push(bnaga.StructMember { name, ty, binding: .Some(binding), offset: out.span.to_u32() })
+    let (_, size) = layout_of_type(mut p, ty, bnaga.Span {})?
+    out.span += size.to_u64()
+    if out.span > MAX_SPAN { fail semantic_str("Type is too large", bnaga.Span {}) }
+    let start = p.s.b.f.exprs.items.len().to_u32()
+    let load = p.s.add_raw(.Load { pointer }, bnaga.Span {})
+    push_stmt(mut p, .Emit { start, end: start + 1 }, bnaga.Span {})
+    out.components.push(load)
+}
+
+/// `apply_default_interpolation`, then flat for what is left without one.
+priv fn leaf_binding(given: bnaga.Binding, inner: bnaga.TypeInner) -> bnaga.Binding {
+    let binding = given.with_default_interpolation(inner)
+    let .Location { location, interpolation, sampling, blend_src, per_primitive } = binding else { return binding }
+    if interpolation.is_none() { interpolation = .Some(.Flat) }
+    if interpolation is .Some(.Flat) { sampling = .None }
+    .Location { location, interpolation, sampling, blend_src, per_primitive }
+}
+
+priv fn walk_interface(mut p: Front, mut out: Interface, name: Option<str>, mut binding: bnaga.Binding,
+    pointer: bnaga.ExprId, ty: bnaga.TypeId, depth: u32) fails { Error } {
+    if depth > 100 { fail internal("Interface type is too deep", bnaga.Span {}) }
+    match type_inner(p, ty) {
+        .Matrix { columns, rows, scalar } => {
+            let vector = insert_type(mut p, .None, .Vector { size: rows, scalar }, bnaga.Span {})
+            for index in 0..columns.count() {
+                let column = access_index(mut p, pointer, index, bnaga.Span {})?
+                walk_interface(mut p, mut out, name, mut binding, column, vector, depth + 1)?
+            }
+        }
+        .Array { base, size: .Constant(size), .. } => {
+            if binding is .BuiltIn(_) { return }
+            if size.to_u64() > MAX_INTERFACE { fail internal("Too many interface members", bnaga.Span {}) }
+            for index in 0..size {
+                let element = access_index(mut p, pointer, index, bnaga.Span {})?
+                walk_interface(mut p, mut out, name, mut binding, element, base, depth + 1)?
+            }
+        }
+        .Struct { members, .. } => {
+            let list = members_of(p, members)
+            for index in 0..list.len() {
+                let member = access_index(mut p, pointer, index.to_u32(), bnaga.Span {})?
+                walk_interface(mut p, mut out, list[index].name.clone(), mut binding, member, list[index].ty, depth + 1)?
+            }
+        }
+        inner => {
+            let leaf = leaf_binding(binding, inner)
+            let locations: u32 = if inner is .Vector { size, scalar } && !(size is .Bi) && scalar == bnaga.F64 { 2 } else { 1 }
+            interface_leaf(mut p, mut out, name.clone(), pointer, ty, leaf)?
+            if binding is .Location { location, interpolation, sampling, blend_src, per_primitive } {
+                if location > 0xFFFF_FFFF - locations {
+                    fail semantic_str("interface location overflow", p.s.b.m.types.spans[ty.ix.to_u64()])
+                }
+                binding = .Location { location: location + locations, interpolation, sampling, blend_src, per_primitive }
+            }
+        }
+    }
+}
+
+priv fn walk_globals(mut p: Front, mut out: Interface) fails { Error } {
+    let wanted: Storage = if out.input { .Input } else { .Output }
+    for i in 0..p.entry_args.len() {
+        if p.entry_args[i].storage != wanted { continue }
+        let global = p.entry_args[i].global
+        let pointer = p.s.add_raw(.GlobalVariable(global), bnaga.Span {})
+        let ty = p.s.b.m.globals[global.ix.to_u64()].ty
+        let binding = p.entry_args[i].binding
+        let name: Option<str> = .None
+        if p.entry_args[i].name is .Some(n) { name = .Some(n.clone()) }
+        walk_interface(mut p, mut out, name, mut binding, pointer, ty, 0)?
+    }
+}
+
+/// Turns the module context's function into the entry point, with a call to `function` in it.
+priv fn add_entry_point(mut p: Front, function: bnaga.FnId) fails { Error } {
+    let initializers = p.s.drain(p.frame.body_base)
+    let inputs = Interface { input: true }
+    walk_globals(mut p, mut inputs)?
+    p.s.restore(initializers)
+    push_stmt(mut p, .Call { function, arguments: bnaga.Run {}, result: .None }, bnaga.Span {})
+    let outputs = Interface { input: false }
+    walk_globals(mut p, mut outputs)?
+    let value: Option<bnaga.ExprId> = .None
+    let result: Option<bnaga.FunctionResult> = .None
+    if outputs.components.len() > 0 {
+        let Interface { members, components, span, .. } = outputs
+        let ty = insert_struct(mut p, .None, move members, span.to_u32(), bnaga.Span {})
+        let start = p.s.b.f.exprs.items.len().to_u32()
+        let run = p.s.b.f.exprs.list(components)
+        let composed = p.s.add_raw(.Compose { ty, components: run }, bnaga.Span {})
+        push_stmt(mut p, .Emit { start, end: start + 1 }, bnaga.Span {})
+        value = .Some(composed)
+        result = .Some(bnaga.FunctionResult { ty, binding: .None })
+    }
+    push_stmt(mut p, .Return { value }, bnaga.Span {})
+    let root = p.s.close(p.frame.body_base)
+    let built = std.mem.replace(mut p.s.b.f, bnaga.Function {})
+    built.body.root = root
+    built.arguments = inputs.arguments
+    built.result = result
+    built.locals = built.locals
+    let force: Option<bnaga.EarlyDepthTest> = if p.meta.early_fragment_tests { .Some(.Force) } else { .None }
+    let size = bnaga.WorkgroupSize { x: p.meta.workgroup_size_x, y: p.meta.workgroup_size_y, z: p.meta.workgroup_size_z }
+    built.locals = []
+    built.named = []
+    p.s.b.m.entry_points.push(bnaga.EntryPoint {
+        name: "main", stage: p.meta.stage, early_depth_test: force, workgroup_size: size, workgroup_overrides: .None,
+        function: built, mesh_info: .None, task_payload: .None, incoming_ray_payload: .None,
+    })
+}

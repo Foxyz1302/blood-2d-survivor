@@ -1,0 +1,311 @@
+/// Render pipelines.
+namespace bgpu_core
+
+/// What the attachments of a pass must be for a pipeline or a bundle.
+@derive(Copy, Eq) struct PassContext {
+    colors: [Option<bgpu_types.TextureFormat>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+    color_count: u32 = 0
+    depth_stencil: Option<bgpu_types.TextureFormat> = .None
+    sample_count: u32 = 0
+    multiview_mask: u32 = 0
+}
+
+/// `PipelineFlags` bits: what a pipeline needs to be set, and what it writes.
+@derive(Copy) struct PipelineFlags {}
+const PipelineFlags.BLEND_CONSTANT: u32 = 1
+const PipelineFlags.STENCIL_REFERENCE: u32 = 2
+const PipelineFlags.WRITES_DEPTH: u32 = 4
+const PipelineFlags.WRITES_STENCIL: u32 = 8
+
+struct RenderPipeline {
+    raw: bgpu_hal.RenderPipeline = bgpu_hal.RenderPipeline {}
+    /// The pipeline layout, which is held.
+    layout: u32 = 0
+    flags: u32 = 0
+    /// The immediates that must be set.
+    immediates: ImmediateSlots = ImmediateSlots {}
+    topology: bgpu_types.PrimitiveTopology = .TriangleList
+    strip_index_format: Option<bgpu_types.IndexFormat> = .None
+    is_mesh: bool = false
+    has_task_shader: bool = false
+    pass: PassContext = PassContext {}
+    /// A bit for each slot of `vertex_steps` that it has.
+    vertex_needs: u32 = 0
+    /// The last pass whose attachments it was found to fit.
+    fits_in: u64 = 0
+    /// By slot.
+    vertex_steps: Vec<Option<VertexStep>> = []
+    /// For each group, the least sizes of the buffers whose layout says none.
+    late_sizes: Vec<Vec<u64>> = []
+    label: str = ""
+    /// The shader modules, which are held.
+    modules: Vec<u32> = []
+}
+
+fn State.render_pipeline_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .RenderPipeline, label: s.render_pipelines.items[i.to_u64()].label.clone() } }
+
+/// Makes a pipeline. The shaders are checked and compiled on this thread, which can take long, and other threads can use the
+/// device meanwhile, also to make pipelines.
+pub fn Device.create_render_pipeline(d: Device, desc: RenderPipelineDescriptor) -> RenderPipelineId needs { bgpu_hal.Gpu, std.Log } {
+    let c = StageCompiler {}
+    let fixed = FixedState {}
+    let (m, checked) = d.prepare_render(desc, mut c, mut fixed)
+    let made: Result<MadeRenderPipeline<bgpu_hal.RenderPipeline>, CreatePipelineError> = try {
+        (move checked)?
+        let built = std.sync.Shared.with(m.hal, |hal: bgpu_hal.Device| -> Result<MadeRenderPipeline<bgpu_hal.RenderPipeline>, CreatePipelineError> {
+            try d.build_render_pipeline(hal, m, mut c, desc, fixed,
+                |device: bgpu_hal.Device, x: bgpu_hal.RenderPipelineDescriptor| -> Result<bgpu_hal.RenderPipeline, bgpu_hal.PipelineError> { try device.create_render_pipeline(x) })
+        })
+        (move built)?
+    }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> RenderPipelineId {
+        c.finish(l.gear[0])
+        let is_made = made is .Ok
+        let i = l.state[0].add_render_pipeline(m, move made, fixed, desc)
+        if l.state[0].trace.is_on { l.state[0].trace_render_pipeline(i, desc) }
+        m.finish(mut l.state[0], mut l.gear[0], is_made)
+        RenderPipelineId { at: l.state[0].render_pipelines.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+/// Both creation and MSL export validate the same stages and settle the same layout.
+priv fn Device.prepare_render(d: Device, desc: RenderPipelineDescriptor, mut c: StageCompiler, mut fixed: FixedState) -> (Making, Result<(), CreatePipelineError>) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> (Making, Result<(), CreatePipelineError>) {
+        let m = Making.new(l.state[0], l.gear[0])
+        let checked = try start_render_pipeline(mut l.state[0], l.gear[0], mut m, mut c, mut fixed, desc)
+        (move m, move checked)
+    })
+}
+
+pub fn Device.render_msl(d: Device, desc: RenderPipelineDescriptor) -> Vec<bgpu_hal.MetalSource> needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let c = StageCompiler {}
+    let fixed = FixedState {}
+    let (m, checked) = d.prepare_render(desc, mut c, mut fixed)
+    let made: Result<MadeRenderPipeline<Vec<bgpu_hal.MetalSource>>, CreatePipelineError> = try {
+        (move checked)?
+        let built = std.sync.Shared.with(m.hal, |hal: bgpu_hal.Device| -> Result<MadeRenderPipeline<Vec<bgpu_hal.MetalSource>>, CreatePipelineError> {
+            try d.build_render_pipeline(hal, m, mut c, desc, fixed,
+                |device: bgpu_hal.Device, x: bgpu_hal.RenderPipelineDescriptor| -> Result<Vec<bgpu_hal.MetalSource>, bgpu_hal.PipelineError> { try device.render_msl(x) })
+        })
+        (move built)?
+    }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        c.finish(l.gear[0])
+        if made is .Ok(x) { release(mut l.state[0], mut l.gear[0], .PipelineLayout, x.settled.layout) }
+        m.finish(mut l.state[0], mut l.gear[0], false)
+    })
+    let MadeRenderPipeline { raw, .. } = (move made)?
+    raw
+}
+
+/// What the hal made, and what is known of it. The layout is held.
+priv struct MadeRenderPipeline<T> { raw: T, settled: Settled, is_mesh: bool, has_task_shader: bool }
+
+priv fn State.add_render_pipeline(mut s: State, m: Making, move made: Result<MadeRenderPipeline<bgpu_hal.RenderPipeline>, CreatePipelineError>, fixed: FixedState, desc: RenderPipelineDescriptor) -> u32 {
+    let p = match move made {
+        .Ok(p) => move p,
+        .Err(e) => {
+            s.handle_error(ErrorSource.CreatePipeline(move e), desc.label, "Device::create_render_pipeline")
+            return s.render_pipelines.insert(RenderPipeline { label: desc.label.to_owned() }, false)
+        }
+    }
+    let MadeRenderPipeline { raw, settled, is_mesh, has_task_shader } = move p
+    let vertex_needs: u32 = 0
+    for k in 0..fixed.vertex_steps.len() { if fixed.vertex_steps[k].is_some() { vertex_needs = vertex_needs | 1u32 << k.to_u32() } }
+    let i = s.render_pipelines.insert(RenderPipeline {
+        raw, layout: settled.layout, flags: flags_of(desc, fixed.targets), immediates: settled.immediates, topology: desc.primitive.topology,
+        strip_index_format: desc.primitive.strip_index_format, is_mesh, has_task_shader, pass: pass_context(desc, fixed.targets), vertex_needs, vertex_steps: fixed.vertex_steps.clone(),
+        late_sizes: settled.late_sizes.clone(), label: desc.label.to_owned(), modules: m.modules.clone(),
+    }, true)
+    if m.layout.is_none() { s.mark_exclusive(settled.layout, .Render(s.render_pipelines.weak(i))) }
+    i
+}
+
+/// What the state of a pipeline comes to before its shaders are looked at.
+struct FixedState {
+    vertex_steps: Vec<Option<VertexStep>> = []
+    targets: Vec<Option<bgpu_types.ColorTargetState>> = []
+    dual_source_blending: bool = false
+    has_depth: bool = false
+}
+
+priv fn check_fixed_state(s: State, desc: RenderPipelineDescriptor, mut io: StageIo) -> FixedState needs { bgpu_hal.Gpu } fails { CreatePipelineError } {
+    let out = FixedState {}
+    if desc.fragment is .Some(f) { out.targets = f.targets.to_vec() }
+    let samples = desc.multisample.count
+    try { check_color_attachment_count(out.targets.len(), s.facts.limits.max_color_attachments)? } catch { e => fail CreatePipelineError.Render(.ColorAttachment(e)) }
+    check_independent_blend(s, out.targets)?
+    if desc.vertex is .Vertex(v) { out.vertex_steps = check_vertex_buffers(s, v.buffers, mut io)? }
+    check_primitive(s, desc.primitive)?
+    let asked = check_targets(s, out.targets, samples)?
+    out.dual_source_blending = asked.dual_source_blending
+    if desc.depth_stencil is .Some(d) { out.has_depth = check_depth_stencil(s, d, desc.primitive.topology, samples)? }
+    if !asked.is_specified && desc.depth_stencil.is_none() { fail CreatePipelineError.Render(.NoTargetSpecified) }
+    out
+}
+
+/// Checks all but the shaders, and finds what the pipeline is made of.
+priv fn start_render_pipeline(mut s: State, g: Gear, mut m: Making, mut c: StageCompiler, mut fixed: FixedState, desc: RenderPipelineDescriptor) needs { bgpu_hal.Gpu } fails { CreatePipelineError } {
+    if !s.valid { fail CreatePipelineError.Device(.Lost) }
+    fixed = check_fixed_state(s, desc, mut c.io)?
+    m.take_layout(mut s, g, desc.layout)?
+    if m.layout is .Some(i) { s.check_layout(i)? }
+    let samples = desc.multisample.count
+    if samples == 0 || samples > 32 || samples & (samples - 1) != 0 { fail CreatePipelineError.Render(.InvalidSampleCount(samples)) }
+    c.resources = s.pipeline_resources(m.layout)
+    c.topology = .Some(desc.primitive.topology)
+    match desc.vertex {
+        .Vertex(v) => m.take_stage(mut s, g, .Vertex, v.stage.module),
+        .Mesh { task, mesh } => {
+            s.require(bgpu_types.Features.EXPERIMENTAL_MESH_SHADER)?
+            if task is .Some(t) { m.take_stage(mut s, g, .Task, t.module) }
+            m.take_stage(mut s, g, .Mesh, mesh.module)
+        }
+    }
+    if desc.fragment is .Some(f) { m.take_stage(mut s, g, .Fragment, f.stage.module) }
+    m.take_cache(mut s, g, desc.cache)
+}
+
+/// The stages there are, and which each is.
+struct RenderStages { all: Vec<CompiledStage> = [], vertex: Option<u64> = .None, task: Option<u64> = .None, mesh: Option<u64> = .None, fragment: Option<u64> = .None }
+
+fn RenderStages.add(mut s: RenderStages, move c: CompiledStage) -> Option<u64> {
+    s.all.push(move c)
+    .Some(s.all.len() - 1)
+}
+
+priv fn RenderStages.to_hal(s: RenderStages, i: Option<u64>) -> Option<bgpu_hal.ProgrammableStage> from { s } {
+    let .Some(k) = i else { return .None }
+    .Some(s.all[k].to_hal())
+}
+
+priv fn Device.compile_render_stages(d: Device, hal: bgpu_hal.Device, m: Making, mut c: StageCompiler, desc: RenderPipelineDescriptor, fixed: FixedState) -> RenderStages needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let out = RenderStages {}
+    match desc.vertex {
+        .Vertex(v) => {
+            let compare: Option<bgpu_types.CompareFunction> = .None
+            if desc.depth_stencil is .Some(x) { compare = x.depth_compare }
+            out.vertex = out.add(d.compile_stage(hal, m, mut c, v.stage, .Vertex { topology: desc.primitive.topology }, compare)?)
+        }
+        .Mesh { task, mesh } => {
+            if task is .Some(t) { out.task = out.add(d.compile_stage(hal, m, mut c, t, .Task, .None)?) }
+            out.mesh = out.add(d.compile_stage(hal, m, mut c, mesh, .Mesh, .None)?)
+        }
+    }
+    let .Some(f) = desc.fragment else { return out }
+    let kind = StageKind.Fragment { dual_source_blending: fixed.dual_source_blending, has_depth_attachment: fixed.has_depth }
+    out.fragment = out.add(d.compile_stage(hal, m, mut c, f.stage, kind, .None)?)
+    // Nothing is known of a stage that is passed through.
+    if c.validated & bgpu_types.ShaderStages.FRAGMENT != 0 {
+        try { check_color_targets(f.targets, c.io)? } catch { e => fail CreatePipelineError.Render(.ColorState(e.target.to_u8(), e.error)) }
+    }
+    out
+}
+
+/// Compiles the shaders and makes the pipeline. The device is only locked in between, to settle the layout.
+priv fn Device.build_render_pipeline<T>(d: Device, hal: bgpu_hal.Device, m: Making, mut c: StageCompiler, desc: RenderPipelineDescriptor, fixed: FixedState, f: |bgpu_hal.Device, bgpu_hal.RenderPipelineDescriptor| -> Result<T, bgpu_hal.PipelineError>) -> MadeRenderPipeline<T> needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let stages = d.compile_render_stages(hal, m, mut c, desc, fixed)?
+    let settled = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Settled {
+        let out = settle(mut l.state[0], mut l.gear[0], m, mut c)?
+        try {
+            l.state[0].check_with_layout(desc, out.layout, out.minimum)?
+            let _ = m.good_cache()?
+        } catch { e => {
+            release(mut l.state[0], mut l.gear[0], .PipelineLayout, out.layout)
+            fail e
+        } }
+        out
+    })
+    let raw = try { make_raw(hal, m, desc, fixed.targets, settled.raw, stages, f)? } catch { e => fail d.pipeline_failed(settled.layout, e, desc.label) }
+    MadeRenderPipeline { raw, settled: move settled, is_mesh: stages.mesh.is_some(), has_task_shader: stages.task.is_some() }
+}
+
+/// What can only be checked with the layout, which may have just been derived.
+priv fn State.check_with_layout(s: State, desc: RenderPipelineDescriptor, layout: u32, r: PipelineResources) fails { CreatePipelineError } {
+    let limits = s.facts.limits
+    if desc.vertex is .Vertex(v) {
+        let buffers = v.buffers.len().to_u32()
+        let given = s.pipeline_layouts.items[layout.to_u64()].group_count + buffers
+        if given > limits.max_bind_groups_plus_vertex_buffers {
+            fail CreatePipelineError.Render(.TooManyBindGroupsPlusVertexBuffers { given, limit: limits.max_bind_groups_plus_vertex_buffers })
+        }
+        let in_stage = s.pipeline_layouts.items[layout.to_u64()].in_vertex_stage + buffers
+        let limit = limits.max_buffers_and_acceleration_structures_per_shader_stage
+        if in_stage > limit && s.facts.flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE == 0 {
+            fail CreatePipelineError.Render(.TooManyBuffersAndAccelerationStructuresInVertexStage { given: in_stage, limit })
+        }
+    }
+    if desc.multiview_mask is .Some(mask) && mask != 0 {
+        s.require(bgpu_types.Features.MULTIVIEW)?
+        // Only the first layers, without a gap.
+        if mask & mask.wrapping_add(1) != 0 { s.require(bgpu_types.Features.SELECTIVE_MULTIVIEW)? }
+    }
+    if s.facts.downlevel & bgpu_types.DownlevelFlags.BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED == 0 {
+        for m in r.minimum_binding_sizes {
+            if m.size % 16 != 0 { fail CreatePipelineError.Render(.UnalignedShader { group: m.bind.group, binding: m.bind.binding, size: m.size }) }
+        }
+    }
+}
+
+priv fn make_raw<T>(hal: bgpu_hal.Device, m: Making, desc: RenderPipelineDescriptor, targets: [Option<bgpu_types.ColorTargetState>], layout: bgpu_hal.PipelineLayout, stages: RenderStages, f: |bgpu_hal.Device, bgpu_hal.RenderPipelineDescriptor| -> Result<T, bgpu_hal.PipelineError>) -> T fails { bgpu_hal.PipelineError } {
+    let buffers: Vec<Option<bgpu_hal.VertexBufferLayout>> = []
+    if desc.vertex is .Vertex(v) {
+        for i in 0..v.buffers.len() {
+            buffers.push(if v.buffers[i] is .Some(b) && !b.attributes.is_empty() {
+                .Some(bgpu_hal.VertexBufferLayout { array_stride: b.array_stride, step_mode: b.step_mode, attributes: b.attributes })
+            } else {
+                .None
+            })
+        }
+    }
+    let processor = if stages.to_hal(stages.vertex) is .Some(vertex_stage) {
+        bgpu_hal.VertexProcessor.Standard { vertex_buffers: buffers, vertex_stage }
+    } else {
+        let .Some(mesh_stage) = stages.to_hal(stages.mesh) else { fail bgpu_hal.PipelineError.Linkage { stages: bgpu_types.ShaderStages.MESH, why: "There is no stage" } }
+        bgpu_hal.VertexProcessor.Mesh { task_stage: stages.to_hal(stages.task), mesh_stage }
+    }
+    let hal_desc = bgpu_hal.RenderPipelineDescriptor {
+        label: hal_label(m.flags, desc.label), layout, vertex_processor: processor,
+        primitive: desc.primitive, depth_stencil: desc.depth_stencil, multisample: desc.multisample,
+        fragment_stage: stages.to_hal(stages.fragment), color_targets: targets, multiview_mask: view_mask(desc), cache: m.raw_cache,
+        add_to_cache: desc.add_to_cache, fail_on_binary_archive_miss: desc.fail_on_binary_archive_miss, support_indirect_command_buffers: desc.support_indirect_command_buffers,
+    }
+    let result = f(hal, hal_desc)
+    (move result)?
+}
+
+priv fn view_mask(d: RenderPipelineDescriptor) -> Option<u32> { if d.multiview_mask == .Some(0) { .None } else { d.multiview_mask } }
+
+priv fn pass_context(d: RenderPipelineDescriptor, targets: [Option<bgpu_types.ColorTargetState>]) -> PassContext {
+    let out = PassContext { color_count: targets.len().to_u32(), sample_count: d.multisample.count, multiview_mask: view_mask(d) ?? 0 }
+    for i in 0..targets.len() { if targets[i] is .Some(t) { out.colors[i] = .Some(t.format) } }
+    if d.depth_stencil is .Some(x) { out.depth_stencil = .Some(x.format) }
+    out
+}
+
+priv fn flags_of(d: RenderPipelineDescriptor, targets: [Option<bgpu_types.ColorTargetState>]) -> u32 {
+    let out: u32 = 0
+    for i in 0..targets.len() {
+        let .Some(t) = targets[i] else { continue }
+        if t.blend is .Some(b) && (b.color.uses_constant() || b.alpha.uses_constant()) { out = out | PipelineFlags.BLEND_CONSTANT }
+    }
+    if d.depth_stencil is .Some(x) {
+        if x.stencil.is_enabled() && x.stencil.needs_ref_value() { out = out | PipelineFlags.STENCIL_REFERENCE }
+        if !x.is_depth_read_only() { out = out | PipelineFlags.WRITES_DEPTH }
+        if !x.is_stencil_read_only(d.primitive.cull_mode) { out = out | PipelineFlags.WRITES_STENCIL }
+    }
+    out
+}
+
+fn State.render_pipeline_at(s: State, id: RenderPipelineId) -> Option<u32> { s.render_pipelines.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_render_pipeline(d: Device, id: RenderPipelineId) needs { bgpu_hal.Gpu } { d.drop_resource(.RenderPipeline, id.at) }
+
+fn free_render_pipeline(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.render_pipelines.is_valid(i)
+    let p = s.render_pipelines.remove(i, RenderPipeline {})
+    if !was_valid { return }
+    g.hal.destroy_render_pipeline(p.raw)
+    release(mut s, mut g, .PipelineLayout, p.layout)
+    for m in p.modules { release(mut s, mut g, .ShaderModule, m) }
+}

@@ -1,0 +1,208 @@
+/// Instances: where adapters come from.
+namespace bgpu_core
+
+/// What an instance's handles share.
+pub linear struct InstanceState {
+    /// One for each API that could be reached.
+    pub backends: Vec<bgpu_hal.Instance>
+    /// `Backends` bits.
+    requested: u32
+    supported: u32
+    /// `InstanceFlags` bits.
+    flags: u32
+    /// What every surface is on, if it is known.
+    display: Option<bgpu_types.RawDisplayHandle>
+    /// Every device that is not closed yet, so that one can name another's resources in an error.
+    devices: Vec<DeviceEntry>
+}
+
+linear struct DeviceEntry { tag: u32, locked: std.sync.Shared<std.sync.Mutex<Locked>> }
+
+/// An entry to the graphics APIs of this machine. Close each handle; adapters and devices keep what they need.
+pub linear struct Instance { priv link: std.sync.Shared<std.sync.Mutex<InstanceState>> }
+
+/// APIs that cannot be reached are left out. If there are none, asking for an adapter fails and says why.
+pub fn Instance.new(name: str, desc: bgpu_types.InstanceDescriptor) -> Instance needs { bgpu_hal.Gpu, std.Log } {
+    let b = InstanceBuilder.new(name, desc)
+    let all = bgpu_hal.backends()
+    for i in 0..all.len() { b.try_add(all[i]) }
+    b.build()
+}
+
+/// Another handle to the same instance.
+pub fn Instance.share(i: Instance) -> Instance { Instance { link: i.link.share() } }
+
+pub fn Instance.close(move i: Instance) needs { bgpu_hal.Gpu, std.Log } {
+    let Instance { link } = move i
+    close_instance(move link)
+}
+
+fn close_instance(move link: std.sync.Shared<std.sync.Mutex<InstanceState>>) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.release_mutex_with(move link, |move s: InstanceState| {
+        let InstanceState { backends, devices, .. } = move s
+        // Each device has a handle to the instance, so there are none left.
+        devices.drain_with(|move d: DeviceEntry| { let DeviceEntry { locked, .. } = move d; drop_locked(move locked) })
+        for b in move backends { bgpu_hal.Instance.close(move b) }
+    })
+}
+
+/// `InstanceFlags` bits.
+pub fn Instance.flags(i: Instance) -> u32 { std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> u32 { s.flags }) }
+
+/// The adapters of `backends` (`Backends` bits), in no order of preference.
+pub fn Instance.enumerate_adapters(i: Instance, backends: u32, apply_limit_buckets: bool) -> Vec<Adapter> needs { bgpu_hal.Gpu, std.Log } {
+    try { i.request_adapters(AdapterRequest { apply_limit_buckets }, backends)? } catch { bgpu_types.RequestAdapterError.NotFound { .. } | bgpu_types.RequestAdapterError.EnvNotSet => Vec.new_linear() }
+}
+
+/// What an adapter must be like.
+@derive(Copy) pub struct AdapterRequest {
+    pub power_preference: bgpu_types.PowerPreference = bgpu_types.PowerPreference.None
+    pub force_fallback_adapter: bool = false
+    pub apply_limit_buckets: bool = false
+    /// Only those that can show something on it.
+    pub compatible_surface: Option<view Surface> = .None
+    pub options: bgpu_hal.AdapterOptions = bgpu_hal.AdapterOptions {}
+}
+
+/// The adapters that will do, the best one first. There is at least one.
+pub fn Instance.request_adapters(i: Instance, request: AdapterRequest, backends: u32) -> Vec<Adapter> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_types.RequestAdapterError } {
+    let found = i.find_adapters(request, backends)?
+    let out: Vec<Adapter> = Vec.new_linear()
+    for exposed in move found {
+        out.push_linear(move Adapter { exposed: move exposed, instance: i.link.share(), consumed: std.sync.Atomic.new(false) })
+    }
+    out
+}
+
+/// The best adapter that will do.
+pub fn Instance.request_adapter(i: Instance, request: AdapterRequest, backends: u32) -> Adapter needs { bgpu_hal.Gpu, std.Log } fails { bgpu_types.RequestAdapterError } {
+    let found = i.find_adapters(request, backends)?
+    found.truncate(1)
+    let .Some(first) = found.try_pop() else {
+        // `find_adapters` fails when there are none.
+        assert false
+        fail bgpu_types.RequestAdapterError.EnvNotSet
+    }
+    Adapter { exposed: move first, instance: i.link.share(), consumed: std.sync.Atomic.new(false) }
+}
+
+priv fn Instance.find_adapters(i: Instance, request: AdapterRequest, backends: u32) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_types.RequestAdapterError } {
+    let .Some(surface) = request.compatible_surface else {
+        return std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> Vec<bgpu_hal.ExposedAdapter> { s.find_adapters(request, .None, backends)? })
+    }
+    std.sync.Shared.with_mutex(surface.locked, |mut x: SurfaceState| -> Vec<bgpu_hal.ExposedAdapter> {
+        std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> Vec<bgpu_hal.ExposedAdapter> { s.find_adapters(request, .Some(x), backends)? })
+    })
+}
+
+fn InstanceState.find_adapters(s: InstanceState, request: AdapterRequest, surface: Option<view SurfaceState>, backends: u32) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_types.RequestAdapterError } {
+    let active: u32 = 0
+    let no_fallback: u32 = 0
+    let no_adapter: u32 = 0
+    let no_surface: u32 = 0
+    let found: Vec<bgpu_hal.ExposedAdapter> = []
+    for i in 0..s.backends.len() {
+        let bit = bgpu_types.Backends.from_backend(s.backends[i].backend().to_types())
+        active = active | bit
+        if backends & bit == 0 { continue }
+        let exposed = s.backends[i].enumerate_adapters(.None, request.options)
+        if exposed.is_empty() {
+            no_adapter = no_adapter | bit
+            continue
+        }
+        let kept: u64 = 0
+        for a in move exposed {
+            if request.force_fallback_adapter && a.info.device_type != bgpu_types.DeviceType.Cpu { continue }
+            kept += 1
+            if surface is .Some(x) && !x.is_supported(a.adapter) {
+                no_surface = no_surface | bit
+                continue
+            }
+            if needs_indirect_validation(a.info.backend, s.flags) { adjust_limits_for_indirect_validation(mut a.capabilities.limits) }
+            filter_features_and_limits(mut a.features, mut a.capabilities.limits, s.flags)
+            if !adapter_allowed(a, s.flags) { continue }
+            if request.apply_limit_buckets && !apply_limit_buckets(mut a.capabilities.limits, mut a.info, mut a.features) { continue }
+            found.push(move a)
+        }
+        if kept == 0 { no_fallback = no_fallback | bit }
+    }
+    if found.is_empty() {
+        fail bgpu_types.RequestAdapterError.NotFound {
+            active_backends: active,
+            requested_backends: s.requested,
+            supported_backends: s.supported,
+            no_fallback_backends: no_fallback,
+            no_adapter_backends: no_adapter,
+            incompatible_surface_backends: no_surface,
+        }
+    }
+    match request.power_preference {
+        .None => (),
+        .LowPower => sort_by_rank(mut found, true),
+        .HighPerformance => sort_by_rank(mut found, false),
+    }
+    found
+}
+
+/// Keeps the order of those with the same rank.
+priv fn sort_by_rank(mut found: Vec<bgpu_hal.ExposedAdapter>, prefer_integrated: bool) {
+    for i in 1..found.len() {
+        let at = i
+        while at > 0 && rank(found[at].info.device_type, prefer_integrated) < rank(found[at - 1].info.device_type, prefer_integrated) {
+            found.swap(at, at - 1)
+            at -= 1
+        }
+    }
+}
+
+priv fn rank(t: bgpu_types.DeviceType, prefer_integrated: bool) -> u8 {
+    match t {
+        .DiscreteGpu => if prefer_integrated { 2 } else { 1 },
+        .IntegratedGpu => if prefer_integrated { 1 } else { 2 },
+        .Other => 3,
+        .VirtualGpu => 4,
+        .Cpu => 5,
+    }
+}
+
+/// D3D12 uses the validation shaders to pack root constants even for trusted arguments.
+/// Draws need first_vertex (or base_vertex) and first_instance. dispatch_workgroups_indirect
+/// needs a copy of the three group counts for @builtin(num_workgroups).
+fn needs_indirect_validation(backend: bgpu_types.Backend, flags: u32) -> bool {
+    backend is .Dx12 || flags & bgpu_types.InstanceFlags.VALIDATION_INDIRECT_CALL != 0
+}
+
+/// The shader that checks indirect calls counts in `u32`.
+priv fn adjust_limits_for_indirect_validation(mut limits: bgpu_types.Limits) {
+    let most = u32.MAX.to_u64()
+    limits.max_buffer_size = std.num.min(limits.max_buffer_size, most)
+    limits.max_uniform_buffer_binding_size = std.num.min(limits.max_uniform_buffer_binding_size, most)
+    let words = most & ~(bgpu_types.STORAGE_BINDING_SIZE_ALIGNMENT.to_u64() - 1)
+    limits.max_storage_buffer_binding_size = std.num.min(limits.max_storage_buffer_binding_size, words)
+}
+
+/// Features that are allowed even where only WebGPU's are.
+const EXEMPT_FEATURES: bgpu_types.Features = bgpu_types.Features.EXTERNAL_TEXTURE.union(bgpu_types.Features.TEXTURE_FORMAT_NV12)
+    .union(bgpu_types.Features.TEXTURE_FORMAT_P010).union(bgpu_types.Features.TEXTURE_FORMAT_16BIT_NORM)
+
+/// Leaves only what WebGPU has, if the instance must comply with it.
+fn filter_features_and_limits(mut features: bgpu_types.Features, mut limits: bgpu_types.Limits, flags: u32) {
+    if flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE == 0 { return }
+    features = features.intersection(bgpu_types.Features.all_webgpu_mask().union(EXEMPT_FEATURES))
+    limits.zero_native_only()
+}
+
+priv fn adapter_allowed(a: bgpu_hal.ExposedAdapter, flags: u32) -> bool needs { std.Log } {
+    let limits = a.capabilities.limits
+    if !is_power_of_two(limits.min_uniform_buffer_offset_alignment) {
+        std.Log.error("Adapter ${a.info.name} min_uniform_buffer_offset_alignment limit is not a power of 2: ${limits.min_uniform_buffer_offset_alignment}")
+        return false
+    }
+    if !is_power_of_two(limits.min_storage_buffer_offset_alignment) {
+        std.Log.error("Adapter ${a.info.name} min_storage_buffer_offset_alignment limit is not a power of 2: ${limits.min_storage_buffer_offset_alignment}")
+        return false
+    }
+    flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE == 0 || a.features.contains(bgpu_types.Features.CORE_FEATURES_AND_LIMITS)
+}
+
+fn is_power_of_two(n: u32) -> bool { n != 0 && n & (n - 1) == 0 }

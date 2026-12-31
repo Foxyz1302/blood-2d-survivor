@@ -1,0 +1,107 @@
+/// Finding out how far the GPU has come.
+namespace bgpu_core
+
+pub enum WaitIdleError {
+    Device(DeviceError),
+    WrongSubmissionIndex { requested: u64, successful: u64 },
+    Timeout,
+}
+
+pub fn WaitIdleError.text(e: WaitIdleError) -> str {
+    match e {
+        .Device(d) => d.text(),
+        .WrongSubmissionIndex { requested, successful } => "Tried to wait using a submission index ($requested) that has not been returned by a successful submission (last successful submission: $successful)",
+        .Timeout => "Timed out trying to wait for the given submission index.",
+    }
+}
+
+/// How long the hal waits for the GPU at once. The device is not locked meanwhile, but OpenGL's context is, and in between
+/// other threads get their turn.
+priv const WAIT_SLICE_NS: u64 = 1000000
+
+/// Lets go of what the GPU has finished with and does what waited for that, such as mapping buffers. `Wait` first waits for
+/// a submission, or for the last one.
+pub fn Device.poll(d: Device, how: bgpu_types.PollType<u64>) -> bgpu_types.PollStatus needs { bgpu_hal.Gpu, std.Log } fails { WaitIdleError } {
+    poll_locked(d.link.locked, how)?
+}
+
+fn poll_locked(locked: std.sync.Shared<std.sync.Mutex<Locked>>, how: bgpu_types.PollType<u64>) -> bgpu_types.PollStatus needs { bgpu_hal.Gpu, std.Log } fails { WaitIdleError } {
+    let target: Option<u64> = .None
+    let reached = false
+    if how is .Wait { submission_index, timeout } {
+        let (index, fence, hal) = std.sync.Shared.with_mutex(locked, |mut l: Locked| -> (u64, bgpu_hal.Fence, std.sync.Shared<bgpu_hal.Device>) {
+            let last = l.state[0].last_submission
+            let index = submission_index ?? last
+            if index > last { fail WaitIdleError.WrongSubmissionIndex { requested: index, successful: last } }
+            (index, l.state[0].fence, l.gear[0].unlocked.share())
+        })
+        target = .Some(index)
+        let left = if timeout is .Some(t) { t.ns.to_u64() } else { u64.MAX }
+        let waited = std.sync.Shared.with(hal, |h: bgpu_hal.Device| -> Result<bool, bgpu_hal.DeviceError> { try wait_for(h, fence, index, left) })
+        close_unlocked(move hal)
+        reached = try { (move waited)? } catch { e => fail WaitIdleError.Device(std.sync.Shared.with_mutex(locked, |mut l: Locked| -> DeviceError { l.state[0].hal_error(e) })) }
+    }
+    std.sync.Shared.with_mutex(locked, |mut l: Locked| -> bgpu_types.PollStatus {
+        let status = maintain(mut l.state[0], mut l.gear[0], target, reached)?
+        lose_if_oom(mut l.state[0], mut l.gear[0])
+        status
+    })
+}
+
+/// Whether submission `index` was done before `left` nanoseconds went by.
+priv fn wait_for(hal: bgpu_hal.Device, fence: bgpu_hal.Fence, index: u64, left: u64) -> bool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    // JSPI releases the browser thread while the promise is pending. No one needs the lock
+    // between one-millisecond slices, and WebAssembly may have no monotonic clock.
+    if std.os.target() is .Wasm && hal.backend() is .Web {
+        return hal.wait(fence, index, if left == u64.MAX { .None } else { .Some(std.time.nanos(left)) })?
+    }
+    let start = std.perf.now_ns()
+    loop {
+        let spent = std.perf.now_ns() - start
+        if hal.wait(fence, index, .Some(std.time.nanos(std.num.min(WAIT_SLICE_NS, left.saturating_sub(spent)))))? { return true }
+        if spent >= left { return false }
+    }
+}
+
+/// Everything that is due. `target` is what was waited for, and `reached` whether it was in time.
+fn maintain(mut s: State, mut g: Gear, target: Option<u64>, reached: bool) -> bgpu_types.PollStatus needs { bgpu_hal.Gpu, std.Log } fails { WaitIdleError } {
+    let done = try { g.hal.get_fence_value(s.fence)? } catch { e => fail WaitIdleError.Device(s.hal_error(e)) }
+    retire_submissions(mut s, mut g, done)
+    finish_mappings(mut s, mut g)
+    finish_compactions(mut s, mut g)
+    let is_empty = s.life.active.is_empty()
+    if !s.valid && is_empty { release_gpu_resources(mut s, mut g) }
+    if !s.valid && is_empty && s.lost is .None { s.lost = .Some(DeviceLost { reason: .Destroyed, message: "" }) }
+    let .Some(index) = target else { return if is_empty { .QueueEmpty } else { .Poll } }
+    if is_empty && reached { return .QueueEmpty }
+    if done >= index { .WaitSucceeded } else { fail WaitIdleError.Timeout }
+}
+
+/// Destroys what takes memory in a device that is no longer good.
+priv fn release_gpu_resources(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } {
+    for i in s.buffer_uses.indices() { discard_buffer(mut s, mut g, i) }
+    for i in s.texture_uses.indices() { discard_texture(mut s, mut g, i) }
+}
+
+/// Gives the device up if the GPU is so short of memory that it had better.
+fn lose_if_oom(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu, std.Log } {
+    try { g.hal.check_if_oom()? } catch { e => { let _ = s.hal_error(e) } }
+}
+
+/// Polls every device of the instance, and says whether none has work left.
+pub fn Instance.poll_all_devices(i: Instance, wait: bool) -> bool needs { bgpu_hal.Gpu, std.Log } {
+    let all = std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> Vec<DeviceEntry> {
+        let out: Vec<DeviceEntry> = Vec.new_linear()
+        for n in 0..s.devices.len_linear() { out.push_linear(move DeviceEntry { tag: s.devices[n].tag, locked: s.devices[n].locked.share() }) }
+        out
+    })
+    let all_empty = true
+    let how: bgpu_types.PollType<u64> = if wait { bgpu_types.PollType.wait_indefinitely() } else { .Poll }
+    all.drain_with(|move e: DeviceEntry| {
+        let status = try { poll_locked(e.locked, how)? } catch { WaitIdleError.Device(_) | WaitIdleError.WrongSubmissionIndex { .. } | WaitIdleError.Timeout => bgpu_types.PollStatus.Poll }
+        if status != bgpu_types.PollStatus.QueueEmpty { all_empty = false }
+        let DeviceEntry { locked, tag } = move e
+        release_device(move locked, tag, i.link)
+    })
+    all_empty
+}

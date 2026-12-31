@@ -1,0 +1,248 @@
+/// Which argument types a math function takes, and what it gives back:
+/// https://www.w3.org/TR/WGSL/#numeric-builtin-functions
+namespace bnaga
+
+/// What a call returns.
+@derive(Copy)
+priv enum Conclusion {
+    Value(TypeInner)
+    /// A struct that has to be declared before the call has a type.
+    Predeclared(PredeclaredType)
+}
+
+/// How a regular overload's result follows from its argument.
+@derive(Copy)
+priv enum Conclude { Argument, Scalar, Frexp, Modf, Fixed(TypeInner) }
+
+/// One overload. Only the first arguments count, as many as the function takes.
+@derive(Copy)
+priv struct Rule {
+    arguments: [TypeInner; 4]
+    conclusion: Conclusion
+}
+
+/// The overloads of a function that are still possible.
+@derive(Copy)
+priv struct Overloads {
+    arity: u32
+    /// Every argument has the same type: one of `shapes` made of one of `scalars`.
+    shapes: u32 = 0
+    scalars: u32 = 0
+    conclude: Conclude = .Argument
+    /// The function, if its overloads do not fit that mold. `rules` has a bit for each: see [[listed_rule]].
+    listed: Option<MathFunction> = .None
+    rules: u64 = 0
+}
+
+/// Scalars from the most to the least preferred; a set is a mask of positions here.
+priv const SCALARS: [Scalar; 12] = [ABSTRACT_INT, ABSTRACT_FLOAT, I32, I16, I64, U32, U16, U64, F32, F16, F64, BOOL]
+
+priv const S_FLOAT: u32 = 0b0111_0000_0010
+priv const S_CONCRETE_FLOAT: u32 = 0b0111_0000_0000
+priv const S_FLOAT_NOT_F64: u32 = 0b0011_0000_0010
+priv const S_NUMERIC: u32 = 0b0111_1111_1111
+priv const S_SIGNED: u32 = 0b0111_0001_1111
+priv const S_CONCRETE_INTEGER: u32 = 0b0000_1111_1100
+priv const S_I32: u32 = 0b0000_0000_0100
+priv const S_U32: u32 = 0b0000_0010_0000
+priv const S_F32: u32 = 0b0001_0000_0000
+
+/// Shapes: a scalar, then vectors of 2 to 4, then matrices by columns and rows.
+priv const P_SCALAR: u32 = 1
+priv const P_VEC2: u32 = 2
+priv const P_VEC3: u32 = 4
+priv const P_VEC4: u32 = 8
+priv const P_VECN: u32 = 14
+priv const P_ANY: u32 = 15
+priv const P_SQUARE: u32 = (1 << 4) | (1 << 8) | (1 << 12)
+
+priv const VEC2F: TypeInner = TypeInner.Vector { size: .Bi, scalar: F32 }
+priv const VEC4F: TypeInner = TypeInner.Vector { size: .Quad, scalar: F32 }
+priv const VEC4I: TypeInner = TypeInner.Vector { size: .Quad, scalar: I32 }
+priv const VEC4U: TypeInner = TypeInner.Vector { size: .Quad, scalar: U32 }
+
+priv const SIZES: [VectorSize; 3] = [.Bi, .Tri, .Quad]
+priv const FLOATS: [Scalar; 4] = [ABSTRACT_FLOAT, F32, F16, F64]
+priv const INTEGERS: [Scalar; 6] = [I32, U32, I16, U16, I64, U64]
+
+priv fn regular(arity: u32, shapes: u32, scalars: u32, conclude: Conclude) -> Overloads { Overloads { arity, shapes, scalars, conclude } }
+
+priv fn listed(f: MathFunction, arity: u32, count: u32) -> Overloads { Overloads { arity, listed: .Some(f), rules: (1u64 << count) - 1 } }
+
+/// The fourth argument, where there is one, is how many bits `insertBits` sets.
+priv fn rule(a: TypeInner, b: TypeInner, c: TypeInner, result: TypeInner) -> Rule {
+    Rule { arguments: [a, b, c, .Scalar(U32)], conclusion: .Value(result) }
+}
+
+/// `scalar` alone, or in a vector of `i` + 1.
+priv fn nth_size(i: u32, scalar: Scalar) -> TypeInner {
+    if i == 0 { .Scalar(scalar) } else { .Vector { size: SIZES[(i - 1).to_u64()], scalar } }
+}
+
+priv fn overloads_of(f: MathFunction) -> Overloads {
+    match f {
+        .Abs => regular(1, P_ANY, S_NUMERIC, .Argument)
+        .Sign => regular(1, P_ANY, S_SIGNED, .Argument)
+        .Min | .Max => regular(2, P_ANY, S_NUMERIC, .Argument)
+        .Clamp => regular(3, P_ANY, S_NUMERIC, .Argument)
+        .Saturate | .Ceil | .Floor | .Round | .Fract | .Trunc | .Sqrt | .InverseSqrt => regular(1, P_ANY, S_FLOAT, .Argument)
+        .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh
+            | .Radians | .Degrees | .Exp | .Exp2 | .Log | .Log2 => regular(1, P_ANY, S_FLOAT_NOT_F64, .Argument)
+        .Step => regular(2, P_ANY, S_FLOAT, .Argument)
+        .Atan2 | .Pow => regular(2, P_ANY, S_FLOAT_NOT_F64, .Argument)
+        .Fma | .SmoothStep => regular(3, P_ANY, S_FLOAT, .Argument)
+        .CountTrailingZeros | .CountLeadingZeros | .CountOneBits | .ReverseBits | .FirstTrailingBit | .FirstLeadingBit =>
+            regular(1, P_ANY, S_CONCRETE_INTEGER, .Argument)
+        .Pack4x8snorm | .Pack4x8unorm => regular(1, P_VEC4, S_F32, .Fixed(.Scalar(U32)))
+        .Pack2x16snorm | .Pack2x16unorm | .Pack2x16float => regular(1, P_VEC2, S_F32, .Fixed(.Scalar(U32)))
+        .Pack4xI8 | .Pack4xI8Clamp => regular(1, P_VEC4, S_I32, .Fixed(.Scalar(U32)))
+        .Pack4xU8 | .Pack4xU8Clamp => regular(1, P_VEC4, S_U32, .Fixed(.Scalar(U32)))
+        .Unpack4x8snorm | .Unpack4x8unorm => regular(1, P_SCALAR, S_U32, .Fixed(VEC4F))
+        .Unpack2x16snorm | .Unpack2x16unorm | .Unpack2x16float => regular(1, P_SCALAR, S_U32, .Fixed(VEC2F))
+        .Unpack4xI8 => regular(1, P_SCALAR, S_U32, .Fixed(VEC4I))
+        .Unpack4xU8 => regular(1, P_SCALAR, S_U32, .Fixed(VEC4U))
+        .Dot4I8Packed => regular(2, P_SCALAR, S_U32, .Fixed(.Scalar(I32)))
+        .Dot4U8Packed => regular(2, P_SCALAR, S_U32, .Fixed(.Scalar(U32)))
+        .Dot => regular(2, P_VECN, S_NUMERIC, .Scalar)
+        .Modf => regular(1, P_ANY, S_CONCRETE_FLOAT, .Modf)
+        .Frexp => regular(1, P_ANY, S_CONCRETE_FLOAT, .Frexp)
+        .Cross => regular(2, P_VEC3, S_FLOAT, .Argument)
+        .Distance => regular(2, P_ANY, S_CONCRETE_FLOAT, .Scalar)
+        .Length => regular(1, P_ANY, S_FLOAT, .Scalar)
+        .Normalize => regular(1, P_VECN, S_FLOAT, .Argument)
+        .FaceForward => regular(3, P_VECN, S_CONCRETE_FLOAT, .Argument)
+        .Reflect => regular(2, P_VECN, S_CONCRETE_FLOAT, .Argument)
+        .Inverse => regular(1, P_SQUARE, S_FLOAT, .Argument)
+        .Determinant => regular(1, P_SQUARE, S_FLOAT, .Scalar)
+        .QuantizeToF16 => regular(1, P_ANY, S_F32, .Argument)
+        .Ldexp => listed(f, 2, 12)
+        .Outer => listed(f, 2, 27)
+        .Refract => listed(f, 3, 9)
+        .Transpose => listed(f, 1, 36)
+        .ExtractBits => listed(f, 3, 24)
+        .InsertBits => listed(f, 4, 24)
+        .Mix => listed(f, 3, 32)
+    }
+}
+
+/// Overload `k` of a function whose arguments differ in type, from the most to the least preferred.
+priv fn listed_rule(f: MathFunction, k: u32) -> Rule {
+    let bits: TypeInner = .Scalar(U32)
+    match f {
+        .Ldexp => {
+            let t = nth_size(k % 4, FLOATS[(k / 4 + 1).to_u64()])
+            rule(t, nth_size(k % 4, I32), t, t)
+        }
+        .Outer => {
+            let columns = SIZES[(k / 9).to_u64()]
+            let rows = SIZES[(k / 3 % 3).to_u64()]
+            let scalar = FLOATS[(k % 3 + 1).to_u64()]
+            rule(.Vector { size: columns, scalar }, .Vector { size: rows, scalar }, bits, .Matrix { columns, rows, scalar })
+        }
+        .Refract => {
+            let scalar = FLOATS[(k % 3 + 1).to_u64()]
+            let v: TypeInner = .Vector { size: SIZES[(k / 3).to_u64()], scalar }
+            rule(v, v, .Scalar(scalar), v)
+        }
+        .Transpose => {
+            let a = SIZES[(k / 12).to_u64()]
+            let b = SIZES[(k / 4 % 3).to_u64()]
+            let scalar = FLOATS[(k % 4).to_u64()]
+            rule(.Matrix { columns: a, rows: b, scalar }, bits, bits, .Matrix { columns: b, rows: a, scalar })
+        }
+        .ExtractBits => {
+            let t = nth_size(k % 4, INTEGERS[(k / 4).to_u64()])
+            rule(t, bits, bits, t)
+        }
+        .InsertBits => {
+            let t = nth_size(k % 4, INTEGERS[(k / 4).to_u64()])
+            rule(t, t, bits, t)
+        }
+        // `mix`, whose last argument may be a scalar.
+        _ => {
+            let scalar = FLOATS[(k / 8).to_u64()]
+            let t = nth_size(k / 2 % 4, scalar)
+            rule(t, t, if k % 2 == 0 { t } else { .Scalar(scalar) }, t)
+        }
+    }
+}
+
+priv fn none_left(o: Overloads) -> bool { if o.listed.is_some() { o.rules == 0 } else { o.shapes == 0 || o.scalars == 0 } }
+
+/// Keeps the overloads whose argument `i` can be an `inner`.
+priv fn narrow(mut o: Overloads, i: u32, inner: TypeInner, t: Types) {
+    if i >= o.arity {
+        o.shapes = 0
+        o.rules = 0
+        return
+    }
+    if o.listed is .Some(f) {
+        let have = canonical(t, inner)
+        let left = o.rules
+        while left != 0 {
+            let k = left.trailing_zeros().to_u32()
+            left &= left - 1
+            let want = listed_rule(f, k).arguments[i.to_u64()]
+            if have != want && automatic_goal(t, inner, want).is_none() { o.rules &= ~(1u64 << k) }
+        }
+        return
+    }
+    o.shapes &= shape_bit(inner)
+    o.scalars &= if convertible_scalar(t, inner) is .Some(s) { convertible_set(s) } else { 0 }
+}
+
+/// The scalars a value made of `s` can turn into.
+priv fn convertible_set(s: Scalar) -> u32 {
+    if s.kind is .AbstractInt { return S_NUMERIC }
+    if s.kind is .AbstractFloat { return S_FLOAT }
+    for i in 0..SCALARS.len() {
+        if SCALARS[i] == s { return 1u32 << i.to_u32() }
+    }
+    0
+}
+
+priv fn shape_bit(i: TypeInner) -> u32 {
+    match i {
+        .Scalar(_) => P_SCALAR
+        .Vector { size, .. } => 1u32 << (size.count() - 1)
+        .Matrix { columns, rows, .. } => 1u32 << (4 + (columns.count() - 2) * 3 + (rows.count() - 2))
+        _ => 0
+    }
+}
+
+/// The type with the first of the shapes in `bits`, made of `scalar`.
+priv fn shape_type(bits: u32, scalar: Scalar) -> TypeInner {
+    let n = bits.trailing_zeros()
+    if n == 0 { return .Scalar(scalar) }
+    if n < 4 { return .Vector { size: VectorSize.from_count(n + 1), scalar } }
+    .Matrix { columns: VectorSize.from_count((n - 4) / 3 + 2), rows: VectorSize.from_count((n - 4) % 3 + 2), scalar }
+}
+
+/// The best of the remaining overloads.
+priv fn preferred(o: Overloads) -> Rule {
+    if o.listed is .Some(f) { return listed_rule(f, o.rules.trailing_zeros().to_u32()) }
+    let scalar = SCALARS[o.scalars.trailing_zeros().to_u64()]
+    let arg = shape_type(o.shapes, scalar)
+    let size: Option<VectorSize> = if arg is .Vector { size, .. } { .Some(size) } else { .None }
+    let conclusion: Conclusion = match o.conclude {
+        .Argument => .Value(arg)
+        .Scalar => .Value(.Scalar(scalar))
+        .Frexp => .Predeclared(.FrexpResult { size, scalar })
+        .Modf => .Predeclared(.ModfResult { size, scalar })
+        .Fixed(inner) => .Value(inner)
+    }
+    Rule { arguments: [arg; 4], conclusion }
+}
+
+/// The types argument `i` may have, for messages.
+priv fn allowed_types(o: Overloads, i: u32) -> Vec<TypeInner> {
+    if o.listed is .Some(f) { return [listed_rule(f, k).arguments[i.to_u64()] for k in 0..64u32 if (o.rules >> k) & 1 == 1] }
+    let out: Vec<TypeInner> = []
+    for shape in 0..13u32 {
+        if (o.shapes >> shape) & 1 == 0 { continue }
+        for k in 0..SCALARS.len() {
+            if (o.scalars >> k.to_u32()) & 1 == 1 { out.push(shape_type(1u32 << shape, SCALARS[k])) }
+        }
+    }
+    out
+}

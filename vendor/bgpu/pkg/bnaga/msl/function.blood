@@ -1,0 +1,117 @@
+/// Functions, and what they share with entry points.
+namespace bnaga.msl
+
+priv fn put_functions(mut w: Writer, c: Ctx) -> TranslationInfo fails { Error } {
+    let p = start_pulling(mut w, c)?
+    for i in 0..c.m.functions.len() {
+        let id = bnaga.FnId { ix: i.to_u32() }
+        put_function(mut w, Ctx { m: c.m, info: c.info, o: c.o, p: c.p, owner: .Function(id), f: c.m.functions[i], i: c.info.functions[i], trusting: c.trusting })?
+    }
+    let first: u64 = 0
+    let end = c.m.entry_points.len()
+    if c.p.entry_point is .Some(key) {
+        let found: Option<u64> = .None
+        for i in 0..end { if found.is_none() && c.m.entry_points[i].stage == key.stage && c.m.entry_points[i].name == key.name { found = .Some(i) } }
+        let .Some(i) = found else { fail .EntryPointNotFound(EntryPointKey { stage: key.stage, name: key.name.clone() }) }
+        first = i
+        end = i + 1
+    }
+    let made = TranslationInfo {}
+    for i in first..end {
+        let at = Ctx { m: c.m, info: c.info, o: c.o, p: c.p, owner: .Entry(i.to_u32()), f: c.m.entry_points[i].function, i: c.info.entry_points[i], trusting: c.trusting }
+        let name = put_entry_point(mut w, mut p, at, i)?
+        made.entry_point_names.push(name)
+    }
+    made
+}
+
+priv fn put_function(mut w: Writer, c: Ctx) fails { Error } {
+    w.out.push("\n")
+    put_helpers(mut w, c)?
+    if c.f.result is .Some(r) { put_type(mut w.out, w.names, c.m, r.ty)? } else { w.out.push("void") }
+    w.out.push(" ${w.names.of(c.owner).name}(\n")
+    let first = true
+    for i in 0..c.f.arguments.len() {
+        let ty = c.f.arguments[i].ty
+        let access: u32 = if c.m.types.inner(ty) is .Image { class: .Storage { access: a, .. }, .. } { a } else { 0 }
+        w.out.push(if first { "    " } else { ",\n    " })
+        first = false
+        put_type_with(mut w.out, w.names, c.m, ty, access)?
+        w.out.push(" ")
+        w.out.push(w.names.of(c.owner).arguments[i])
+    }
+    let sizes = false
+    for i in 0..c.i.global_uses.len() {
+        let uses = c.i.global_uses[i]
+        if uses == 0 { continue }
+        w.out.push(if first { "    " } else { ",\n    " })
+        first = false
+        put_variable_type(mut w.out, w.names, c.m, i, uses, true)?
+        w.out.push(" ")
+        w.out.push(w.names.globals[i])
+        if needs_size(c.m.types, c.m.globals[i].ty) { sizes = true }
+    }
+    if sizes { w.out.push(if first { "    constant _mslBufferSizes& _buffer_sizes" } else { ",\n    constant _mslBufferSizes& _buffer_sizes" }) }
+    w.out.push(if first && !sizes { ") {\n" } else { "\n) {\n" })
+    put_body(mut w, c)?
+    w.out.push("}\n")
+}
+
+/// The locals and statements of a function whose braces are already there.
+priv fn put_body(mut w: Writer, c: Ctx) fails { Error } {
+    start_function(mut w, c)
+    put_locals(mut w, c)?
+    put_block(mut w, c, c.f.body.root, 1)?
+}
+
+priv fn put_locals(mut w: Writer, c: Ctx) fails { Error } {
+    for ty in stray_types(c) {
+        let name = w.namer.call("oob")
+        w.strays.push(Stray { ty, name })
+    }
+    let tracking = c.o.ray_query_initialization_tracking
+    for i in 0..c.f.locals.len() {
+        let v = c.f.locals[i]
+        w.out.push("    ")
+        put_type(mut w.out, w.names, c.m, v.ty)?
+        w.out.push(" ")
+        w.out.push(w.names.of(c.owner).locals[i])
+        w.out.push(" = ")
+        if v.init is .Some(e) { put_expr(mut w, c, e, true)? } else { w.out.push("{}") }
+        w.out.push(";\n")
+        if !(c.m.types.inner(v.ty) is .RayQuery { .. }) { continue }
+        let name = w.names.of(c.owner).locals[i].clone()
+        if tracking { w.out.push("    uint naga_query_init_tracker_for_$name = 0u;\n") }
+        if tracking || w.reads_t_max { w.out.push("    float naga_query_tmax_tracker_for_$name = 0.0;\n") }
+    }
+    for k in 0..w.strays.len() {
+        w.out.push("    ")
+        put_type(mut w.out, w.names, c.m, w.strays[k].ty)?
+        w.out.push(" ")
+        w.out.push(w.strays[k].name)
+        w.out.push(" = {};\n")
+    }
+}
+
+/// The type of variable `i` of the module where it is declared. `uses` are `USE_*` bits.
+priv fn put_variable_type(mut out: str, names: bnaga.back.Names, m: bnaga.Module, i: u64, uses: u8, reference: bool) fails { Error } {
+    let v = m.globals[i]
+    let inner = m.types.inner(v.ty)
+    let access: u32 = 0
+    if v.space is .Storage { access: a } { access = a } else {
+        let image = if inner is .BindingArray { base, .. } { m.types.inner(base) } else { inner }
+        if image is .Image { class: .Storage { access: a, .. }, .. } { access = a }
+    }
+    let space = space_name(v.space)
+    // A `binding_array` says all of this in its type, and private variables are just locals.
+    let qualified = !(inner is .BindingArray { .. }) && space.is_some() && (reference || v.space is .WorkGroup)
+    if qualified {
+        if reference && !(v.space is .WorkGroup) && v.memory & bnaga.MEMORY_COHERENT != 0 { out.push("coherent ") }
+        out.push(space ?? "")
+        out.push(" ")
+    }
+    put_type_with(mut out, names, m, v.ty, access)?
+    if !qualified { return }
+    if v.space is .Storage { .. } | .TaskPayload && uses & bnaga.USE_WRITE == 0 { out.push(" const") }
+    if reference { out.push("&") }
+}

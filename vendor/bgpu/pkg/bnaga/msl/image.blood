@@ -1,0 +1,290 @@
+/// Textures.
+namespace bnaga.msl
+
+/// A mip level.
+@derive(Copy)
+priv enum Lod {
+    Direct(bnaga.ExprId)
+    /// Clamped into a variable ahead of this `ImageLoad`.
+    Clamped(bnaga.ExprId)
+}
+
+/// Where a texel is.
+@derive(Copy)
+priv struct Texel {
+    coordinate: bnaga.ExprId
+    array_index: Option<bnaga.ExprId>
+    sample: Option<bnaga.ExprId> = .None
+    level: Option<Lod> = .None
+}
+
+priv fn put_lod(mut w: Writer, c: Ctx, l: Lod) fails { Error } {
+    match l {
+        .Direct(e) => put_expr(mut w, c, e, true)?
+        .Clamped(load) => {
+            w.out.push("clamped_lod_e")
+            number(mut w.out, load.ix)
+        }
+    }
+}
+
+/// Metal's 1D textures have a single level, and take none.
+priv fn takes_lod(c: Ctx, image: bnaga.ExprId) -> bool {
+    let .Image { dim, class, .. } = type_at(c, image) else { return false }
+    class is .Sampled { multi: false, .. } | .Depth { multi: false } && !(dim is .D1)
+}
+
+priv fn is_external(c: Ctx, image: bnaga.ExprId) -> bool { type_at(c, image).is_external_image() }
+
+/// `image.get_what(level)`.
+priv fn put_query(mut w: Writer, c: Ctx, image: bnaga.ExprId, what: str, level: Option<Lod>) fails { Error } {
+    put_expr(mut w, c, image, false)?
+    w.out.push(".get_")
+    w.out.push(what)
+    w.out.push("(")
+    if level is .Some(l) { put_lod(mut w, c, l)? }
+    w.out.push(")")
+}
+
+/// The size of `image` in texels, unsigned.
+@inline(never)
+priv fn put_image_size(mut w: Writer, c: Ctx, image: bnaga.ExprId, level: Option<Lod>) fails { Error } {
+    if is_external(c, image) { return put_call(mut w, c, "nagaTextureDimensionsExternal(", [image])? }
+    let .Image { dim, .. } = type_at(c, image) else { fail unreachable("the size of something that is not an image") }
+    match dim {
+        .D1 => return put_query(mut w, c, image, "width", .None)?
+        .D3 => w.out.push("metal::uint3(")
+        _ => w.out.push("metal::uint2(")
+    }
+    put_query(mut w, c, image, "width", level)?
+    if !(dim is .Cube) {
+        w.out.push(", ")
+        put_query(mut w, c, image, "height", level)?
+    }
+    if dim is .D3 {
+        w.out.push(", ")
+        put_query(mut w, c, image, "depth", level)?
+    }
+    w.out.push(")")
+}
+
+priv fn put_coordinate(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    match type_at(c, e) {
+        .Scalar(_) => w.out.push("uint(")
+        .Vector { size, .. } => {
+            w.out.push("metal::uint")
+            w.out.push(size_digit(size.count()))
+            w.out.push("(")
+        }
+        _ => fail not_valid("Invalid type for image coordinate")
+    }
+    put_expr(mut w, c, e, true)?
+    w.out.push(")")
+}
+
+priv fn put_optional(mut w: Writer, c: Ctx, e: Option<bnaga.ExprId>) fails { Error } {
+    let .Some(id) = e else { return }
+    w.out.push(", ")
+    put_expr(mut w, c, id, true)?
+}
+
+@inline(never)
+priv fn put_image_sample(mut w: Writer, c: Ctx, x: bnaga.Expr) fails { Error } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } = x else { return }
+    if clamp_to_edge {
+        let plain = gather.is_none() && array_index.is_none() && offset.is_none() && level is .Zero && depth_ref.is_none()
+        if !plain { fail not_valid("ImageSample::clamp_to_edge should have been validated out") }
+        return put_call(mut w, c, "nagaTextureSampleBaseClampToEdge(", [image, sampler, coordinate])?
+    }
+    put_expr(mut w, c, image, false)?
+    w.out.push(if gather.is_some() { ".gather" } else { ".sample" })
+    w.out.push(if depth_ref.is_some() { "_compare(" } else { "(" })
+    put_expr(mut w, c, sampler, true)?
+    w.out.push(", ")
+    put_expr(mut w, c, coordinate, true)?
+    put_optional(mut w, c, array_index)?
+    put_optional(mut w, c, depth_ref)?
+    if takes_lod(c, image) { put_sample_level(mut w, c, image, level)? }
+    put_optional(mut w, c, offset)?
+    if gather is .Some(k) && !(k is .X) {
+        // The component comes after an offset, which cubes do not have.
+        if offset.is_none() && !(type_at(c, image) is .Image { dim: .Cube, .. }) { w.out.push(", metal::int2(0)") }
+        w.out.push(", metal::component::")
+        w.out.push(component_name(k))
+    }
+    w.out.push(")")
+}
+
+priv fn put_sample_level(mut w: Writer, c: Ctx, image: bnaga.ExprId, level: bnaga.SampleLevel) fails { Error } {
+    match level {
+        .Auto | .Zero => {}
+        .Exact(e) => put_around(mut w, c, ", metal::level(", e, ")")?
+        .Bias(e) => put_around(mut w, c, ", metal::bias(", e, ")")?
+        .Gradient { x, y } => {
+            let .Image { dim, .. } = type_at(c, image) else { return }
+            put_call(mut w, c, match dim { .D3 => ", metal::gradient3d(", .Cube => ", metal::gradientcube(", _ => ", metal::gradient2d(" }, [x, y])?
+        }
+    }
+}
+
+/// `load` is the `ImageLoad` itself.
+@inline(never)
+priv fn put_image_load(mut w: Writer, c: Ctx, load: bnaga.ExprId, image: bnaga.ExprId, at: Texel) fails { Error } {
+    if is_external(c, image) {
+        put_around(mut w, c, "nagaTextureLoadExternal(", image, ", ")?
+        put_coordinate(mut w, c, at.coordinate)?
+        return w.out.push(")")
+    }
+    match c.o.bounds_checks.image_load {
+        .Restrict => {
+            let lod: Option<Lod> = if at.level.is_some() && takes_lod(c, image) { .Some(.Clamped(load)) } else { .None }
+            put_expr(mut w, c, image, false)?
+            w.out.push(".read(metal::min(")
+            put_coordinate(mut w, c, at.coordinate)?
+            w.out.push(", ")
+            put_image_size(mut w, c, image, lod)?
+            w.out.push(" - 1)")
+            if at.array_index is .Some(e) {
+                w.out.push(", ")
+                put_clamped(mut w, c, image, e, "get_array_size")?
+            }
+            if at.sample is .Some(e) {
+                w.out.push(", ")
+                put_clamped(mut w, c, image, e, "get_num_samples")?
+            }
+            if lod is .Some(l) {
+                w.out.push(", ")
+                put_lod(mut w, c, l)?
+            }
+            w.out.push(")")
+        }
+        .ReadZeroSkipWrite => {
+            w.out.push("(")
+            put_texel_check(mut w, c, image, at)?
+            w.out.push(" ? ")
+            put_unchecked_image_load(mut w, c, image, at)?
+            w.out.push(": DefaultConstructible())")
+        }
+        .Unchecked => put_unchecked_image_load(mut w, c, image, at)?
+    }
+}
+
+priv fn put_unchecked_image_load(mut w: Writer, c: Ctx, image: bnaga.ExprId, at: Texel) fails { Error } {
+    put_expr(mut w, c, image, false)?
+    w.out.push(".read(")
+    put_coordinate(mut w, c, at.coordinate)?
+    put_optional(mut w, c, at.array_index)?
+    put_optional(mut w, c, at.sample)?
+    if at.level is .Some(l) && takes_lod(c, image) {
+        w.out.push(", ")
+        put_lod(mut w, c, l)?
+    }
+    w.out.push(")")
+}
+
+/// `index`, no more than what `method` of `image` answers less one.
+priv fn put_clamped(mut w: Writer, c: Ctx, image: bnaga.ExprId, index: bnaga.ExprId, method: str) fails { Error } {
+    put_around(mut w, c, "metal::min(uint(", index, "), ")?
+    put_expr(mut w, c, image, false)?
+    w.out.push(".")
+    w.out.push(method)
+    w.out.push("() - 1)")
+}
+
+/// The variable with the level that `load` reads, clamped.
+priv fn put_clamped_level(mut w: Writer, c: Ctx, load: bnaga.ExprId, image: bnaga.ExprId, mip: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    let .Some(e) = mip else { return }
+    if !(c.o.bounds_checks.image_load is .Restrict) || !takes_lod(c, image) { return }
+    indent(mut w.out, level)
+    w.out.push("uint clamped_lod_e${load.ix} = ")
+    put_clamped(mut w, c, image, e, "get_num_mip_levels")?
+    w.out.push(";\n")
+}
+
+/// The condition for a texel to be in `image`.
+priv fn put_texel_check(mut w: Writer, c: Ctx, image: bnaga.ExprId, at: Texel) fails { Error } {
+    let and = ""
+    if at.level is .Some(l) {
+        w.out.push("uint(")
+        put_lod(mut w, c, l)?
+        put_around(mut w, c, ") < ", image, ".get_num_mip_levels()")?
+        and = " && "
+    }
+    // naga does not join these two either, but no texture has both.
+    if at.sample is .Some(e) {
+        put_around(mut w, c, "uint(", e, ") < ")?
+        put_around(mut w, c, "", image, ".get_num_samples()")?
+        and = " && "
+    }
+    if at.array_index is .Some(e) {
+        w.out.push(and)
+        put_around(mut w, c, "uint(", e, ") < ")?
+        put_around(mut w, c, "", image, ".get_array_size()")?
+        and = " && "
+    }
+    w.out.push(and)
+    let vector = type_at(c, at.coordinate) is .Vector { .. }
+    if vector { w.out.push("metal::all(") }
+    put_coordinate(mut w, c, at.coordinate)?
+    w.out.push(" < ")
+    put_image_size(mut w, c, image, at.level)?
+    if vector { w.out.push(")") }
+}
+
+priv fn put_image_store(mut w: Writer, c: Ctx, image: bnaga.ExprId, at: Texel, value: bnaga.ExprId, level: u32) fails { Error } {
+    indent(mut w.out, level)
+    put_expr(mut w, c, image, false)?
+    put_around(mut w, c, ".write(", value, ", ")?
+    put_coordinate(mut w, c, at.coordinate)?
+    put_optional(mut w, c, at.array_index)?
+    w.out.push(");\n")
+}
+
+priv fn put_image_atomic(mut w: Writer, c: Ctx, image: bnaga.ExprId, at: Texel, fun: bnaga.AtomicFunction, value: bnaga.ExprId, level: u32) fails { Error } {
+    let i = type_at(c, value)
+    let long = is_long(i)
+    indent(mut w.out, level)
+    put_expr(mut w, c, image, false)?
+    w.out.push(".atomic_")
+    w.out.push(if long { long_atomic_name(fun)? } else { atomic_name(fun) })
+    w.out.push("(")
+    put_coordinate(mut w, c, at.coordinate)?
+    put_around(mut w, c, ", ", value, ");\n")?
+    // Apple's drivers drop atomic writes from fragment shaders unless a plain write follows, so here is
+    // one that never happens:
+    // https://projects.blender.org/blender/blender/commit/aa95220576706122d79c91c7f5c522e6c7416425
+    let zero = if kind_at(c, value) is .Some(.Sint) { "int4(0)" } else if long { "ulong4(0uL)" } else { "uint4(0u)" }
+    indent(mut w.out, level)
+    let x = if type_at(c, at.coordinate) is .Scalar(_) { "" } else { ".x" }
+    put_around(mut w, c, "if (", at.coordinate, "$x == -99999) { ")?
+    put_expr(mut w, c, image, false)?
+    w.out.push(".write($zero, ")
+    put_coordinate(mut w, c, at.coordinate)?
+    put_optional(mut w, c, at.array_index)?
+    w.out.push("); }\n")
+}
+
+/// Whether `i` is made of 64-bit numbers.
+priv fn is_long(i: bnaga.TypeInner) -> bool { i.scalar() is .Some(s) && s.width == 8 }
+
+priv fn atomic_name(f: bnaga.AtomicFunction) -> str {
+    match f {
+        .Add => "fetch_add"
+        .Subtract => "fetch_sub"
+        .And => "fetch_and"
+        .InclusiveOr => "fetch_or"
+        .ExclusiveOr => "fetch_xor"
+        .Min => "fetch_min"
+        .Max => "fetch_max"
+        .Exchange { .. } => "exchange"
+    }
+}
+
+/// Metal's 64-bit atomics answer nothing, and there are two.
+priv fn long_atomic_name(f: bnaga.AtomicFunction) -> str fails { Error } {
+    match f {
+        .Min => "min"
+        .Max => "max"
+        _ => fail .FeatureNotImplemented("64-bit atomic operation other than min/max")
+    }
+}

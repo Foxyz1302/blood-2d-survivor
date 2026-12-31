@@ -1,0 +1,54 @@
+/// Ported from wgpu-types/src/backend.rs, plus the environment handling.
+namespace bgpu_types
+
+priv fn msl(value: str) -> Option<MetalShadingLanguageVersion> {
+    match MetalShadingLanguageVersion.parse(value) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+test "MSL versions parse and are ordered" {
+    let values = ["1.0", "1.1", "1.2", "2.0", "2.1", "2.2", "2.3", "2.4", "3.0", "3.1", "3.2", "4.0"]
+    let previous = MetalShadingLanguageVersion.Version1_0
+    for i in 0..values.len() {
+        let value = values[i]
+        let .Some(version) = msl(value) else { assert false; return }
+        assert msl("  ${value}\n") == .Some(version)
+        if i > 0 { assert previous < version }
+        previous = version
+    }
+    let bad = ["", "3", "3.3", "3.1.0", "metal3.1", "5.0"]
+    for i in 0..bad.len() { assert msl(bad[i]).is_none() }
+}
+
+test "MSL environment overrides preserve configuration" {
+    provide { std.Log.Null } {
+        let defaults = MetalBackendOptions {}
+        assert defaults.msl_version.is_none() && !defaults.probe_msl_version
+        assert defaults.with_env_values(.None, false) == defaults
+        assert defaults.with_env_values(.Some("invalid"), false) == defaults
+        let configured = MetalBackendOptions { msl_version: .Some(.Version3_1), probe_msl_version: true }
+        assert configured.with_env_values(.None, false) == configured
+        assert configured.with_env_values(.Some("invalid"), false) == configured
+        let selected = defaults.with_env_values(.Some(" 2.4 "), true)
+        assert selected.msl_version == .Some(MetalShadingLanguageVersion.Version2_4)
+        assert selected.probe_msl_version
+    }
+}
+
+test "a comma separated list of backends skips what it does not know" {
+    provide { std.Log.Null } {
+        assert Backends.from_comma_list(" Vulkan, d3d12,,nonsense") == Backends.VULKAN | Backends.DX12
+        assert Backends.from_comma_list("") == 0
+    }
+}
+
+test "instance flags read the environment" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("WGPU_VALIDATION", "1"))
+    pairs.push(("WGPU_VALIDATION_INDIRECT_CALL", "0"))
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }) } {
+        assert InstanceFlags.from_env_or_default() == InstanceFlags.VALIDATION
+    }
+}

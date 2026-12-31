@@ -1,0 +1,329 @@
+/// Tracking of buffers, each of which has one state for all of it: `BufferUses` bits.
+///
+/// States live in flat arrays by the buffer's index, with a bit for each that is in use, and are handled 64 at a time.
+/// A buffer that is not in use has state 0, so merging a new one and merging one that was there are the same `or`.
+namespace bgpu_core
+
+/// A buffer that has to go from one state to another.
+@derive(Copy, Eq, Show) pub struct BufferBarrier { pub index: u32, pub from: u16, pub to: u16 }
+
+/// A buffer and how a bind group uses it.
+@derive(Copy, Eq, Show) pub struct BufferUse { pub index: u32, pub state: u16 }
+
+/// The states of buffers within one usage scope: a render pass, a dispatch.
+pub struct BufferScope {
+    priv owned: Vec<u64> = []
+    /// 64 for each word of `owned`.
+    priv state: Vec<u16> = []
+}
+
+/// The first and the last states of buffers within a command buffer.
+pub struct BufferTracker {
+    priv owned: Vec<u64> = []
+    priv start: Vec<u16> = []
+    priv end: Vec<u16> = []
+    /// `BufferUses` bits that need no barrier between two uses that are the same.
+    pub ordered: u16
+    /// What the calls so far found necessary. The caller records them and clears this.
+    pub barriers: Vec<BufferBarrier> = []
+}
+
+/// The states buffers have on the device.
+pub struct DeviceBufferTracker {
+    priv owned: Vec<u64> = []
+    priv state: Vec<u16> = []
+    pub ordered: u16
+    pub barriers: Vec<BufferBarrier> = []
+}
+
+/// Whether `state` mixes an exclusive use with any other.
+@inline pub fn buffer_state_is_invalid(state: u16) -> bool {
+    state & bgpu_types.BufferUses.EXCLUSIVE != 0 && state & (state - 1) != 0
+}
+
+/// How many buffers in use of 64 make it worth handling all 64 together.
+priv const DENSE: u64 = 8
+
+/// The lanes of `bits` that are set.
+@inline(always) priv fn lanes16(bits: u64) -> simd<bool, 16> {
+    let each = std.simd.u16x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768])
+    (std.simd.u16x16.splat(bits.to_u16()) & each) == each
+}
+
+@inline priv fn has_bit(words: [u64], index: u32) -> bool {
+    let w = (index / 64).to_u64()
+    w < words.len() && (words[w] >> (index % 64)) & 1 == 1
+}
+
+pub fn BufferScope.new() -> BufferScope { BufferScope {} }
+
+/// Makes room for buffers up to `size`, to avoid growing little by little.
+pub fn BufferScope.reserve(mut s: BufferScope, size: u32) {
+    let words = (size.to_u64() + 63) / 64
+    grow(mut s.owned, words, 0)
+    grow(mut s.state, words * 64, 0)
+}
+
+/// Forgets everything but keeps the memory. It costs what was in use, not the size.
+pub fn BufferScope.clear(mut s: BufferScope) {
+    for w in 0..s.owned.len() {
+        if s.owned[w] == 0 { continue }
+        s.owned[w] = 0
+        for k in 0..4 { std.simd.u16x16.store_slice(std.simd.u16x16.splat(0), mut s.state[..], w * 64 + k * 16) }
+    }
+}
+
+pub fn BufferScope.contains(s: BufferScope, index: u32) -> bool { has_bit(s.owned, index) }
+
+/// Its state in the scope, 0 if it is not there.
+pub fn BufferScope.get(s: BufferScope, index: u32) -> u16 { if s.contains(index) { s.state[index.to_u64()] } else { 0 } }
+
+/// The buffers in the scope, in ascending order.
+pub fn BufferScope.indices(s: BufferScope) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_bits(mut out, s.owned)
+    out
+}
+
+/// Adds a use. A buffer already in the scope must be able to have both at once.
+@inline
+pub fn BufferScope.merge_single(mut s: BufferScope, index: u32, state: u16) fails { UsageConflict } {
+    let i = index.to_u64()
+    if i >= s.state.len() { s.reserve(index + 1) }
+    let old = s.state[i]
+    let merged = old | state
+    // Most uses are of a kind that was there. A state that is not 0 is of a buffer in use.
+    if merged == old && old != 0 { return }
+    let bit = 1u64 << (index % 64)
+    if buffer_state_is_invalid(merged) && s.owned[i / 64] & bit != 0 { fail .Buffer { index, current: old, new: state } }
+    s.owned[i / 64] |= bit
+    s.state[i] = merged
+}
+
+/// Adds what a bind group uses.
+pub fn BufferScope.merge_uses(mut s: BufferScope, uses: [BufferUse]) fails { UsageConflict } {
+    for u in uses { s.merge_single(u.index, u.state)? }
+}
+
+/// Adds what another scope uses. It stops at the first conflict.
+pub fn BufferScope.merge_scope(mut s: BufferScope, other: BufferScope) fails { UsageConflict } {
+    s.reserve((other.owned.len() * 64).to_u32())
+    for w in 0..other.owned.len() {
+        let bits = other.owned[w]
+        if bits == 0 { continue }
+        if bits.popcount() < DENSE || !merge_word16(mut s.state[..], other.state, w * 64) {
+            let left = bits
+            while left != 0 {
+                let i = w * 64 + left.trailing_zeros()
+                s.merge_single(i.to_u32(), other.state[i])?
+                left &= left - 1
+            }
+        }
+        s.owned[w] |= bits
+    }
+}
+
+/// Merges 64 states, unless some mix with an exclusive use: then it does nothing and answers false.
+@inline priv fn merge_word16(mut into: [u16], from: [u16], at: u64) -> bool {
+    let exclusive = std.simd.u16x16.splat(bgpu_types.BufferUses.EXCLUSIVE)
+    let one = std.simd.u16x16.splat(1)
+    let zero = std.simd.u16x16.splat(0)
+    let bad = std.simd.boolx16.splat(false)
+    for k in 0..4 {
+        let v = std.simd.u16x16.load_slice(into, at + k * 16) | std.simd.u16x16.load_slice(from, at + k * 16)
+        bad = bad | (((v & exclusive) != zero) & ((v & std.simd.u16x16.sat_sub(v, one)) != zero))
+    }
+    if bad.any() { return false }
+    for k in 0..4 {
+        let v = std.simd.u16x16.load_slice(into, at + k * 16) | std.simd.u16x16.load_slice(from, at + k * 16)
+        std.simd.u16x16.store_slice(v, mut into, at + k * 16)
+    }
+    true
+}
+
+/// Takes `usage` out of a buffer's state. Uses of the same kind are one, so it must be certain that nothing else in the
+/// scope uses the buffer that way.
+pub fn BufferScope.remove_usage(mut s: BufferScope, index: u32, usage: u16) {
+    if s.contains(index) { s.state[index.to_u64()] &= ~usage }
+}
+
+pub fn BufferTracker.new(ordered: u16) -> BufferTracker { BufferTracker { ordered } }
+
+pub fn BufferTracker.reserve(mut t: BufferTracker, size: u32) {
+    let words = (size.to_u64() + 63) / 64
+    grow(mut t.owned, words, 0)
+    grow(mut t.start, words * 64, 0)
+    grow(mut t.end, words * 64, 0)
+}
+
+/// Forgets everything but keeps the memory. States of buffers out of use are never read.
+pub fn BufferTracker.clear(mut t: BufferTracker) {
+    for w in mut t.owned { w = 0 }
+    t.barriers.clear()
+}
+
+pub fn BufferTracker.contains(t: BufferTracker, index: u32) -> bool { has_bit(t.owned, index) }
+
+/// Adds the indices of all that are tracked to `out`.
+pub fn BufferTracker.add_indices(t: BufferTracker, mut out: Vec<u32>) { push_bits(mut out, t.owned) }
+pub fn BufferTracker.indices(t: BufferTracker) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_bits(mut out, t.owned)
+    out
+}
+
+/// Whether going from `from` to `to` needs a barrier: not if they are the same and the hardware keeps them in order.
+@inline priv fn needs_barrier16(from: u16, to: u16, ordered: u16) -> bool { from != to || from & ~ordered != 0 }
+
+/// Puts a buffer in a state, and answers the barrier it takes.
+@inline
+pub fn BufferTracker.set_single(mut t: BufferTracker, index: u32, state: u16) -> Option<BufferBarrier> {
+    let i = index.to_u64()
+    if i >= t.end.len() { t.reserve(index + 1) }
+    let bit = 1u64 << (index % 64)
+    let from = t.end[i]
+    t.end[i] = state
+    if t.owned[i / 64] & bit == 0 {
+        t.owned[i / 64] |= bit
+        t.start[i] = state
+        return .None
+    }
+    if needs_barrier16(from, state, t.ordered) { .Some(BufferBarrier { index, from, to: state }) } else { .None }
+}
+
+/// Puts the buffers of `scope` in its states.
+pub fn BufferTracker.set_from_scope(mut t: BufferTracker, scope: BufferScope) {
+    t.advance(scope.owned, scope.state, scope.state)
+}
+
+/// Follows the commands of another tracker.
+pub fn BufferTracker.set_from_tracker(mut t: BufferTracker, other: BufferTracker) {
+    t.advance(other.owned, other.start, other.end)
+}
+
+/// Goes to the states in `first`, and from there to those in `last` without barriers of its own.
+priv fn BufferTracker.advance(mut t: BufferTracker, owned: [u64], first: [u16], last: [u16]) {
+    t.reserve((owned.len() * 64).to_u32())
+    for w in 0..owned.len() {
+        let bits = owned[w]
+        if bits == 0 { continue }
+        let new = bits & ~t.owned[w]
+        if new != 0 {
+            keep16(mut t.start[..], first, w * 64, new)
+            t.owned[w] |= new
+        }
+        step_word16(mut t.end[..], mut t.barriers, t.ordered, w * 64, bits, bits ^ new, first, last)
+    }
+}
+
+/// Copies the states that `bits` selects among 64.
+@inline priv fn keep16(mut to: [u16], from: [u16], at: u64, bits: u64) {
+    if bits.popcount() < DENSE {
+        let left = bits
+        while left != 0 {
+            let i = at + left.trailing_zeros()
+            to[i] = from[i]
+            left &= left - 1
+        }
+        return
+    }
+    for k in 0..4 {
+        let old = std.simd.u16x16.load_slice(to, at + k * 16)
+        let v = std.simd.u16x16.select(lanes16(bits >> (k * 16)), std.simd.u16x16.load_slice(from, at + k * 16), old)
+        std.simd.u16x16.store_slice(v, mut to, at + k * 16)
+    }
+}
+
+/// Takes the buffers of `bits`, among 64, from their state to that in `first`, with barriers for those in `known`, and
+/// leaves them in that in `last`.
+@inline
+priv fn step_word16(mut state: [u16], mut barriers: Vec<BufferBarrier>, ordered: u16, at: u64, bits: u64, known: u64, first: [u16], last: [u16]) {
+    let need: u64 = 0
+    if known.popcount() < DENSE {
+        let left = known
+        while left != 0 {
+            let i = at + left.trailing_zeros()
+            if needs_barrier16(state[i], first[i], ordered) { need |= left & (~left + 1) }
+            left &= left - 1
+        }
+    } else {
+        let unordered = std.simd.u16x16.splat(~ordered)
+        let zero = std.simd.u16x16.splat(0)
+        for k in 0..4 {
+            let from = std.simd.u16x16.load_slice(state, at + k * 16)
+            let to = std.simd.u16x16.load_slice(first, at + k * 16)
+            need |= ((from != to) | ((from & unordered) != zero)).bitmask().to_u64() << (k * 16)
+        }
+        need &= known
+    }
+    while need != 0 {
+        let i = at + need.trailing_zeros()
+        barriers.push(BufferBarrier { index: i.to_u32(), from: state[i], to: first[i] })
+        need &= need - 1
+    }
+    keep16(mut state, last, at, bits)
+}
+
+/// Puts each of `indices` that is still in `scope` in its state there, and takes it out of the scope: the barriers
+/// before a dispatch, without going through the whole scope.
+pub fn BufferTracker.set_and_remove_from_scope(mut t: BufferTracker, mut scope: BufferScope, indices: [BufferUse]) {
+    t.reserve((scope.owned.len() * 64).to_u32())
+    for u in indices {
+        let i = u.index.to_u64()
+        if i >= scope.state.len() { continue }
+        let w = i / 64
+        let bit = 1u64 << (u.index % 64)
+        if scope.owned[w] & bit == 0 { continue }
+        let state = scope.state[i]
+        scope.owned[w] &= ~bit
+        scope.state[i] = 0
+        let from = t.end[i]
+        if t.owned[w] & bit == 0 {
+            t.owned[w] |= bit
+            t.start[i] = state
+        } else if needs_barrier16(from, state, t.ordered) { t.barriers.push(BufferBarrier { index: u.index, from, to: state }) }
+        t.end[i] = state
+    }
+}
+
+pub fn DeviceBufferTracker.new(ordered: u16) -> DeviceBufferTracker { DeviceBufferTracker { ordered } }
+
+/// Starts to track a buffer, which replaces any other that had the index.
+pub fn DeviceBufferTracker.insert(mut t: DeviceBufferTracker, index: u32, state: u16) {
+    let words = (index / 64).to_u64() + 1
+    grow(mut t.owned, words, 0)
+    grow(mut t.state, words * 64, 0)
+    t.owned[words - 1] |= 1u64 << (index % 64)
+    t.state[index.to_u64()] = state
+}
+
+pub fn DeviceBufferTracker.remove(mut t: DeviceBufferTracker, index: u32) {
+    if has_bit(t.owned, index) { t.owned[(index / 64).to_u64()] &= ~(1u64 << (index % 64)) }
+}
+
+pub fn DeviceBufferTracker.contains(t: DeviceBufferTracker, index: u32) -> bool { has_bit(t.owned, index) }
+
+pub fn DeviceBufferTracker.indices(t: DeviceBufferTracker) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_bits(mut out, t.owned)
+    out
+}
+
+/// The state of a buffer that is tracked.
+pub fn DeviceBufferTracker.get(t: DeviceBufferTracker, index: u32) -> u16 { t.state[index.to_u64()] }
+
+/// Puts a tracked buffer in a state, and answers the barrier it takes.
+pub fn DeviceBufferTracker.set_single(mut t: DeviceBufferTracker, index: u32, state: u16) -> Option<BufferBarrier> {
+    let i = index.to_u64()
+    let from = t.state[i]
+    t.state[i] = state
+    if needs_barrier16(from, state, t.ordered) { .Some(BufferBarrier { index, from, to: state }) } else { .None }
+}
+
+/// Follows the commands of a command buffer, all of whose buffers must be tracked. The barriers go before it.
+pub fn DeviceBufferTracker.set_from_tracker(mut t: DeviceBufferTracker, other: BufferTracker) {
+    for w in 0..other.owned.len() {
+        let bits = other.owned[w]
+        if bits != 0 { step_word16(mut t.state[..], mut t.barriers, t.ordered, w * 64, bits, bits, other.start, other.end) }
+    }
+}

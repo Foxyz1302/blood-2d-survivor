@@ -1,0 +1,86 @@
+/// naga's tests of the capabilities that SPIR-V modules ask for, in
+/// `tests/naga/spirv_capabilities.rs`.
+namespace bnaga
+
+/// The SPIR-V of `source`, validated with every capability.
+priv fn naga_spirv(source: str, move o: bnaga.spv.Options) -> Vec<u32> fails { bnaga.wgsl.Error, bnaga.spv.Error, ValidationError } {
+    let m = parse_str(source)?
+    let info = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+    bnaga.spv.write(m, info, move o, .None)?
+}
+
+/// The first operand of each instruction `op`: with `OpCapability`, what the module asks for.
+priv fn naga_operands(words: [u32], op: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let at: u64 = 5
+    while at < words.len() {
+        if words[at] & 0xFFFF == op { found.push(words[at + 1]) }
+        at += (words[at] >> 16).to_u64()
+    }
+    found
+}
+
+/// Whether `source` asks for every capability of `required` and none of `forbidden`.
+priv fn naga_requires(source: str, required: [u32], forbidden: [u32]) -> bool fails { bnaga.wgsl.Error, bnaga.spv.Error, ValidationError } {
+    let used = naga_operands(naga_spirv(source, bnaga.spv.Options {})?, 17)
+    for c in required { if !used.contains(c) { return false } }
+    for c in forbidden { if used.contains(c) { return false } }
+    true
+}
+
+test "spirv_capabilities_of_images" {
+    // Sampled1D, Image1D.
+    assert naga_requires("@group(0) @binding(0) var i: texture_1d<f32>;", [43], [])?
+    assert naga_requires("@group(0) @binding(0) var i: texture_storage_1d<rgba8unorm, write>;", [44], [])?
+    // SampledCubeArray; ImageCubeArray is only for storage images, which WGSL does not have.
+    assert naga_requires("@group(0) @binding(0) var i: texture_cube_array<f32>;", [45], [34])?
+    // ImageQuery.
+    assert naga_requires("fn f(i: texture_2d<f32>) -> vec2<u32> { return textureDimensions(i); }", [50], [])?
+    assert naga_requires("fn f(i: texture_2d_array<f32>) -> u32 { return textureNumLayers(i); }", [50], [])?
+    assert naga_requires("fn f(i: texture_2d<f32>) -> u32 { return textureNumLevels(i); }", [50], [])?
+    assert naga_requires("fn f(i: texture_multisampled_2d<f32>) -> u32 { return textureNumSamples(i); }", [50], [])?
+    // Shader without StorageImageExtendedFormats, and with it.
+    assert naga_requires("@group(0) @binding(0) var i: texture_storage_2d<rgba16uint, read>;", [1], [49])?
+    assert naga_requires("@group(0) @binding(0) var i: texture_storage_2d<rg32float, read>;", [49], [])?
+}
+
+test "spirv_capabilities_of_stages_and_types" {
+    // SampleRateShading, FragmentBarycentricKHR, Geometry.
+    assert naga_requires("@fragment fn f(@location(0) @interpolate(perspective, sample) x: f32) { }", [35], [])?
+    assert naga_requires("@fragment fn f(@builtin(sample_index) x: u32) { }", [35], [])?
+    assert naga_requires("@fragment fn f(@builtin(barycentric) x: vec3<f32>) { }", [5284], [])?
+    assert naga_requires("enable primitive_index; @fragment fn f(@builtin(primitive_index) x: u32) { }", [2], [])?
+    // Float64, Int64, Float16.
+    assert naga_requires("enable wgpu_f64; fn f(x: f64) -> f64 { return x; }", [10], [])?
+    assert naga_requires("enable wgpu_int64; fn f(x: i64) -> i64 { return x; }", [11], [])?
+    assert naga_requires("enable wgpu_int64; fn f(x: u64) -> u64 { return x; }", [11], [])?
+    assert naga_requires("enable f16; fn f(x: f16) { }", [9], [])?
+}
+
+test "spirv_f16_inputs_and_outputs" {
+    let source = """
+        enable f16;
+        struct F16IO {
+            @location(0) scalar_f16: f16,
+            @location(1) scalar_f32: f32,
+            @location(2) vec2_f16: vec2<f16>,
+            @location(3) vec2_f32: vec2<f32>,
+        }
+        @fragment
+        fn main(input: F16IO) -> F16IO {
+            var output = input;
+            output.scalar_f16 = input.scalar_f16 + 1.0h;
+            output.vec2_f16.x = input.vec2_f16.y;
+            return output;
+        }
+        """
+    let native = naga_spirv(source, bnaga.spv.Options { storage_input_output_16: true })?
+    let polyfilled = naga_spirv(source, bnaga.spv.Options { storage_input_output_16: false })?
+    // StorageInputOutput16, and OpFConvert.
+    assert naga_operands(native, 17).contains(4436)
+    assert naga_operands(native, 115).len() == 0
+    assert !naga_operands(polyfilled, 17).contains(4436)
+    assert naga_operands(polyfilled, 17).contains(9)
+    // Two conversions of inputs and two of outputs.
+    assert naga_operands(polyfilled, 115).len() == 4
+}

@@ -1,0 +1,232 @@
+/// Finds the Vulkan library and the functions in it while the program runs, so that a machine without Vulkan is an
+/// error the program can handle.
+namespace bgpu_vk
+
+/// Why Vulkan, or part of it, cannot be used.
+@derive(Eq)
+pub enum LoadError {
+    /// There is no Vulkan library on this machine.
+    MissingLibrary,
+    /// The library, or the driver, does not have this function.
+    MissingFunction { name: str },
+}
+
+/// The system's own loader of libraries.
+pub shareable extern service Library {
+    @target(os: "windows") priv fn load_library(@ptr name: [u8], file: u64, flags: u32) -> u64 = "LoadLibraryExA"
+    @target(os: "windows") priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "GetProcAddress"
+    @target(os: "windows") priv fn free_library(library: u64) -> i32 = "FreeLibrary"
+    @target(os: "linux", os: "macos") priv fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos") priv fn dlsym(library: u64, name: CStrPtr) -> u64 = "dlsym"
+    @target(os: "linux", os: "macos") priv fn dlclose(library: u64) -> i32 = "dlclose"
+    @target(os: "windows") priv fn write_crt(fd: i32, @ptr text: [u8], n: u32) -> i32 = "_write"
+    @target(os: "linux", os: "macos") priv fn write_posix(fd: i32, @ptr text: [u8], n: u64) -> i64 = "write"
+    @target(os: "windows") priv fn create_crt(@ptr path: [u16], mode: i32) -> i32 = "_wcreat"
+    @target(os: "windows") priv fn set_mode_crt(fd: i32, mode: i32) -> i32 = "_setmode"
+    @target(os: "windows") priv fn close_crt(fd: i32) -> i32 = "_close"
+    @target(os: "linux", os: "macos") priv fn create_posix(@ptr path: [u8], mode: u32) -> i32 = "creat"
+    @target(os: "linux", os: "macos") priv fn close_posix(fd: i32) -> i32 = "close"
+    @c_symbol("bgpu_vk_at") priv fn at_symbol() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>>>
+}
+
+/// All a program needs to call Vulkan. A root wires it with `provide { std.Unsafe } { provide { bgpu_vk.Driver } { .. } }`.
+pub bundle Driver = { Vk, At, Newer, Memory, Library }
+
+/// What the ops of `At` call.
+@c_fn("bgpu_vk_at")
+pub fn at(address: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> { address }
+
+/// Links `at` into the program, by taking its address. `Entry.load` calls it, so only a program that uses `At` and
+/// never loads Vulkan needs to.
+pub fn link_at() needs { Library } { let _ = Library.at_symbol() }
+
+/// `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: the program's folder and the system's, never the current one.
+priv const SEARCH_DEFAULT_DIRS: u32 = 0x1000
+priv const RTLD_NOW: i32 = 2
+
+priv fn open_library(name: [u8]) -> u64 needs { Library } {
+    if std.os.target() is std.os.Os.Windows {
+        Library.load_library(name, 0, SEARCH_DEFAULT_DIRS)
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        Library.dlopen(name, RTLD_NOW)
+    } else {
+        0
+    }
+}
+
+priv fn close_library(library: u64) needs { Library } {
+    if std.os.target() is std.os.Os.Windows {
+        let _ = Library.free_library(library)
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        let _ = Library.dlclose(library)
+    }
+}
+
+priv fn library_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { Library } {
+    if std.os.target() is std.os.Os.Windows {
+        Library.get_proc_address(library, CStrPtr.of(name))
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        Library.dlsym(library, CStrPtr.of(name))
+    } else {
+        0
+    }
+}
+
+/// Another library of the system, for what goes with Vulkan there.
+@derive(Copy) pub struct SystemLibrary { priv handle: u64 }
+
+/// `.None` if there is none of this name.
+pub fn SystemLibrary.open(name: str) -> Option<SystemLibrary> needs { Library } {
+    let path = std.bytes.Bytes.new()
+    path.push_str(name)
+    path.push_byte(0)
+    let handle = open_library(path.view_of())
+    if handle == 0 { .None } else { .Some(SystemLibrary { handle }) }
+}
+
+/// The address of a function, or zero.
+pub fn SystemLibrary.symbol(l: SystemLibrary, name: std.ffi.CStr) -> u64 needs { Library } { library_symbol(l.handle, name) }
+pub fn SystemLibrary.close(l: SystemLibrary) needs { Library } { close_library(l.handle) }
+
+/// Loads the Vulkan library by the name it has on this system, and the functions that need no instance.
+pub fn Entry.load() -> Entry needs { Vk, Library } fails { LoadError } {
+    if std.os.target() is std.os.Os.Windows {
+        Entry.load_from("vulkan-1.dll")?
+    } else if std.os.target() is std.os.Os.MacOs {
+        Entry.load_from("libvulkan.dylib")?
+    } else {
+        Entry.load_from("libvulkan.so.1")?
+    }
+}
+
+/// The same from a library of your choice.
+pub fn Entry.load_from(path: str) -> Entry needs { Vk, Library } fails { LoadError } {
+    link_at()
+    let name = std.bytes.Bytes.new()
+    name.push_str(path)
+    name.push_byte(0)
+    let library = open_library(name.view_of())
+    if library == 0 { fail LoadError.MissingLibrary }
+    errdefer close_library(library)
+    let get = library_symbol(library, c"vkGetInstanceProcAddr")
+    if get == 0 { fail LoadError.MissingFunction { name: "vkGetInstanceProcAddr" } }
+    let entry = Entry { library, get_instance_proc_addr: get }
+    let l = Lookup.instance(get, InstanceHandle {})
+    entry.fill(mut l)
+    l.finish()?
+    entry
+}
+
+/// Unloads the library. Nothing loaded through this entry may be used again.
+pub fn Entry.close(move entry: Entry) needs { Library } { close_library(entry.library) }
+
+/// The same without giving the entry up, for one that is part of something else.
+pub fn Entry.unload(entry: Entry) needs { Library } { close_library(entry.library) }
+
+/// The version of Vulkan the library supports: 1.0 if it is too old to say.
+pub fn Entry.instance_version(entry: Entry) -> u32 needs { Vk } fails { Error } {
+    if entry.enumerate_instance_version_fp == 0 { return API_VERSION_1_0 }
+    entry.enumerate_instance_version()?
+}
+
+/// Asks a `vkGet*ProcAddr` for functions, and remembers the first one it did not have.
+@derive(Copy)
+pub struct Lookup { priv get_proc: u64, priv instance: Option<InstanceHandle>, priv device: DeviceHandle = DeviceHandle {}, priv missing: Option<std.ffi.CStr> = .None }
+
+pub fn Lookup.instance(get_proc: u64, instance: InstanceHandle) -> Lookup {
+    Lookup { get_proc, instance: .Some(instance) }
+}
+
+pub fn Lookup.device(get_proc: u64, device: DeviceHandle) -> Lookup {
+    Lookup { get_proc, instance: .None, device }
+}
+
+/// The function's address, or zero.
+pub fn Lookup.find(l: Lookup, name: std.ffi.CStr) -> u64 needs { Vk } {
+    if l.get_proc == 0 { return 0 }
+    match l.instance {
+        .Some(instance) => Vk.get_instance_proc_addr(l.get_proc, instance, CStrPtr.of(name)).addr
+        .None => Vk.get_device_proc_addr(l.get_proc, l.device, CStrPtr.of(name)).addr
+    }
+}
+
+/// The function's address; `finish` fails if there was none.
+pub fn Lookup.get(mut l: Lookup, name: std.ffi.CStr) -> u64 needs { Vk } {
+    let address = l.find(name)
+    if address == 0 && l.missing is .None { l.missing = .Some(name) }
+    address
+}
+
+pub fn Lookup.finish(l: Lookup) fails { LoadError } {
+    if l.missing is .Some(name) { fail LoadError.MissingFunction { name: name.to_str() ?? "?" } }
+}
+
+/// Writes to the standard error, for a callback that Vulkan calls: no service of Blood's reaches it there.
+pub fn print_error(text: [u8]) needs { Library } {
+    if std.os.target() is std.os.Os.Windows {
+        let _ = Library.write_crt(2, text, text.len().to_u32())
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        let _ = Library.write_posix(2, text, text.len())
+    }
+}
+
+/// A file that is written from start to end. What was written is there even if the program dies right after, which may be
+/// because of the next call to the driver.
+@derive(Copy) pub struct OutputFile { priv fd: i32 }
+
+priv fn utf16_of(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in text.chars() {
+        let v = c
+        if v < 0x10000 {
+            out.push(v.to_u16())
+        } else {
+            out.push((0xD800 + ((v - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((v - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+/// Starts the file anew. `.None` if it cannot be.
+pub fn OutputFile.create(path: str) -> Option<OutputFile> needs { Library } {
+    let fd: i32 = -1
+    if std.os.target() is std.os.Os.Windows {
+        let wide = utf16_of(path)
+        wide.push(0)
+        // `_S_IREAD | _S_IWRITE`, and then `_O_BINARY`, or each line would end in two characters.
+        fd = Library.create_crt(wide, 0x180)
+        if fd >= 0 { let _ = Library.set_mode_crt(fd, 0x8000) }
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(path)
+        bytes.push_byte(0)
+        fd = Library.create_posix(bytes.view_of(), 0x1B4)
+    }
+    if fd < 0 { .None } else { .Some(OutputFile { fd }) }
+}
+
+/// Whether all of it was written.
+pub fn OutputFile.write(f: OutputFile, data: [u8]) -> bool needs { Library } {
+    let done: u64 = 0
+    while done < data.len() {
+        let rest = data[done..data.len()]
+        let n: i64 = 0
+        if std.os.target() is std.os.Os.Windows {
+            n = Library.write_crt(f.fd, rest, std.num.min(rest.len(), 1 << 30).to_u32()).to_i64()
+        } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+            n = Library.write_posix(f.fd, rest, rest.len())
+        }
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+pub fn OutputFile.close(f: OutputFile) needs { Library } {
+    if std.os.target() is std.os.Os.Windows {
+        let _ = Library.close_crt(f.fd)
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        let _ = Library.close_posix(f.fd)
+    }
+}

@@ -1,0 +1,130 @@
+/// What describes barriers, copies and passes.
+namespace bgpu_hal
+
+/// `usage` is `BufferUses` bits.
+@derive(Copy) pub struct BufferBarrier { pub buffer: Buffer, pub usage: StateTransition<u16> }
+
+@derive(Copy, Eq) pub enum QueueFamily {
+    /// By its index.
+    Explicit(u32),
+    /// Another API's.
+    External,
+    /// Another device's, or the kernel's. Needs `VK_EXT_queue_family_foreign`.
+    Foreign,
+}
+
+/// Hands a texture from one queue to another. The hal records one half: whoever owns the other queue records the
+/// matching barrier there.
+@derive(Copy, Eq) pub struct QueueFamilyOwnershipTransfer { pub src: QueueFamily, pub dst: QueueFamily }
+
+/// `usage` is `TextureUses` bits.
+@derive(Copy) pub struct TextureBarrier {
+    pub texture: Texture
+    pub range: bgpu_types.ImageSubresourceRange = bgpu_types.ImageSubresourceRange {}
+    pub usage: StateTransition<u32>
+    /// Only Vulkan looks at it.
+    pub queue_family_ownership_transfer: Option<QueueFamilyOwnershipTransfer> = .None
+}
+
+@derive(Copy) pub struct BufferCopy { pub src_offset: u64 = 0, pub dst_offset: u64 = 0, pub size: u64 }
+
+@derive(Copy) pub struct TextureCopyBase {
+    pub mip_level: u32 = 0
+    pub array_layer: u32 = 0
+    /// `z` is zero for 1D and 2D textures.
+    pub origin: bgpu_types.Origin3d = bgpu_types.Origin3d {}
+    /// `FormatAspects` bits.
+    pub aspect: u8
+}
+
+@derive(Copy, Eq) pub struct CopyExtent { pub width: u32 = 0, pub height: u32 = 0, pub depth: u32 = 0 }
+
+pub fn CopyExtent.from_extent(e: bgpu_types.Extent3d) -> CopyExtent {
+    CopyExtent { width: e.width, height: e.height, depth: e.depth_or_array_layers }
+}
+
+pub fn CopyExtent.to_extent(e: CopyExtent) -> bgpu_types.Extent3d {
+    bgpu_types.Extent3d { width: e.width, height: e.height, depth_or_array_layers: e.depth }
+}
+
+/// The size of a texture of `dim`, without its layers.
+pub fn CopyExtent.of_texture(extent: bgpu_types.Extent3d, dim: bgpu_types.TextureDimension) -> CopyExtent {
+    CopyExtent {
+        width: extent.width,
+        height: extent.height,
+        depth: match dim {
+            .D1 | .D2 => 1,
+            .D3 => extent.depth_or_array_layers,
+        },
+    }
+}
+
+pub fn CopyExtent.min(a: CopyExtent, b: CopyExtent) -> CopyExtent {
+    CopyExtent { width: std.num.min(a.width, b.width), height: std.num.min(a.height, b.height), depth: std.num.min(a.depth, b.depth) }
+}
+
+/// The size of mip `level`.
+pub fn CopyExtent.at_mip_level(e: CopyExtent, level: u32) -> CopyExtent {
+    CopyExtent {
+        width: std.num.max(e.width >> level, 1),
+        height: std.num.max(e.height >> level, 1),
+        depth: std.num.max(e.depth >> level, 1),
+    }
+}
+
+/// `size` is in texels, rounded up to whole blocks.
+@derive(Copy) pub struct TextureCopy { pub src_base: TextureCopyBase, pub dst_base: TextureCopyBase, pub size: CopyExtent }
+
+@derive(Copy) pub struct BufferTextureCopy {
+    pub buffer_layout: bgpu_types.TexelCopyBufferLayout
+    pub texture_base: TextureCopyBase
+    pub size: CopyExtent
+}
+
+/// `usage` is `TextureUses` bits: one use that writes, or several that read.
+@derive(Copy) pub struct Attachment { pub view: TextureView, pub usage: u32 }
+
+@derive(Copy) pub struct ColorAttachment {
+    pub target: Attachment
+    /// The slice of a 3D texture to draw on.
+    pub depth_slice: Option<u32> = .None
+    pub resolve_target: Option<Attachment> = .None
+    /// `AttachmentOps` bits.
+    pub ops: u8
+    pub clear_value: bgpu_types.Color = bgpu_types.Color {}
+}
+
+@derive(Copy) pub struct DepthStencilAttachment {
+    pub target: Attachment
+    /// `AttachmentOps` bits.
+    pub depth_ops: u8
+    pub stencil_ops: u8
+    pub depth_read_only: bool = false
+    pub stencil_read_only: bool = false
+    pub clear_depth: f32 = 0.0
+    pub clear_stencil: u32 = 0
+}
+
+@derive(Copy) pub struct PassTimestampWrites {
+    pub query_set: QuerySet
+    pub beginning_of_pass_write_index: Option<u32> = .None
+    pub end_of_pass_write_index: Option<u32> = .None
+}
+
+@derive(Copy) pub struct RenderPassDescriptor {
+    pub label: Option<view str> = .None
+    pub extent: bgpu_types.Extent3d
+    pub sample_count: u32 = 1
+    pub color_attachments: [Option<ColorAttachment>]
+    pub depth_stencil_attachment: Option<DepthStencilAttachment> = .None
+    pub multiview_mask: Option<u32> = .None
+    pub timestamp_writes: Option<PassTimestampWrites> = .None
+    pub occlusion_query_set: Option<QuerySet> = .None
+}
+
+@derive(Copy) pub struct ComputePassDescriptor {
+    pub label: Option<view str> = .None
+    pub timestamp_writes: Option<PassTimestampWrites> = .None
+}
+
+@derive(Copy) pub struct RayTracingPassDescriptor { pub label: Option<view str> = .None }

@@ -1,0 +1,48 @@
+/// Making an instance one API at a time, for programs that make some of it on their own.
+namespace bgpu_core
+
+pub linear struct InstanceBuilder {
+    priv name: str
+    priv desc: bgpu_types.InstanceDescriptor
+    priv flags: u32
+    /// `Backends` bits.
+    priv supported: u32 = 0
+    priv backends: Vec<bgpu_hal.Instance> = []
+}
+
+/// Nothing is added yet, whatever `desc.backends` says.
+pub fn InstanceBuilder.new(name: str, desc: bgpu_types.InstanceDescriptor) -> InstanceBuilder {
+    let flags = desc.flags
+    if flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE != 0 { flags = flags | bgpu_types.InstanceFlags.AUTOMATIC_TIMESTAMP_NORMALIZATION }
+    InstanceBuilder { name: name.clone(), desc: desc.clone(), flags }
+}
+
+/// Adds an API, if the descriptor asks for it and it can be reached.
+pub fn InstanceBuilder.try_add(mut b: InstanceBuilder, backend: bgpu_hal.Backend) needs { bgpu_hal.Gpu, std.Log } {
+    b.try_add_custom(backend, |desc: bgpu_hal.InstanceDescriptor| -> Result<bgpu_hal.Instance, bgpu_hal.InstanceError> { try { bgpu_hal.Instance.init(backend, desc)? } })
+}
+
+/// Adds an API with an instance that `make` gives. It must be of `backend`. `make` is not called if the descriptor does not
+/// ask for that API, or if it was added before, even in vain.
+pub fn InstanceBuilder.try_add_custom(mut b: InstanceBuilder, backend: bgpu_hal.Backend, make: |bgpu_hal.InstanceDescriptor| -> Result<bgpu_hal.Instance, bgpu_hal.InstanceError> from { make }) needs { std.Log } {
+    let bit = bgpu_types.Backends.from_backend(backend.to_types())
+    if b.supported & bit != 0 { return }
+    b.supported = b.supported | bit
+    if b.desc.backends & bit == 0 { return }
+    let desc = bgpu_hal.InstanceDescriptor {
+        name: b.name, flags: b.flags, memory_budget_thresholds: b.desc.memory_budget_thresholds, backend_options: b.desc.backend_options, display: b.desc.display,
+    }
+    match move make(desc) {
+        .Ok(i) => b.backends.push(move i),
+        .Err(e) => {
+            let which = backend.to_types().to_str()
+            std.Log.debug("Instance.new: failed to create $which backend: ${e.text()}")
+        }
+    }
+}
+
+pub fn InstanceBuilder.build(move b: InstanceBuilder) -> Instance {
+    let InstanceBuilder { desc, flags, supported, backends, .. } = move b
+    let state = InstanceState { backends: move backends, requested: desc.backends, supported, flags, display: desc.display, devices: Vec.new_linear() }
+    Instance { link: std.sync.Shared.new_mutex(move state) }
+}

@@ -1,0 +1,367 @@
+/// Arithmetic on literals. Integers are worked on as 64-bit patterns and floats as `f64`, then cut
+/// down to the literal's own width. For `f32` and `f16`, rounding an `f64` result once gives the same
+/// answer as working in the narrow type.
+namespace bnaga
+
+/// Why an expression has no constant value.
+@derive(Copy, Eq, Show)
+pub enum EvalFault {
+    /// Valid, but not something this evaluator computes. At run time it is left to the shader.
+    NotImplemented
+    /// The operands' types do not fit the operator. Also left to the shader, for validation to judge.
+    BinaryOperands
+    /// It depends on an override.
+    Override
+    /// Its type would be too large.
+    TooLarge(TypeId)
+    Other
+}
+
+@derive(Eq, Show)
+pub struct EvalError {
+    pub fault: EvalFault
+    pub text: str
+}
+
+@cold priv fn eval_error(text: str) -> EvalError { EvalError { fault: .Other, text: text.clone() } }
+@cold priv fn overflowed(what: str) -> EvalError { eval_error("$what operation overflowed") }
+@cold priv fn bad_operands() -> EvalError {
+    EvalError { fault: .BinaryOperands, text: "Cannot apply the binary op to the arguments" }
+}
+
+pub fn Literal.scalar(l: Literal) -> Scalar {
+    match l {
+        .F64(_) => F64
+        .F32(_) => F32
+        .F16(_) => F16
+        .U16(_) => U16
+        .I16(_) => I16
+        .U32(_) => U32
+        .I32(_) => I32
+        .U64(_) => U64
+        .I64(_) => I64
+        .Bool(_) => BOOL
+        .AbstractInt(_) => ABSTRACT_INT
+        .AbstractFloat(_) => ABSTRACT_FLOAT
+    }
+}
+
+priv fn half_to_f64(bits: u16) -> f64 { std.f16.from_bits(bits).to_f64() }
+
+/// The binary16 number nearest to `v`. Going through `f32` rounds once only if that step keeps a
+/// trace of what it drops, in the last bit. Windows has no direct conversion to link against.
+priv fn half_from_f64(v: f64) -> u16 {
+    let near = v.to_f32()
+    let back = near.to_f64()
+    let bits = near.to_bits()
+    if back != v && !v.is_nan() && bits & 1 == 0 { bits = if back.abs() < v.abs() { bits + 1 } else { bits - 1 } }
+    std.f32.from_bits(bits).to_f16().to_bits()
+}
+
+/// The value of a float literal.
+priv fn literal_float(l: Literal) -> Option<f64> {
+    match l {
+        .F64(v) => .Some(v)
+        .F32(v) => .Some(v.to_f64())
+        .F16(v) => .Some(half_to_f64(v))
+        .AbstractFloat(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// An integer literal extended to 64 bits, by its sign if it has one.
+priv fn literal_bits(l: Literal) -> Option<u64> {
+    match l {
+        .U16(v) => .Some(v.to_u64())
+        .I16(v) => .Some(v.to_i64().to_u64())
+        .U32(v) => .Some(v.to_u64())
+        .I32(v) => .Some(v.to_i64().to_u64())
+        .U64(v) => .Some(v)
+        .I64(v) => .Some(v.to_u64())
+        .AbstractInt(v) => .Some(v.to_u64())
+        _ => .None
+    }
+}
+
+/// `v` in the integer type `s`, keeping the low bits.
+priv fn int_literal(s: Scalar, v: u64) -> Literal {
+    match s.kind {
+        .Uint => match s.width {
+            2 => .U16(v.to_u16())
+            4 => .U32(v.to_u32())
+            _ => .U64(v)
+        }
+        .Sint => match s.width {
+            2 => .I16(v.to_i16())
+            4 => .I32(v.to_i32())
+            _ => .I64(v.to_i64())
+        }
+        _ => .AbstractInt(v.to_i64())
+    }
+}
+
+/// `v` rounded to the float type `s`.
+priv fn float_literal(s: Scalar, v: f64) -> Literal {
+    if s.kind is .AbstractFloat { return .AbstractFloat(v) }
+    match s.width {
+        2 => .F16(half_from_f64(v))
+        4 => .F32(v.to_f32())
+        _ => .F64(v)
+    }
+}
+
+/// A small number in any type that has it.
+priv fn small_literal(n: u8, s: Scalar) -> Option<Literal> {
+    match s.kind {
+        .Float | .AbstractFloat => .Some(float_literal(s, n.to_f64()))
+        .Bool => .Some(.Bool(n != 0))
+        _ => .Some(int_literal(s, n.to_u64()))
+    }
+}
+
+/// Why a constant cannot be used as a `u32`.
+@derive(Copy, Eq, Show)
+pub enum NotU32 { NotConst, Negative, WrongType }
+
+priv fn literal_u32(l: Literal) -> Result<u32, NotU32> {
+    match l {
+        .U16(v) => .Ok(v.to_u32())
+        .U32(v) => .Ok(v)
+        .I16(v) => if v < 0 { .Err(.Negative) } else { .Ok(v.to_u32()) }
+        .I32(v) => if v < 0 { .Err(.Negative) } else { .Ok(v.to_u32()) }
+        _ => .Err(.WrongType)
+    }
+}
+
+/// The literal `id` stands for, if it is a scalar constant.
+priv fn constant_literal(m: Module, e: Exprs, id: ExprId) -> Option<Literal> {
+    match e.get(id) {
+        .Constant(c) => {
+            let init = m.constants[c.ix.to_u64()].init
+            plain_literal(m, m.global_exprs.get(init))
+        }
+        x => plain_literal(m, x)
+    }
+}
+
+priv fn plain_literal(m: Module, x: Expr) -> Option<Literal> {
+    match x {
+        .Literal(l) => .Some(l)
+        .ZeroValue(ty) => if m.types.inner(ty) is .Scalar(s) { small_literal(0, s) } else { .None }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------- conversions
+
+/// `v` clamped to a range no float inside of overflows, then truncated.
+priv fn clamped(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@cold
+priv fn lossy(l: Literal, to: str) -> EvalError {
+    let value = match l {
+        .AbstractInt(v) => "$v"
+        .AbstractFloat(v) => bnaga.back.f64_debug(v)
+        _ => ""
+    }
+    eval_error("the concrete type `$to` cannot represent the abstract value `$value` accurately")
+}
+
+/// `l` as a `target`: https://www.w3.org/TR/WGSL/#conversion-builtin-functions
+priv fn convert_literal(l: Literal, target: Scalar) -> Literal fails { EvalError } {
+    match target.kind {
+        .Bool => {
+            if l is .Bool(_) { return l }
+            if literal_float(l) is .Some(v) { return .Bool(v != 0.0) }
+            .Bool((literal_bits(l) ?? 0) != 0)
+        }
+        .AbstractInt => if l is .AbstractInt(_) { l } else { fail bad_cast(l, target) }
+        .AbstractFloat => match l {
+            .AbstractFloat(_) => l
+            .AbstractInt(v) => .AbstractFloat(v.to_f64())
+            _ => fail bad_cast(l, target)
+        }
+        .Float => to_float(l, target)?
+        _ => to_integer(l, target)?
+    }
+}
+
+@cold
+priv fn bad_cast(l: Literal, target: Scalar) -> EvalError {
+    eval_error("Cannot cast scalar components of expression `$l` to type `${scalar_name(target)}`")
+}
+
+priv fn to_float(l: Literal, target: Scalar) -> Literal fails { EvalError } {
+    let exact: f64 = match l {
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        // Going through `f64` would round these twice on the way to `f32`.
+        .U64(v) => if target.width == 4 { return .F32(v.to_f32()) } else { v.to_f64() }
+        .I64(v) => if target.width == 4 { return .F32(v.to_f32()) } else { v.to_f64() }
+        .AbstractInt(v) => if target.width == 4 { return .F32(v.to_f32()) } else { v.to_f64() }
+        _ => literal_float(l) ?? (literal_bits(l) ?? 0).to_i64().to_f64()
+    }
+    let out = float_literal(target, exact)
+    if exact.is_finite() && !(literal_float(out) ?? 0.0).is_finite() {
+        if l.scalar().is_abstract() { fail lossy(l, scalar_name(target)) }
+        if target.width == 2 { fail overflowed("conversion to f16") }
+    }
+    out
+}
+
+priv fn to_integer(l: Literal, target: Scalar) -> Literal fails { EvalError } {
+    if l is .Bool(b) { return int_literal(target, if b { 1 } else { 0 }) }
+    let signed = target.kind is .Sint
+    if literal_float(l) is .Some(v) {
+        let bits: u64 = match target.width {
+            2 => if signed { clamped(v, -32768.0, 32767.0).to_i64().to_u64() } else { clamped(v, 0.0, 65535.0).to_u64() }
+            4 => {
+                // The largest `f32` below each limit, for sources no wider than that.
+                let wide = l is .F64(_) || l is .AbstractFloat(_)
+                if signed {
+                    clamped(v, -2147483648.0, if wide { 2147483647.0 } else { 2147483520.0 }).to_i64().to_u64()
+                } else {
+                    clamped(v, 0.0, if wide { 4294967295.0 } else { 4294967040.0 }).to_u64()
+                }
+            }
+            _ => {
+                let wide = l is .F64(_) || l is .AbstractFloat(_)
+                if signed {
+                    clamped(v, -9223372036854775808.0, if wide { 9223372036854774784.0 } else { 9223371487098961920.0 }).to_i64().to_u64()
+                } else {
+                    clamped(v, 0.0, if wide { 18446744073709549568.0 } else { 18446742974197923840.0 }).to_u64()
+                }
+            }
+        }
+        return int_literal(target, bits)
+    }
+    let bits = literal_bits(l) ?? 0
+    if l is .AbstractInt(v) && target.width >= 4 {
+        let fits = if target.width == 8 { signed || v >= 0 } else if signed { v >= -2147483648 && v <= 2147483647 } else { v >= 0 && v <= 4294967295 }
+        if !fits { fail lossy(l, scalar_name(target)) }
+    }
+    int_literal(target, bits)
+}
+
+// ---------------------------------------------------------------- operators
+
+priv fn unary_literal(op: UnaryOp, l: Literal) -> Literal fails { EvalError } {
+    let s = l.scalar()
+    match op {
+        .Negate => {
+            if literal_float(l) is .Some(v) { return float_literal(s, -v) }
+            if !(s.kind is .Sint | .AbstractInt) { fail eval_error("Cannot apply the unary op to the argument") }
+            int_literal(s, (0u64).wrapping_sub(literal_bits(l) ?? 0))
+        }
+        .LogicalNot => if l is .Bool(b) { .Bool(!b) } else { fail eval_error("Cannot apply the unary op to the argument") }
+        .BitwiseNot => {
+            let .Some(v) = literal_bits(l) else { fail eval_error("Cannot apply the unary op to the argument") }
+            int_literal(s, ~v)
+        }
+    }
+}
+
+priv fn compares(op: BinaryOp) -> bool { op is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual }
+
+/// `a op b`, where only a shift may mix types.
+priv fn binary_literal(op: BinaryOp, a: Literal, b: Literal) -> Literal fails { EvalError } {
+    let s = a.scalar()
+    if op is .ShiftLeft | .ShiftRight { return shift_literal(op, a, b)? }
+    if s != b.scalar() { fail bad_operands() }
+    if a is .Bool(x) && b is .Bool(y) {
+        return .Bool(match op {
+            .Equal => x == y
+            .NotEqual => x != y
+            .LogicalAnd | .And => x && y
+            .LogicalOr | .InclusiveOr => x || y
+            _ => fail bad_operands()
+        })
+    }
+    // Like naga, leave 64-bit arithmetic to the shader.
+    if s.width == 8 && !s.is_abstract() && !compares(op) { fail bad_operands() }
+    if literal_float(a) is .Some(x) {
+        let y = literal_float(b) ?? 0.0
+        let v: f64 = match op {
+            .Equal => return .Bool(x == y)
+            .NotEqual => return .Bool(x != y)
+            .Less => return .Bool(x < y)
+            .LessEqual => return .Bool(x <= y)
+            .Greater => return .Bool(x > y)
+            .GreaterEqual => return .Bool(x >= y)
+            .Add => x + y
+            .Subtract => x - y
+            .Multiply => x * y
+            .Divide => x / y
+            .Modulo => x % y
+            _ => fail bad_operands()
+        }
+        let out = float_literal(s, v)
+        if (out is .F16(_) || out is .AbstractFloat(_)) && !(literal_float(out) ?? 0.0).is_finite() {
+            fail overflowed(bare_name("$op"))
+        }
+        return out
+    }
+    let x = literal_bits(a) ?? 0
+    let y = literal_bits(b) ?? 0
+    let signed = !(s.kind is .Uint)
+    let less = if signed { x.to_i64() < y.to_i64() } else { x < y }
+    match op {
+        .Equal => .Bool(x == y)
+        .NotEqual => .Bool(x != y)
+        .Less => .Bool(less)
+        .LessEqual => .Bool(less || x == y)
+        .Greater => .Bool(!less && x != y)
+        .GreaterEqual => .Bool(!less)
+        .And => int_literal(s, x & y)
+        .ExclusiveOr => int_literal(s, x ^ y)
+        .InclusiveOr => int_literal(s, x | y)
+        .Add | .Subtract | .Multiply => {
+            if s.kind is .AbstractInt { return abstract_arithmetic(op, x.to_i64(), y.to_i64())? }
+            int_literal(s, match op {
+                .Add => x.wrapping_add(y)
+                .Subtract => x.wrapping_sub(y)
+                _ => x.wrapping_mul(y)
+            })
+        }
+        .Divide | .Modulo => {
+            let divide = op is .Divide
+            if y == 0 { fail eval_error(if divide { "Division by zero" } else { "Remainder by zero" }) }
+            if !signed { return int_literal(s, if divide { x / y } else { x % y }) }
+            let least = int_literal(s, 1u64 << (s.width.to_u64() * 8 - 1))
+            if a == least && y.to_i64() == -1 { fail overflowed(if divide { "division" } else { "remainder" }) }
+            int_literal(s, (if divide { x.to_i64() / y.to_i64() } else { x.to_i64() % y.to_i64() }).to_u64())
+        }
+        _ => fail bad_operands()
+    }
+}
+
+/// Abstract integers do not wrap.
+priv fn abstract_arithmetic(op: BinaryOp, x: i64, y: i64) -> Literal fails { EvalError } {
+    match op {
+        .Add => .AbstractInt(try { x.checked_add(y)? } catch { _ => fail overflowed("addition") })
+        .Subtract => .AbstractInt(try { x.checked_sub(y)? } catch { _ => fail overflowed("subtraction") })
+        _ => .AbstractInt(try { x.checked_mul(y)? } catch { _ => fail overflowed("multiplication") })
+    }
+}
+
+priv fn shift_literal(op: BinaryOp, a: Literal, b: Literal) -> Literal fails { EvalError } {
+    let s = a.scalar()
+    let .U32(by) = b else { fail bad_operands() }
+    if s.width == 8 && !(s.kind is .AbstractInt) { fail bad_operands() }
+    let .Some(x) = literal_bits(a) else { fail bad_operands() }
+    let width = s.width.to_u32() * 8
+    let signed = !(s.kind is .Uint)
+    if op is .ShiftRight {
+        if by >= width {
+            if s.kind is .AbstractInt { return .AbstractInt(0) }
+            fail eval_error("RHS of shift operation is greater than or equal to 32")
+        }
+        return int_literal(s, if signed { (x.to_i64() >> by.to_i64()).to_u64() } else { x >> by })
+    }
+    // A left shift must not lose the sign or any set bit.
+    let magnitude = if signed && x.to_i64() < 0 { ~x } else { x }
+    let free = magnitude.leading_zeros().to_u32() - (64 - width)
+    if signed && free <= by { fail overflowed("<<") }
+    if by >= width { fail eval_error("RHS of shift operation is greater than or equal to 32") }
+    if !signed && free < by { fail overflowed("<<") }
+    int_literal(s, x << by)
+}

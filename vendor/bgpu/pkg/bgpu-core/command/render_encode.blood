@@ -1,0 +1,362 @@
+/// Recording a render pass into the hal: what sets things, and the frame around them.
+namespace bgpu_core
+
+/// What went wrong in a pass. `is_first` says that no command after it names something that is not valid, which would be
+/// told instead.
+struct RenderFailure { error: RenderPassError, is_first: bool }
+
+/// The same from one command, whose scope is still to be added.
+struct RenderFault { inner: RenderPassErrorInner, is_first: bool = false }
+
+/// A pass on its way into the hal.
+struct RenderProgress {
+    state: PassState
+    /// No other pass has it. What a group or a pipeline was found to be in this pass is marked with it.
+    number: u64
+    info: PassInfo
+    pipeline: Option<u32> = .None
+    /// `PipelineFlags` bits of the last pipeline, which a bundle does not take away.
+    flags: u32 = 0
+    /// A pipeline wants a blend constant, and there has never been one.
+    lacks_blend_constant: bool = false
+    has_blend_constant: bool = false
+    stencil_reference: u32 = 0
+    index_format: Option<bgpu_types.IndexFormat> = .None
+    /// How many indices there are.
+    index_limit: u64 = 0
+    vertex: VertexSlots = VertexSlots {}
+    /// The sets and the indices of the queries that have begun.
+    occlusion: Option<(u32, u32)> = .None
+    statistics: Option<(u32, u32)> = .None
+    /// The queries it uses, which have to be reset before it.
+    resets: Vec<QueryWrites> = []
+    occlusion_set: Option<u32>
+    draws: IndirectDrawBatcher = IndirectDrawBatcher.new()
+    debug_depth: u32 = 0
+    /// How much of these lists of the tape has gone by.
+    offsets: u64 = 0
+    words: u64 = 0
+    text: u64 = 0
+}
+
+fn encode_render_pass(mut s: State, mut g: Gear, mut w: Work, run: RenderRun) needs { bgpu_hal.Gpu, std.Log } fails { RenderFailure } {
+    let targets = try { check_targets_of(s, g, run)? } catch { inner => fail RenderFailure { error: RenderPassError { scope: .Pass, inner: move inner }, is_first: true } }
+    let state = s.new_pass()
+    let resets: Vec<QueryWrites> = []
+    let info = PassInfo {}
+    let failed: Option<RenderPassErrorInner> = .None
+    try {
+        try { w.close(mut s, mut g)? } catch { e => fail RenderPassErrorInner.Device(move e) }
+        try { w.open_new(mut s, mut g, run.label)? } catch { e => fail RenderPassErrorInner.Device(move e) }
+        info = start_render_pass(mut s, mut g, mut w, mut state.discarded, mut resets, run, targets)?
+    } catch { e => failed = .Some(move e) }
+    s.pass_number += 1
+    let p = RenderProgress { state: move state, number: s.pass_number, info: move info, resets: move resets, occlusion_set: targets.occlusion }
+    let clock = run.clock
+    let next: u64 = 0
+    let is_first = false
+    let scope = PassErrorScope.Pass
+    while failed.is_none() && next < run.tape.commands.len() {
+        let c = run.tape.commands[next]
+        next += 1
+        if c is .Clock(now) {
+            clock = now
+            continue
+        }
+        try { encode_render_command(mut s, mut g, mut w, mut p, run.tape, c, clock)? } catch { f => {
+            let RenderFault { inner, is_first: known } = move f
+            scope = c.scope(run.tape)
+            is_first = known
+            failed = .Some(move inner)
+        } }
+    }
+    let out: Option<RenderFailure> = .None
+    if move failed is .Some(inner) { out = .Some(RenderFailure { error: RenderPassError { scope, inner: move inner }, is_first }) }
+    // What was wrong when it was recorded comes before what only is when the pass is over.
+    if out.is_none() && run.error is .Some(e) { out = .Some(RenderFailure { error: e.clone(), is_first: true }) }
+    if out.is_none() { try { end_pass(mut s, mut g, mut w, mut p)? } catch { inner => out = .Some(RenderFailure { error: RenderPassError { scope: .Pass, inner: move inner }, is_first: false }) } }
+    let RenderProgress { state: used, .. } = move p
+    s.recycle_pass(move used)
+    if move out is .Some(f) {
+        if !f.is_first { try { check_render_names(s, g, run, std.num.max(next, 1), clock)? } catch { e => fail RenderFailure { error: move e, is_first: true } } }
+        fail f
+    }
+}
+
+/// Ends the pass, and records what has to come before it.
+priv fn end_pass(mut s: State, mut g: Gear, mut w: Work, mut p: RenderProgress) needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    if p.debug_depth > 0 { fail RenderPassErrorInner.DebugGroupError(.MissingPop) }
+    if p.occlusion.is_some() { fail RenderPassErrorInner.QueryUse(.MissingEnd { query_type: .Occlusion }) }
+    if p.statistics.is_some() { fail RenderPassErrorInner.QueryUse(.MissingEnd { query_type: .PipelineStatistics }) }
+    finish_render_pass(mut s, mut g, w, p.info, mut p.state.textures)?
+    try { w.finish_pass(mut s, mut g, p.state)? } catch { e => fail RenderPassErrorInner.Device(move e) }
+    w.buffers.set_from_scope(p.state.buffers)
+    w.textures.set_from_scope(p.state.textures)
+    let e = w.encoder.to_u64()
+    let check_draws = !p.draws.batches.is_empty() || !p.draws.counted.is_empty()
+    let extra = !p.resets.is_empty() || check_draws || g.encoders[e].has_deferred_multi_draws()
+    let opened = try { w.open_before_pass(mut s, mut g, extra)? } catch { x => fail RenderPassErrorInner.Device(move x) }
+    if !opened { return }
+    for r in p.resets {
+        let raw = try { s.raw_query_set(r.set)? } catch { x => fail RenderPassErrorInner.DestroyedResource(move x) }
+        for q in query_runs(r.written, 0, s.query_sets.items[r.set.to_u64()].count) { if q.written { g.encoders[e].reset_queries(raw, bgpu_hal.IndexRange { start: q.start, end: q.end }) } }
+    }
+    w.flush_barriers(s, mut g)
+    if check_draws { record_draw_checks(mut s, mut g, mut w, p.draws)? }
+    g.encoders[e].encode_deferred_multi_draws()
+    try { w.close_at(mut s, mut g, w.list.len() - 1)? } catch { x => fail RenderPassErrorInner.Device(move x) }
+}
+
+/// Fails if what the command names is not valid.
+priv fn must_name_good(s: State, g: Gear, t: RenderTape, c: RenderCommand, clock: u64) fails { RenderFault } {
+    try { check_render_command_names(s, g, t, c, clock)? } catch { e => {
+        let RenderPassError { inner, .. } = move e
+        fail RenderFault { inner: move inner, is_first: true }
+    } }
+}
+
+@cold priv fn fault(move inner: RenderPassErrorInner) -> RenderFault { RenderFault { inner: move inner } }
+
+/// The index of a buffer that a command names.
+@inline
+priv fn buffer_of(s: State, g: Gear, t: RenderTape, c: RenderCommand, n: Name, clock: u64) -> u32 fails { RenderFault } {
+    if s.buffers.is_good(n, clock) { return n.index }
+    must_name_good(s, g, t, c, clock)?
+    try { s.here(g, t.more, .Buffer, n)? } catch { e => fail fault(.Device(move e)) }
+}
+
+priv fn encode_render_command(mut s: State, mut g: Gear, mut w: Work, mut p: RenderProgress, t: RenderTape, c: RenderCommand, clock: u64) needs { bgpu_hal.Gpu, std.Log } fails { RenderFault } {
+    let e = w.encoder.to_u64()
+    match c {
+        .Clock(_) => (),
+        .SetPipeline(n) => {
+            if !s.render_pipelines.is_good(n, clock) { must_name_good(s, g, t, c, clock)? }
+            let i = if n.epoch != 0 { n.index } else { try { s.here(g, t.more, .RenderPipeline, n)? } catch { x => fail fault(.Device(move x)) } }
+            try { set_render_pipeline(mut s, mut g, mut w, mut p, i)? } catch { x => fail fault(.RenderCommand(move x)) }
+        }
+        .SetGroup { index, offsets, group } => {
+            if !s.groups.is_good(group, clock) { must_name_good(s, g, t, c, clock)? }
+            try { s.check_group_index(index)? } catch { x => fail fault(.RenderCommand(.BindGroupIndexOutOfRange(x))) }
+            let i = if group.epoch != 0 { group.index } else { try { s.here(g, t.more, .BindGroup, group)? } catch { x => fail fault(.Device(move x)) } }
+            let from_ = p.offsets
+            p.offsets += offsets.to_u64()
+            try { p.state.set_group(mut s, mut w, index, i, t.offsets.view_of()[from_..p.offsets])? } catch { x => fail fault(.Bind(move x)) }
+            if s.groups.items[i.to_u64()].merged_in != p.number {
+                try { p.state.merge_group(s, i)? } catch { x => fail fault(.ResourceUsageCompatibility(s.usage_error(x))) }
+                s.groups.items[i.to_u64()].merged_in = p.number
+            }
+        }
+        .ClearGroup { index, offsets } => {
+            try { s.check_group_index(index)? } catch { x => fail fault(.RenderCommand(.BindGroupIndexOutOfRange(x))) }
+            p.offsets += offsets.to_u64()
+            try { p.state.clear_group(index, offsets)? } catch { x => fail fault(.Bind(move x)) }
+        }
+        .SetVertexBuffer { slot, buffer, offset } => {
+            let i = check_vertex_buffer_of(s, g, t, c, slot, buffer, clock)?
+            try { set_vertex_buffer(s, mut w, mut p, slot, i, offset, .None)? } catch { x => fail fault(move x) }
+        }
+        .SetVertexBufferPart { slot, buffer, offset, size } => {
+            let i = check_vertex_buffer_of(s, g, t, c, slot, buffer, clock)?
+            try { set_vertex_buffer(s, mut w, mut p, slot, i, offset, .Some(size))? } catch { x => fail fault(move x) }
+        }
+        .ClearVertexBuffer { slot, offset, size } => {
+            try { check_no_vertex_buffer(s, slot, offset, size)? } catch { x => fail fault(.RenderCommand(move x)) }
+            p.vertex.take_away(slot)
+        }
+        .SetIndexBuffer { is_wide, buffer, offset } => {
+            let i = buffer_of(s, g, t, c, buffer, clock)?
+            try { set_index_buffer(s, mut g, mut w, mut p, i, if is_wide { .Uint32 } else { .Uint16 }, offset, .None)? } catch { x => fail fault(move x) }
+        }
+        .SetIndexBufferPart { is_wide, buffer, offset, size } => {
+            let i = buffer_of(s, g, t, c, buffer, clock)?
+            try { set_index_buffer(s, mut g, mut w, mut p, i, if is_wide { .Uint32 } else { .Uint16 }, offset, .Some(size))? } catch { x => fail fault(move x) }
+        }
+        .SetImmediates { offset, words } => {
+            let from_ = p.words
+            p.words += words.to_u64()
+            try { p.state.set_immediates(s.facts.limits.max_immediate_size, offset, t.words.view_of()[from_..p.words])? } catch { x => fail fault(.RenderCommand(.ImmediateData(x))) }
+        }
+        .SetBlendConstant(color) => {
+            p.has_blend_constant = true
+            p.lacks_blend_constant = false
+            g.encoders[e].set_blend_constants(color)
+        }
+        .SetStencilReference(value) => {
+            p.stencil_reference = value & p.info.stencil_mask
+            if p.flags & PipelineFlags.STENCIL_REFERENCE != 0 { g.encoders[e].set_stencil_reference(p.stencil_reference) }
+        }
+        .SetViewport { x, y, w: width, h, min_depth, max_depth } => {
+            let rect = bgpu_hal.Rect<f32> { x, y, w: width, h }
+            try { check_viewport(rect, min_depth, max_depth, s.facts.limits.max_texture_dimension_2d)? } catch { f => fail fault(.RenderCommand(move f)) }
+            g.encoders[e].set_viewport(rect, min_depth, max_depth)
+        }
+        .SetScissor(rect) => {
+            let target = p.info.extent
+            if rect.x.saturating_add(rect.w) > target.width || rect.y.saturating_add(rect.h) > target.height { fail fault(.RenderCommand(.InvalidScissorRect(rect, target))) }
+            g.encoders[e].set_scissor_rect(rect)
+        }
+        .Draw { first_vertex, vertices, first_instance, instances } => try { draw(mut s, mut g, mut w, mut p, first_vertex, vertices, first_instance, instances)? } catch { x => fail fault(move x) },
+        .DrawIndexed { first_index, indices, base_vertex, first_instance, instances } => {
+            try { draw_indexed(mut s, mut g, mut w, mut p, first_index, indices, base_vertex, first_instance, instances)? } catch { x => fail fault(move x) }
+        }
+        .DrawMeshTasks { x, y, z } => try { draw_mesh_tasks(mut s, mut g, mut w, mut p, [x, y, z])? } catch { f => fail fault(move f) },
+        .DrawIndirect { buffer, offset, count, family, .. } => {
+            if !s.buffers.is_good(buffer, clock) { must_name_good(s, g, t, c, clock)? }
+            try { draw_indirect(mut s, mut g, mut w, mut p, t.more, buffer, offset, count, family)? } catch { x => fail fault(move x) }
+        }
+        .DrawIndirectCount(k) => {
+            must_name_good(s, g, t, c, clock)?
+            try { draw_indirect_count(mut s, mut g, mut w, mut p, t.more, t.counted[k.to_u64()])? } catch { x => fail fault(move x) }
+        }
+        .PushGroup(n) => {
+            p.debug_depth += 1
+            if s.has_hal_labels() { g.encoders[e].begin_debug_marker(t.more.label(p.text, n)) }
+            p.text += n.to_u64()
+        }
+        .PopGroup => {
+            if p.debug_depth == 0 { fail fault(.DebugGroupError(.InvalidPop)) }
+            p.debug_depth -= 1
+            if s.has_hal_labels() { g.encoders[e].end_debug_marker() }
+        }
+        .Marker(n) => {
+            if s.has_hal_labels() { g.encoders[e].insert_debug_marker(t.more.label(p.text, n)) }
+            p.text += n.to_u64()
+        }
+        .WriteTimestamp { set, index } => {
+            must_name_good(s, g, t, c, clock)?
+            let i = try { s.here(g, t.more, .QuerySet, set)? } catch { x => fail fault(.Device(move x)) }
+            if s.lacks(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_PASSES) is .Some(x) { fail fault(.MissingFeatures(x)) }
+            try {
+                check_pass_query(s, mut p.resets, i, .Timestamp, index)?
+                record_timestamp(mut s, mut g, mut w, i, index, false)?
+            } catch { x => fail fault(.QueryUse(move x)) }
+        }
+        .BeginOcclusion(index) => {
+            let .Some(set) = p.occlusion_set else { fail fault(.MissingOcclusionQuerySet) }
+            try { begin_query(mut s, mut g, mut w, mut p.resets, mut p.occlusion, set, .Occlusion, index)? } catch { x => fail fault(.QueryUse(move x)) }
+        }
+        .EndOcclusion => try { end_query(s, mut g, mut w, mut p.occlusion)? } catch { x => fail fault(.QueryUse(move x)) },
+        .BeginStatistics { set, index } => {
+            must_name_good(s, g, t, c, clock)?
+            let i = try { s.here(g, t.more, .QuerySet, set)? } catch { x => fail fault(.QueryUse(.Device(move x))) }
+            try { begin_query(mut s, mut g, mut w, mut p.resets, mut p.statistics, i, .PipelineStatistics, index)? } catch { x => fail fault(.QueryUse(move x)) }
+        }
+        .EndStatistics => try { end_query(s, mut g, mut w, mut p.statistics)? } catch { x => fail fault(.QueryUse(move x)) },
+        .ExecuteBundle(n) => {
+            must_name_good(s, g, t, c, clock)?
+            let i = try { s.here(g, t.more, .RenderBundle, n)? } catch { x => fail fault(.Device(move x)) }
+            try { run_bundle(mut s, mut g, mut w, mut p, i)? } catch { x => fail fault(move x) }
+        }
+    }
+}
+
+fn State.has_hal_labels(s: State) -> bool { s.facts.flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS == 0 }
+
+/// Adds everything in a group to what the pass uses.
+fn PassState.merge_group(mut p: PassState, s: State, group: u32) fails { UsageConflict } {
+    let x = s.groups.items[group.to_u64()]
+    p.buffers.merge_uses(x.buffers)?
+    p.textures.merge_uses(x.textures)?
+}
+
+priv fn set_render_pipeline(mut s: State, mut g: Gear, mut w: Work, mut p: RenderProgress, i: u32) needs { bgpu_hal.Gpu } fails { RenderCommandError } {
+    let k = i.to_u64()
+    if s.render_pipelines.items[k].fits_in != p.number {
+        check_pipeline_fits(s, p.info.context, ReadOnlyAspects { depth: p.info.is_depth_read_only, stencil: p.info.is_stencil_read_only }, i)?
+        s.render_pipelines.items[k].fits_in = p.number
+        if s.render_pipelines.mark(i, s.mark) { w.held[0].render_pipelines.push(i) }
+    }
+    p.pipeline = .Some(i)
+    let x = s.render_pipelines.items[k]
+    p.flags = x.flags
+    if x.flags & PipelineFlags.BLEND_CONSTANT != 0 && !p.has_blend_constant { p.lacks_blend_constant = true }
+    let e = w.encoder.to_u64()
+    g.encoders[e].set_render_pipeline(x.raw)
+    if x.flags & PipelineFlags.STENCIL_REFERENCE != 0 { g.encoders[e].set_stencil_reference(p.stencil_reference) }
+    p.state.change_layout(s, x.layout)
+    p.vertex.is_stale = true
+}
+
+/// The buffer for a slot, whose index comes before anything else.
+@inline
+priv fn check_vertex_buffer_of(s: State, g: Gear, t: RenderTape, c: RenderCommand, slot: u32, buffer: Name, clock: u64) -> u32 fails { RenderFault } {
+    if !s.buffers.is_good(buffer, clock) { must_name_good(s, g, t, c, clock)? }
+    let max = s.max_vertex_buffers()
+    if slot >= max { fail fault(.RenderCommand(.VertexBufferIndexOutOfRange { index: slot, max })) }
+    buffer_of(s, g, t, c, buffer, clock)?
+}
+
+@inline
+priv fn set_vertex_buffer(s: State, mut w: Work, mut p: RenderProgress, slot: u32, i: u32, offset: u64, size: Option<u64>) fails { RenderPassErrorInner } {
+    let x = try { check_vertex_binding(s, slot, i, offset, size)? } catch { e => fail RenderPassErrorInner.RenderCommand(move e) }
+    try { p.state.buffers.merge_single(i, bgpu_types.BufferUses.VERTEX)? } catch { e => fail RenderPassErrorInner.ResourceUsageCompatibility(s.usage_error(e)) }
+    w.note_init(s, i, x.start, x.start + x.size, .NeedsInitializedMemory)
+    p.vertex.put(slot, x)
+}
+
+/// The part of buffer `i` for a slot.
+@inline
+fn check_vertex_binding(s: State, slot: u32, i: u32, offset: u64, size: Option<u64>) -> VertexSlot fails { RenderCommandError } {
+    try { s.check_buffer_usage(i, bgpu_types.BufferUsages.VERTEX)? } catch { e => fail RenderCommandError.MissingBufferUsage(move e) }
+    if offset % bgpu_types.VERTEX_ALIGNMENT != 0 { fail RenderCommandError.UnalignedVertexBuffer { slot, offset } }
+    try { s.vertex_range(i, offset, size)? } catch { e => fail RenderCommandError.Binding(move e) }
+}
+
+fn check_no_vertex_buffer(s: State, slot: u32, offset: u64, size: Option<u64>) fails { RenderCommandError } {
+    let max = s.max_vertex_buffers()
+    if slot >= max { fail RenderCommandError.VertexBufferIndexOutOfRange { index: slot, max } }
+    if offset != 0 { fail RenderCommandError.Binding(.UnbindingVertexBufferOffsetNotZero { slot, offset }) }
+    if size is .Some(n) && n != 0 { fail RenderCommandError.Binding(.UnbindingVertexBufferSizeNotZero { slot, size: n }) }
+}
+
+priv fn set_index_buffer(s: State, mut g: Gear, mut w: Work, mut p: RenderProgress, i: u32, format: bgpu_types.IndexFormat, offset: u64, size: Option<u64>) needs { bgpu_hal.Gpu } fails { RenderPassErrorInner } {
+    try { p.state.buffers.merge_single(i, bgpu_types.BufferUses.INDEX)? } catch { e => fail RenderPassErrorInner.ResourceUsageCompatibility(s.usage_error(e)) }
+    let x = try { check_index_binding(s, i, format, offset, size)? } catch { e => fail RenderPassErrorInner.RenderCommand(move e) }
+    if s.buffers.is_destroyed(i) { fail RenderPassErrorInner.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    p.index_format = .Some(format)
+    p.index_limit = x.size / format.byte_size().to_u64()
+    w.note_init(s, i, x.start, x.start + x.size, .NeedsInitializedMemory)
+    g.encoders[w.encoder.to_u64()].set_index_buffer(bgpu_hal.BufferBinding { buffer: s.buffers.items[i.to_u64()].raw, offset: x.start, size: x.size }, format)
+}
+
+fn check_index_binding(s: State, i: u32, format: bgpu_types.IndexFormat, offset: u64, size: Option<u64>) -> VertexSlot fails { RenderCommandError } {
+    try { s.check_buffer_usage(i, bgpu_types.BufferUsages.INDEX)? } catch { e => fail RenderCommandError.MissingBufferUsage(move e) }
+    let alignment = format.byte_size()
+    if offset % alignment.to_u64() != 0 { fail RenderCommandError.UnalignedIndexBuffer { offset, alignment } }
+    try { s.vertex_range(i, offset, size)? } catch { e => fail RenderCommandError.Binding(move e) }
+}
+
+priv fn check_viewport(r: bgpu_hal.Rect<f32>, min_depth: f32, max_depth: f32, limit: u32) fails { RenderCommandError } {
+    let most = limit.to_f32()
+    if r.w < 0.0 || r.h < 0.0 || r.w > most || r.h > most { fail RenderCommandError.InvalidViewportRectSize { w: r.w, h: r.h, max: limit } }
+    let min = -(most * 2.0)
+    let max = most * 2.0 - 1.0
+    if r.x < min || r.y < min || r.x + r.w > max || r.y + r.h > max { fail RenderCommandError.InvalidViewportRectPosition { rect: r, min, max } }
+    let is_depth = min_depth >= 0.0 && min_depth <= 1.0 && max_depth >= 0.0 && max_depth <= 1.0
+    if !is_depth || min_depth > max_depth { fail RenderCommandError.InvalidViewportDepth(min_depth, max_depth) }
+}
+
+/// Requires a query to be there and not to have been used in this pass. Its reset has to come before the pass.
+priv fn check_pass_query(s: State, mut resets: Vec<QueryWrites>, set: u32, kind: SimplifiedQueryType, query_index: u32) fails { QueryUseError } {
+    let count = s.query_sets.items[set.to_u64()].count
+    if query_index >= count { fail QueryUseError.OutOfBounds { query_index, query_set_size: count } }
+    if use_query(mut resets, set, query_index) { fail QueryUseError.UsedTwiceInsideRenderpass { query_index } }
+    s.check_query(set, kind, query_index)?
+}
+
+priv fn begin_query(mut s: State, mut g: Gear, mut w: Work, mut resets: Vec<QueryWrites>, mut active: Option<(u32, u32)>, set: u32, kind: SimplifiedQueryType, index: u32) needs { bgpu_hal.Gpu } fails { QueryUseError } {
+    check_pass_query(s, mut resets, set, kind, index)?
+    s.keep_query_set(mut w, set)
+    if active is .Some(old) { fail QueryUseError.AlreadyStarted { active_query_index: old.1, new_query_index: index } }
+    active = .Some((set, index))
+    let raw = try { s.raw_query_set(set)? } catch { e => fail QueryUseError.DestroyedResource(move e) }
+    g.encoders[w.encoder.to_u64()].begin_query(raw, index)
+}
+
+priv fn end_query(s: State, mut g: Gear, mut w: Work, mut active: Option<(u32, u32)>) needs { bgpu_hal.Gpu } fails { QueryUseError } {
+    let .Some(q) = active else { fail QueryUseError.AlreadyStopped }
+    active = .None
+    let raw = try { s.raw_query_set(q.0)? } catch { e => fail QueryUseError.DestroyedResource(move e) }
+    g.encoders[w.encoder.to_u64()].end_query(raw, q.1)
+    w.note_query(q.0, q.1)
+}

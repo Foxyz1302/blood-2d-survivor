@@ -1,0 +1,462 @@
+/// A function, read back: its blocks become runs of the body's lists.
+namespace bnaga.bin
+
+fn Decoder.literal(mut d: Decoder) -> bnaga.Literal fails { Error } {
+    match d.number()? {
+        0 => .F64(d.float64()?)
+        1 => .F32(d.float32()?)
+        2 => .F16(d.bounded(0xFFFF)?.to_u16())
+        3 => .U16(d.bounded(0xFFFF)?.to_u16())
+        4 => .I16(d.signed_short()?)
+        5 => .U32(d.word()?)
+        6 => .I32(d.signed_word()?)
+        7 => .U64(d.number()?)
+        8 => .I64(d.signed()?)
+        9 => .Bool(d.boolean()?)
+        10 => .AbstractInt(d.signed()?)
+        11 => .AbstractFloat(d.float64()?)
+        _ => fail d.wrong("a literal of no kind")
+    }
+}
+
+fn Decoder.signed_word(mut d: Decoder) -> i32 fails { Error } {
+    let n = d.signed()?
+    if n < -0x8000_0000 || n > 0x7FFF_FFFF { fail d.wrong("a number too large for what it stands for") }
+    n.to_i32()
+}
+
+fn Decoder.signed_short(mut d: Decoder) -> i16 fails { Error } {
+    let n = d.signed_word()?
+    if n < -0x8000 || n > 0x7FFF { fail d.wrong("a number too large for what it stands for") }
+    n.to_i16()
+}
+
+fn Decoder.expr_list(mut d: Decoder, mut all: bnaga.Exprs) -> bnaga.Run fails { Error } {
+    let items: Vec<bnaga.ExprId> = []
+    for _ in 0..d.count()? { items.push(d.expr_id()?) }
+    all.list(items)
+}
+
+fn Decoder.component(mut d: Decoder) -> bnaga.Component fails { Error } { d.variant(COMPONENT[0..COMPONENT.len()])? }
+
+fn Decoder.vector_size(mut d: Decoder) -> bnaga.VectorSize fails { Error } { d.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()])? }
+
+fn Decoder.cooperative_data(mut d: Decoder) -> bnaga.CooperativeData fails { Error } {
+    let pointer = d.expr_id()?
+    let stride = d.expr_id()?
+    bnaga.CooperativeData { pointer, stride, row_major: d.boolean()? }
+}
+
+fn Decoder.sample_level(mut d: Decoder) -> bnaga.SampleLevel fails { Error } {
+    match d.number()? {
+        0 => .Auto
+        1 => .Zero
+        2 => .Exact(d.expr_id()?)
+        3 => .Bias(d.expr_id()?)
+        4 => {
+            let x = d.expr_id()?
+            .Gradient { x, y: d.expr_id()? }
+        }
+        _ => fail d.wrong("a sample level of no kind")
+    }
+}
+
+fn Decoder.image_query(mut d: Decoder) -> bnaga.ImageQuery fails { Error } {
+    match d.number()? {
+        0 => .Size { level: d.optional_expr()? }
+        1 => .NumLevels
+        2 => .NumLayers
+        3 => .NumSamples
+        _ => fail d.wrong("an image query of no kind")
+    }
+}
+
+/// One expression of `all`, where the components of a `Compose` go.
+fn Decoder.expr(mut d: Decoder, mut all: bnaga.Exprs) -> bnaga.Expr fails { Error } {
+    match d.number()? {
+        0 => .Literal(d.literal()?)
+        1 => .Constant(bnaga.ConstId { ix: d.handle()? })
+        2 => .Override(bnaga.OverrideId { ix: d.handle()? })
+        3 => .ZeroValue(d.type_id()?)
+        4 => {
+            let ty = d.type_id()?
+            .Compose { ty, components: d.expr_list(mut all)? }
+        }
+        5 => {
+            let base = d.expr_id()?
+            .Access { base, index: d.expr_id()? }
+        }
+        6 => {
+            let base = d.expr_id()?
+            .AccessIndex { base, index: d.word()? }
+        }
+        7 => {
+            let size = d.vector_size()?
+            .Splat { size, value: d.expr_id()? }
+        }
+        8 => {
+            let size = d.vector_size()?
+            let vector = d.expr_id()?
+            let x = d.component()?
+            let y = d.component()?
+            let z = d.component()?
+            .Swizzle { size, vector, pattern: bnaga.Pattern { x, y, z, w: d.component()? } }
+        }
+        9 => .FunctionArgument(d.word()?)
+        10 => .GlobalVariable(bnaga.GlobalId { ix: d.handle()? })
+        11 => .LocalVariable(bnaga.LocalId { ix: d.handle()? })
+        12 => .Load { pointer: d.expr_id()? }
+        13 => {
+            let image = d.expr_id()?
+            let sampler = d.expr_id()?
+            let gather: Option<bnaga.Component> = if d.boolean()? { .Some(d.component()?) } else { .None }
+            let coordinate = d.expr_id()?
+            let array_index = d.optional_expr()?
+            let offset = d.optional_expr()?
+            let level = d.sample_level()?
+            let depth_ref = d.optional_expr()?
+            .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge: d.boolean()? }
+        }
+        14 => {
+            let image = d.expr_id()?
+            let coordinate = d.expr_id()?
+            let array_index = d.optional_expr()?
+            let sample = d.optional_expr()?
+            .ImageLoad { image, coordinate, array_index, sample, level: d.optional_expr()? }
+        }
+        15 => {
+            let image = d.expr_id()?
+            .ImageQuery { image, query: d.image_query()? }
+        }
+        16 => {
+            let op = d.variant(UNARY_OP[0..UNARY_OP.len()])?
+            .Unary { op, expr: d.expr_id()? }
+        }
+        17 => {
+            let op = d.variant(BINARY_OP[0..BINARY_OP.len()])?
+            let left = d.expr_id()?
+            .Binary { op, left, right: d.expr_id()? }
+        }
+        18 => {
+            let condition = d.expr_id()?
+            let accept = d.expr_id()?
+            .Select { condition, accept, reject: d.expr_id()? }
+        }
+        19 => {
+            let axis = d.variant(DERIVATIVE_AXIS[0..DERIVATIVE_AXIS.len()])?
+            let ctrl = d.variant(DERIVATIVE_CONTROL[0..DERIVATIVE_CONTROL.len()])?
+            .Derivative { axis, ctrl, expr: d.expr_id()? }
+        }
+        20 => {
+            let fun = d.variant(RELATIONAL_FUNCTION[0..RELATIONAL_FUNCTION.len()])?
+            .Relational { fun, argument: d.expr_id()? }
+        }
+        21 => {
+            let fun = d.variant(MATH_FUNCTION[0..MATH_FUNCTION.len()])?
+            let arg = d.expr_id()?
+            let arg1 = d.optional_expr()?
+            let arg2 = d.optional_expr()?
+            .Math { fun, arg, arg1, arg2, arg3: d.optional_expr()? }
+        }
+        22 => {
+            let expr = d.expr_id()?
+            .As { expr, target: d.scalar()? }
+        }
+        23 => {
+            let expr = d.expr_id()?
+            .Bitcast { expr, ty: d.type_id()? }
+        }
+        24 => .CallResult(bnaga.FnId { ix: d.handle()? })
+        25 => {
+            let ty = d.type_id()?
+            .AtomicResult { ty, comparison: d.boolean()? }
+        }
+        26 => .WorkGroupUniformLoadResult { ty: d.type_id()? }
+        27 => .ArrayLength(d.expr_id()?)
+        28 => {
+            let query = d.expr_id()?
+            .RayQueryVertexPositions { query, committed: d.boolean()? }
+        }
+        29 => .RayQueryProceedResult
+        30 => {
+            let query = d.expr_id()?
+            .RayQueryGetIntersection { query, committed: d.boolean()? }
+        }
+        31 => .RayQueryGetCurrentTMax { query: d.expr_id()? }
+        32 => {
+            let hit_object = d.expr_id()?
+            .HitObjectQuery { hit_object, query: d.variant(HIT_OBJECT_QUERY[0..HIT_OBJECT_QUERY.len()])? }
+        }
+        33 => .SubgroupBallotResult
+        34 => .SubgroupOperationResult { ty: d.type_id()? }
+        35 => {
+            let columns = d.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()])?
+            let rows = d.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()])?
+            let role = d.variant(COOPERATIVE_ROLE[0..COOPERATIVE_ROLE.len()])?
+            .CooperativeLoad { columns, rows, role, data: d.cooperative_data()? }
+        }
+        36 => {
+            let a = d.expr_id()?
+            let b = d.expr_id()?
+            .CooperativeMultiplyAdd { a, b, c: d.expr_id()? }
+        }
+        _ => fail d.wrong("an expression of no kind")
+    }
+}
+
+fn Decoder.expressions(mut d: Decoder) -> bnaga.Exprs fails { Error } {
+    let all = bnaga.Exprs {}
+    for _ in 0..d.count()? {
+        let x = d.expr(mut all)?
+        let _ = all.push(x, bnaga.Span {})
+    }
+    all
+}
+
+/// Reads the statements of a block into `body`, those of the blocks inside it first.
+fn Decoder.block(mut d: Decoder, mut body: bnaga.Body) -> bnaga.Run fails { Error } {
+    d.enter()?
+    let ids: Vec<u32> = []
+    for _ in 0..d.count()? {
+        let s = d.statement(mut body)?
+        ids.push(body.stmts.len().to_u32())
+        body.stmts.push(s)
+        body.spans.push(bnaga.Span {})
+    }
+    d.depth -= 1
+    let run = bnaga.Run { start: body.lists.len().to_u32(), len: ids.len().to_u32() }
+    body.lists.append_copy(ids)
+    run
+}
+
+fn Decoder.arguments(mut d: Decoder, mut body: bnaga.Body) -> bnaga.Run fails { Error } {
+    let count = d.count()?
+    let run = bnaga.Run { start: body.lists.len().to_u32(), len: count.to_u32() }
+    for _ in 0..count { body.lists.push(d.handle()?) }
+    run
+}
+
+fn Decoder.atomic_function(mut d: Decoder) -> bnaga.AtomicFunction fails { Error } {
+    match d.number()? {
+        0 => .Add
+        1 => .Subtract
+        2 => .And
+        3 => .ExclusiveOr
+        4 => .InclusiveOr
+        5 => .Min
+        6 => .Max
+        7 => .Exchange { compare: d.optional_expr()? }
+        _ => fail d.wrong("an atomic function that there is not")
+    }
+}
+
+fn Decoder.ray_query_function(mut d: Decoder) -> bnaga.RayQueryFunction fails { Error } {
+    match d.number()? {
+        0 => {
+            let acceleration_structure = d.expr_id()?
+            .Initialize { acceleration_structure, descriptor: d.expr_id()? }
+        }
+        1 => .Proceed { result: d.expr_id()? }
+        2 => .GenerateIntersection { hit_t: d.expr_id()? }
+        3 => .ConfirmIntersection
+        4 => .Terminate
+        5 => .Begin
+        _ => fail d.wrong("a ray query function that there is not")
+    }
+}
+
+fn Decoder.ray_pipeline_function(mut d: Decoder) -> bnaga.RayPipelineFunction fails { Error } {
+    match d.number()? {
+        0 => {
+            let acceleration_structure = d.expr_id()?
+            let descriptor = d.expr_id()?
+            .TraceRay { acceleration_structure, descriptor, payload: d.expr_id()? }
+        }
+        1 => {
+            let hint = d.expr_id()?
+            .ReorderThread { hint, bits: d.expr_id()? }
+        }
+        _ => fail d.wrong("a ray pipeline function that there is not")
+    }
+}
+
+fn Decoder.hit_object_function(mut d: Decoder) -> bnaga.HitObjectFunction fails { Error } {
+    match d.number()? {
+        0 => {
+            let acceleration_structure = d.expr_id()?
+            let descriptor = d.expr_id()?
+            .TraceRay { acceleration_structure, descriptor, payload: d.expr_id()? }
+        }
+        1 => .RecordMiss { descriptor: d.expr_id()? }
+        2 => .RecordFromQuery { query: d.expr_id()? }
+        3 => .RecordEmpty
+        4 => .ExecuteShader { payload: d.expr_id()? }
+        5 => {
+            let hint: Option<bnaga.ReorderHint> = if d.boolean()? {
+                let value = d.expr_id()?
+                .Some(bnaga.ReorderHint { hint: value, bits: d.expr_id()? })
+            } else {
+                .None
+            }
+            .Reorder { hint }
+        }
+        _ => fail d.wrong("a hit object function that there is not")
+    }
+}
+
+fn Decoder.gather_mode(mut d: Decoder) -> bnaga.GatherMode fails { Error } {
+    match d.number()? {
+        0 => .BroadcastFirst
+        1 => .Broadcast(d.expr_id()?)
+        2 => .Shuffle(d.expr_id()?)
+        3 => .ShuffleDown(d.expr_id()?)
+        4 => .ShuffleUp(d.expr_id()?)
+        5 => .ShuffleXor(d.expr_id()?)
+        6 => .QuadBroadcast(d.expr_id()?)
+        7 => .QuadSwap(d.variant(DIRECTION[0..DIRECTION.len()])?)
+        _ => fail d.wrong("a gather of no kind")
+    }
+}
+
+fn Decoder.switch_case(mut d: Decoder, mut body: bnaga.Body) -> bnaga.SwitchCase fails { Error } {
+    let value: bnaga.SwitchValue = match d.number()? {
+        0 => .I32(d.signed_word()?)
+        1 => .U32(d.word()?)
+        2 => .Default
+        _ => fail d.wrong("a case of no kind")
+    }
+    let block = d.block(mut body)?
+    bnaga.SwitchCase { value, body: block, fall_through: d.boolean()? }
+}
+
+fn Decoder.statement(mut d: Decoder, mut body: bnaga.Body) -> bnaga.Stmt fails { Error } {
+    match d.number()? {
+        0 => {
+            let start = d.word()?
+            .Emit { start, end: d.word()? }
+        }
+        1 => .Block(d.block(mut body)?)
+        2 => {
+            let condition = d.expr_id()?
+            let accept = d.block(mut body)?
+            .If { condition, accept, reject: d.block(mut body)? }
+        }
+        3 => {
+            let selector = d.expr_id()?
+            let cases: Vec<bnaga.SwitchCase> = []
+            for _ in 0..d.count()? { cases.push(d.switch_case(mut body)?) }
+            let run = bnaga.Run { start: body.cases.len().to_u32(), len: cases.len().to_u32() }
+            body.cases.append_copy(cases)
+            .Switch { selector, cases: run }
+        }
+        4 => {
+            let inside = d.block(mut body)?
+            let continuing = d.block(mut body)?
+            .Loop { body: inside, continuing, break_if: d.optional_expr()? }
+        }
+        5 => .Break
+        6 => .Continue
+        7 => .Return { value: d.optional_expr()? }
+        8 => .Kill
+        9 => .ControlBarrier(d.word()?)
+        10 => .MemoryBarrier(d.word()?)
+        11 => {
+            let pointer = d.expr_id()?
+            .Store { pointer, value: d.expr_id()? }
+        }
+        12 => {
+            let image = d.expr_id()?
+            let coordinate = d.expr_id()?
+            let array_index = d.optional_expr()?
+            .ImageStore { image, coordinate, array_index, value: d.expr_id()? }
+        }
+        13 => {
+            let pointer = d.expr_id()?
+            let fun = d.atomic_function()?
+            let value = d.expr_id()?
+            .Atomic { pointer, fun, value, result: d.optional_expr()? }
+        }
+        14 => {
+            let image = d.expr_id()?
+            let coordinate = d.expr_id()?
+            let array_index = d.optional_expr()?
+            let fun = d.atomic_function()?
+            .ImageAtomic { image, coordinate, array_index, fun, value: d.expr_id()? }
+        }
+        15 => {
+            let pointer = d.expr_id()?
+            .WorkGroupUniformLoad { pointer, result: d.expr_id()? }
+        }
+        16 => {
+            let function = bnaga.FnId { ix: d.handle()? }
+            let arguments = d.arguments(mut body)?
+            .Call { function, arguments, result: d.optional_expr()? }
+        }
+        17 => {
+            let query = d.expr_id()?
+            .RayQuery { query, fun: d.ray_query_function()? }
+        }
+        18 => .RayPipeline(d.ray_pipeline_function()?)
+        19 => {
+            let hit_object = d.expr_id()?
+            .HitObject { hit_object, fun: d.hit_object_function()? }
+        }
+        20 => {
+            let result = d.expr_id()?
+            .SubgroupBallot { result, predicate: d.expr_id()? }
+        }
+        21 => {
+            let mode = d.gather_mode()?
+            let argument = d.expr_id()?
+            .SubgroupGather { mode, argument, result: d.expr_id()? }
+        }
+        22 => {
+            let op = d.variant(SUBGROUP_OPERATION[0..SUBGROUP_OPERATION.len()])?
+            let collective_op = d.variant(COLLECTIVE_OPERATION[0..COLLECTIVE_OPERATION.len()])?
+            let argument = d.expr_id()?
+            .SubgroupCollective { op, collective_op, argument, result: d.expr_id()? }
+        }
+        23 => {
+            let order = d.variant(BALLOT_FIND_BIT_ORDER[0..BALLOT_FIND_BIT_ORDER.len()])?
+            let argument = d.expr_id()?
+            .SubgroupBallotFindBit { order, argument, result: d.expr_id()? }
+        }
+        24 => {
+            let target = d.expr_id()?
+            .CooperativeStore { target, data: d.cooperative_data()? }
+        }
+        25 => {
+            let format = body.formats.len().to_u32()
+            body.formats.push(d.text()?)
+            .DebugPrintf { format, arguments: d.arguments(mut body)? }
+        }
+        _ => fail d.wrong("a statement of no kind")
+    }
+}
+
+fn Decoder.function(mut d: Decoder) -> bnaga.Function fails { Error } {
+    let f = bnaga.Function {}
+    f.name = d.optional_text()?
+    for _ in 0..d.count()? {
+        let name = d.optional_text()?
+        let ty = d.type_id()?
+        f.arguments.push(bnaga.FunctionArgument { name, ty, binding: d.binding()? })
+    }
+    if d.boolean()? {
+        let ty = d.type_id()?
+        f.result = .Some(bnaga.FunctionResult { ty, binding: d.binding()? })
+    }
+    for _ in 0..d.count()? {
+        let name = d.optional_text()?
+        let ty = d.type_id()?
+        f.locals.push(bnaga.LocalVariable { name, ty, init: d.optional_expr()? })
+    }
+    f.exprs = d.expressions()?
+    for _ in 0..d.count()? {
+        let expr = d.expr_id()?
+        f.named.push(bnaga.NamedExpr { expr, name: d.text()? })
+    }
+    f.body.root = d.block(mut f.body)?
+    f.filter = d.optional_handle()?
+    f
+}

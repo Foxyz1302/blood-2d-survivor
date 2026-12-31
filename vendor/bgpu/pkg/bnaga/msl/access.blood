@@ -1,0 +1,143 @@
+/// Pointers, loads and stores.
+namespace bnaga.msl
+
+/// An `Access` or `AccessIndex`, `e`, with its bounds check if it has one.
+priv fn put_access(mut w: Writer, c: Ctx, e: bnaga.ExprId, base: bnaga.ExprId, scoped: bool) fails { Error } {
+    let policy = policy_of(c, base)
+    if !(policy is .ReadZeroSkipWrite) || !put_checks(mut w, c, e, 0, if scoped { "" } else { "(" })? {
+        return put_chain(mut w, c, e, policy)?
+    }
+    w.out.push(" ? ")
+    put_chain(mut w, c, e, policy)?
+    w.out.push(" : ")
+    if type_at(c, base).space().is_some() {
+        let .Some(.Stored(ty)) = type_at(c, e).pointee() else { fail unreachable("a pointer to a type the module does not store") }
+        let name: Option<u64> = .None
+        for i in 0..w.strays.len() { if w.strays[i].ty == ty { name = .Some(i) } }
+        let .Some(i) = name else { fail unreachable("a pointer that may be out of bounds has no variable to point to") }
+        w.out.push(w.strays[i].name)
+    } else { w.out.push("DefaultConstructible()") }
+    if !scoped { w.out.push(")") }
+}
+
+/// The path from a variable to `e`. Under `Restrict`, indices are clamped.
+priv fn put_chain(mut w: Writer, c: Ctx, e: bnaga.ExprId, policy: bnaga.back.BoundsCheck) fails { Error } {
+    match c.f.exprs.get(e) {
+        .Access { base, index } => {
+            let inner = type_at(c, base)
+            if inner is .Pointer { base: b, .. } { inner = c.m.types.inner(b) }
+            put_subscript(mut w, c, base, inner, .Value(index), policy)?
+        }
+        .AccessIndex { base, index } => {
+            let inner = type_at(c, base)
+            if inner is .Pointer { base: b, .. } { inner = c.m.types.inner(b) }
+            match inner {
+                .Struct { members, .. } => {
+                    put_chain(mut w, c, base, policy)?
+                    // A buffer in a `binding_array` is reached through a pointer.
+                    w.out.push(if points_to_buffer(c, base) { "->" } else { "." })
+                    w.out.push(w.names.member(members, index))
+                }
+                .ValuePointer { .. } | .Vector { .. } => {
+                    put_chain(mut w, c, base, policy)?
+                    if packed_member(c, base).is_some() {
+                        w.out.push("[")
+                        number(mut w.out, index)
+                        w.out.push("]")
+                    } else {
+                        w.out.push(match index { 0 => ".x", 1 => ".y", 2 => ".z", _ => ".w" })
+                    }
+                }
+                _ => put_subscript(mut w, c, base, inner, .Known(index), policy)?
+            }
+        }
+        _ => put_expr(mut w, c, e, false)?
+    }
+}
+
+/// Whether `e` is an element of a `binding_array`.
+priv fn points_to_buffer(c: Ctx, e: bnaga.ExprId) -> bool {
+    let .Some(g) = c.f.originating_global(e) else { return false }
+    if !(c.m.types.inner(c.m.globals[g.ix.to_u64()].ty) is .BindingArray { .. }) { return false }
+    let at = e
+    loop {
+        match c.f.exprs.get(at) {
+            .Access { base, .. } => match c.f.exprs.get(base) {
+                .GlobalVariable(_) => return true
+                .Access { .. } => at = base
+                _ => return false
+            }
+            .AccessIndex { base, .. } => return c.f.exprs.get(base) is .GlobalVariable(_)
+            _ => return false
+        }
+    }
+}
+
+/// `base[i]`, where `inner` is the type of `base` or of what it points at.
+priv fn put_subscript(mut w: Writer, c: Ctx, base: bnaga.ExprId, inner: bnaga.TypeInner, i: Index, policy: bnaga.back.BoundsCheck) fails { Error } {
+    put_chain(mut w, c, base, policy)?
+    let wrapped = inner is .Array { size: .Constant(_) | .Pending(_), .. }
+    w.out.push(if wrapped { ".inner[" } else { "[" })
+    let check: Option<Length> = if policy is .Restrict { needed_check(c, base, i) } else { .None }
+    // Nothing says how many buffers an array without a size has. naga refuses it if they do not end in an array either, but
+    // `policy` is that of the buffers, and the array may have been trusted.
+    if check == .Some(.Runtime) && c.o.bounds_checks.binding_array is .Unchecked && inner is .BindingArray { base: buffer, .. } && !needs_size(c.m.types, buffer) { check = .None }
+    if check is .Some(length) {
+        w.out.push("metal::min(unsigned(")
+        put_index(mut w, c, i)?
+        w.out.push("), ")
+        match length {
+            .Known(n) => {
+                number(mut w.out, n - 1)
+                w.out.push("u")
+            }
+            .Runtime => {
+                let .Some(g) = c.f.originating_global(base) else { fail not_valid("Could not find originating global") }
+                put_last_index(mut w, c, g, base)?
+            }
+        }
+        w.out.push(")")
+    } else { put_index(mut w, c, i)? }
+    w.out.push(if inner is .BindingArray { .. } { "].inner" } else { "]" })
+}
+
+priv fn put_load(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, scoped: bool) fails { Error } {
+    let policy = policy_of(c, pointer)
+    if policy is .ReadZeroSkipWrite && put_checks(mut w, c, pointer, 0, if scoped { "" } else { "(" })? {
+        w.out.push(" ? ")
+        put_unchecked_load(mut w, c, pointer, policy)?
+        w.out.push(if scoped { " : DefaultConstructible()" } else { " : DefaultConstructible())" })
+    } else { put_unchecked_load(mut w, c, pointer, policy)? }
+}
+
+/// Whether `pointer` points at an atomic.
+priv fn is_atomic(c: Ctx, pointer: bnaga.ExprId) -> bool {
+    if type_at(c, pointer) is .Pointer { base, .. } { c.m.types.inner(base) is .Atomic(_) } else { false }
+}
+
+priv fn put_unchecked_load(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, policy: bnaga.back.BoundsCheck) fails { Error } {
+    if !is_atomic(c, pointer) { return put_chain(mut w, c, pointer, policy)? }
+    w.out.push("metal::atomic_load_explicit(&")
+    put_chain(mut w, c, pointer, policy)?
+    w.out.push(", metal::memory_order_relaxed)")
+}
+
+priv fn put_store(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, value: bnaga.ExprId, level: u32) fails { Error } {
+    let policy = policy_of(c, pointer)
+    if policy is .ReadZeroSkipWrite && put_checks(mut w, c, pointer, level, "if (")? {
+        w.out.push(") {\n")
+        put_unchecked_store(mut w, c, pointer, value, policy, level + 1)?
+        indent(mut w.out, level)
+        w.out.push("}\n")
+    } else { put_unchecked_store(mut w, c, pointer, value, policy, level)? }
+}
+
+priv fn put_unchecked_store(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, value: bnaga.ExprId, policy: bnaga.back.BoundsCheck, level: u32) fails { Error } {
+    let atomic = is_atomic(c, pointer)
+    indent(mut w.out, level)
+    if atomic { w.out.push("metal::atomic_store_explicit(&") }
+    put_chain(mut w, c, pointer, policy)?
+    w.out.push(if atomic { ", " } else { " = " })
+    put_expr(mut w, c, value, true)?
+    w.out.push(if atomic { ", metal::memory_order_relaxed);\n" } else { ";\n" })
+}

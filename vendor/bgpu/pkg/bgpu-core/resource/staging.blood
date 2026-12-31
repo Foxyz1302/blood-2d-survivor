@@ -1,0 +1,32 @@
+/// Buffers that the CPU writes and a copy reads, to get data to where the CPU cannot write.
+namespace bgpu_core
+
+/// Mapped from the start, all of it.
+@derive(Copy) struct Staging { raw: bgpu_hal.Buffer, size: u64, mapping: bgpu_hal.BufferMapping }
+
+fn new_staging(mut s: State, g: Gear, size: u64) -> Staging needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    let desc = bgpu_hal.BufferDescriptor {
+        label: s.label("(wgpu internal) Staging"),
+        size,
+        usage: bgpu_types.BufferUses.MAP_WRITE | bgpu_types.BufferUses.COPY_SRC,
+        memory_flags: bgpu_hal.MemoryFlags.TRANSIENT,
+    }
+    let (raw, _) = try { g.hal.create_buffer(desc)? } catch { e => fail s.hal_error(e) }
+    let mapping = try { g.hal.map_buffer(raw, bgpu_hal.MemoryRange { start: 0, end: size })? } catch { e => {
+        g.hal.destroy_buffer(raw)
+        fail s.hal_error(e)
+    } }
+    Staging { raw, size, mapping }
+}
+
+/// Lets the GPU read it. The CPU cannot write any more.
+fn Staging.flush(b: Staging, g: Gear) needs { bgpu_hal.Gpu } {
+    if !b.mapping.is_coherent { g.hal.flush_mapped_ranges(b.raw, [bgpu_hal.MemoryRange { start: 0, end: b.size }]) }
+    g.hal.unmap_buffer(b.raw)
+}
+
+/// Gives it back unused.
+fn Staging.dispose(b: Staging, g: Gear) needs { bgpu_hal.Gpu } {
+    g.hal.unmap_buffer(b.raw)
+    g.hal.destroy_buffer(b.raw)
+}

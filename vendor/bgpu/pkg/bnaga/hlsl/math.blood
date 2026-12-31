@@ -1,0 +1,223 @@
+/// Built-in functions and conversions.
+namespace bnaga.hlsl
+
+/// What to write for a function: `@` and `#` stand for its first two arguments. An empty text means
+/// that it depends on more than the function.
+priv fn math_text(f: bnaga.MathFunction) -> str {
+    match f {
+        .Asinh => "log(@ + sqrt(@ * @ + 1.0))"
+        .Acosh => "log(@ + sqrt(@ * @ - 1.0))"
+        .Atanh => "0.5 * log((1.0 + @) / (1.0 - @))"
+        .Pack2x16float => "(f32tof16(@[0]) | f32tof16(@[1]) << 16)"
+        .Pack2x16snorm => "uint((int(round(clamp(@[0], -1.0, 1.0) * 32767.0)) & 0xFFFF) | ((int(round(clamp(@[1], -1.0, 1.0) * 32767.0)) & 0xFFFF) << 16))"
+        .Pack2x16unorm => "(uint(round(clamp(@[0], 0.0, 1.0) * 65535.0)) | uint(round(clamp(@[1], 0.0, 1.0) * 65535.0)) << 16)"
+        .Pack4x8snorm => "uint((int(round(clamp(@[0], -1.0, 1.0) * 127.0)) & 0xFF) | ((int(round(clamp(@[1], -1.0, 1.0) * 127.0)) & 0xFF) << 8) | ((int(round(clamp(@[2], -1.0, 1.0) * 127.0)) & 0xFF) << 16) | ((int(round(clamp(@[3], -1.0, 1.0) * 127.0)) & 0xFF) << 24))"
+        .Pack4x8unorm => "(uint(round(clamp(@[0], 0.0, 1.0) * 255.0)) | uint(round(clamp(@[1], 0.0, 1.0) * 255.0)) << 8 | uint(round(clamp(@[2], 0.0, 1.0) * 255.0)) << 16 | uint(round(clamp(@[3], 0.0, 1.0) * 255.0)) << 24)"
+        .Pack4xI8 => "uint((@[0] & 0xFF) | ((@[1] & 0xFF) << 8) | ((@[2] & 0xFF) << 16) | ((@[3] & 0xFF) << 24))"
+        .Pack4xU8 => "(@[0] & 0xFF) | ((@[1] & 0xFF) << 8) | ((@[2] & 0xFF) << 16) | ((@[3] & 0xFF) << 24)"
+        .Pack4xI8Clamp => "uint((clamp(@, -128, 127)[0] & 0xFF) | ((clamp(@, -128, 127)[1] & 0xFF) << 8) | ((clamp(@, -128, 127)[2] & 0xFF) << 16) | ((clamp(@, -128, 127)[3] & 0xFF) << 24))"
+        .Pack4xU8Clamp => "(clamp(@, 0, 255)[0] & 0xFF) | ((clamp(@, 0, 255)[1] & 0xFF) << 8) | ((clamp(@, 0, 255)[2] & 0xFF) << 16) | ((clamp(@, 0, 255)[3] & 0xFF) << 24)"
+        .Unpack2x16float => "float2(f16tof32(@), f16tof32((@) >> 16))"
+        .Unpack2x16snorm => "(float2(int2(@ << 16, @) >> 16) / 32767.0)"
+        .Unpack2x16unorm => "(float2(@ & 0xFFFF, @ >> 16) / 65535.0)"
+        .Unpack4x8snorm => "(float4(int4(@ << 24, @ << 16, @ << 8, @) >> 24) / 127.0)"
+        .Unpack4x8unorm => "(float4(@ & 0xFF, @ >> 8 & 0xFF, @ >> 16 & 0xFF, @ >> 24) / 255.0)"
+        .Unpack4xI8 => "(int4(@, @ >> 8, @ >> 16, @ >> 24) << 24 >> 24)"
+        .Unpack4xU8 => "(uint4(@, @ >> 8, @ >> 16, @ >> 24) << 24 >> 24)"
+        .QuantizeToF16 => "f16tof32(f32tof16(@))"
+        _ => ""
+    }
+}
+
+/// The HLSL function that does the same, or nothing if none does.
+priv fn math_name(f: bnaga.MathFunction) -> str {
+    match f {
+        .Abs => "abs"
+        .Min => "min"
+        .Max => "max"
+        .Clamp => "clamp"
+        .Saturate => "saturate"
+        .Cos => "cos"
+        .Cosh => "cosh"
+        .Sin => "sin"
+        .Sinh => "sinh"
+        .Tan => "tan"
+        .Tanh => "tanh"
+        .Acos => "acos"
+        .Asin => "asin"
+        .Atan => "atan"
+        .Atan2 => "atan2"
+        .Radians => "radians"
+        .Degrees => "degrees"
+        .Ceil => "ceil"
+        .Floor => "floor"
+        .Round => "round"
+        .Fract => "frac"
+        .Trunc => "trunc"
+        .Modf => "naga_modf"
+        .Frexp => "naga_frexp"
+        .Ldexp => "ldexp"
+        .Exp => "exp"
+        .Exp2 => "exp2"
+        .Log => "log"
+        .Log2 => "log2"
+        .Pow => "pow"
+        .Dot => "dot"
+        .Cross => "cross"
+        .Distance => "distance"
+        .Length => "length"
+        .Normalize => "normalize"
+        .FaceForward => "faceforward"
+        .Reflect => "reflect"
+        .Refract => "refract"
+        .Fma => "mad"
+        .Mix => "lerp"
+        .Step => "step"
+        .SmoothStep => "smoothstep"
+        .Sqrt => "sqrt"
+        .InverseSqrt => "rsqrt"
+        .Transpose => "transpose"
+        .Determinant => "determinant"
+        .ExtractBits => "naga_extractBits"
+        .InsertBits => "naga_insertBits"
+        _ => ""
+    }
+}
+
+priv fn put_math(
+    mut w: Writer, c: Ctx, f: bnaga.MathFunction, a: bnaga.ExprId, b: Option<bnaga.ExprId>, d: Option<bnaga.ExprId>, e: Option<bnaga.ExprId>,
+) fails { Error } {
+    let kind = inner(c, a)
+    let signed = kind.scalar() is .Some(s) && s == bnaga.I32
+    match f {
+        .Sign => {
+            // HLSL gives an integer.
+            if !(kind.scalar() is .Some(s) && s.kind is .Float) { return put_with(mut w, c, "sign(@)", a)? }
+            put_inner(mut w, c, kind)?
+            return put_with(mut w, c, "(sign(@))", a)?
+        }
+        .Abs => if signed { return put_with(mut w, c, "naga_abs(@)", a)? }
+        .CountOneBits => return put_with(mut w, c, if signed { "asint(countbits(asuint(@)))" } else { "countbits(@)" }, a)?
+        .ReverseBits => return put_with(mut w, c, if signed { "asint(reversebits(asuint(@)))" } else { "reversebits(@)" }, a)?
+        .FirstTrailingBit => return put_with(mut w, c, if signed { "asint(firstbitlow(@))" } else { "firstbitlow(@)" }, a)?
+        .FirstLeadingBit => return put_with(mut w, c, if signed { "asint(firstbithigh(@))" } else { "firstbithigh(@)" }, a)?
+        .CountTrailingZeros => return put_trailing_zeros(mut w, c, a)?
+        .CountLeadingZeros => return put_leading_zeros(mut w, c, a)?
+        .Dot4I8Packed | .Dot4U8Packed => {
+            let .Some(other) = b else { fail unsupported("A product of one vector") }
+            let native = c.o.shader_model >= ShaderModel.V6_4
+            let text = if f is .Dot4I8Packed {
+                if native { "dot4add_i8packed(@, #, 0)" } else {
+                    "dot(int4(@, @ >> 8, @ >> 16, @ >> 24) << 24 >> 24, int4(#, # >> 8, # >> 16, # >> 24) << 24 >> 24)"
+                }
+            } else if native { "dot4add_u8packed(@, #, 0)" } else {
+                "dot(uint4(@, @ >> 8, @ >> 16, @ >> 24) << 24 >> 24, uint4(#, # >> 8, # >> 16, # >> 24) << 24 >> 24)"
+            }
+            return put_two(mut w, c, text, a, other)?
+        }
+        _ => {}
+    }
+    let text = math_text(f)
+    if text != "" { return put_with(mut w, c, text, a)? }
+    let name = math_name(f)
+    if name == "" { fail .Unimplemented("write_expr_math ${bnaga.rust_debug("$f")}") }
+    put(mut w, name)
+    put(mut w, "(")
+    put_expr(mut w, c, a)?
+    if b is .Some(x) { put_with(mut w, c, ", @", x)? }
+    if d is .Some(x) { put_with(mut w, c, ", @", x)? }
+    if e is .Some(x) { put_with(mut w, c, ", @", x)? }
+    put(mut w, ")")
+}
+
+/// What repeats a scalar for each component of a type.
+priv fn repeat(s: Shape) -> str { match s.size { .None => "", .Some(.Bi) => ".xx", .Some(.Tri) => ".xxx", .Some(.Quad) => ".xxxx" } }
+
+priv fn put_trailing_zeros(mut w: Writer, c: Ctx, a: bnaga.ExprId) fails { Error } {
+    let .Some(s) = shape(inner(c, a)) else { fail unsupported("Counting the zeros of this type") }
+    let cast = s.scalar.kind is .Sint && s.scalar.width == 4
+    if cast { put(mut w, "asint(") }
+    let bits = "${s.scalar.width.to_u32() * 8}"
+    let swizzle = repeat(s)
+    fill(mut w, if s.size.is_some() { "min((@u)#, " } else { "min(@u, " }, [bits, swizzle])
+    put_with(mut w, c, "firstbitlow(@))", a)?
+    if cast { put(mut w, ")") }
+}
+
+priv fn put_leading_zeros(mut w: Writer, c: Ctx, a: bnaga.ExprId) fails { Error } {
+    let .Some(s) = shape(inner(c, a)) else { fail unsupported("Counting the zeros of this type") }
+    let top = "${s.scalar.width.to_u32() * 8 - 1}"
+    let vector = s.size.is_some()
+    put(mut w, "(")
+    if s.scalar.kind is .Uint {
+        let swizzle = repeat(s)
+        fill(mut w, if vector { "(@u)# - " } else { "@u - " }, [top, swizzle])
+        return put_with(mut w, c, "firstbithigh(@))", a)?
+    }
+    put_expr(mut w, c, a)?
+    let swizzle = repeat(s)
+    fill(mut w, if vector { " < (0)# ? (0)# : (@)# - " } else { " < 0 ? 0 : @ - " }, [top, swizzle])
+    put_with(mut w, c, if s.scalar.width == 4 { "asint(firstbithigh(@)))" } else { "(firstbithigh(@)))" }, a)?
+}
+
+// ---------------------------------------------------------------- conversions
+
+/// The helper that converts floats to `s`, for values that do not fit.
+priv fn cast_name(s: bnaga.Scalar) -> str fails { Error } {
+    match s.width {
+        4 => if s.kind is .Sint { "naga_f2i32" } else { "naga_f2u32" }
+        8 => if s.kind is .Sint { "naga_f2i64" } else { "naga_f2u64" }
+        _ => fail unsupported("Converting a float to an integer of ${s.width.to_u32() * 8} bits")
+    }
+}
+
+priv fn put_conversion(mut w: Writer, c: Ctx, e: bnaga.ExprId, target: bnaga.Scalar) fails { Error } {
+    let from = inner(c, e)
+    if from.scalar() is .Some(s) && s.kind is .Float && is_int(target) && (target.width == 4 || target.width == 8) {
+        put(mut w, cast_name(target)?)
+    } else {
+        match from {
+            .Vector { size, .. } => put_vector(mut w, size, target)?
+            .Scalar(_) => put_scalar(mut w, target)?
+            .Matrix { columns, rows, .. } => put_matrix(mut w, columns, rows, target)?
+            _ => fail .Unimplemented("write_expr expression::as ${c.m.type_debug(from)}")
+        }
+    }
+    put_with(mut w, c, "(@)", e)?
+}
+
+@cold priv fn bad_bitcast(c: Ctx, from: bnaga.TypeInner, to: bnaga.TypeInner) -> Error {
+    .Unimplemented("bitcast from ${c.m.type_debug(from)} to ${c.m.type_debug(to)}")
+}
+
+/// Whether a bitcast changes the shape of a value, which takes a helper.
+priv fn reshapes(a: Shape, b: Shape) -> bool { a.size != b.size || a.scalar.width != b.scalar.width }
+
+priv fn put_shape(mut w: Writer, s: Shape) fails { Error } {
+    put_scalar(mut w, s.scalar)?
+    if s.size is .Some(n) { number(mut w, n.count()) }
+}
+
+priv fn put_bitcast_name(mut w: Writer, a: Shape, b: Shape) fails { Error } {
+    put(mut w, "naga_bitcast_")
+    put_shape(mut w, a)?
+    put(mut w, "_to_")
+    put_shape(mut w, b)?
+}
+
+priv fn put_bitcast(mut w: Writer, c: Ctx, e: bnaga.ExprId, ty: bnaga.TypeId) fails { Error } {
+    let from = inner(c, e)
+    let to = c.m.types.inner(ty)
+    let .Some(a) = shape(from) else { fail bad_bitcast(c, from, to) }
+    let .Some(b) = shape(to) else { fail bad_bitcast(c, from, to) }
+    if reshapes(a, b) { put_bitcast_name(mut w, a, b)? } else if a.scalar == b.scalar { return put_expr(mut w, c, e)? } else {
+        let ints = is_int(a.scalar) && is_int(b.scalar)
+        match a.scalar.width {
+            4 => put(mut w, cast_text(b.scalar.kind)?)
+            2 => if ints { put_shape(mut w, b)? } else { put(mut w, cast_text_16(b.scalar.kind)?) }
+            8 if ints => put_shape(mut w, b)?
+            _ => fail bad_bitcast(c, from, to)
+        }
+    }
+    put_with(mut w, c, "(@)", e)?
+}

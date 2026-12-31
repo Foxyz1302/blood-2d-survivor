@@ -1,0 +1,56 @@
+/// Zeros for the memory of a workgroup, which Metal leaves as it was. The first invocation writes
+/// them, and the rest wait.
+namespace bnaga.msl
+
+/// Whether `space` holds memory that an invocation of `stage` shares and must start as zero.
+priv fn starts_as_zero(space: bnaga.AddressSpace, stage: bnaga.ShaderStage) -> bool {
+    space is .WorkGroup || space is .TaskPayload && stage is .Task
+}
+
+priv fn needs_zeros(c: Ctx, e: bnaga.EntryPoint) -> bool {
+    if !c.o.zero_initialize_workgroup_memory || !e.stage.compute_like() { return false }
+    for i in 0..c.m.globals.len() {
+        if c.i.global_uses[i] != 0 && starts_as_zero(c.m.globals[i].space, e.stage) { return true }
+    }
+    false
+}
+
+/// `index` is the name of the invocation's index in its workgroup.
+priv fn put_zeroing(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, index: str) fails { Error } {
+    w.out.push("    if ($index == 0u) {\n")
+    for i in 0..c.m.globals.len() {
+        let v = c.m.globals[i]
+        if c.i.global_uses[i] == 0 || !starts_as_zero(v.space, e.stage) { continue }
+        let path = w.names.globals[i].clone()
+        put_zero(mut w, c, path, v.ty, 0, 2)?
+    }
+    w.out.push("    }\n")
+    put_barrier(mut w, bnaga.BARRIER_WORK_GROUP, 1)
+}
+
+/// Sets what `path` names, of type `ty`, to zero. Atomics cannot be assigned to, so what holds them
+/// is gone through. `depth` counts the loops around it.
+priv fn put_zero(mut w: Writer, c: Ctx, path: str, ty: bnaga.TypeId, depth: u32, level: u32) fails { Error } {
+    if c.info.type_flags[ty.ix.to_u64()] & bnaga.TYPE_CONSTRUCTIBLE != 0 {
+        indent(mut w.out, level)
+        return w.out.push("$path = {};\n")
+    }
+    match c.m.types.inner(ty) {
+        .Atomic(_) => {
+            indent(mut w.out, level)
+            w.out.push("metal::atomic_store_explicit(&$path, 0, metal::memory_order_relaxed);\n")
+        }
+        .Array { base, size, .. } => {
+            let .Some(n) = array_length(c.m, size)? else { fail unreachable("a runtime array in a workgroup") }
+            indent(mut w.out, level)
+            w.out.push("for (int __i$depth = 0; __i$depth < $n; __i$depth++) {\n")
+            put_zero(mut w, c, "$path.inner[__i$depth]", base, depth + 1, level + 1)?
+            put_line(mut w, level, "}\n")
+        }
+        .Struct { members, .. } => for i in 0..members.len {
+            let inner = "$path.${w.names.member(members, i)}"
+            put_zero(mut w, c, inner, c.m.types.member(members, i).ty, depth, level)?
+        }
+        _ => fail unreachable("a type that cannot be zero in a workgroup")
+    }
+}

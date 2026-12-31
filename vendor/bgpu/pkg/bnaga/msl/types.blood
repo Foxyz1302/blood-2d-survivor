@@ -1,0 +1,254 @@
+/// Types as Metal writes them, and their definitions.
+namespace bnaga.msl
+
+priv fn scalar_name(s: bnaga.Scalar) -> str fails { Error } {
+    match s.kind {
+        .Bool => "bool"
+        .Float if s.width == 4 => "float"
+        .Float if s.width == 2 => "half"
+        .Sint if s.width == 4 => "int"
+        .Sint if s.width == 2 => "short"
+        .Sint if s.width == 8 => "long"
+        .Uint if s.width == 4 => "uint"
+        .Uint if s.width == 2 => "ushort"
+        .Uint if s.width == 8 => "ulong"
+        _ => fail unreachable("a scalar Metal does not have")
+    }
+}
+
+priv fn size_digit(n: u32) -> str { match n { 2 => "2", 3 => "3", _ => "4" } }
+
+priv fn put_scalar(mut out: str, s: bnaga.Scalar) fails { Error } { out.push(scalar_name(s)?) }
+
+priv fn put_vector(mut out: str, size: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    out.push("metal::")
+    out.push(scalar_name(s)?)
+    out.push(size_digit(size.count()))
+}
+
+/// A scalar, or a vector when it has a size.
+priv fn put_numeric(mut out: str, size: Option<bnaga.VectorSize>, s: bnaga.Scalar) fails { Error } {
+    if size is .Some(n) { put_vector(mut out, n, s)? } else { put_scalar(mut out, s)? }
+}
+
+priv fn put_matrix(mut out: str, columns: bnaga.VectorSize, rows: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    put_vector(mut out, columns, s)?
+    out.push("x")
+    out.push(size_digit(rows.count()))
+}
+
+priv fn put_cooperative(mut out: str, columns: bnaga.CooperativeSize, rows: bnaga.CooperativeSize, s: bnaga.Scalar) fails { Error } {
+    out.push("metal::simdgroup_${scalar_name(s)?}${columns.count()}x${rows.count()}")
+}
+
+/// Metal has no space for handles, which are values.
+priv fn space_name(s: bnaga.AddressSpace) -> Option<str> {
+    match s {
+        .Handle => .None
+        .Uniform | .Immediate => .Some("constant")
+        .Storage { .. } => .Some("device")
+        .Private | .Function | .RayPayload => .Some("thread")
+        .WorkGroup => .Some("threadgroup")
+        .TaskPayload => .Some("object_data")
+        .IncomingRayPayload => .Some("ray_data")
+    }
+}
+
+/// Whether the type is written by its name.
+priv fn has_alias(t: bnaga.Type) -> bool {
+    match t.inner {
+        .Scalar(_) | .Vector { .. } | .Matrix { .. } | .CooperativeMatrix { .. } | .Atomic(_) | .Pointer { .. } | .ValuePointer { .. } => t.name.is_some()
+        .Struct { .. } | .Array { .. } => true
+        _ => false
+    }
+}
+
+priv fn put_type(mut out: str, names: bnaga.back.Names, m: bnaga.Module, ty: bnaga.TypeId) fails { Error } {
+    put_type_with(mut out, names, m, ty, 0)?
+}
+
+/// `access` is how a storage texture is used, `ACCESS_*` bits.
+priv fn put_type_with(mut out: str, names: bnaga.back.Names, m: bnaga.Module, ty: bnaga.TypeId, access: u32) fails { Error } {
+    if has_alias(m.types.items[ty.ix.to_u64()]) { out.push(names.ty(ty)) } else { put_inner(mut out, names, m, ty, access)? }
+}
+
+/// The type itself, though it may have a name.
+priv fn put_inner(mut out: str, names: bnaga.back.Names, m: bnaga.Module, ty: bnaga.TypeId, access: u32) fails { Error } {
+    match m.types.inner(ty) {
+        .Scalar(s) => put_scalar(mut out, s)?
+        .Atomic(s) => {
+            out.push("metal::atomic_")
+            put_scalar(mut out, s)?
+        }
+        .Vector { size, scalar } => put_vector(mut out, size, scalar)?
+        .Matrix { columns, rows, scalar } => put_matrix(mut out, columns, rows, scalar)?
+        .CooperativeMatrix { columns, rows, scalar, .. } => put_cooperative(mut out, columns, rows, scalar)?
+        .Pointer { base, space } => {
+            let .Some(name) = space_name(space) else { return }
+            out.push(name)
+            out.push(" ")
+            put_type_with(mut out, names, m, base, access)?
+            out.push("&")
+        }
+        .ValuePointer { size, scalar, space } => {
+            let .Some(name) = space_name(space) else { return }
+            out.push(name)
+            out.push(" ")
+            put_numeric(mut out, size, scalar)?
+            out.push("&")
+        }
+        .Array { base, .. } => put_type_with(mut out, names, m, base, access)?
+        .Struct { .. } => fail unreachable("a struct is written by its name")
+        .Image { class: .External, .. } => out.push("NagaExternalTextureWrapper")
+        .Image { dim, arrayed, class } => put_image_type(mut out, dim, arrayed, class, access)?
+        .Sampler { .. } => out.push("metal::sampler")
+        .AccelerationStructure { vertex_return: false } => out.push("metal::raytracing::instance_acceleration_structure")
+        .RayQuery { vertex_return: false } => out.push(QUERY_TYPE)
+        .AccelerationStructure { .. } | .RayQuery { .. } => fail unreachable("Metal does not return the vertices a ray hit")
+        .HitObject => fail unreachable("Metal does not reorder ray tracing")
+        .BindingArray { base, .. } => {
+            let buffers = m.types.inner(base) is .Struct { .. }
+            out.push(if buffers { "device NagaArgumentBufferWrapper<device " } else { "constant NagaArgumentBufferWrapper<" })
+            put_type_with(mut out, names, m, base, access)?
+            out.push(if buffers { "*>*" } else { ">*" })
+        }
+    }
+}
+
+priv fn put_image_type(mut out: str, dim: bnaga.ImageDimension, arrayed: bool, class: bnaga.ImageClass, access: u32) fails { Error } {
+    let multi = class is .Sampled { multi: true, .. } | .Depth { multi: true }
+    let scalar: bnaga.Scalar = match class {
+        .Sampled { kind, .. } => bnaga.Scalar { kind, width: 4 }
+        .Storage { format, .. } => format.scalar()
+        _ => bnaga.F32
+    }
+    let how = if class is .Storage { .. } {
+        let both = bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE
+        if access & both == both { "read_write" } else if access & bnaga.ACCESS_STORE != 0 { "write" } else if access & bnaga.ACCESS_LOAD != 0 { "read" } else {
+            fail unreachable("a storage texture nobody may use")
+        }
+    } else if multi { "read" } else { "sample" }
+    out.push(if class is .Depth { .. } { "metal::depth" } else { "metal::texture" })
+    out.push(match dim { .D1 => "1d", .D2 => "2d", .D3 => "3d", .Cube => "cube" })
+    if multi { out.push("_ms") }
+    if arrayed { out.push("_array") }
+    out.push("<")
+    put_scalar(mut out, scalar)?
+    out.push(", metal::access::")
+    out.push(how)
+    out.push(">")
+}
+
+/// The scalar of member `i` if it must be a `packed_` vector: one of three components with no gap
+/// after it, where Metal would leave one.
+priv fn packed_scalar(m: bnaga.Module, members: bnaga.Run, span: u32, i: u32) -> Option<bnaga.Scalar> {
+    let f = m.types.member(members, i)
+    let .Vector { size: .Tri, scalar } = m.types.inner(f.ty) else { return .None }
+    if scalar.width != 4 && scalar.width != 2 { return .None }
+    let next = if i + 1 < members.len { m.types.member(members, i + 1).offset } else { span }
+    if next == f.offset + 3 * scalar.width.to_u32() { .Some(scalar) } else { .None }
+}
+
+/// The length of an array type, `None` if only the buffer tells.
+priv fn array_length(m: bnaga.Module, size: bnaga.ArraySize) -> Option<u32> fails { Error } {
+    let n = m.array_length(size)
+    if size is .Pending(o) && n.is_none() {
+        let .Some(e) = m.overrides[o.ix.to_u64()].init else { fail .ArrayLengthUnresolved }
+        fail if m.global_exprs.get(e) is .Literal(_) | .ZeroValue(_) | .Constant(_) { Error.ArrayLengthNotPositive } else { Error.ArrayLengthUnresolved }
+    }
+    n
+}
+
+priv fn put_type_definitions(mut w: Writer, c: Ctx) fails { Error } {
+    let m = c.m
+    let wrapped_buffers = false
+    let wrapped_textures = false
+    for i in 0..m.types.items.len() {
+        let t = m.types.items[i]
+        let ty = bnaga.TypeId { ix: i.to_u32() }
+        if t.inner is .BindingArray { .. } && !wrapped_buffers {
+            w.out.push("template <typename T>\nstruct NagaArgumentBufferWrapper {\n    T inner;\n};\n")
+            wrapped_buffers = true
+        }
+        if t.inner is .Image { class: .External, .. } && !wrapped_textures {
+            let .Some(params) = m.special.external_texture_params else { fail unreachable("an external texture without its parameters") }
+            w.out.push("struct NagaExternalTextureWrapper {\n")
+            for k in 0..3 { w.out.push("    metal::texture2d<float, metal::access::sample> plane$k;\n") }
+            w.out.push("    ${w.names.ty(params)} params;\n};\n")
+            wrapped_textures = true
+        }
+        if !has_alias(t) { continue }
+        match t.inner {
+            .Array { base, size, .. } => {
+                if array_length(m, size)? is .Some(n) {
+                    w.out.push("struct ${w.names.ty(ty)} {\n    ")
+                    put_type(mut w.out, w.names, m, base)?
+                    w.out.push(" inner[$n];\n};\n")
+                } else {
+                    w.out.push("typedef ")
+                    put_type(mut w.out, w.names, m, base)?
+                    w.out.push(" ${w.names.ty(ty)}[1];\n")
+                }
+            }
+            .Struct { members, span } => put_struct(mut w, m, ty, members, span)?
+            _ => {
+                w.out.push("typedef ")
+                put_inner(mut w.out, w.names, m, ty, 0)?
+                w.out.push(" ${w.names.ty(ty)};\n")
+            }
+        }
+    }
+    for p in m.special.predeclared { put_predeclared(mut w, p)? }
+}
+
+/// Members lie where WGSL wants them: gaps Metal would not leave are filled with bytes.
+priv fn put_struct(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, members: bnaga.Run, span: u32) fails { Error } {
+    w.out.push("struct ${w.names.ty(ty)} {\n")
+    let end: u32 = 0
+    for k in 0..members.len {
+        let f = m.types.member(members, k)
+        if f.offset > end {
+            w.pads[(members.start + k).to_u64()] = f.offset - end
+            w.out.push("    char _pad$k[${f.offset - end}];\n")
+        }
+        let inner = m.types.inner(f.ty)
+        end = f.offset + m.type_size(inner)
+        w.out.push("    ")
+        if packed_scalar(m, members, span, k) is .Some(s) { w.out.push("metal::packed_${scalar_name(s)?}3") } else {
+            put_type(mut w.out, w.names, m, f.ty)?
+            if inner is .Vector { size: .Tri, scalar } { end += scalar.width.to_u32() }
+        }
+        w.out.push(" ")
+        w.out.push(w.names.member(members, k))
+        w.out.push(";\n")
+    }
+    if end < span {
+        w.tail_pads[ty.ix.to_u64()] = span - end
+        w.out.push("    char _pad${members.len}[${span - end}];\n")
+    }
+    w.out.push("};\n")
+}
+
+/// The function that gives a predeclared struct its values.
+priv fn put_predeclared(mut w: Writer, p: bnaga.Predeclared) fails { Error } {
+    let name = w.names.ty(p.ty).to_owned()
+    let modf = p.kind is .ModfResult { .. }
+    match p.kind {
+        .AtomicCompareExchangeWeakResult(s) => {
+            let value = scalar_name(s)?
+            w.out.push("\n")
+            for space in ["device", "threadgroup"] {
+                w.out.push("template <typename A>\n$name naga_atomic_compare_exchange_weak_explicit(\n    $space A *atomic_ptr,\n    $value cmp,\n    $value v\n) {\n")
+                w.out.push("    bool swapped = metal::atomic_compare_exchange_weak_explicit(\n        atomic_ptr, &cmp, v,\n")
+                w.out.push("        metal::memory_order_relaxed, metal::memory_order_relaxed\n    );\n    return $name{cmp, swapped};\n}\n")
+            }
+        }
+        .ModfResult { size, scalar } | .FrexpResult { size, scalar } => {
+            let plain = if scalar.width == 8 { "double" } else { "float" }
+            let arg = if size is .Some(n) { "metal::$plain${n.count()}" } else { plain }
+            let other = if modf { arg.clone() } else if size is .Some(n) { "int${n.count()}" } else { "int" }
+            let fun = if modf { "modf" } else { "frexp" }
+            w.out.push("\n$name naga_$fun($arg arg) {\n    $other other;\n    $arg fract = metal::$fun(arg, other);\n    return $name{ fract, other };\n}\n")
+        }
+    }
+}

@@ -1,0 +1,132 @@
+/// What the validation layers and the driver have to say.
+///
+/// Vulkan calls back in the middle of any call and on any thread, where no service of Blood's can be reached. So their
+/// messages do not go to `std.Log`: they are written to the standard error as they come.
+namespace bgpu_hal.vulkan
+
+/// Bits of what the callback is given.
+const HAS_OBS_LAYER: u64 = 1
+/// The validation layer is one that complains of labels ended in another command buffer than they began in.
+const LAYER_MISJUDGES_LABELS: u64 = 2
+
+/// What the back end needs of the system besides Vulkan.
+shareable extern service System {
+    @target(os: "linux", os: "macos") priv fn clock_gettime(clock: i32, @ptr mut time: [i64]) -> i32 = "clock_gettime"
+    @target(os: "linux", os: "macos") fn close(fd: i32) -> i32 = "close"
+    @target(os: "linux") fn ioctl(fd: i32, request: u64, @ptr mut words: [u32]) -> i32 = "ioctl"
+    @target(os: "linux") fn statx(directory: i32, path: std.ffi.CStr, flags: i32, mask: u32, @ptr mut info: [u32]) -> i32 = "statx"
+    @c_symbol("bgpu_hal_debug_callback")
+    fn debug() -> std.ffi.CFn<fn(u32, u32, Option<std.ffi.Ptr<bgpu_vk.DebugUtilsMessengerCallbackDataEXT>>, u64) -> u32>
+}
+
+fn messenger_create_info(severity: bgpu_vk.DebugUtilsMessageSeverityFlagsEXT, user_data: u64) -> bgpu_vk.DebugUtilsMessengerCreateInfoEXT needs { System } {
+    bgpu_vk.DebugUtilsMessengerCreateInfoEXT {
+        message_severity: severity,
+        message_type: bgpu_vk.DebugUtilsMessageTypeFlagsEXT.GENERAL.or(bgpu_vk.DebugUtilsMessageTypeFlagsEXT.VALIDATION).or(bgpu_vk.DebugUtilsMessageTypeFlagsEXT.PERFORMANCE),
+        pfn_user_callback: bgpu_vk.Pfn.of(System.debug()),
+        p_user_data: bgpu_vk.Ptr { addr: user_data },
+    }
+}
+
+/// Nanoseconds on the clock that never goes back, where there is one for certain.
+fn monotonic_time() -> Option<u64> needs { System } {
+    let time: [i64; 2] = [0; 2]
+    let clock: i32 = if std.os.target() is std.os.Os.MacOs { 6 } else { 1 }
+    if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        if System.clock_gettime(clock, mut time) == 0 { return .Some(time[0].to_u64() * 1_000_000_000 + time[1].to_u64()) }
+    }
+    .None
+}
+
+/// Whether a message is known to be wrong or of no use, by its number.
+priv fn is_ignored(id: u32, user_data: u64) -> bool {
+    match id {
+        // VUID-vkCmdEndDebugUtilsLabelEXT-commandBuffer-01912, wrong in the layers from 1.3.240 to 1.3.250:
+        // https://github.com/KhronosGroup/Vulkan-ValidationLayers/issues/5671
+        0x56146426 => user_data & LAYER_MISJUDGES_LABELS != 0
+        // VUID-VkSwapchainCreateInfoKHR-pNext-07781: a window may change size after it was asked for it.
+        0x4c8929c1 => true
+        // VUID-VkRenderPassBeginInfo-framebuffer-04627, a bug in OBS's layer: https://github.com/obsproject/obs-studio/issues/9353
+        0x45125641 => user_data & HAS_OBS_LAYER != 0
+        // VUID-vkCmdCopyImageToBuffer-pRegions-00184, probably wrong: https://github.com/KhronosGroup/Vulkan-ValidationLayers/issues/9276
+        0x45ef177c => true
+        // VUID-StandaloneSpirv-None-10684: https://github.com/gfx-rs/wgpu/issues/7696
+        0xb210f7c2 => true
+        _ => false
+    }
+}
+
+@c_fn("bgpu_hal_debug_callback")
+pub fn debug_callback(severity: u32, message_type: u32, data: Option<std.ffi.Ptr<bgpu_vk.DebugUtilsMessengerCallbackDataEXT>>, user_data: u64) -> u32 {
+    let .Some(at) = data else { return 0 }
+    provide { std.Unsafe, bgpu_vk.Library } {
+        let d = at.read()
+        let id = d.message_id_number.to_u32()
+        if is_ignored(id, user_data) { return 0 }
+        let message = d.p_message.to_str()
+        let out = std.bytes.Bytes.new()
+        // The number of what a shader prints with `debugPrintf`.
+        if id == 0x4fe1fef9 {
+            out.push_str("[shader debugPrintf] $message\n")
+            bgpu_vk.print_error(out.view_of())
+            return 0
+        }
+        out.push_str(severity_name(severity))
+        out.push_str(type_name(message_type))
+        let name = d.p_message_id_name.to_str()
+        out.push_str(" [$name (0x")
+        out.push_hex(id.to_u64(), 1, std.enc.Case.Lower)
+        out.push_str(")]\n\t$message\n")
+        push_labels(mut out, "queues", d.p_queue_labels, d.queue_label_count)
+        push_labels(mut out, "command buffers", d.p_cmd_buf_labels, d.cmd_buf_label_count)
+        push_objects(mut out, d.p_objects, d.object_count)
+        bgpu_vk.print_error(out.view_of())
+    }
+    0
+}
+
+priv fn severity_name(severity: u32) -> str {
+    match severity {
+        0x1 => "TRACE "
+        0x10 => "DEBUG "
+        0x100 => "WARN "
+        0x1000 => "ERROR "
+        _ => "WARN "
+    }
+}
+
+priv fn type_name(ty: u32) -> str {
+    match ty {
+        1 => "GENERAL"
+        2 => "VALIDATION"
+        4 => "PERFORMANCE"
+        _ => "MESSAGE"
+    }
+}
+
+priv fn push_labels(mut out: std.bytes.Bytes, what: str, labels: bgpu_vk.DebugUtilsLabelEXTPtr, count: u32) needs { std.Unsafe } {
+    if count == 0 { return }
+    let at = std.ffi.Ptr.from_raw<bgpu_vk.DebugUtilsLabelEXT>(labels.addr)
+    out.push_str("\t$what: ")
+    for i in 0..count.to_u64() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(at.read_at(i).p_label_name.to_str())
+    }
+    out.push_str("\n")
+}
+
+priv fn push_objects(mut out: std.bytes.Bytes, objects: bgpu_vk.DebugUtilsObjectNameInfoEXTPtr, count: u32) needs { std.Unsafe } {
+    if count == 0 { return }
+    let at = std.ffi.Ptr.from_raw<bgpu_vk.DebugUtilsObjectNameInfoEXT>(objects.addr)
+    out.push_str("\tobjects: ")
+    for i in 0..count.to_u64() {
+        let o = at.read_at(i)
+        if i > 0 { out.push_str(", ") }
+        let kind = o.object_type.name()
+        out.push_str("(type: $kind, hndl: 0x")
+        out.push_hex(o.object_handle, 1, std.enc.Case.Lower)
+        let name = if o.p_object_name.is_null() { "?" } else { o.p_object_name.to_str() }
+        out.push_str(", name: $name)")
+    }
+    out.push_str("\n")
+}

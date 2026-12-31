@@ -1,0 +1,166 @@
+/// Waiting for the GPU: timeline semaphores, or a pool of fences where there are none. And queries.
+namespace bgpu_hal.vulkan
+
+/// The fence of a submission. It cannot be used again while something waits for it.
+@derive(Copy) struct ActiveFence { value: u64, raw: bgpu_vk.Fence, waiters: u32 = 0 }
+
+/// A growing value made of fences that are signaled once.
+struct FencePool { last_completed: u64 = 0, active: Vec<ActiveFence> = [], free: Vec<bgpu_vk.Fence> = [] }
+
+/// The largest value whose fence is signaled.
+priv fn FencePool.latest(p: FencePool, c: Context) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_vk.Error } {
+    let latest = p.last_completed
+    for a in p.active { if a.value > latest && c.raw.get_fence_status(a.raw)? == bgpu_vk.VkResult.SUCCESS { latest = a.value } }
+    latest
+}
+
+/// Makes the fences that are done free again.
+priv fn FencePool.maintain(mut p: FencePool, c: Context) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let latest = try { p.latest(c)? } catch { e => fail lost_error(e) }
+    let first = p.free.len()
+    let left: Vec<ActiveFence> = []
+    for a in p.active { if a.value > latest || a.waiters > 0 { left.push(a) } else { p.free.push(a.raw) } }
+    p.active = move left
+    if p.free.len() > first {
+        try { c.raw.reset_fences(p.free[first..p.free.len()])? } catch { e => fail oom_error(e) }
+    }
+    p.last_completed = latest
+}
+
+/// A fence to give to the submission that will reach `value`.
+priv fn FencePool.next(mut p: FencePool, c: Context, value: u64) -> bgpu_vk.Fence needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw = p.free.try_pop() ?? try { c.raw.create_fence(bgpu_vk.FenceCreateInfo {})? } catch { e => fail oom_error(e) }
+    p.active.push(ActiveFence { value, raw })
+    raw
+}
+
+/// Takes a pool out of the table to work on it. It must be put back before the lock is given up.
+priv fn Sync.take_pool(mut s: Sync, entry: u32) -> FencePool {
+    let nothing: Option<FencePool> = .None
+    std.mem.replace(mut s.pools.items[entry.to_u64() - 1], move nothing) ?? FencePool {}
+}
+
+priv fn Sync.put_pool(mut s: Sync, entry: u32, move p: FencePool) { s.pools.items[entry.to_u64() - 1] = .Some(move p) }
+
+/// Submits with a fence of a pool, that says when `value` is reached. No one may touch the fence meanwhile.
+fn Context.submit_with_pool(c: Context, r: Refs, queue: bgpu_vk.Queue, info: [bgpu_vk.SubmitInfo], entry: u32, value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    std.sync.Shared.with_mutex(r.sync, |mut s: Sync| {
+        let p = s.take_pool(entry)
+        let done = try p.submit(c, queue, info, value)
+        s.put_pool(entry, move p)
+        (move done)?
+    })
+}
+
+priv fn FencePool.submit(mut p: FencePool, c: Context, queue: bgpu_vk.Queue, info: [bgpu_vk.SubmitInfo], value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    p.maintain(c)?
+    let raw = p.next(c, value)?
+    try { c.raw.queue_submit(queue, info, raw)? } catch { e => fail lost_error(e) }
+}
+
+fn Device.create_fence(d: Device) -> bgpu_hal.Fence needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if d.c.private_caps.timeline_semaphores { return bgpu_hal.Fence { raw: d.c.new_timeline_semaphore("bgpu-hal device fence")?.raw } }
+    let entry = std.sync.Shared.with_mutex(d.refs.sync, |mut s: Sync| -> u32 { s.pools.insert(FencePool {}) })
+    bgpu_hal.Fence { entry }
+}
+
+fn Device.destroy_fence(d: Device, fence: bgpu_hal.Fence) needs { bgpu_hal.Gpu } {
+    if fence.entry == 0 {
+        d.c.raw.destroy_semaphore(bgpu_vk.Semaphore { raw: fence.raw })
+        return
+    }
+    let gone = std.sync.Shared.with_mutex(d.refs.sync, |mut s: Sync| -> Option<FencePool> { s.pools.remove(fence.entry) })
+    let .Some(p) = gone else { return }
+    for a in p.active { d.c.raw.destroy_fence(a.raw) }
+    for f in p.free { d.c.raw.destroy_fence(f) }
+}
+
+fn Device.get_fence_value(d: Device, fence: bgpu_hal.Fence) -> u64 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if fence.entry != 0 {
+        return std.sync.Shared.with_mutex(d.refs.sync, |mut s: Sync| -> u64 {
+            let p = s.take_pool(fence.entry)
+            let done = try p.latest(d.c)
+            s.put_pool(fence.entry, move p)
+            try { (move done)? } catch { e => fail lost_error(e) }
+        })
+    }
+    let s = bgpu_vk.Semaphore { raw: fence.raw }
+    try {
+        if d.c.timeline_semaphore.get_semaphore_counter_value_fp != 0 { d.c.timeline_semaphore.get_semaphore_counter_value(s)? } else { d.c.raw.get_semaphore_counter_value(s)? }
+    } catch { e => fail lost_error(e) }
+}
+
+fn Device.wait(d: Device, fence: bgpu_hal.Fence, value: u64, timeout: Option<std.time.Duration>) -> bool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let nanoseconds: u64 = match timeout {
+        .Some(t) => nanoseconds_of(t),
+        .None => u64.MAX,
+    }
+    d.c.wait_for_fence(d.refs, fence, value, nanoseconds)?
+}
+
+/// Time that has gone by already counts as none.
+fn nanoseconds_of(t: std.time.Duration) -> u64 { std.num.max(t.ns, 0).to_u64() }
+
+/// Says whether `fence` reached `value` before `nanoseconds` went by.
+fn Context.wait_for_fence(c: Context, r: Refs, fence: bgpu_hal.Fence, value: u64, nanoseconds: u64) -> bool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if fence.entry != 0 { return c.wait_for_pool(r, fence.entry, value, nanoseconds)? }
+    let semaphores: [bgpu_vk.Semaphore; 1] = [bgpu_vk.Semaphore { raw: fence.raw }]
+    let values: [u64; 1] = [value]
+    let info = bgpu_vk.SemaphoreWaitInfo { semaphore_count: 1, p_semaphores: bgpu_vk.At.semaphore_slice(semaphores), p_values: bgpu_vk.At.u64_slice(values) }
+    let result = try {
+        if c.timeline_semaphore.wait_semaphores_fp != 0 { c.timeline_semaphore.wait_semaphores(info, nanoseconds)? } else { c.raw.wait_semaphores(info, nanoseconds)? }
+    } catch { e => fail lost_error(e) }
+    result == bgpu_vk.VkResult.SUCCESS
+}
+
+/// The fence to wait for until `value` is reached, or `.None` if it was.
+priv fn FencePool.begin_wait(mut p: FencePool, value: u64) -> Option<bgpu_vk.Fence> needs { std.Log } {
+    if value <= p.last_completed { return .None }
+    for i in 0..p.active.len() {
+        if p.active[i].value >= value {
+            p.active[i].waiters += 1
+            return .Some(p.active[i].raw)
+        }
+    }
+    usage_error("no signals reached value $value")
+    .None
+}
+
+priv fn Context.wait_for_pool(c: Context, r: Refs, entry: u32, value: u64, nanoseconds: u64) -> bool needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    // Nothing is held while it waits, and the count of those who wait keeps the fence from being used again.
+    let found = std.sync.Shared.with_mutex(r.sync, |mut s: Sync| -> Option<bgpu_vk.Fence> {
+        let p = s.take_pool(entry)
+        let f = p.begin_wait(value)
+        s.put_pool(entry, move p)
+        f
+    })
+    let .Some(raw) = found else { return true }
+    let fences: [bgpu_vk.Fence; 1] = [raw]
+    let result = try c.raw.wait_for_fences(fences, 1, nanoseconds)
+    std.sync.Shared.with_mutex(r.sync, |mut s: Sync| {
+        let p = s.take_pool(entry)
+        for i in 0..p.active.len() { if p.active[i].raw == raw { p.active[i].waiters -= 1 } }
+        s.put_pool(entry, move p)
+    })
+    let done = try { (move result)? } catch { e => fail lost_error(e) }
+    done == bgpu_vk.VkResult.SUCCESS
+}
+
+fn Device.create_query_set(d: Device, desc: bgpu_types.QuerySetDescriptor) -> bgpu_hal.QuerySet needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    // Approximate: 256 bytes is what an occlusion query takes on an AMD W6800.
+    d.check_budget(.GpuToCpu, desc.count.to_u64() * 256, d.valid_memory_types)?
+    let info = bgpu_vk.QueryPoolCreateInfo { query_count: desc.count }
+    match desc.ty {
+        .Occlusion => { info.query_type = bgpu_vk.QueryType.OCCLUSION }
+        .PipelineStatistics(types) => {
+            info.query_type = bgpu_vk.QueryType.PIPELINE_STATISTICS
+            info.pipeline_statistics = map_pipeline_statistics(types)
+        }
+        .Timestamp => { info.query_type = bgpu_vk.QueryType.TIMESTAMP }
+    }
+    let raw = try { d.c.raw.create_query_pool(info)? } catch { e => fail oom_error(e) }
+    if !desc.label.is_empty() { d.c.set_object_name(bgpu_vk.ObjectType.QUERY_POOL, raw.raw, desc.label) }
+    bgpu_hal.QuerySet { raw: raw.raw }
+}
+
+fn Device.destroy_query_set(d: Device, set: bgpu_hal.QuerySet) needs { bgpu_hal.Gpu } { d.c.raw.destroy_query_pool(bgpu_vk.QueryPool { raw: set.raw }) }

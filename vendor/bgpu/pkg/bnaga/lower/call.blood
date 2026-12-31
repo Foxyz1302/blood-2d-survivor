@@ -1,0 +1,744 @@
+/// Calls: https://www.w3.org/TR/WGSL/#function-calls
+namespace bnaga
+
+/// What a call gives back, and whether a statement may ignore it.
+@derive(Copy)
+priv struct Called { value: Option<ExprId> = .None, must_use: bool = false }
+
+/// The arguments of a call to a builtin that are still to be read.
+@derive(Copy)
+priv struct CallArgs {
+    args: Run
+    /// The fewest the builtin takes.
+    least: u32
+    span: Span
+    used: u32 = 0
+}
+
+priv fn next_arg(l: Lower, mut a: CallArgs) -> bnaga.wgsl.ExprId fails { bnaga.wgsl.Error } {
+    if a.used == a.args.len { fail wrong_count(a.span, a.least, a.used, a.args.len) }
+    a.used += 1
+    ast_arg(l, a.args, a.used - 1)
+}
+
+/// The next argument's value.
+priv fn arg(mut l: Lower, mut a: CallArgs) -> ExprId fails { bnaga.wgsl.Error } {
+    let e = next_arg(l, mut a)?
+    expression(mut l, e)?
+}
+
+/// The next argument's value, with its scalars converted to `s`.
+priv fn arg_of(mut l: Lower, mut a: CallArgs, s: Scalar) -> ExprId fails { bnaga.wgsl.Error } {
+    let e = next_arg(l, mut a)?
+    expression_of(mut l, e, s)?
+}
+
+priv fn end_args(a: CallArgs) fails { bnaga.wgsl.Error } {
+    if a.used != a.args.len { fail wrong_count(a.span, a.least, a.used, a.args.len) }
+}
+
+priv fn only_arg(mut l: Lower, args: Run, span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    let a = CallArgs { args, least: 1, span }
+    let id = arg(mut l, mut a)?
+    end_args(a)?
+    id
+}
+
+/// Lowers a call, which gives `None` if it has no value. A `statement` ignores the value.
+priv fn call(mut l: Lower, callee: bnaga.wgsl.NameId, args: Run, span: Span, statement: bool) -> Option<ExprId> fails { bnaga.wgsl.Error } {
+    let n = l.a.names[callee.ix.to_u64()]
+    if n.local.is_some() { fail refusal(n.word.span, "local declaration cannot be called", "local declaration cannot be called") }
+    let at = cover(n.word.span, n.args_span)
+    let t = TemplateArgs { args: n.args, owner: at }
+    let done: Called = match l.decls[n.word.sym.to_u64()] {
+        .Type(ty) => {
+            finish_template(l, t)?
+            Called { value: .Some(construct(mut l, .Type(ty), args, span, at)?), must_use: true }
+        }
+        .Const(_) | .Override(_) | .Var(_) => fail wrong_token(l, at, "function")
+        .EntryPoint => fail refusal(at, "entry point cannot be called", "entry point cannot be called")
+        .Function { id, must_use } => {
+            finish_template(l, t)?
+            call_function(mut l, id, must_use, args, span)?
+        }
+        .Nothing => {
+            if predeclared_name(l.a.text(n.word.span)) is .Some(named) {
+                check_extension(l, named, at)?
+                let bare = n.args.len == 0
+                let c: Constructor = match named {
+                    .Vector(size) if bare => .Vector(size)
+                    .Matrix { columns, rows } if bare => .Matrix { columns, rows }
+                    .Array if bare => .Array
+                    .Cooperative { .. } if bare => {
+                        fail bnaga.wgsl.Error { message: "cooperative matrix constructor is underspecified", notes: ["must be F32"] }
+                    }
+                    _ => .Type(finish_type(mut l, named, mut t, .None)?)
+                }
+                finish_template(l, t)?
+                Called { value: .Some(construct(mut l, c, args, span, at)?), must_use: true }
+            } else {
+                let done = call_builtin(mut l, word_text(l, n.word), CallArgs { args, least: 0, span: at }, mut t, span, statement)?
+                finish_template(l, t)?
+                done
+            }
+        }
+    }
+    if done.must_use && done.value.is_some() && statement {
+        let e = noted(at, "unused return value from function annotated with @must_use", "", "function '${l.a.text(at)}' is declared with `@must_use` attribute")
+        e.notes.push("use a phony assignment or declare a value using the function call as the initializer")
+        fail e
+    }
+    done.value
+}
+
+priv fn call_function(mut l: Lower, id: FnId, must_use: bool, args: Run, span: Span) -> Called fails { bnaga.wgsl.Error } {
+    let callee = id.ix.to_u64()
+    let ids: Vec<ExprId> = []
+    for i in 0..args.len {
+        let e = ast_arg(l, args, i)
+        if i.to_u64() >= l.b.m.functions[callee].arguments.len() {
+            ids.push(expression(mut l, e)?)
+            continue
+        }
+        let want = l.b.m.functions[callee].arguments[i.to_u64()].ty
+        let v = abstract_expression(mut l, e)?
+        ids.push(convert_to(mut l, v, .Stored(want), ast_span(l, e))?)
+    }
+    running(l, span)?
+    finish_emit(mut l.b)
+    let result: Option<ExprId> = if l.b.m.functions[callee].result.is_some() { .Some(append(mut l.b, .CallResult(id), span, .Runtime)) } else { .None }
+    start_emit(mut l.b)
+    let arguments = body_list(mut l, ids)
+    push_stmt(mut l.b, .Call { function: id, arguments, result }, span)
+    Called { value: result, must_use }
+}
+
+/// Stores a statement's arguments.
+priv fn body_list(mut l: Lower, ids: Vec<ExprId>) -> Run {
+    let start = l.b.f.body.lists.len().to_u32()
+    for id in ids { l.b.f.body.lists.push(id.ix) }
+    Run { start, len: ids.len().to_u32() }
+}
+
+// ---------------------------------------------------------------- math
+
+priv fn function_name(f: MathFunction) -> str {
+    for m in MATH_FUNCTIONS {
+        if m.value == f { return m.name.clone() }
+    }
+    bare_name("$f")
+}
+
+priv fn call_math(mut l: Lower, fun: MathFunction, args: Run, span: Span) -> Expr fails { bnaga.wgsl.Error } {
+    let ids: Vec<ExprId> = []
+    for i in 0..args.len {
+        let id = abstract_expression(mut l, ast_arg(l, args, i))?
+        let _ = resolution(mut l, id)?
+        ids.push(id)
+    }
+    let left = overloads_of(fun)
+    let arity = left.arity
+    let n = ids.len().to_u32()
+    if n < arity { fail wrong_count(span, arity, arity, n) }
+    if n > arity {
+        let name = function_name(fun)
+        let e = noted(span, "too many arguments passed to `$name`", "", "The `$name` function accepts at most $arity argument(s)")
+        e.labels.push(bnaga.wgsl.Label { span: expr_span(l.b, ids[arity.to_u64()]), text: "unexpected argument #${arity + 1}" })
+        fail e
+    }
+    for i in 0..n {
+        let before = left
+        narrow(mut left, i, inner(mut l, ids[i.to_u64()])?, l.b.m.types)
+        if none_left(left) { fail no_overload(mut l, fun, before, ids, i, span) }
+    }
+    let r = preferred(left)
+    for i in 0..ids.len() {
+        if convertible_scalar(l.b.m.types, r.arguments[i]) is .Some(s) {
+            ids[i] = convert_scalars(mut l, ids[i], s, expr_span(l.b, ids[i]))?
+        }
+    }
+    if fun is .ExtractBits | .InsertBits {
+        let first: u64 = if fun is .ExtractBits { 1 } else { 2 }
+        if const_value(l, ids[first]) is .Ok(offset) && const_value(l, ids[first + 1]) is .Ok(count) && r.arguments[0].scalar() is .Some(s) {
+            try { check_bit_range(function_name(fun), offset, count, s.width.to_u32() * 8)? } catch { e => fail eval_failure(mut l, e, span) }
+        }
+    }
+    if r.conclusion is .Predeclared(kind) { let _ = declare_predeclared(mut l.b.m, kind) }
+    .Math {
+        fun, arg: ids[0], arg1: if n > 1 { .Some(ids[1]) } else { .None }, arg2: if n > 2 { .Some(ids[2]) } else { .None },
+        arg3: if n > 3 { .Some(ids[3]) } else { .None },
+    }
+}
+
+/// Why no overload of `fun` takes argument `i`; `before` are those that took the ones before it.
+@cold
+priv fn no_overload(mut l: Lower, fun: MathFunction, before: Overloads, ids: Vec<ExprId>, i: u32, span: Span) -> bnaga.wgsl.Error {
+    let name = function_name(fun)
+    let id = ids[i.to_u64()]
+    let have = known_type(l.b, id)
+    let shown = resolution_name(l.b.m, have)
+    let bad = l.b.m.types.resolve(have)
+    let alone = overloads_of(fun)
+    narrow(mut alone, i, bad, l.b.m.types)
+    if none_left(alone) {
+        let e = refusal(span, "wrong type passed as argument #${i + 1} to `$name`", "")
+        e.labels.push(bnaga.wgsl.Label { span: expr_span(l.b, id), text: "argument #${i + 1} has type `$shown`" })
+        e.notes.push("`$name` accepts the following types for argument #${i + 1}:")
+        for t in allowed_types(overloads_of(fun), i) { e.notes.push("allowed type: ${inner_name(l.b.m, t)}") }
+        return e
+    }
+    // The argument would do on its own, so find the earlier one that ruled it out.
+    let left = overloads_of(fun)
+    let prior: u32 = 0
+    for k in 0..i {
+        prior = k
+        narrow(mut left, k, l.b.m.types.resolve(known_type(l.b, ids[k.to_u64()])), l.b.m.types)
+        let with_this = left
+        narrow(mut with_this, i, bad, l.b.m.types)
+        if none_left(with_this) { break }
+    }
+    let culprit = ids[prior.to_u64()]
+    let other = resolution_name(l.b.m, known_type(l.b, culprit))
+    let e = refusal(span, "inconsistent type passed as argument #${i + 1} to `$name`", "")
+    e.labels.push(bnaga.wgsl.Label { span: expr_span(l.b, id), text: "argument #${i + 1} has type $shown" })
+    e.labels.push(bnaga.wgsl.Label { span: expr_span(l.b, culprit), text: "this argument has type $other, which constrains subsequent arguments" })
+    e.notes.push("Because argument #${prior + 1} has type $other, only the following types")
+    e.notes.push("(or types that automatically convert to them) are accepted for argument #${i + 1}:")
+    for t in allowed_types(before, i) { e.notes.push("allowed type: ${inner_name(l.b.m, t)}") }
+    e
+}
+
+/// The type of an expression that has been resolved already.
+priv fn known_type(b: Builder, id: ExprId) -> Resolution {
+    if in_function(b) { b.local.types[id.ix.to_u64()] } else { b.global.types[id.ix.to_u64()] }
+}
+
+// ---------------------------------------------------------------- other builtins
+
+priv fn relational_function(word: str) -> Option<RelationalFunction> {
+    match word {
+        "all" => .Some(.All)
+        "any" => .Some(.Any)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct DerivativeKind { axis: DerivativeAxis, ctrl: DerivativeControl }
+
+priv fn derivative_function(word: str) -> Option<DerivativeKind> {
+    match word {
+        "dpdx" => .Some(DerivativeKind { axis: .X, ctrl: .None })
+        "dpdy" => .Some(DerivativeKind { axis: .Y, ctrl: .None })
+        "fwidth" => .Some(DerivativeKind { axis: .Width, ctrl: .None })
+        "dpdxCoarse" => .Some(DerivativeKind { axis: .X, ctrl: .Coarse })
+        "dpdyCoarse" => .Some(DerivativeKind { axis: .Y, ctrl: .Coarse })
+        "fwidthCoarse" => .Some(DerivativeKind { axis: .Width, ctrl: .Coarse })
+        "dpdxFine" => .Some(DerivativeKind { axis: .X, ctrl: .Fine })
+        "dpdyFine" => .Some(DerivativeKind { axis: .Y, ctrl: .Fine })
+        "fwidthFine" => .Some(DerivativeKind { axis: .Width, ctrl: .Fine })
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct Collective { op: SubgroupOperation, how: CollectiveOperation }
+
+priv fn collective_function(word: str) -> Option<Collective> {
+    match word {
+        "subgroupAll" => .Some(Collective { op: .All, how: .Reduce })
+        "subgroupAny" => .Some(Collective { op: .Any, how: .Reduce })
+        "subgroupAdd" => .Some(Collective { op: .Add, how: .Reduce })
+        "subgroupMul" => .Some(Collective { op: .Mul, how: .Reduce })
+        "subgroupMin" => .Some(Collective { op: .Min, how: .Reduce })
+        "subgroupMax" => .Some(Collective { op: .Max, how: .Reduce })
+        "subgroupAnd" => .Some(Collective { op: .And, how: .Reduce })
+        "subgroupOr" => .Some(Collective { op: .Or, how: .Reduce })
+        "subgroupXor" => .Some(Collective { op: .Xor, how: .Reduce })
+        "subgroupExclusiveAdd" => .Some(Collective { op: .Add, how: .ExclusiveScan })
+        "subgroupExclusiveMul" => .Some(Collective { op: .Mul, how: .ExclusiveScan })
+        "subgroupInclusiveAdd" => .Some(Collective { op: .Add, how: .InclusiveScan })
+        "subgroupInclusiveMul" => .Some(Collective { op: .Mul, how: .InclusiveScan })
+        _ => .None
+    }
+}
+
+priv fn atomic_function(word: str) -> Option<AtomicFunction> {
+    match word {
+        "atomicAdd" => .Some(.Add)
+        "atomicSub" => .Some(.Subtract)
+        "atomicAnd" => .Some(.And)
+        "atomicOr" => .Some(.InclusiveOr)
+        "atomicXor" => .Some(.ExclusiveOr)
+        "atomicMin" => .Some(.Min)
+        "atomicMax" => .Some(.Max)
+        "atomicExchange" => .Some(.Exchange { compare: .None })
+        _ => .None
+    }
+}
+
+/// The barrier a call to `word` waits on.
+priv fn barrier_function(word: str) -> Option<u32> {
+    match word {
+        "storageBarrier" => .Some(BARRIER_STORAGE)
+        "workgroupBarrier" => .Some(BARRIER_WORK_GROUP)
+        "subgroupBarrier" => .Some(BARRIER_SUB_GROUP)
+        "textureBarrier" => .Some(BARRIER_TEXTURE)
+        _ => .None
+    }
+}
+
+/// `a.span` is the callee, `span` the whole call.
+priv fn call_builtin(mut l: Lower, word: str, move a: CallArgs, mut t: TemplateArgs, span: Span, statement: bool) -> Called fails { bnaga.wgsl.Error } {
+    let at = a.span
+    if math_function(word) is .Some(fun) {
+        let x = call_math(mut l, fun, a.args, at)?
+        return Called { value: .Some(add(mut l, x, at)?), must_use: true }
+    }
+    if relational_function(word) is .Some(fun) {
+        let v = only_arg(mut l, a.args, at)?
+        if inner(mut l, v)? is .Scalar(s) && s.kind is .Bool { return Called { value: .Some(v), must_use: true } }
+        return Called { value: .Some(add(mut l, .Relational { fun, argument: v }, at)?), must_use: true }
+    }
+    if derivative_function(word) is .Some(d) {
+        let v = only_arg(mut l, a.args, at)?
+        return Called { value: .Some(add(mut l, .Derivative { axis: d.axis, ctrl: d.ctrl, expr: v }, at)?), must_use: true }
+    }
+    if barrier_function(word) is .Some(b) {
+        end_args(a)?
+        running(l, at)?
+        push_stmt(mut l.b, .ControlBarrier(b), at)
+        return Called {}
+    }
+    if atomic_function(word) is .Some(fun) { return call_atomic(mut l, fun, a, statement)? }
+    if collective_function(word) is .Some(c) {
+        let argument = only_arg(mut l, a.args, at)?
+        let result = subgroup_result(mut l, argument, at)?
+        push_stmt(mut l.b, .SubgroupCollective { op: c.op, collective_op: c.how, argument, result }, at)
+        return Called { value: .Some(result), must_use: true }
+    }
+    if word.starts_with("texture") {
+        if call_texture(mut l, word, a)? is .Some(done) { return done }
+    }
+    if word.starts_with("subgroup") || word.starts_with("quad") {
+        if call_gather(mut l, word, a)? is .Some(done) { return done }
+    }
+    if word.starts_with("ray") || word.starts_with("get") {
+        if call_ray_query(mut l, word, a)? is .Some(done) { return done }
+    }
+    if word.starts_with("hitObject") || word == "reorderThread" {
+        if call_hit_object(mut l, word, a)? is .Some(done) { return done }
+    }
+    if word.starts_with("coop") {
+        if call_cooperative(mut l, word, a, mut t, span)? is .Some(done) { return done }
+    }
+    match word {
+        "bitcast" => {
+            let ty = type_argument(mut l, mut t, "`T`, a type")?
+            a.least = 1
+            let e = next_arg(l, mut a)?
+            let v = abstract_expression(mut l, e)?
+            end_args(a)?
+            v = bitcast_operand(mut l, at, ty, v)?
+            Called { value: .Some(add(mut l, .Bitcast { expr: v, ty }, at)?), must_use: true }
+        }
+        "select" => Called { value: .Some(call_select(mut l, a)?), must_use: true }
+        "arrayLength" => {
+            let v = only_arg(mut l, a.args, at)?
+            Called { value: .Some(add(mut l, .ArrayLength(v), at)?), must_use: true }
+        }
+        "atomicLoad" => {
+            a.least = 1
+            let p = atomic_pointer(mut l, mut a)?
+            end_args(a)?
+            Called { value: .Some(add(mut l, .Load { pointer: p.pointer }, at)?) }
+        }
+        "atomicStore" => {
+            a.least = 2
+            let p = atomic_pointer(mut l, mut a)?
+            let value = arg_of(mut l, mut a, p.scalar)?
+            end_args(a)?
+            effect(mut l, .Store { pointer: p.pointer, value }, at)?
+            Called {}
+        }
+        "atomicCompareExchangeWeak" => {
+            a.least = 3
+            let p = atomic_pointer(mut l, mut a)?
+            let compare = arg_of(mut l, mut a, p.scalar)?
+            let e = next_arg(l, mut a)?
+            let value = expression_of(mut l, e, p.scalar)?
+            end_args(a)?
+            let .Scalar(s) = inner(mut l, value)? else {
+                fail refusal(ast_span(l, e), "atomic operand type is inconsistent with the operation", "atomic operand type is invalid")
+            }
+            let ty = declare_predeclared(mut l.b.m, .AtomicCompareExchangeWeakResult(s))
+            let result = add_apart(mut l, .AtomicResult { ty, comparison: true }, at)?
+            running(l, at)?
+            push_stmt(mut l.b, .Atomic { pointer: p.pointer, fun: .Exchange { compare: .Some(compare) }, value, result: .Some(result) }, at)
+            Called { value: .Some(result) }
+        }
+        "workgroupUniformLoad" => {
+            a.least = 1
+            let e = next_arg(l, mut a)?
+            end_args(a)?
+            let pointer = expression(mut l, e)?
+            let ty = match inner(mut l, pointer)? {
+                .Pointer { base, space: .WorkGroup } => {
+                    if l.b.m.types.inner(base) is .Atomic(s) { intern_type(mut l.b, .Scalar(s), at) } else { base }
+                }
+                .ValuePointer { size, scalar, space: .WorkGroup } => {
+                    let i: TypeInner = if size is .Some(n) { .Vector { size: n, scalar } } else { .Scalar(scalar) }
+                    intern_type(mut l.b, i, at)
+                }
+                _ => fail noted(ast_span(l, e), "incorrect type passed to workgroupUniformLoad", "", "passed type must be a workgroup pointer")
+            }
+            let result = add_apart(mut l, .WorkGroupUniformLoadResult { ty }, at)?
+            running(l, at)?
+            push_stmt(mut l.b, .WorkGroupUniformLoad { pointer, result }, at)
+            Called { value: .Some(result), must_use: true }
+        }
+        "traceRay" => {
+            a.least = 3
+            let acceleration_structure = arg(mut l, mut a)?
+            let descriptor = arg(mut l, mut a)?
+            let payload = arg(mut l, mut a)?
+            end_args(a)?
+            let _ = declare_ray_desc(mut l.b.m)
+            effect(mut l, .RayPipeline(.TraceRay { acceleration_structure, descriptor, payload }), at)?
+            Called {}
+        }
+        "debugPrintf" => {
+            if !l.a.extensions.has(.DebugPrintf) { fail bnaga.wgsl.extension_off(.DebugPrintf, at) }
+            if a.args.len == 0 { fail wrong_count(at, 1, 0xFFFF_FFFE, 0) }
+            let e = next_arg(l, mut a)?
+            let .Text(s) = l.a.exprs[e.ix.to_u64()] else {
+                fail refusal(ast_span(l, e), "debugPrintf's first argument must be a string literal", "expected a string literal")
+            }
+            let ids: Vec<ExprId> = []
+            while a.used < a.args.len { ids.push(arg(mut l, mut a)?) }
+            running(l, at)?
+            l.b.f.body.formats.push(l.a.text(s).to_owned())
+            let format = (l.b.f.body.formats.len() - 1).to_u32()
+            let arguments = body_list(mut l, ids)
+            effect(mut l, .DebugPrintf { format, arguments }, at)?
+            Called {}
+        }
+        _ => fail unknown_name(l, at, word)
+    }
+}
+
+priv fn call_select(mut l: Lower, move a: CallArgs) -> ExprId fails { bnaga.wgsl.Error } {
+    a.least = 3
+    let sources = [next_arg(l, mut a)?, next_arg(l, mut a)?]
+    let first = abstract_expression(mut l, sources[0])?
+    let ids: Vec<ExprId> = [first, abstract_expression(mut l, sources[1])?]
+    let condition = arg(mut l, mut a)?
+    end_args(a)?
+    for i in 0..2u64 {
+        let r = resolution(mut l, ids[i])?
+        if sized(l.b.m.types.resolve(r)).is_none() {
+            fail noted(
+                ast_span(l, sources[i]), "unexpected argument type for `select` call", "this value of type `${resolution_name(l.b.m, r)}`",
+                "expected a scalar or a `vecN` of scalars",
+            )
+        }
+    }
+    let .Ok(s) = consensus(mut l, .None, ids)? else {
+        let reject = resolution_name(l.b.m, resolution(mut l, ids[0])?)
+        let accept = resolution_name(l.b.m, resolution(mut l, ids[1])?)
+        let e = refusal(ast_span(l, sources[0]), "type mismatch for reject and accept values in `select` call", "reject value of type `$reject`")
+        e.labels.push(bnaga.wgsl.Label { span: ast_span(l, sources[1]), text: "accept value of type `$accept`" })
+        fail e
+    }
+    if !is_const(l, condition) { s = concretized(s) }
+    force_all(mut l, mut ids, s)?
+    add(mut l, .Select { condition, accept: ids[1], reject: ids[0] }, a.span)?
+}
+
+/// Whether `id` can be evaluated while compiling.
+priv fn is_const(l: Lower, id: ExprId) -> bool { known(l.b, id) is .Const }
+
+/// Checks that `id` can be reinterpreted as `ty`, giving it a concrete type first.
+priv fn bitcast_operand(mut l: Lower, span: Span, ty: TypeId, move id: ExprId) -> ExprId fails { bnaga.wgsl.Error } {
+    let to = sized(l.b.m.types.inner(ty))
+    let from = sized(inner(mut l, id)?)
+    if to is .Some(t) && from is .Some(given) {
+        let f = given
+        let same = f.size == t.size
+        if f.scalar.is_abstract() {
+            let goal = if f.scalar.kind is .AbstractInt {
+                if same && (t.scalar.kind is .Sint | .Uint || t.scalar == F16) { t.scalar } else { I32 }
+            } else if same && t.scalar.kind is .Float { t.scalar } else { F32 }
+            id = convert_scalars(mut l, id, goal, span)?
+            f.scalar = goal
+        }
+        if bit_pattern(f.scalar) && bit_pattern(t.scalar) {
+            let halves = length_of(f) == 2 * length_of(t) && f.scalar == F16 && t.scalar.width == 4
+            let words = length_of(t) == 2 * length_of(f) && t.scalar == F16 && f.scalar.width == 4
+            if same && f.scalar.width == t.scalar.width || halves || words { return id }
+        }
+    }
+    let what = "cannot cast a ${resolution_name(l.b.m, resolution(mut l, id)?)} to a ${type_name_of(l.b.m, ty)}"
+    fail refusal(span, what, what)
+}
+
+priv fn bit_pattern(s: Scalar) -> bool { s.kind is .Sint | .Uint | .Float }
+priv fn length_of(s: Sized) -> u32 { if s.size is .Some(n) { n.count() } else { 1 } }
+
+// ---------------------------------------------------------------- atomics
+
+@derive(Copy)
+priv struct AtomicPlace { pointer: ExprId, scalar: Scalar }
+
+priv fn atomic_pointer(mut l: Lower, mut a: CallArgs) -> AtomicPlace fails { bnaga.wgsl.Error } {
+    let e = next_arg(l, mut a)?
+    let pointer = expression(mut l, e)?
+    if inner(mut l, pointer)? is .Pointer { base, .. } && l.b.m.types.inner(base) is .Atomic(scalar) {
+        return AtomicPlace { pointer, scalar }
+    }
+    fail refusal(ast_span(l, e), "atomic operation is done on a pointer to a non-atomic", "atomic pointer is invalid")
+}
+
+priv fn call_atomic(mut l: Lower, fun: AtomicFunction, move a: CallArgs, statement: bool) -> Called fails { bnaga.wgsl.Error } {
+    a.least = 2
+    let p = atomic_pointer(mut l, mut a)?
+    let value = arg_of(mut l, mut a, p.scalar)?
+    let i = inner(mut l, value)?
+    end_args(a)?
+    // Hardware has 64-bit `min` and `max` only without a result.
+    if statement && fun is .Min | .Max && i is .Scalar(s) && s.width == 8 {
+        effect(mut l, .Atomic { pointer: p.pointer, fun, value, result: .None }, a.span)?
+        return Called {}
+    }
+    let ty = register_type(mut l, value)?
+    let result = add_apart(mut l, .AtomicResult { ty, comparison: false }, a.span)?
+    running(l, a.span)?
+    push_stmt(mut l.b, .Atomic { pointer: p.pointer, fun, value, result: .Some(result) }, a.span)
+    Called { value: .Some(result) }
+}
+
+// ---------------------------------------------------------------- subgroups
+
+/// A result with the type of `argument`.
+priv fn subgroup_result(mut l: Lower, argument: ExprId, span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    let ty = register_type(mut l, argument)?
+    let result = add_apart(mut l, .SubgroupOperationResult { ty }, span)?
+    running(l, span)?
+    result
+}
+
+priv fn call_gather(mut l: Lower, word: str, move a: CallArgs) -> Option<Called> fails { bnaga.wgsl.Error } {
+    if word == "subgroupBallot" {
+        let predicate = only_arg(mut l, a.args, a.span)?
+        let result = add_apart(mut l, .SubgroupBallotResult, a.span)?
+        running(l, a.span)?
+        push_stmt(mut l.b, .SubgroupBallot { result, predicate }, a.span)
+        return .Some(Called { value: .Some(result), must_use: true })
+    }
+    let fixed: Option<GatherMode> = match word {
+        "quadSwapX" => .Some(.QuadSwap(.X))
+        "quadSwapY" => .Some(.QuadSwap(.Y))
+        "quadSwapDiagonal" => .Some(.QuadSwap(.Diagonal))
+        "subgroupBroadcastFirst" => .Some(.BroadcastFirst)
+        "subgroupBroadcast" | "subgroupShuffle" | "subgroupShuffleDown" | "subgroupShuffleUp" | "subgroupShuffleXor" | "quadBroadcast" => .None
+        _ => return .None
+    }
+    a.least = if word.starts_with("quadSwap") { 1 } else { 2 }
+    let argument = arg(mut l, mut a)?
+    let mode: GatherMode = if fixed is .Some(m) { m } else {
+        let index = arg(mut l, mut a)?
+        match word {
+            "subgroupBroadcast" => .Broadcast(index)
+            "subgroupShuffle" => .Shuffle(index)
+            "subgroupShuffleDown" => .ShuffleDown(index)
+            "subgroupShuffleUp" => .ShuffleUp(index)
+            "subgroupShuffleXor" => .ShuffleXor(index)
+            _ => .QuadBroadcast(index)
+        }
+    }
+    end_args(a)?
+    let result = subgroup_result(mut l, argument, a.span)?
+    push_stmt(mut l.b, .SubgroupGather { mode, argument, result }, a.span)
+    .Some(Called { value: .Some(result), must_use: true })
+}
+
+// ---------------------------------------------------------------- ray tracing
+
+priv fn ray_query_pointer(mut l: Lower, mut a: CallArgs) -> ExprId fails { bnaga.wgsl.Error } {
+    let e = next_arg(l, mut a)?
+    let pointer = expression(mut l, e)?
+    if inner(mut l, pointer)? is .Pointer { base, .. } && l.b.m.types.inner(base) is .RayQuery { .. } { return pointer }
+    fail refusal(ast_span(l, e), "ray query operation is done on a pointer to a non-ray-query", "ray query pointer is invalid")
+}
+
+priv fn hit_object_pointer(mut l: Lower, mut a: CallArgs) -> ExprId fails { bnaga.wgsl.Error } {
+    let e = next_arg(l, mut a)?
+    let pointer = expression(mut l, e)?
+    if inner(mut l, pointer)? is .Pointer { base, .. } && l.b.m.types.inner(base) is .HitObject { return pointer }
+    fail refusal(ast_span(l, e), "hit object operation is done on a pointer to a non-hit-object", "hit object pointer is invalid")
+}
+
+priv fn call_ray_query(mut l: Lower, word: str, move a: CallArgs) -> Option<Called> fails { bnaga.wgsl.Error } {
+    let least: u32 = match word {
+        "rayQueryInitialize" => 3
+        "rayQueryGenerateIntersection" => 2
+        "getCommittedHitVertexPositions" | "getCandidateHitVertexPositions" | "rayQueryProceed" | "rayQueryConfirmIntersection" => 1
+        "rayQueryTerminate" | "rayQueryGetCommittedIntersection" | "rayQueryGetCandidateIntersection" | "rayQueryGetCurrentTMax" => 1
+        _ => return .None
+    }
+    a.least = least
+    let at = a.span
+    let query = ray_query_pointer(mut l, mut a)?
+    match word {
+        "rayQueryInitialize" => {
+            let acceleration_structure = arg(mut l, mut a)?
+            let descriptor = arg(mut l, mut a)?
+            end_args(a)?
+            let _ = declare_ray_desc(mut l.b.m)
+            effect(mut l, .RayQuery { query, fun: .Initialize { acceleration_structure, descriptor } }, at)?
+            return .Some(Called {})
+        }
+        "rayQueryGenerateIntersection" => {
+            let hit_t = arg(mut l, mut a)?
+            end_args(a)?
+            effect(mut l, .RayQuery { query, fun: .GenerateIntersection { hit_t } }, at)?
+            return .Some(Called {})
+        }
+        _ => end_args(a)?
+    }
+    let must_use = false
+    let x: Expr = match word {
+        "rayQueryProceed" => {
+            let result = add_apart(mut l, .RayQueryProceedResult, at)?
+            running(l, at)?
+            push_stmt(mut l.b, .RayQuery { query, fun: .Proceed { result } }, at)
+            return .Some(Called { value: .Some(result) })
+        }
+        "rayQueryConfirmIntersection" | "rayQueryTerminate" => {
+            running(l, at)?
+            push_stmt(mut l.b, .RayQuery { query, fun: if word == "rayQueryTerminate" { .Terminate } else { .ConfirmIntersection } }, at)
+            return .Some(Called {})
+        }
+        "getCommittedHitVertexPositions" | "getCandidateHitVertexPositions" => {
+            declare_vertex_return(mut l.b.m)
+            .RayQueryVertexPositions { query, committed: word == "getCommittedHitVertexPositions" }
+        }
+        "rayQueryGetCurrentTMax" => {
+            must_use = true
+            .RayQueryGetCurrentTMax { query }
+        }
+        _ => {
+            let _ = declare_ray_intersection(mut l.b.m)
+            .RayQueryGetIntersection { query, committed: word == "rayQueryGetCommittedIntersection" }
+        }
+    }
+    .Some(Called { value: .Some(add(mut l, x, at)?), must_use })
+}
+
+priv fn call_hit_object(mut l: Lower, word: str, move a: CallArgs) -> Option<Called> fails { bnaga.wgsl.Error } {
+    let least: u32 = match word {
+        "hitObjectTraceRay" => 4
+        "hitObjectRecordMiss" | "hitObjectRecordFromQuery" | "hitObjectExecuteShader" => 2
+        "hitObjectRecordEmpty" | "hitObjectIsEmpty" | "hitObjectIsHit" | "hitObjectIsMiss" | "hitObjectGetIntersection" => 1
+        "reorderThread" => a.args.len
+        _ => return .None
+    }
+    let at = a.span
+    if !l.a.extensions.has(.RayTracingInvocationReorder) { fail bnaga.wgsl.extension_off(.RayTracingInvocationReorder, at) }
+    a.least = least
+    if word == "reorderThread" {
+        if least == 0 || least > 3 { fail wrong_count(at, 1, 3, least) }
+        if least == 2 {
+            let hint = arg_of(mut l, mut a, U32)?
+            let bits = arg_of(mut l, mut a, U32)?
+            effect(mut l, .RayPipeline(.ReorderThread { hint, bits }), at)?
+            return .Some(Called {})
+        }
+    }
+    let hit_object = hit_object_pointer(mut l, mut a)?
+    let fun: HitObjectFunction = match word {
+        "hitObjectTraceRay" => {
+            let acceleration_structure = arg(mut l, mut a)?
+            let descriptor = arg(mut l, mut a)?
+            let payload = arg(mut l, mut a)?
+            .TraceRay { acceleration_structure, descriptor, payload }
+        }
+        "hitObjectRecordMiss" => .RecordMiss { descriptor: arg(mut l, mut a)? }
+        "hitObjectRecordFromQuery" => .RecordFromQuery { query: ray_query_pointer(mut l, mut a)? }
+        "hitObjectRecordEmpty" => .RecordEmpty
+        "hitObjectExecuteShader" => .ExecuteShader { payload: arg(mut l, mut a)? }
+        "reorderThread" => {
+            if least == 1 { .Reorder { hint: .None } } else {
+                let hint = arg_of(mut l, mut a, U32)?
+                let bits = arg_of(mut l, mut a, U32)?
+                .Reorder { hint: .Some(ReorderHint { hint, bits }) }
+            }
+        }
+        _ => {
+            end_args(a)?
+            let query: HitObjectQuery = match word {
+                "hitObjectIsEmpty" => .IsEmpty
+                "hitObjectIsHit" => .IsHit
+                "hitObjectIsMiss" => .IsMiss
+                _ => {
+                    let _ = declare_ray_intersection(mut l.b.m)
+                    .Intersection
+                }
+            }
+            return .Some(Called { value: .Some(add(mut l, .HitObjectQuery { hit_object, query }, at)?), must_use: true })
+        }
+    }
+    end_args(a)?
+    if fun is .TraceRay { .. } | .RecordMiss { .. } { let _ = declare_ray_desc(mut l.b.m) }
+    effect(mut l, .HitObject { hit_object, fun }, at)?
+    .Some(Called {})
+}
+
+// ---------------------------------------------------------------- cooperative matrices
+
+/// A stride, which is the length of a line of the matrix unless given.
+priv fn stride_arg(mut l: Lower, mut a: CallArgs, columns: CooperativeSize, rows: CooperativeSize, row_major: bool) -> ExprId fails { bnaga.wgsl.Error } {
+    if a.used < a.args.len { return arg(mut l, mut a)? }
+    add(mut l, .Literal(.U32(if row_major { columns.count() } else { rows.count() })), Span {})?
+}
+
+priv fn call_cooperative(mut l: Lower, word: str, move a: CallArgs, mut t: TemplateArgs, span: Span) -> Option<Called> fails { bnaga.wgsl.Error } {
+    let row_major = word.ends_with("T")
+    match word {
+        "coopLoad" | "coopLoadT" => {
+            let ty = type_argument(mut l, mut t, "`T`, a type")?
+            let ty_span = last_span(l, t)
+            a.least = 1
+            a.span = span
+            let pointer = arg(mut l, mut a)?
+            let .CooperativeMatrix { columns, rows, role, .. } = l.b.m.types.inner(ty) else {
+                fail noted(ty_span, "cooperative load should have a generic type for coop_mat", "type needs the coop_mat<...>", "must be a valid cooperative type")
+            }
+            let stride = stride_arg(mut l, mut a, columns, rows, row_major)?
+            end_args(a)?
+            let x: Expr = .CooperativeLoad { columns, rows, role, data: CooperativeData { pointer, stride, row_major } }
+            .Some(Called { value: .Some(add(mut l, x, t.owner)?), must_use: true })
+        }
+        "coopStore" | "coopStoreT" => {
+            a.least = 2
+            let target = arg(mut l, mut a)?
+            let pointer = arg(mut l, mut a)?
+            let stride = if inner(mut l, target)? is .CooperativeMatrix { columns, rows, .. } {
+                stride_arg(mut l, mut a, columns, rows, row_major)?
+            } else if a.used < a.args.len { arg(mut l, mut a)? } else { add(mut l, .Literal(.U32(0)), Span {})? }
+            end_args(a)?
+            running(l, a.span)?
+            push_stmt(mut l.b, .CooperativeStore { target, data: CooperativeData { pointer, stride, row_major } }, a.span)
+            .Some(Called {})
+        }
+        "coopMultiplyAdd" => {
+            a.least = 3
+            let x = arg(mut l, mut a)?
+            let y = arg(mut l, mut a)?
+            let z = arg(mut l, mut a)?
+            end_args(a)?
+            .Some(Called { value: .Some(add(mut l, .CooperativeMultiplyAdd { a: x, b: y, c: z }, a.span)?), must_use: true })
+        }
+        _ => .None
+    }
+}

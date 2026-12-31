@@ -1,0 +1,281 @@
+/// The connection to the Vulkan library, and the adapters it finds.
+namespace bgpu_hal.vulkan
+
+struct Instance {
+    shared: InstanceShared
+    entry: bgpu_vk.Entry
+    /// The names of the extensions that are enabled.
+    extensions: Vec<str>
+    debug_utils: Option<bgpu_vk.ExtDebugUtilsInstance>
+    messenger: bgpu_vk.DebugUtilsMessengerEXT = bgpu_vk.DebugUtilsMessengerEXT {}
+    has_nv_optimus: bool
+    /// Someone else made the instance and will destroy it.
+    is_borrowed: bool = false
+}
+
+/// What adapters and devices use of the instance. They copy it, so the instance must outlive them.
+struct InstanceShared {
+    raw: bgpu_vk.Instance
+    properties2: Option<bgpu_vk.KhrGetPhysicalDeviceProperties2Instance>
+    /// `VK_EXT_debug_utils` is enabled.
+    has_debug_utils: bool
+    /// `InstanceFlags` bits.
+    flags: u32
+    memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds
+    instance_api_version: u32
+    swapchain_kind: bgpu_types.VulkanSwapchainKind
+    /// What surfaces present through, if it is not Vulkan. The instance owns it.
+    dxgi: Option<bgpu_hal.dxgi.Runtime> = .None
+}
+
+const VALIDATION_LAYER: str = "VK_LAYER_KHRONOS_validation"
+
+priv fn failed(what: str, e: bgpu_vk.Error) -> bgpu_hal.InstanceError {
+    let name = e.result.name()
+    bgpu_hal.InstanceError { message: "$what: $name" }
+}
+
+/// The names of the extensions we want, of those the library or a layer has.
+fn wanted_extensions(entry: bgpu_vk.Entry, flags: u32) -> Vec<str> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let found = extension_names(entry, bgpu_vk.CStrPtr {})?
+    let wanted: Vec<str> = []
+    want(mut wanted, bgpu_vk.KHR_SURFACE_NAME)
+    match std.os.target() {
+        .Linux => {
+            want(mut wanted, bgpu_vk.KHR_XLIB_SURFACE_NAME)
+            want(mut wanted, bgpu_vk.KHR_XCB_SURFACE_NAME)
+            want(mut wanted, bgpu_vk.KHR_WAYLAND_SURFACE_NAME)
+        }
+        .Windows => want(mut wanted, bgpu_vk.KHR_WIN32_SURFACE_NAME),
+        .MacOs => {
+            want(mut wanted, bgpu_vk.EXT_METAL_SURFACE_NAME)
+            want(mut wanted, bgpu_vk.KHR_PORTABILITY_ENUMERATION_NAME)
+        }
+        _ => (),
+    }
+    if flags & (bgpu_types.InstanceFlags.DEBUG | bgpu_types.InstanceFlags.DEBUG_PRINTF) != 0 { want(mut wanted, bgpu_vk.EXT_DEBUG_UTILS_NAME) }
+    want(mut wanted, bgpu_vk.EXT_SWAPCHAIN_COLORSPACE_NAME)
+    want(mut wanted, bgpu_vk.KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME)
+    let out: Vec<str> = []
+    for name in wanted {
+        if found.contains(name) { out.push(name.clone()) } else { std.Log.debug("Unable to find extension: $name") }
+    }
+    out
+}
+
+priv fn extension_names(entry: bgpu_vk.Entry, layer: bgpu_vk.CStrPtr) -> Vec<str> needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let found = try { entry.enumerate_instance_extension_properties(layer)? } catch {
+        e => fail failed("enumerate_instance_extension_properties() failed", e)
+    }
+    [bgpu_vk.text(e.extension_name) for e in found]
+}
+
+/// `more` is what the caller wants the instance to have besides.
+fn Instance.init(desc: bgpu_hal.InstanceDescriptor, more: Additions) -> Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let entry = try { bgpu_vk.Entry.load()? } catch {
+        bgpu_vk.LoadError.MissingLibrary => fail bgpu_hal.InstanceError { message: "missing Vulkan entry points: there is no Vulkan library" }
+        bgpu_vk.LoadError.MissingFunction { name } => fail bgpu_hal.InstanceError { message: "missing Vulkan entry points: $name" }
+    }
+    let loaded = entry.clone()
+    errdefer loaded.unload()
+    let version = try { entry.instance_version()? } catch { e => fail failed("try_enumerate_instance_version() failed", e) }
+    std.Log.debug("Instance version: ${bgpu_vk.api_version_major(version)}.${bgpu_vk.api_version_minor(version)}")
+    let extensions = wanted_extensions(entry, desc.flags)?
+    add_missing(mut extensions, more.extensions)
+    let layers = try { entry.enumerate_instance_layer_properties()? } catch { e => fail failed("enumerate_instance_layer_properties() failed", e) }
+    let debug = DebugPlan.new(entry, desc, layers, extensions)?
+    create(move entry, desc, version, move extensions, layers, debug, more.chain)?
+}
+
+/// What to turn on to find mistakes.
+struct DebugPlan {
+    /// Use the validation layer.
+    validation: bool
+    features: Vec<bgpu_vk.ValidationFeatureEnableEXT>
+    /// `VK_EXT_debug_utils` is there.
+    messenger: bool
+    user_data: u64
+}
+
+priv fn DebugPlan.new(entry: bgpu_vk.Entry, desc: bgpu_hal.InstanceDescriptor, layers: Vec<bgpu_vk.LayerProperties>, extensions: Vec<str>) -> DebugPlan needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let plan = DebugPlan { validation: false, features: [], messenger: extensions.contains(bgpu_vk.EXT_DEBUG_UTILS_NAME), user_data: 0 }
+    let layer = find_layer(layers, VALIDATION_LAYER)
+    let has_features = layer is .Some && extension_names(entry, bgpu_vk.CStrPtr.of(c"VK_LAYER_KHRONOS_validation"))?.contains(bgpu_vk.EXT_VALIDATION_FEATURES_NAME)
+    let gpu_based = has_features && desc.flags & bgpu_types.InstanceFlags.GPU_BASED_VALIDATION != 0
+    let printf = has_features && desc.flags & bgpu_types.InstanceFlags.DEBUG_PRINTF != 0
+    if desc.flags & bgpu_types.InstanceFlags.DEBUG_PRINTF != 0 && !printf {
+        std.Log.warn("InstanceFlags::DEBUG_PRINTF was requested, but shader debug printf output will not be captured: it requires the validation layers, which are not available.")
+    }
+    if find_layer(layers, "VK_LAYER_OBS_HOOK") is .Some { plan.user_data = plan.user_data | HAS_OBS_LAYER }
+    if desc.flags & bgpu_types.InstanceFlags.VALIDATION != 0 || gpu_based {
+        if layer is .Some(at) {
+            plan.validation = true
+            let version = layers[at].spec_version
+            if bgpu_vk.text_is(layers[at].description, "Khronos Validation Layer") && version >= bgpu_vk.api_version(0, 1, 3, 240) && version <= bgpu_vk.api_version(0, 1, 3, 250) {
+                plan.user_data = plan.user_data | LAYER_MISJUDGES_LABELS
+            }
+        } else {
+            std.Log.debug("InstanceFlags::VALIDATION requested, but unable to find layer: $VALIDATION_LAYER")
+        }
+    }
+    if has_features {
+        plan.features.push(bgpu_vk.ValidationFeatureEnableEXT.SYNCHRONIZATION_VALIDATION)
+        if gpu_based {
+            plan.features.push(bgpu_vk.ValidationFeatureEnableEXT.GPU_ASSISTED)
+            plan.features.push(bgpu_vk.ValidationFeatureEnableEXT.GPU_ASSISTED_RESERVE_BINDING_SLOT)
+        }
+        if printf { plan.features.push(bgpu_vk.ValidationFeatureEnableEXT.DEBUG_PRINTF) }
+    }
+    plan
+}
+
+priv fn find_layer(layers: Vec<bgpu_vk.LayerProperties>, name: str) -> Option<u64> {
+    for i in 0..layers.len() { if bgpu_vk.text_is(layers[i].layer_name, name) { return .Some(i) } }
+    .None
+}
+
+/// How bad a message must be to be worth passing on. Errors always are.
+priv fn severities() -> bgpu_vk.DebugUtilsMessageSeverityFlagsEXT needs { std.Log } {
+    let out = bgpu_vk.DebugUtilsMessageSeverityFlagsEXT.ERROR
+    if std.Log.enabled(.Debug, "bgpu_hal") { out = out.or(bgpu_vk.DebugUtilsMessageSeverityFlagsEXT.VERBOSE) }
+    if std.Log.enabled(.Info, "bgpu_hal") { out = out.or(bgpu_vk.DebugUtilsMessageSeverityFlagsEXT.INFO) }
+    if std.Log.enabled(.Warn, "bgpu_hal") { out = out.or(bgpu_vk.DebugUtilsMessageSeverityFlagsEXT.WARNING) }
+    out
+}
+
+priv fn create(move entry: bgpu_vk.Entry, desc: bgpu_hal.InstanceDescriptor, version: u32, move extensions: Vec<str>, layers: Vec<bgpu_vk.LayerProperties>, debug: DebugPlan, chain: bgpu_vk.Ptr) -> Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let names = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(names)
+    names.push(desc.name)
+    let extension_names = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(extension_names)
+    for e in extensions { extension_names.push(e) }
+    let layer_names = [bgpu_vk.CStrPtr.of(c"VK_LAYER_KHRONOS_validation")]
+
+    // An application made for a version later than the library knows is refused by libraries for 1.0 alone.
+    let api_version = if version < bgpu_vk.API_VERSION_1_1 { bgpu_vk.API_VERSION_1_0 } else { bgpu_vk.API_VERSION_1_3 }
+    let app = bgpu_vk.ApplicationInfo {
+        p_application_name: names.at(0),
+        application_version: 1,
+        p_engine_name: bgpu_vk.CStrPtr.of(c"bgpu-hal"),
+        engine_version: 2,
+        api_version,
+    }
+    let info = bgpu_vk.InstanceCreateInfo {
+        p_application_info: bgpu_vk.At.application_info(app),
+        enabled_layer_count: if debug.validation { 1 } else { 0 },
+        pp_enabled_layer_names: bgpu_vk.At.c_str_ptr_slice(layer_names),
+        enabled_extension_count: extensions.len().to_u32(),
+        pp_enabled_extension_names: extension_names.list(),
+    }
+    if extensions.contains(bgpu_vk.KHR_PORTABILITY_ENUMERATION_NAME) { info.flags = bgpu_vk.InstanceCreateFlags.ENUMERATE_PORTABILITY_KHR }
+
+    // In the chain, it also hears what goes wrong while the instance is made and destroyed.
+    let messenger_info = messenger_create_info(severities(), debug.user_data)
+    if debug.messenger {
+        messenger_info.p_next = info.p_next
+        info.p_next = bgpu_vk.At.debug_utils_messenger_create_info_ext(messenger_info)
+    }
+    let features = bgpu_vk.ValidationFeaturesEXT {}
+    if debug.features.len() > 0 {
+        features.set_enabled_validation_features(debug.features)
+        features.p_next = info.p_next
+        info.p_next = bgpu_vk.At.validation_features_ext(features)
+    }
+    info.p_next = chain_before(chain, info.p_next)
+    let handle = try { entry.create_instance(info)? } catch { e => fail failed("Entry::create_instance() failed", e) }
+    bgpu_vk.keep(debug.features)
+    let raw = bgpu_vk.Instance.load_partial(entry, handle, std.num.min(version, bgpu_vk.API_VERSION_1_3))
+    errdefer raw.destroy_instance()
+    from_handle(move entry, raw.clone(), desc, version, move extensions, find_layer(layers, "VK_LAYER_NV_optimus") is .Some, debug)?
+}
+
+/// The rest of an instance, once Vulkan has made it.
+fn from_handle(move entry: bgpu_vk.Entry, move raw: bgpu_vk.Instance, desc: bgpu_hal.InstanceDescriptor, version: u32, move extensions: Vec<str>, has_nv_optimus: bool, debug: DebugPlan) -> Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+
+    let debug_utils: Option<bgpu_vk.ExtDebugUtilsInstance> = .None
+    let messenger = bgpu_vk.DebugUtilsMessengerEXT {}
+    if debug.messenger {
+        let table = bgpu_vk.ExtDebugUtilsInstance.load_partial(raw)
+        messenger = try { table.create_debug_utils_messenger(messenger_create_info(severities(), debug.user_data))? } catch { e => fail failed("create_debug_utils_messenger() failed", e) }
+        debug_utils = .Some(table)
+    }
+    let properties2: Option<bgpu_vk.KhrGetPhysicalDeviceProperties2Instance> = .None
+    if extensions.contains(bgpu_vk.KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME) { properties2 = .Some(bgpu_vk.KhrGetPhysicalDeviceProperties2Instance.load_partial(raw)) }
+
+    let kind = desc.backend_options.vulkan.swapchain_kind
+    if kind != bgpu_types.VulkanSwapchainKind.Native && !(std.os.target() is std.os.Os.Windows) {
+        std.Log.warn("This kind of VulkanSwapchainKind is only supported on Windows; using the native Vulkan swapchain")
+        kind = .Native
+    }
+    let dxgi: Option<bgpu_hal.dxgi.Runtime> = .None
+    if kind != bgpu_types.VulkanSwapchainKind.Native {
+        dxgi = if desc.backend_options.vulkan.agility_sdk is .Some(sdk) { bgpu_hal.dxgi.Runtime.new(kind, .Some(sdk), desc.flags) } else { bgpu_hal.dxgi.Runtime.new(kind, .None, desc.flags) }
+        if dxgi is .None { kind = .Native }
+    }
+    let shared = InstanceShared {
+        raw: move raw,
+        properties2,
+        has_debug_utils: debug.messenger,
+        flags: desc.flags,
+        memory_budget_thresholds: desc.memory_budget_thresholds,
+        instance_api_version: version,
+        swapchain_kind: kind,
+        dxgi,
+    }
+    Instance { shared: move shared, entry: move entry, extensions: move extensions, debug_utils, messenger, has_nv_optimus }
+}
+
+fn Instance.close(move i: Instance) needs { bgpu_hal.Gpu } {
+    if i.debug_utils is .Some(d) { d.destroy_debug_utils_messenger(i.messenger) }
+    if !i.is_borrowed { i.shared.raw.destroy_instance() }
+    if i.shared.dxgi is .Some(r) { r.close() }
+    if !i.is_borrowed { i.entry.unload() }
+}
+
+fn Instance.enumerate_adapters(i: Instance) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    let physical = try { i.shared.raw.enumerate_physical_devices()? } catch {
+        e => {
+            let name = e.result.name()
+            std.Log.error("enumerate_adapters: $name")
+            return []
+        }
+    }
+    let found: Vec<(Adapter, Described)> = []
+    let has_nvidia_dgpu = false
+    for p in physical {
+        let .Some((adapter, d)) = i.shared.expose_adapter(p) else { continue }
+        if d.info.device_type == bgpu_types.DeviceType.DiscreteGpu && d.info.vendor == bgpu_hal.VENDOR_NVIDIA { has_nvidia_dgpu = true }
+        found.push((adapter, d))
+    }
+    let out: Vec<bgpu_hal.ExposedAdapter> = []
+    for pair in move found {
+        let (adapter, d) = move pair
+        if std.os.target() is std.os.Os.Linux && has_nvidia_dgpu && i.has_nv_optimus && d.info.device_type == bgpu_types.DeviceType.IntegratedGpu
+            && d.info.vendor == bgpu_hal.VENDOR_INTEL && is_mesa_before_21_2(d.info.driver_info) {
+            // See https://gitlab.freedesktop.org/mesa/mesa/-/issues/4688
+            std.Log.debug("Disabling presentation on '${d.info.name}' due to NV Optimus and Intel Mesa < v21.2")
+            adapter.private_caps.can_present = false
+        }
+        if i.shared.swapchain_kind != bgpu_types.VulkanSwapchainKind.Native && !adapter.can_interop() {
+            std.Log.warn("Presentation is disabled on adapter '${d.info.name}' because it lacks a DXGI swapchain requirement (LUID, timeline semaphores, VK_KHR_external_memory_win32, VK_KHR_external_semaphore_win32, Vulkan 1.1 or D3D12 fence import); to present, ${bgpu_hal.dxgi.USE_NATIVE_HINT}")
+            adapter.private_caps.can_present = false
+        }
+        let Described { info, features, capabilities } = move d
+        out.push(bgpu_hal.ExposedAdapter { adapter: .Vulkan(move adapter), info: move info, features, capabilities: move capabilities })
+    }
+    out
+}
+
+/// Reads the version in `Mesa 21.1.4`. One that cannot be read is old.
+priv fn is_mesa_before_21_2(driver_info: str) -> bool {
+    let parts = driver_info.split("Mesa ")
+    if parts.len() < 2 { return false }
+    let numbers = parts[1].split(".")
+    if numbers.len() < 2 { return true }
+    try {
+        let major = std.num.parse_u64_radix(numbers[0], 10)?
+        let minor = std.num.parse_u64_radix(numbers[1], 10)?
+        major < 21 || (major == 21 && minor < 2)
+    } catch { std.Malformed { .. } => true, std.Overflow { .. } => true }
+}

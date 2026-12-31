@@ -1,0 +1,262 @@
+/// One function or constant expression being built: naga's `front/glsl/context.rs`.
+namespace bnaga.glsl_in
+
+/// The context a new one sets aside.
+priv struct Outer {
+    frame: Frame
+    function: bnaga.SetAside
+}
+
+/// Starts a context: a fresh function that sees every global name.
+priv fn open_context(mut p: Front, is_const: bool) -> Outer fails { Error } {
+    enter_level(mut p)?
+    let function = p.s.enter(false)
+    let body_base = p.s.mark()
+    let frame = std.mem.replace(mut p.frame, Frame { scopes: [Map.new()], hir_base: p.hir.len(), body_base })
+    let outer = Outer { frame, function }
+    p.s.emit_start()
+    for i in 0..p.globals.len() {
+        let name = p.globals[i].name.clone()
+        let lookup = p.globals[i].lookup
+        add_global(mut p, name, lookup)?
+    }
+    set_const(mut p, is_const)
+    outer
+}
+
+/// Ends the context and gives the function it built.
+priv fn close_context(mut p: Front, move outer: Outer) -> bnaga.Function {
+    let Outer { frame, function } = outer
+    // Statements left unclosed belong to nothing, and must not reach the enclosing context.
+    let _ = p.s.drain(p.frame.body_base)
+    p.hir.truncate(p.frame.hir_base)
+    p.frame = frame
+    let built = p.s.leave(function)
+    set_const(mut p, p.frame.is_const)
+    leave_level(mut p)
+    built
+}
+
+priv fn set_const(mut p: Front, is_const: bool) {
+    p.frame.is_const = is_const
+    p.s.set_const(is_const)
+}
+
+priv fn push_scope(mut p: Front) { p.frame.scopes.push(Map.new()) }
+
+priv fn pop_scope(mut p: Front) {
+    if p.frame.scopes.len() > 1 { p.frame.scopes.truncate(p.frame.scopes.len() - 1) }
+}
+
+priv fn lookup_symbol(p: Front, name: str) -> Option<VarRef> {
+    let i = p.frame.scopes.len()
+    while i > 0 {
+        i -= 1
+        if p.frame.scopes[i].lookup(name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Adds to the innermost scope; true when the name was already there.
+priv fn add_symbol(mut p: Front, name: str, var: VarRef) -> bool {
+    let top = p.frame.scopes.len() - 1
+    let taken = p.frame.scopes[top].lookup(name).is_some()
+    let _ = p.frame.scopes[top].insert(name.clone(), var)
+    taken
+}
+
+priv fn add_root_symbol(mut p: Front, name: str, var: VarRef) { let _ = p.frame.scopes[0].insert(name.clone(), var) }
+
+/// Gives a global name its expression in this context.
+priv fn add_global(mut p: Front, name: str, lookup: GlobalLookup) fails { Error } {
+    let load = false
+    let constant: Option<(bnaga.ConstId, bnaga.TypeId)> = .None
+    let expr: bnaga.ExprId = match lookup.kind {
+        .Variable(v) => {
+            let i = v.ix.to_u64()
+            load = !(p.s.b.m.globals[i].space is .Handle)
+            add_expression(mut p, .GlobalVariable(v), p.s.b.m.globals[i].span)?
+        }
+        .BlockSelect { global, index } => {
+            let i = global.ix.to_u64()
+            let span = p.s.b.m.globals[i].span
+            let ty = p.s.b.m.globals[i].ty
+            let base = add_expression(mut p, .GlobalVariable(global), span)?
+            let e = add_expression(mut p, .AccessIndex { base, index }, span)?
+            load = true
+            if p.s.b.m.types.inner(ty) is .Struct { members, .. } && index < members.len {
+                let member = p.s.b.m.types.member(members, index).ty
+                if p.s.b.m.types.inner(member) is .Array { size: .Dynamic, .. } { load = false }
+            }
+            e
+        }
+        .Constant { id, ty } => {
+            constant = .Some((id, ty))
+            add_expression(mut p, .Constant(id), p.s.b.m.constants[id.ix.to_u64()].span)?
+        }
+        .Override { id, .. } => add_expression(mut p, .Override(id), p.s.b.m.overrides[id.ix.to_u64()].span)?
+    }
+    let _ = add_symbol(mut p, name, VarRef { expr, load, mutable: lookup.mutable, constant, entry_arg: lookup.entry_arg })
+}
+
+// ---------------------------------------------------------------- expressions
+
+priv fn add_expression(mut p: Front, x: bnaga.Expr, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    try { p.s.add(x, meta)? } catch { e => fail semantic(e.text.clone(), meta) }
+}
+
+/// The expression `id` of this context's arena: global in a constant context.
+priv fn expr_in_context(p: Front, id: bnaga.ExprId) -> Option<bnaga.Expr> {
+    let i = id.ix.to_u64()
+    if p.frame.is_const {
+        if i < p.s.b.m.global_exprs.items.len() { .Some(p.s.b.m.global_exprs.items[i]) } else { .None }
+    } else {
+        local_expr(p, id)
+    }
+}
+
+/// The expression `id` of the function, whatever the context adds to.
+priv fn local_expr(p: Front, id: bnaga.ExprId) -> Option<bnaga.Expr> {
+    let i = id.ix.to_u64()
+    if i < p.s.b.f.exprs.items.len() { .Some(p.s.b.f.exprs.items[i]) } else { .None }
+}
+
+// ---------------------------------------------------------------- types
+
+priv fn resolve_failed(e: bnaga.ResolveError, meta: bnaga.Span) -> Error {
+    semantic("Can't resolve type: ${resolve_debug(e.text)}", meta)
+}
+
+priv fn resolve_type(mut p: Front, id: bnaga.ExprId, meta: bnaga.Span) -> bnaga.TypeInner fails { Error } {
+    let r = try { p.s.resolve(id, p.frame.is_const)? } catch { e => fail resolve_failed(e, meta) }
+    p.s.b.m.types.resolve(r)
+}
+
+/// The type of `id` as one the module stores.
+priv fn resolve_type_id(mut p: Front, id: bnaga.ExprId, meta: bnaga.Span) -> bnaga.TypeId fails { Error } {
+    let r = try { p.s.resolve(id, p.frame.is_const)? } catch { e => fail resolve_failed(e, meta) }
+    match r {
+        .Stored(ty) => ty
+        .Value(inner) => insert_type(mut p, .None, inner, bnaga.Span {})
+    }
+}
+
+priv fn invalidate(mut p: Front, id: bnaga.ExprId, meta: bnaga.Span) fails { Error } {
+    try { p.s.invalidate(id, p.frame.is_const)? } catch { e => fail resolve_failed(e, meta) }
+}
+
+priv fn insert_type(mut p: Front, move name: Option<str>, inner: bnaga.TypeInner, meta: bnaga.Span) -> bnaga.TypeId {
+    p.s.b.m.types.insert(name, inner, meta)
+}
+
+priv fn type_inner(p: Front, ty: bnaga.TypeId) -> bnaga.TypeInner { p.s.b.m.types.inner(ty) }
+
+priv fn scalar_of(t: bnaga.TypeInner) -> Option<bnaga.Scalar> {
+    match t {
+        .Scalar(s) => .Some(s)
+        .Vector { scalar, .. } => .Some(scalar)
+        .ValuePointer { scalar, .. } => .Some(scalar)
+        .Matrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+}
+
+/// Which scalar wins an implicit conversion: the higher.
+priv fn type_power(s: bnaga.Scalar) -> Option<u32> {
+    match s.kind {
+        .Sint => .Some(0)
+        .Uint => .Some(1)
+        .Float => .Some(if s.width == 4 { 2 } else { 3 })
+        _ => .None
+    }
+}
+
+priv fn expr_scalar(mut p: Front, id: bnaga.ExprId, meta: bnaga.Span) -> Option<bnaga.Scalar> fails { Error } {
+    scalar_of(resolve_type(mut p, id, meta)?)
+}
+
+priv fn conversion(mut p: Front, expr: bnaga.ExprId, meta: bnaga.Span, target: bnaga.Scalar) -> bnaga.ExprId fails { Error } {
+    add_expression(mut p, .As { expr, target }, meta)?
+}
+
+priv fn implicit_conversion(mut p: Front, expr: bnaga.ExprId, meta: bnaga.Span, target: bnaga.Scalar) -> bnaga.ExprId fails { Error } {
+    let .Some(wanted) = type_power(target) else { return expr }
+    let .Some(have) = expr_scalar(mut p, expr, meta)? else { return expr }
+    let .Some(power) = type_power(have) else { return expr }
+    if wanted > power { conversion(mut p, expr, meta, target)? } else { expr }
+}
+
+priv fn forced_conversion(mut p: Front, expr: bnaga.ExprId, meta: bnaga.Span, target: bnaga.Scalar) -> bnaga.ExprId fails { Error } {
+    let .Some(have) = expr_scalar(mut p, expr, meta)? else { return expr }
+    if have == target { expr } else { conversion(mut p, expr, meta, target)? }
+}
+
+/// The two operands, the one of lower rank converted to the other's scalar.
+priv fn binary_conversion(mut p: Front, left: bnaga.ExprId, left_meta: bnaga.Span, right: bnaga.ExprId,
+    right_meta: bnaga.Span) -> (bnaga.ExprId, bnaga.ExprId) fails { Error } {
+    let a = expr_scalar(mut p, left, left_meta)?
+    let b = expr_scalar(mut p, right, right_meta)?
+    let .Some(a) = a else { return (left, right) }
+    let .Some(b) = b else { return (left, right) }
+    let .Some(pa) = type_power(a) else { return (left, right) }
+    let .Some(pb) = type_power(b) else { return (left, right) }
+    if pa < pb { return (conversion(mut p, left, left_meta, b)?, right) }
+    if pa > pb { return (left, conversion(mut p, right, right_meta, a)?) }
+    (left, right)
+}
+
+priv fn implicit_splat(mut p: Front, expr: bnaga.ExprId, meta: bnaga.Span, size: Option<bnaga.VectorSize>) -> bnaga.ExprId fails { Error } {
+    let t = resolve_type(mut p, expr, meta)?
+    if t is .Scalar(_) && size is .Some(n) { return add_expression(mut p, .Splat { size: n, value: expr }, meta)? }
+    expr
+}
+
+priv fn vector_resize(mut p: Front, size: bnaga.VectorSize, vector: bnaga.ExprId, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    add_expression(mut p, .Swizzle { size, vector, pattern: bnaga.Pattern { x: .X, y: .Y, z: .Z, w: .W } }, meta)?
+}
+
+// ---------------------------------------------------------------- blocks
+
+priv fn emit_restart(mut p: Front) {
+    p.s.emit_end()
+    p.s.emit_start()
+}
+
+/// Puts a statement at the end of the block being built.
+priv fn push_stmt(mut p: Front, stmt: bnaga.Stmt, meta: bnaga.Span) { p.s.stmt(stmt, meta) }
+
+priv fn body_len(p: Front) -> u64 { p.s.mark() - p.frame.body_base }
+
+priv fn cull(mut p: Front, from: u64) {
+    if from < body_len(p) { let _ = p.s.drain(p.frame.body_base + from) }
+}
+
+/// Starts a block inside the current one and gives what [[end_body]] needs.
+priv fn begin_body(mut p: Front) -> u64 {
+    emit_restart(mut p)
+    let outer = p.frame.body_base
+    p.frame.body_base = p.s.mark()
+    outer
+}
+
+/// Takes the statements of the block begun last.
+priv fn end_body(mut p: Front, outer: u64) -> Vec<u32> {
+    emit_restart(mut p)
+    let out = p.s.drain(p.frame.body_base)
+    p.frame.body_base = outer
+    out
+}
+
+/// Begins a block that already holds `statements`.
+priv fn reopen_body(mut p: Front, statements: Vec<u32>) -> u64 {
+    let outer = begin_body(mut p)
+    p.s.restore(statements)
+    outer
+}
+
+/// Stores a block's statements where a statement can refer to them.
+priv fn close_run(mut p: Front, statements: Vec<u32>) -> bnaga.Run {
+    let at = p.s.mark()
+    p.s.restore(statements)
+    p.s.close(at)
+}

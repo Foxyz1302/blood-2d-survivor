@@ -1,0 +1,156 @@
+/// Validation: https://www.w3.org/TR/WGSL/, and the limits of the device a module is for.
+namespace bnaga
+
+priv struct Checker {
+    o: ValidationOptions
+    subgroup_stages: u16
+    subgroup_operations: u8
+    types: Vec<TypeCheck> = []
+    layouts: Vec<Layout> = []
+    info: ModuleInfo = ModuleInfo {}
+    /// When each module-scope expression is known.
+    global_known: Vec<Known> = []
+    /// Of the function at hand: which expressions have been evaluated, in what order, and which
+    /// results no statement has set.
+    in_scope: Vec<bool> = []
+    emitted: Vec<ExprId> = []
+    unset: Vec<bool> = []
+    /// The type every traced ray carries.
+    payload: Option<TypeId> = .None
+}
+
+/// When each of `e` is known.
+priv fn known_exprs(e: Exprs) -> Vec<Known> {
+    let out = Vec.with_capacity<Known>(e.items.len())
+    for x in e.items { out.push(known_from(out, e.lists, x)) }
+    out
+}
+
+/// The error for the first type before `end` whose width has no layout. naga finds those before anything else, but only
+/// a module that is wrong anyway has one, so it is enough to look then.
+@cold
+priv fn odd_width(m: Module, end: TypeId) -> Option<ValidationError> {
+    for i in 0..end.ix.to_u64() {
+        let width = match m.types.items[i].inner {
+            .Scalar(x) | .Atomic(x) => x.width
+            .Vector { scalar, .. } | .Matrix { scalar, .. } | .CooperativeMatrix { scalar, .. } => scalar.width
+            _ => continue
+        }
+        if width != 0 && width & (width - 1) == 0 { continue }
+        return .Some(invalid_type(m, TypeId { ix: i.to_u32() }, "Error laying out type [$i]: Type width must be a power of two"))
+    }
+    .None
+}
+
+/// Checks `m` and answers what back ends need to know about it.
+pub fn validate(m: Module, move o: ValidationOptions) -> ModuleInfo fails { ValidationError } {
+    try {
+        check_handles(m, false)?
+        check_module(m, move o)?
+    } catch {
+        why => {
+            // A bad id comes before anything else that is wrong.
+            check_handles(m, true)?
+            fail why
+        }
+    }
+}
+
+/// [[validate]] on a module whose ids are good, but for those in expressions of functions.
+priv fn check_module(m: Module, move o: ValidationOptions) -> ModuleInfo fails { ValidationError } {
+    let caps = o.capabilities
+    let subgroup = caps & CAP_SUBGROUP != 0
+    let stages: u16 = (if caps & CAP_SUBGROUP_VERTEX_STAGE != 0 { STAGE_VERTEX } else { 0 }) | (if subgroup { STAGE_FRAGMENT | STAGE_COMPUTE_LIKE } else { 0 })
+    let c = Checker { subgroup_stages: o.subgroup_stages ?? stages, subgroup_operations: o.subgroup_operations ?? if subgroup { 0xBF } else { 0 }, o }
+    try { update_layouts(mut c.layouts, m)? } catch {
+        TooLarge { ty } => fail odd_width(m, ty) ?? invalid_type(m, ty, "Error laying out type [${ty.ix}]: Size exceeds limit of $MAX_TYPE_SIZE bytes")
+    }
+    for i in 0..m.types.items.len() {
+        let id = TypeId { ix: i.to_u32() }
+        let k = try { check_type(c, m, id)? } catch {
+            e => fail odd_width(m, TypeId { ix: m.types.items.len().to_u32() }) ?? because(invalid_type(m, id, "Type [$i] '${m.types.items[i].name ?? ""}' is invalid"), e)
+        }
+        k.levels = type_levels(c, m, m.types.items[i].inner)
+        if k.levels > MAX_TYPE_LEVELS { fail invalid_type(m, id, "Type [$i] nests more than $MAX_TYPE_LEVELS types") }
+        c.info.type_flags.push(k.flags)
+        c.types.push(k)
+    }
+    check_globals(mut c, m)?
+    for i in 0..m.functions.len() {
+        let f = m.functions[i]
+        let info = try { check_function(mut c, m, f, false)? } catch {
+            e => fail because(invalid_at(f.span, "Function [$i]", "Function [$i] '${f.name ?? ""}' is invalid"), e)
+        }
+        c.info.functions.push(info)
+    }
+    for i in 0..m.entry_points.len() {
+        let e = m.entry_points[i]
+        for k in 0..i {
+            if m.entry_points[k].name == e.name && m.entry_points[k].stage == e.stage { fail because(bad_entry_point(e), invalid("Multiple conflicting entry points")) }
+        }
+        let info = try { check_entry_point(mut c, m, e)? } catch { why => fail because(bad_entry_point(e), why) }
+        c.info.entry_points.push(info)
+    }
+    c.info
+}
+
+@cold priv fn bad_entry_point(e: EntryPoint) -> ValidationError { invalid("Entry point ${e.name} at ${debug("${e.stage}")} is invalid") }
+
+/// Module-scope expressions, constants, overrides and variables.
+priv fn check_globals(mut c: Checker, m: Module) fails { ValidationError } {
+    let no_function = Function {}
+    let e = m.global_exprs
+    for i in 0..e.items.len() {
+        let ty = try { resolve_expr(m, no_function, c.info.global_types, e.items[i])? } catch {
+            why => fail because(because(bad_global_expr(e, i), invalid("Type resolution failed")), invalid(why.text))
+        }
+        c.info.global_types.push(ty)
+    }
+    c.global_known = known_exprs(e)
+    if c.o.flags & CHECK_CONSTANTS != 0 {
+        for i in 0..e.items.len() {
+            try { check_global_expr(c, m, ExprId { ix: i.to_u32() })? } catch { why => fail because(bad_global_expr(e, i), why) }
+        }
+        for i in 0..m.constants.len() {
+            let k = m.constants[i]
+            try { check_constant(c, m, k)? } catch {
+                why => fail because(invalid_at(k.span, "Constant [$i]", "Constant [$i] '${k.name ?? ""}' is invalid"), why)
+            }
+        }
+        let ids: Set<u16> = Set.new()
+        for i in 0..m.overrides.len() {
+            let v = m.overrides[i]
+            try { check_override(c, m, mut ids, v)? } catch {
+                why => fail because(invalid_at(v.span, "Override [$i]", "Override [$i] '${v.name ?? ""}' is invalid"), why)
+            }
+        }
+    }
+    for i in 0..m.globals.len() {
+        let v = m.globals[i]
+        try { check_global(c, m, v)? } catch {
+            why => fail because(invalid_at(v.span, "GlobalVariable [$i]", "Global variable [$i] '${v.name ?? ""}' is invalid"), why)
+        }
+    }
+}
+
+@cold priv fn bad_global_expr(e: Exprs, i: u64) -> ValidationError {
+    invalid_expr(e, ExprId { ix: i.to_u32() }, "Constant expression [$i] is invalid")
+}
+
+priv fn check_constant(c: Checker, m: Module, k: Constant) fails { ValidationError } {
+    if c.types[k.ty.ix.to_u64()].flags & TYPE_CONSTRUCTIBLE == 0 { fail invalid("The type is not constructible") }
+    if !(c.global_known[k.init.ix.to_u64()] is .Const) { fail invalid("Initializer must be a const-expression") }
+    if !same_type(m.types, .Stored(k.ty), c.info.global_types[k.init.ix.to_u64()]) { fail invalid("The type doesn't match the constant") }
+}
+
+priv fn check_override(c: Checker, m: Module, mut ids: Set<u16>, v: Override) fails { ValidationError } {
+    if v.id is .Some(id) && !ids.insert(id) { fail invalid("Override ID must be unique") }
+    if c.types[v.ty.ix.to_u64()].flags & TYPE_CONSTRUCTIBLE == 0 { fail invalid("The type is not constructible") }
+    // WGSL allows no 64-bit integer here.
+    if !(m.types.inner(v.ty) is .Scalar(s) && s != I64 && s != U64) { fail invalid("The type is not a scalar") }
+    if v.init is .Some(e) {
+        if !same_type(m.types, .Stored(v.ty), c.info.global_types[e.ix.to_u64()]) { fail invalid("The type doesn't match the override") }
+    } else if c.o.overrides_resolved {
+        fail invalid("Override is uninitialized")
+    }
+}

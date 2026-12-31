@@ -1,0 +1,61 @@
+/// Instances: WGL on Windows, and EGL elsewhere or where ANGLE is asked for.
+namespace bgpu_hal.gles
+
+priv enum InstanceKind { Wgl(WglInstance), Egl(EglInstance) }
+
+struct Instance {
+    kind: InstanceKind
+    /// `InstanceFlags` bits.
+    flags: u32
+    options: bgpu_types.GlBackendOptions
+}
+
+fn Instance.init(desc: bgpu_hal.InstanceDescriptor) -> Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    if std.os.target() is std.os.Os.Windows {
+        return Instance { kind: .Wgl(WglInstance.init(desc)?), flags: desc.flags, options: desc.backend_options.gl }
+    }
+    Instance.init_egl(desc)?
+}
+
+/// Uses EGL, which on Windows and macOS is ANGLE: libEGL and libGLESv2 must be beside the program.
+fn Instance.init_egl(desc: bgpu_hal.InstanceDescriptor) -> Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    Instance { kind: .Egl(EglInstance.init(desc)?), flags: desc.flags, options: desc.backend_options.gl }
+}
+
+fn Instance.close(move i: Instance) needs { bgpu_hal.Gpu } {
+    let Instance { kind, .. } = move i
+    match move kind {
+        .Wgl(w) => WglInstance.close(move w),
+        .Egl(e) => EglInstance.close(move e),
+    }
+}
+
+/// The adapter of the instance's context, if it can do what WebGPU needs.
+fn Instance.enumerate_adapters(i: Instance) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    match i.kind {
+        .Wgl(w) => {
+            w.context.lock()
+            defer w.context.unlock()
+            if expose(w.context, w.gl, i.options) is .Some(a) { [a] } else { [] }
+        }
+        .Egl(e) => {
+            e.context.lock()
+            defer e.context.unlock()
+            let .Some(gl) = e.load(i.flags) else { return [] }
+            if expose(e.context, gl, i.options) is .Some(a) { [a] } else { [] }
+        }
+    }
+}
+
+fn Instance.create_surface(i: Instance, _display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface fails { bgpu_hal.InstanceError } {
+    match i.kind {
+        .Wgl(w) => {
+            let .Win32 { .. } = window else { fail bgpu_hal.InstanceError { message: "unsupported window" } }
+            Surface.new(w.context, EglPlatform {}, window, true)
+        }
+        .Egl(e) => {
+            if window is .UiKit { .. } | .Drm { .. } { fail bgpu_hal.InstanceError { message: "unsupported window" } }
+            Surface.new(e.context, e.platform, window, e.platform.supports_native_window)
+        }
+    }
+}

@@ -1,0 +1,95 @@
+/// Holding the mouse, as games in first person do: the pointer hides and stays in the window, and only its motion is told.
+namespace bgpu_window
+
+/// Who has the mouse of a window.
+@derive(Copy) struct Mouse {
+    /// Whether the program asked for it.
+    is_wanted: bool = false
+    /// Whether it is held now. It is let go while another window has the keyboard.
+    is_held: bool = false
+    /// X11 only tells of the keyboard when it comes or goes.
+    has_keyboard: bool = false
+    /// Cleanup can fail independently of showing the pointer again.
+    registered: bool = false
+    clipped: bool = false
+    detached: bool = false
+    /// The invisible pointer of X11.
+    cursor: u64 = 0
+    /// Where X11 last saw the pointer.
+    x: i32 = 0
+    y: i32 = 0
+}
+
+/// Holds the mouse, or lets it go: whether this system can. While it is held the pointer is hidden and cannot leave the
+/// window, and [[Event.MouseMotion]] comes in place of [[Event.MouseMoved]]. Buttons and the wheel come as always.
+///
+/// A true result accepts the request, even if the window is waiting for focus. A false result cancels the request.
+/// Keep polling each window with [[Window.next_event]] so focus changes take effect and failed releases can be retried.
+/// It is let go by itself while another window has the keyboard, and held again when that comes back. Wayland and browsers
+/// cannot do it yet; on Linux, `display: .X11` can.
+pub fn Window.hold_mouse(mut w: Window, on: bool) -> bool needs { System } {
+    if std.os.target() is .Wasm { return false }
+    if w.kind is .Wayland | .Web { return false }
+    w.mouse.is_wanted = on
+    if w.settle_mouse() { return true }
+    // A refused request must not unexpectedly capture the pointer on a later poll.
+    w.mouse.is_wanted = false
+    let _ = w.settle_mouse()
+    false
+}
+
+/// Whether the mouse was held at the last request or event poll.
+pub fn Window.is_mouse_held(w: Window) -> bool { w.mouse.is_held }
+
+/// Makes what is held agree with what is wanted and with who has the keyboard.
+fn Window.settle_mouse(mut w: Window) -> bool needs { System } {
+    if !w.mouse.is_wanted && !w.mouse.needs_release() { return true }
+    match w.kind {
+        .Win32 => settle_win32_mouse(w.id, mut w.mouse),
+        .X11 => w.x11.settle_mouse(w.display, w.id, w.width, w.height, mut w.mouse),
+        .AppKit => settle_appkit_mouse(w.instance, w.id, mut w.mouse),
+        .Wayland | .Web => false,
+    }
+}
+
+fn Mouse.needs_release(m: Mouse) -> bool {
+    m.is_held || m.registered || m.clipped || m.detached || m.cursor != 0
+}
+
+/// The motion since the last place, for systems that only tell of places. The program itself brings the pointer back to the
+/// center, and that is no motion.
+fn Mouse.motion_to(mut m: Mouse, x: i32, y: i32, center: (i32, i32)) -> Option<Event> {
+    let (dx, dy) = (x - m.x, y - m.y)
+    m.x = x
+    m.y = y
+    if (x, y) == center || (dx == 0 && dy == 0) { return .None }
+    .Some(.MouseMotion { dx: dx.to_f32(), dy: dy.to_f32() })
+}
+
+test "bringing the pointer back to the center is no motion" {
+    let m = Mouse { x: 400, y: 300 }
+    assert(m.motion_to(410, 295, (400, 300)) == .Some(.MouseMotion { dx: 10.0, dy: -5.0 }))
+    assert(m.motion_to(415, 295, (400, 300)) == .Some(.MouseMotion { dx: 5.0, dy: 0.0 }))
+    assert(m.motion_to(400, 300, (400, 300)) is .None)
+    assert(m.motion_to(399, 300, (400, 300)) == .Some(.MouseMotion { dx: -1.0, dy: 0.0 }))
+}
+
+test "pending cleanup survives a failed or partial capture" {
+    assert(!Mouse {}.needs_release())
+    assert(Mouse { registered: true }.needs_release())
+    assert(Mouse { clipped: true }.needs_release())
+    assert(Mouse { detached: true }.needs_release())
+    assert(Mouse { cursor: 9 }.needs_release())
+}
+
+test "unsupported windows refuse capture and release" {
+    provide { std.Unsafe } { provide { System } {
+        for kind in [Kind.Wayland, Kind.Web] {
+            let w = Window { kind, id: 0, width: 1, height: 1 }
+            assert(!w.hold_mouse(true))
+            assert(!w.is_mouse_held())
+            assert(!w.hold_mouse(false))
+            let Window { .. } = move w
+        }
+    } }
+}

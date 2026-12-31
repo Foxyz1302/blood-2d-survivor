@@ -1,0 +1,98 @@
+/// Errors about the state of render pipelines.
+namespace bgpu_core
+
+pub enum DepthStencilStateError {
+    FormatNotRenderable(bgpu_types.TextureFormat),
+    FormatNotDepthOrStencil(bgpu_types.TextureFormat),
+    FormatNotDepth(bgpu_types.TextureFormat),
+    FormatNotStencil(bgpu_types.TextureFormat),
+    InvalidSampleCount(u32, bgpu_types.TextureFormat, Vec<u32>, Vec<u32>),
+    DepthBiasWithIncompatibleTopology(bgpu_types.PrimitiveTopology),
+    MissingDepthCompare(bgpu_types.TextureFormat),
+    MissingDepthWriteEnabled(bgpu_types.TextureFormat),
+}
+
+pub fn DepthStencilStateError.text(e: DepthStencilStateError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn DepthStencilStateError.report(e: DepthStencilStateError, mut r: Report) {
+    match e {
+        .FormatNotRenderable(x) => r.line("Format ${format_debug(x)} is not renderable"),
+        .FormatNotDepthOrStencil(x) => r.line("Format ${format_debug(x)} is not a depth/stencil format"),
+        .FormatNotDepth(x) => r.line("Format ${format_debug(x)} does not have a depth aspect, but depth test/write is enabled"),
+        .FormatNotStencil(x) => r.line("Format ${format_debug(x)} does not have a stencil aspect, but stencil test/write is enabled"),
+        .InvalidSampleCount(x, y, z, w) => r.line("Sample count $x is not supported by format ${format_debug(y)} on this device. The WebGPU spec guarantees ${rust_list(z)} samples are supported by this format. With the TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES feature your device supports ${rust_list(w)}."),
+        .DepthBiasWithIncompatibleTopology(x) => r.line("Depth bias is not compatible with non-triangle topology ${bnaga.rust_debug("$x")}"),
+        .MissingDepthCompare(x) => r.line("Depth compare function must be specified for depth format ${format_debug(x)}"),
+        .MissingDepthWriteEnabled(x) => r.line("Depth write enabled must be specified for depth format ${format_debug(x)}"),
+    }
+}
+
+pub fn DepthStencilStateError.error_type(_: DepthStencilStateError) -> bgpu_types.ErrorType { .Validation }
+
+pub enum RenderError {
+    ColorAttachment(ColorLimitError),
+    ColorState(u8, ColorStateError),
+    DepthStencilState(DepthStencilStateError),
+    InvalidSampleCount(u32),
+    TooManyVertexBuffers { given: u32, limit: u32 },
+    TooManyBindGroupsPlusVertexBuffers { given: u32, limit: u32 },
+    TooManyBuffersAndAccelerationStructuresInVertexStage { given: u32, limit: u32 },
+    TooManyVertexAttributes { given: u32, limit: u32 },
+    VertexAttributeLocationTooLarge { given: u32, limit: u32 },
+    VertexStrideTooLarge { index: u32, given: u32, limit: u32 },
+    VertexAttributeStrideTooLarge { location: u32, given: u32, limit: u32 },
+    UnalignedVertexStride { index: u32, stride: u64 },
+    InvalidVertexAttributeOffset { location: u32, offset: u64 },
+    ShaderLocationClash(u32),
+    StripIndexFormatForNonStripTopology { strip_index_format: Option<bgpu_types.IndexFormat>, topology: bgpu_types.PrimitiveTopology },
+    ConservativeRasterizationNonFillPolygonMode,
+    UnalignedShader { group: u32, binding: u32, size: u64 },
+    DualSourceBlendingWithMultipleColorTargets { count: u64 },
+    NoTargetSpecified,
+}
+
+pub fn RenderError.text(e: RenderError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn RenderError.report(e: RenderError, mut r: Report) {
+    match e {
+        .ColorAttachment(x) => r.line(x.text()),
+        .ColorState(x, y) => {
+            r.line("Color state [$x] is invalid")
+            r.enter()
+            r.line(y.text())
+            r.leave()
+        }
+        .DepthStencilState(x) => {
+            r.line("Depth/stencil state is invalid")
+            r.enter()
+            x.report(mut r)
+            r.leave()
+        }
+        .InvalidSampleCount(x) => r.line("Invalid sample count $x"),
+        .TooManyVertexBuffers { given, limit } => r.line("The number of vertex buffers $given exceeds the limit $limit"),
+        .TooManyBindGroupsPlusVertexBuffers { given, limit } => r.line("The number of bind groups + vertex buffers $given exceeds the limit $limit"),
+        .TooManyBuffersAndAccelerationStructuresInVertexStage { given, limit } => r.line("The number of vertex-stage buffers and acceleration structures $given exceeds the limit $limit"),
+        .TooManyVertexAttributes { given, limit } => r.line("The total number of vertex attributes $given exceeds the limit $limit"),
+        .VertexAttributeLocationTooLarge { given, limit } => r.line("Vertex attribute location $given must be less than limit $limit"),
+        .VertexStrideTooLarge { index, given, limit } => r.line("Vertex buffer $index stride $given exceeds the limit $limit"),
+        .VertexAttributeStrideTooLarge { location, given, limit } => r.line("Vertex attribute at location $location stride $given exceeds the limit $limit"),
+        .UnalignedVertexStride { index, stride } => r.line("Vertex buffer $index stride $stride does not respect `VERTEX_ALIGNMENT`"),
+        .InvalidVertexAttributeOffset { location, offset } => r.line("Vertex attribute at location $location has invalid offset $offset"),
+        .ShaderLocationClash(x) => r.line("Two or more vertex attributes were assigned to the same location in the shader: $x"),
+        .StripIndexFormatForNonStripTopology { strip_index_format, topology } => r.line("Strip index format was not set to None but to ${rust_option_index_format(strip_index_format)} while using the non-strip topology ${bnaga.rust_debug("$topology")}"),
+        .ConservativeRasterizationNonFillPolygonMode => r.line("Conservative Rasterization is only supported for wgt::PolygonMode::Fill"),
+        .UnalignedShader { group, binding, size } => r.line("In the provided shader, the type given for group $group binding $binding has a size of $size. As the device does not support `DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`, the type must have a size that is a multiple of 16 bytes."),
+        .DualSourceBlendingWithMultipleColorTargets { count } => r.line("Dual-source blending requires exactly one color target, but $count color targets are present"),
+        .NoTargetSpecified => r.line("At least one color attachment or depth-stencil attachment was expected, but no render target for the pipeline was specified."),
+    }
+}
+
+pub fn RenderError.error_type(_: RenderError) -> bgpu_types.ErrorType { .Validation }

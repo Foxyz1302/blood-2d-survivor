@@ -1,0 +1,98 @@
+/// What `tools/naga-oracle wgsl-out` shows badly: number spellings and errors.
+namespace bnaga.wgsl_out
+
+priv fn f32_text(v: f32) -> str {
+    let out = ""
+    bnaga.back.push_f32(mut out, v)
+    out
+}
+
+priv fn f64_text(v: f64) -> str {
+    let out = ""
+    bnaga.back.push_f64_debug(mut out, v)
+    out
+}
+
+test "f32 literals never have an exponent" {
+    assert f32_text(1.0) == "1" && f32_text(-0.0) == "-0" && f32_text(1e-7) == "0.0000001"
+    assert f32_text(1e20) == "100000000000000000000"
+}
+
+test "f32 literals round ties away from zero, as Rust does" {
+    assert f32_text(3061734.25) == "3061734.3" && f32_text(-3061734.25) == "-3061734.3"
+}
+
+test "f64 literals have an exponent when very small or large" {
+    assert f64_text(1.0) == "1.0" && f64_text(0.0001) == "0.0001" && f64_text(0.00005) == "5e-5"
+    assert f64_text(1e16) == "1e16" && f64_text(1.5e-7) == "1.5e-7" && f64_text(-0.0) == "-0.0"
+}
+
+/// The module of `src`, written after `change`, or the message of the error.
+priv fn written(src: str, change: |mut bnaga.Module| -> ()) -> str fails { bnaga.wgsl.Error } {
+    let m = bnaga.lower(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)?
+    change(mut m)
+    let options = bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL }
+    try {
+        let info = bnaga.validate(m, options)?
+        try { write(m, info, 0)? } catch { e => e.text() }
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+test "errors carry naga's messages" {
+    let src = "@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i)); }"
+    let out = written(src) { (mut m: bnaga.Module) -> () => m.entry_points[0].function.arguments[0].binding = .Some(.BuiltIn(.BaseVertex)) }?
+    assert out == "Unsupported builtin value: BaseVertex"
+    assert Error.UnsupportedRelationalFunction(.IsNan).text() == "Unsupported relational function: IsNan"
+}
+
+test "an inverse calls a polyfill written once, after the module" {
+    let src = "var<private> a: mat2x2<f32>; fn f() { a = transpose(a); a = transpose(a); }"
+    let out = written(src) { (mut m: bnaga.Module) -> () =>
+        for i in 0..m.functions[0].exprs.items.len() {
+            if m.functions[0].exprs.items[i] is .Math { fun: .Transpose, arg, arg1, arg2, arg3 } {
+                m.functions[0].exprs.items[i] = .Math { fun: .Inverse, arg, arg1, arg2, arg3 }
+            }
+        }
+    }?
+    assert out.contains("a = _naga_inverse_2x2_f32(_e")
+    assert out.ends_with("}\n\n\nfn _naga_inverse_2x2_f32(m: mat2x2<f32>) -> mat2x2<f32> {\n    var adj: mat2x2<f32>;\n    adj[0][0] = m[1][1];\n    adj[0][1] = -m[0][1];\n    adj[1][0] = -m[1][0];\n    adj[1][1] = m[0][0];\n\n    let det: f32 = m[0][0] * m[1][1] - m[1][0] * m[0][1];\n    return adj * (1 / det);\n}\n")
+}
+
+/// naga's test in `src/back/wgsl/writer.rs`: attributes of entry points name globals by the names
+/// the writer gives them.
+test "entry_point_attributes_use_generated_global_names" {
+    let source = """
+        enable wgpu_mesh_shader;
+        enable wgpu_ray_tracing_pipeline;
+        struct VertexOutput { @builtin(position) position: vec4<f32> }
+        struct PrimitiveOutput { @builtin(triangle_indices) indices: vec3<u32> }
+        struct MeshOutput {
+            @builtin(vertices) vertices: array<VertexOutput, 3>,
+            @builtin(primitives) primitives: array<PrimitiveOutput, 1>,
+            @builtin(vertex_count) vertex_count: u32,
+            @builtin(primitive_count) primitive_count: u32,
+        }
+        var<workgroup> mesh_output0: MeshOutput;
+        var<task_payload> task_payload0: u32;
+        var<incoming_ray_payload> incoming_payload0: u32;
+        @task @payload(task_payload0) @workgroup_size(1)
+        fn task_main() -> @builtin(mesh_task_size) vec3<u32> { return vec3(1u, 1u, 1u); }
+        @mesh(mesh_output0) @payload(task_payload0) @workgroup_size(1)
+        fn mesh_main() {}
+        @miss @incoming_payload(incoming_payload0)
+        fn miss_main() {}
+        """
+    let capabilities = bnaga.CAP_MESH_SHADER | bnaga.CAP_RAY_TRACING_PIPELINE
+    for named in [true, false] {
+        let m = bnaga.parse_str(source)?
+        if !named { for i in 0..m.globals.len() { m.globals[i].name = .None } }
+        let info = bnaga.validate(m, bnaga.ValidationOptions { capabilities })?
+        let reparsed = bnaga.parse_str(bnaga.wgsl_out.write(m, info, 0)?)?
+        let _ = bnaga.validate(reparsed, bnaga.ValidationOptions { capabilities })?
+        assert reparsed.entry_points.len() == 3
+        assert reparsed.entry_points[1].task_payload == reparsed.entry_points[0].task_payload
+        let incoming = reparsed.entry_points[2].incoming_ray_payload ?? bnaga.GlobalId { ix: 0 }
+        assert reparsed.entry_points[2].incoming_ray_payload.is_some()
+        assert reparsed.globals[incoming.ix.to_u64()].space is .IncomingRayPayload
+    }
+}

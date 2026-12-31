@@ -1,0 +1,262 @@
+/// For programs that use Vulkan themselves beside this back end: what is behind its objects, and ways to bring in what
+/// they made.
+///
+/// The `raw` of each resource is its Vulkan handle. A program may use it in commands of its own, but not destroy it. For
+/// objects of another back end these functions give `.None`, fail or do nothing, as each says.
+namespace bgpu_hal.vulkan
+
+/// A Vulkan instance and the library it came from.
+pub struct RawInstance {
+    pub entry: bgpu_vk.Entry
+    pub raw: bgpu_vk.Instance
+    /// The version the library has, which may be later than the one the instance was made for.
+    pub api_version: u32
+    /// The extensions it was made with.
+    pub extensions: Vec<str>
+    /// Closing the hal's instance destroys this one and gives back the library. Otherwise the caller does, afterwards.
+    pub take: bool = false
+    /// The layer `VK_LAYER_NV_optimus` is there.
+    pub has_nv_optimus: bool = false
+}
+
+/// The names of the extensions the back end wants, of those the library has.
+pub fn desired_extensions(entry: bgpu_vk.Entry, flags: u32) -> Vec<str> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } { wanted_extensions(entry, flags)? }
+
+/// Like `Instance.init`, with more extensions or structs of the caller's. Among those of a surface on Linux without a
+/// window system is `VK_EXT_acquire_drm_display`, which needs `VK_EXT_direct_mode_display` and `VK_KHR_display`.
+pub fn init(desc: bgpu_hal.InstanceDescriptor, more: Additions) -> bgpu_hal.Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    .Vulkan(Instance.init(desc, more)?)
+}
+
+/// Uses an instance that the caller made.
+///
+/// - Its extensions must include all of `desired_extensions`, and it must have been made respecting `desc.flags`.
+/// - If it has `VK_EXT_debug_utils`, the back end listens for messages with a messenger of its own.
+pub fn instance_from_raw(desc: bgpu_hal.InstanceDescriptor, move i: RawInstance) -> bgpu_hal.Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let RawInstance { entry, raw, api_version, extensions, take, has_nv_optimus } = move i
+    let debug = DebugPlan { validation: false, features: [], messenger: extensions.contains(bgpu_vk.EXT_DEBUG_UTILS_NAME), user_data: 0 }
+    let made = from_handle(move entry, move raw, desc, api_version, move extensions, has_nv_optimus, debug)?
+    made.is_borrowed = !take
+    .Vulkan(move made)
+}
+
+pub fn raw_instance(i: bgpu_hal.Instance) -> Option<RawInstance> {
+    match i {
+        .Vulkan(v) => .Some(RawInstance { entry: v.entry.clone(), raw: v.shared.raw.clone(), api_version: v.shared.instance_api_version, extensions: v.extensions.clone(), has_nv_optimus: v.has_nv_optimus }),
+        _ => .None,
+    }
+}
+
+/// An adapter for a device the caller found. `.None` if it cannot be used.
+pub fn expose_adapter(i: bgpu_hal.Instance, physical: bgpu_vk.PhysicalDevice) -> Option<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    match i {
+        .Vulkan(v) => {
+            let (adapter, d) = v.shared.expose_adapter(physical)?
+            let Described { info, features, capabilities } = move d
+            .Some(bgpu_hal.ExposedAdapter { adapter: .Vulkan(move adapter), info: move info, features, capabilities: move capabilities })
+        }
+        _ => .None,
+    }
+}
+
+/// A surface on `plane` of a display, without a window system. `fd` is the open file of the GPU, `connector` where the
+/// display is, and the size and the refresh rate, in millihertz, are those of a mode it has.
+pub fn create_surface_from_drm(i: bgpu_hal.Instance, fd: i32, plane: u32, connector: u32, width: u32, height: u32, refresh_rate: u32) -> bgpu_hal.Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    match i {
+        .Vulkan(v) => bgpu_hal.Surface.from_vulkan(v.surface_from_raw(v.create_surface_from_drm(fd, plane, connector, width, height, refresh_rate)?, .None, .None)),
+        _ => fail bgpu_hal.InstanceError { message: "not an instance of Vulkan" },
+    }
+}
+
+pub fn raw_physical_device(a: bgpu_hal.Adapter) -> Option<bgpu_vk.PhysicalDevice> {
+    match a {
+        .Vulkan(v) => .Some(v.raw),
+        _ => .None,
+    }
+}
+
+/// The format that a texture of `format` really has on this adapter.
+pub fn texture_format_as_raw(a: bgpu_hal.Adapter, format: bgpu_types.TextureFormat) -> Option<bgpu_vk.Format> {
+    match a {
+        .Vulkan(v) => .Some(v.private_caps.map_texture_format(format)),
+        _ => .None,
+    }
+}
+
+/// The extensions a device is opened with for `features`. None, if the adapter is of another back end.
+pub fn required_device_extensions(a: bgpu_hal.Adapter, features: bgpu_types.Features) -> Vec<str> needs { std.Log } {
+    match a {
+        .Vulkan(v) => v.required_device_extensions(features),
+        _ => [],
+    }
+}
+
+/// What Vulkan must turn on in a device for `features`. `extensions` are all those it will have, and must include
+/// `required_device_extensions`. Its `chain` is for `DeviceCreateInfo.p_next` and its `core` for `p_enabled_features`.
+pub fn physical_device_features(a: bgpu_hal.Adapter, extensions: Vec<str>, features: bgpu_types.Features) -> Option<PhysicalDeviceFeatures> {
+    match a {
+        .Vulkan(v) => .Some(v.requested_features(extensions, features)),
+        _ => .None,
+    }
+}
+
+/// Like `Adapter.open`, with more extensions or structs of the caller's. The adapter must support what they turn on.
+pub fn open(a: bgpu_hal.Adapter, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints, queue_family: u32, more: Additions) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    match a {
+        .Vulkan(v) => v.open(features, limits, memory_hints, queue_family, more)?,
+        _ => fail bgpu_hal.DeviceError.Unexpected,
+    }
+}
+
+/// A device that the caller makes for an adapter.
+pub struct DeviceToAdopt {
+    pub raw: bgpu_vk.DeviceHandle
+    /// Closing the hal's device destroys this one. Otherwise the caller does, afterwards.
+    pub take: bool
+    /// The extensions it was made with, which must include `required_device_extensions`.
+    pub extensions: Vec<str>
+    /// The family of the queue to use, and which one of that family.
+    pub queue_family: u32
+    pub queue_index: u32 = 0
+}
+
+/// Uses a device that the caller made for this adapter, with `physical_device_features` for the same `features`. If this
+/// fails, it is still the caller's.
+pub fn device_from_raw(a: bgpu_hal.Adapter, d: DeviceToAdopt, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    match a {
+        .Vulkan(v) => {
+            let (made, queue) = v.device_from_handle(v.load_device(d.raw), !d.take, d.extensions, features, limits, memory_hints, d.queue_family, d.queue_index)?
+            bgpu_hal.OpenDevice.new(bgpu_hal.Device.from_vulkan(move made), bgpu_hal.Queue.from_vulkan(move queue))
+        }
+        _ => fail bgpu_hal.DeviceError.Unexpected,
+    }
+}
+
+/// What a device is made of. The queue must not be used while the hal submits to it or presents.
+pub struct RawDevice {
+    pub raw: bgpu_vk.Device
+    pub physical_device: bgpu_vk.PhysicalDevice
+    pub queue: bgpu_vk.Queue
+    /// For barriers that pass a resource to another queue or API.
+    pub queue_family: u32
+    pub queue_index: u32
+    pub extensions: Vec<str>
+}
+
+pub fn raw_device(d: bgpu_hal.Device) -> Option<RawDevice> needs { bgpu_hal.Gpu } {
+    if d.backend() != bgpu_hal.Backend.Vulkan { return .None }
+    let v = d.as_vulkan()
+    .Some(RawDevice {
+        raw: v.c.raw.clone(), physical_device: v.physical, queue: v.c.raw.get_device_queue(v.c.family_index, v.c.queue_index), queue_family: v.c.family_index,
+        queue_index: v.c.queue_index, extensions: v.extensions.clone(),
+    })
+}
+
+/// Who destroys an object that is brought in.
+@derive(Copy) pub enum Ownership {
+    /// The caller, once the hal and the GPU have finished with it. Destroying the handle does nothing.
+    Caller,
+    /// The hal, with its handle. Its memory is the caller's.
+    Object,
+    /// The hal, with the memory too, which nothing else may use. The object is `size` bytes from `offset` of it.
+    ObjectAndMemory { memory: bgpu_vk.DeviceMemory, offset: u64, size: u64 },
+}
+
+priv fn Device.adopt(d: Device, o: Ownership, is_image: bool) -> u32 {
+    match o {
+        .Caller => BORROWED,
+        .Object => 0,
+        .ObjectAndMemory { memory, offset, size } => std.sync.Shared.with_mutex(d.general, |mut a: Allocator| -> u32 { a.adopt(memory, offset, size, is_image) }),
+    }
+}
+
+/// A handle for a buffer of this device that the caller made and gave memory. It cannot be mapped through the hal. To
+/// hold the sizes of an indirect `trace_rays`, it must have been made with `SHADER_DEVICE_ADDRESS`.
+pub fn buffer_from_raw(d: bgpu_hal.Device, raw: bgpu_vk.Buffer, owner: Ownership) -> bgpu_hal.Buffer {
+    if d.backend() != bgpu_hal.Backend.Vulkan { return bgpu_hal.Buffer {} }
+    bgpu_hal.Buffer { raw: raw.raw, memory: d.as_vulkan().adopt(owner, false) }
+}
+
+/// A handle for an image of this device that the caller made and gave memory. `desc` must say what it is, and must have
+/// no `view_formats` if it was made without `MUTABLE_FORMAT`.
+pub fn texture_from_raw(d: bgpu_hal.Device, raw: bgpu_vk.Image, desc: bgpu_hal.TextureDescriptor, owner: Ownership) -> bgpu_hal.Texture needs { bgpu_hal.Gpu } {
+    if d.backend() != bgpu_hal.Backend.Vulkan { return bgpu_hal.Texture {} }
+    let v = d.as_vulkan()
+    v.texture_from_image(raw, desc, v.adopt(owner, true))
+}
+
+/// A texture that Direct3D made on the same GPU and shares through `handle`, for Windows. `desc` must say what it is, and
+/// `ty` whether it is a texture of Direct3D 11 or a resource of Direct3D 12. The handle stays the caller's to close.
+pub fn texture_from_shared_handle(d: bgpu_hal.Device, handle: u64, ty: bgpu_vk.ExternalMemoryHandleTypeFlags, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if d.backend() != bgpu_hal.Backend.Vulkan { fail bgpu_hal.DeviceError.Unexpected }
+    d.as_vulkan().texture_from_shared_handle(handle, ty, desc)?
+}
+
+/// A texture over a DMA-buf, the memory that devices and programs share on Linux. Only those of one plane.
+///
+/// `modifier` says how its texels are laid out, `stride` how many bytes a row takes, and `offset` where they start. They
+/// and `desc` must be what it was made with. Whether this works or fails, `fd` is no longer the caller's to close.
+pub fn texture_from_dmabuf_fd(d: bgpu_hal.Device, fd: i32, desc: bgpu_hal.TextureDescriptor, modifier: u64, stride: u64, offset: u64) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if d.backend() != bgpu_hal.Backend.Vulkan { fail bgpu_hal.DeviceError.Unexpected }
+    d.as_vulkan().texture_from_dmabuf_fd(fd, desc, modifier, stride, offset)?
+}
+
+/// The command buffer being recorded, or null if the encoder is closed. What the caller records in it must leave the
+/// state that the hal set as it was.
+pub fn raw_command_buffer(e: bgpu_hal.CommandEncoder) -> bgpu_vk.CommandBuffer { e.as_vulkan().active }
+
+/// The next submission waits at `stage` for a semaphore, until it is signaled or, if it is a timeline one, has `value`.
+pub fn add_wait_semaphore(q: bgpu_hal.Queue, s: bgpu_vk.Semaphore, value: Option<u64>, stage: bgpu_vk.PipelineStageFlags) {
+    if q.backend() == bgpu_hal.Backend.Vulkan { q.as_vulkan().wait_next(s, value, stage) }
+}
+
+/// The next submission signals a semaphore, or gives it `value` if it is a timeline one.
+pub fn add_signal_semaphore(q: bgpu_hal.Queue, s: bgpu_vk.Semaphore, value: Option<u64>) {
+    if q.backend() == bgpu_hal.Backend.Vulkan { q.as_vulkan().signal_next(s, value) }
+}
+
+/// Undoes `add_wait_semaphore`. False if a submission has already taken it.
+pub fn remove_wait_semaphore(q: bgpu_hal.Queue, s: bgpu_vk.Semaphore) -> bool {
+    q.backend() == bgpu_hal.Backend.Vulkan && q.as_vulkan().forget_wait(s)
+}
+
+/// Undoes `add_signal_semaphore`. False if a submission has already taken it.
+pub fn remove_signal_semaphore(q: bgpu_hal.Queue, s: bgpu_vk.Semaphore) -> bool {
+    q.backend() == bgpu_hal.Backend.Vulkan && q.as_vulkan().forget_signal(s)
+}
+
+/// Adds structs to the `SubmitInfo` of the next submission, and only to that. Another call replaces them. They must stay
+/// as they are until then, and the device must have the extensions they belong to.
+pub fn set_next_submit_chain(q: bgpu_hal.Queue, chain: bgpu_vk.Ptr) {
+    if q.backend() == bgpu_hal.Backend.Vulkan { q.as_vulkan().set_next_chain(chain) }
+}
+
+/// `.None` if the surface presents through DXGI.
+pub fn raw_surface(s: bgpu_hal.Surface) -> Option<bgpu_vk.SurfaceKHR> {
+    if s.backend() != bgpu_hal.Backend.Vulkan || s.as_vulkan().target is .Some { return .None }
+    .Some(s.as_vulkan().raw)
+}
+
+/// `.None` if the surface is not configured or presents through DXGI.
+pub fn raw_swapchain(s: bgpu_hal.Surface) -> Option<bgpu_vk.SwapchainKHR> {
+    if s.backend() != bgpu_hal.Backend.Vulkan { return .None }
+    s.as_vulkan().raw_swapchain()
+}
+
+/// Says when to show what is presented next, and gives it an id. The surface must be configured, without DXGI, and the
+/// device must have `VK_GOOGLE_display_timing`. That extension's own functions tell when things were shown.
+pub fn set_next_present_time(s: bgpu_hal.Surface, time: bgpu_vk.PresentTimeGOOGLE) needs { std.Log } {
+    if s.backend() == bgpu_hal.Backend.Vulkan { s.as_vulkan().set_next_time(time) }
+}
+
+/// Adds structs to the `PresentInfoKHR` of the next time this surface presents, as `set_next_submit_chain` does. They are
+/// forgotten if it is configured first. The surface must be configured, without DXGI.
+pub fn set_next_present_chain(s: bgpu_hal.Surface, chain: bgpu_vk.Ptr) needs { std.Log } {
+    if s.backend() == bgpu_hal.Backend.Vulkan { s.as_vulkan().set_next_present_chain(chain) }
+}
+
+/// Adds structs to the `SwapchainCreateInfoKHR` of the next `Surface.configure`, as `set_next_submit_chain` does. The
+/// surface must not present through DXGI.
+pub fn set_next_swapchain_create_chain(s: bgpu_hal.Surface, chain: bgpu_vk.Ptr) needs { std.Log } {
+    if s.backend() == bgpu_hal.Backend.Vulkan { s.as_vulkan().set_next_create_chain(chain) }
+}

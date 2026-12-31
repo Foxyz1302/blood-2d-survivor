@@ -1,0 +1,191 @@
+/// Constants, overrides and global variables.
+namespace bnaga.spv_in
+
+priv fn add_global_expr(mut p: Parser, x: bnaga.Expr) -> bnaga.ExprId { p.m.global_exprs.push(x, p.span) }
+
+priv fn parse_constant(mut p: Parser, i: Inst) fails { Error } {
+    match i.op {
+        OP_CONSTANT | OP_SPEC_CONSTANT => {
+            let _ = at_least(i, 4)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let ty = type_of(p, type_id)?
+            let l = parse_literal(mut p, i, ty)?
+            let init = add_global_expr(mut p, .Literal(l))
+            add_constant(mut p, id, type_id, ty, init)?
+        }
+        OP_CONSTANT_COMPOSITE | OP_SPEC_CONSTANT_COMPOSITE => {
+            let count = at_least(i, 3)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let ty = type_of(p, type_id)?
+            let parts: Vec<bnaga.ExprId> = []
+            for _ in 0..count {
+                let part = next(mut p)?
+                let c = constant_of(p, part)?
+                parts.push(add_global_expr(mut p, c.expr))
+            }
+            let components = p.m.global_exprs.list(parts)
+            let init = add_global_expr(mut p, .Compose { ty, components })
+            add_constant(mut p, id, type_id, ty, init)?
+        }
+        _ => {
+            expect(i, 3)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let ty = type_of(p, type_id)?
+            let x: bnaga.Expr = match i.op {
+                OP_CONSTANT_TRUE | OP_SPEC_CONSTANT_TRUE => .Literal(.Bool(true))
+                OP_CONSTANT_FALSE | OP_SPEC_CONSTANT_FALSE => .Literal(.Bool(false))
+                _ => .ZeroValue(ty)
+            }
+            let init = add_global_expr(mut p, x)
+            add_constant(mut p, id, type_id, ty, init)?
+        }
+    }
+}
+
+priv fn parse_literal(mut p: Parser, i: Inst, ty: bnaga.TypeId) -> bnaga.Literal fails { Error } {
+    let .Scalar(s) = p.m.types.inner(ty) else { fail .UnsupportedType(ty) }
+    if !(s.kind is .Uint | .Sint | .Float) { fail .UnsupportedType(ty) }
+    let low = next(mut p)?
+    match s.width {
+        2 => if s.kind is .Float { .F16(low.to_u16()) } else { fail .InvalidTypeWidth(2) }
+        4 => match s.kind {
+            .Uint => .U32(low)
+            .Sint => .I32(low.to_i32())
+            _ => .F32(std.f32.from_bits(low))
+        }
+        8 => {
+            expect(i, 5)?
+            let bits = next(mut p)?.to_u64() << 32 | low.to_u64()
+            match s.kind {
+                .Uint => .U64(bits)
+                .Sint => .I64(bits.to_i64())
+                _ => .F64(std.f64.from_bits(bits))
+            }
+        }
+        w => fail .InvalidTypeWidth(w.to_u32())
+    }
+}
+
+/// Makes `id` a constant, or an override if it has a `SpecId`.
+priv fn add_constant(mut p: Parser, id: u32, type_id: u32, ty: bnaga.TypeId, init: bnaga.ExprId) fails { Error } {
+    let Decoration { name, constant_id, .. } = take_decoration(mut p, id)
+    let expr: bnaga.Expr = if constant_id is .Some(n) {
+        if n > 0xFFFF { fail .SpecIdTooHigh(n) }
+        p.m.overrides.push(bnaga.Override { name, id: .Some(n.to_u16()), ty, init: .Some(init), span: p.span })
+        .Override(bnaga.OverrideId { ix: (p.m.overrides.len() - 1).to_u32() })
+    } else {
+        p.m.constants.push(bnaga.Constant { name, ty, init, span: p.span })
+        .Constant(bnaga.ConstId { ix: (p.m.constants.len() - 1).to_u32() })
+    }
+    let k = slot(mut p, id)
+    p.items[k].constant = p.constants.len().to_u32()
+    p.constants.push(Constant { id, expr, type_id })
+}
+
+// ---------------------------------------------------------------- global variables
+
+/// Whether comparison sampling is told apart by how a variable of this type is used.
+priv fn tracks_sampling(p: Parser, ty: bnaga.TypeId) -> bool {
+    let inner = p.m.types.inner(ty)
+    // An array of these has nothing else inside.
+    if inner is .BindingArray { base, .. } { inner = p.m.types.inner(base) }
+    inner is .Image { class: .Sampled { kind: .Float, multi: false }, .. } | .Sampler { .. }
+}
+
+/// The type a builtin input has in WGSL, where SPIR-V lets it be signed.
+priv fn unsigned_type(b: bnaga.BuiltIn) -> Option<bnaga.TypeInner> {
+    match b {
+        .BaseInstance | .BaseVertex | .InstanceIndex | .SampleIndex | .VertexIndex | .PrimitiveIndex | .LocalInvocationIndex | .ViewIndex =>
+            .Some(.Scalar(bnaga.U32))
+        .GlobalInvocationId | .LocalInvocationId | .WorkGroupId | .WorkGroupSize => .Some(.Vector { size: .Tri, scalar: bnaga.U32 })
+        .Barycentric { perspective: false } => .Some(.Vector { size: .Tri, scalar: bnaga.F32 })
+        _ => .None
+    }
+}
+
+/// What an output holds until the shader writes it.
+priv fn default_output(mut p: Parser, b: Option<bnaga.BuiltIn>, ty: bnaga.TypeId) -> bnaga.ExprId {
+    let x: bnaga.Expr = match b {
+        .Some(.Position { .. }) => {
+            let zero = add_global_expr(mut p, .Literal(.F32(0.0)))
+            let one = add_global_expr(mut p, .Literal(.F32(1.0)))
+            .Compose { ty, components: p.m.global_exprs.list([zero, zero, zero, one]) }
+        }
+        .Some(.PointSize) => .Literal(.F32(1.0))
+        .Some(.FragDepth) => .Literal(.F32(0.0))
+        .Some(.SampleMask) => .Literal(.U32(0xFFFF_FFFF))
+        _ => .ZeroValue(ty)
+    }
+    add_global_expr(mut p, x)
+}
+
+priv fn parse_global_variable(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 4)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let class = next(mut p)?
+    let init: Option<bnaga.ExprId> = .None
+    if i.len > 4 {
+        expect(i, 5)?
+        let init_id = next(mut p)?
+        let c = constant_of(p, init_id)?
+        init = .Some(add_global_expr(mut p, c.expr))
+    }
+    let d = take_decoration(mut p, id)
+    let original = type_of(p, type_id)?
+    let ty = original
+    match p.m.types.inner(original) {
+        .Pointer { base, .. } => ty = base
+        .BindingArray { .. } => if d.group.is_none() || d.binding.is_none() { fail .NonBindingArrayOfImageOrSamplers }
+        _ => {}
+    }
+    if p.m.types.inner(ty) is .Image { dim, arrayed, class: .Storage { format, .. } } {
+        ty = unnamed(mut p, .Image { dim, arrayed, class: .Storage { format, access: storage_access(d.flags) } })
+    }
+    let goes: Class = if buffer_access(p, ty) is .Some(access) { .Global(.Storage { access }) } else { class_of(class)? }
+    let role: Role = .Global
+    let v = bnaga.GlobalVariable { name: .None, space: .Private, binding: .None, ty, init: .None, memory: 0, span: p.span }
+    match goes {
+        .Global(space) => {
+            v.space = if space is .Storage { access } { .Storage { access: access & storage_access(d.flags) } } else { space }
+            v.binding = resource_binding(d)
+            v.init = init
+            v.memory = memory_decorations(d.flags)
+        }
+        .Input => {
+            let binding = io_binding(d)?
+            let argument = ty
+            if binding is .BuiltIn(b) && unsigned_type(b) is .Some(inner) && p.m.types.inner(ty).scalar() is .Some(s) && s.kind is .Sint {
+                argument = unnamed(mut p, inner)
+            }
+            role = .Input(bnaga.FunctionArgument { name: d.name.clone(), ty: argument, binding: .Some(binding) })
+        }
+        .Output => {
+            let binding = optional_binding(d)?
+            role = .Output(bnaga.FunctionResult { ty, binding })
+            if binding is .Some(.BuiltIn(b)) {
+                v.init = .Some(default_output(mut p, .Some(b), ty))
+            } else if binding.is_none() && p.m.types.inner(ty) is .Struct { members, .. } {
+                let parts: Vec<bnaga.ExprId> = []
+                for k in 0..members.len {
+                    let member = p.m.types.member(members, k).ty
+                    let b: Option<bnaga.BuiltIn> = if p.m.types.member(members, k).binding is .Some(.BuiltIn(b)) { .Some(b) } else { .None }
+                    parts.push(default_output(mut p, b, member))
+                }
+                let components = p.m.global_exprs.list(parts)
+                v.init = .Some(add_global_expr(mut p, .Compose { ty, components }))
+            }
+        }
+    }
+    let Decoration { name, .. } = d
+    v.name = name
+    let handle = bnaga.GlobalId { ix: p.m.globals.len().to_u32() }
+    p.m.globals.push(v)
+    p.sampling.push(if tracks_sampling(p, ty) { .Some(0) } else { .None })
+    let k = slot(mut p, id)
+    p.items[k].variable = p.variables.len().to_u32()
+    p.variables.push(Variable { id, role, handle, type_id })
+}

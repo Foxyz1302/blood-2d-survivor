@@ -1,0 +1,130 @@
+/// Syntax errors, worded as naga words them.
+namespace bnaga.wgsl
+
+/// Text attached to a place in the source.
+@derive(Eq, Show)
+pub struct Label {
+    pub span: bnaga.Span
+    pub text: str
+}
+
+/// Why a module was refused. The first label is where it went wrong.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+    pub labels: Vec<Label> = []
+    pub notes: Vec<str> = []
+}
+
+/// A 1-based line and column; the column counts characters.
+@derive(Copy, Eq, Show)
+pub struct Place { pub line: u64, pub col: u64 }
+
+pub fn place_of(src: str, at: u32) -> Place {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..at.to_u64() {
+        if src.byte(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    Place { line, col: chars_in(src, start, at.to_u64()) + 1 }
+}
+
+priv fn chars_in(src: str, from: u64, to: u64) -> u64 {
+    let b: [u8] = src
+    let n: u64 = 0
+    for i in from..to {
+        // Continuation bytes do not start a character.
+        if b[i] & 0xC0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+/// The error for a person: `path:line:col: error: message`, then each label under the source it
+/// points at, then the notes.
+pub fn Error.render(e: Error, src: str, path: str) -> str {
+    // An empty span is that of something the source does not spell out.
+    let labels = [l.clone() for l in e.labels if l.span != bnaga.Span {}]
+    let out = path.clone()
+    if labels.len() > 0 {
+        let p = place_of(src, labels[0].span.start)
+        out.push(":${p.line}:${p.col}")
+    }
+    out.push(": error: ${e.message}\n")
+    for l in labels { out.push(snippet(src, l)) }
+    for n in e.notes { out.push("note: $n\n") }
+    out
+}
+
+/// The line a label points at, with carets and its text underneath.
+priv fn snippet(src: str, l: Label) -> str {
+    let at = l.span.start.to_u64()
+    let from = at
+    while from > 0 && src.byte(from - 1) != '\n' { from -= 1 }
+    let to = at
+    while to < src.len() && src.byte(to) != '\n' { to += 1 }
+    // A label that runs on to later lines is marked only on its first.
+    let end = std.num.min(l.span.end.to_u64(), to)
+    let line = "${place_of(src, l.span.start).line}"
+    let gutter = " ".repeat(line.len())
+    let blank = " ".repeat(chars_in(src, from, at))
+    let carets = "^".repeat(std.num.max(chars_in(src, at, std.num.max(at, end)), 1))
+    let text = printable(src[from..to])
+    let mark = "$gutter | $blank$carets ${l.text}"
+    "$gutter |\n$line | $text\n${mark.trim_end()}\n"
+}
+
+/// `line` with each tab and control character as one plain character, so carets line up and
+/// source text cannot drive a terminal.
+priv fn printable(line: str) -> str {
+    let out = ""
+    for c in line.chars() {
+        if c == '\t' {
+            out.push(" ")
+        } else if c < 32 || c == 127 {
+            if c != '\r' { out.push("?") }
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+/// An error with one label.
+@cold
+priv fn error_at(span: bnaga.Span, message: str, label: str) -> Error {
+    Error { message: message.clone(), labels: [Label { span, text: label.clone() }] }
+}
+
+/// Something at `at` needs `e`, which the module did not enable.
+@cold
+pub fn extension_off(e: Extension, at: bnaga.Span) -> Error {
+    let name = e.name()
+    let err = error_at(
+        at,
+        "the `$name` enable extension is not enabled",
+        "the `$name` \"Enable Extension\" is needed for this functionality, but it is not currently enabled.",
+    )
+    err.notes.push("You can enable this extension by adding `enable $name;` at the top of the shader, before any other items.")
+    err
+}
+
+/// `text` in quotes, as naga puts it in a message.
+priv fn quoted(text: str) -> str { bnaga.txt.debug_str(text) }
+
+/// Where the first label is.
+pub fn Error.location(e: Error, src: view str) -> Option<bnaga.SourceLocation> {
+    if e.labels.is_empty() || e.labels[0].span.start.to_u64() > src.len() { return .None }
+    .Some(e.labels[0].span.location(src))
+}
+
+/// The error as naga writes it, byte for byte: see [[Error.render]] for bnaga's shorter form.
+pub fn Error.emit_to_string(e: Error, src: view str) -> str { e.emit_to_string_with_path(src, "wgsl") }
+
+/// `path` is what the source is called.
+pub fn Error.emit_to_string_with_path(e: Error, src: view str, path: view str) -> str {
+    let notes = ["note: $n" for n in e.notes]
+    bnaga.diag.emit(e.message, e.labels, notes, src, path)
+}

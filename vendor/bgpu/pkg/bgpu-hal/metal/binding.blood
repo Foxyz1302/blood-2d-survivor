@@ -1,0 +1,256 @@
+/// Layouts and bind groups. Metal numbers buffers, textures and samplers apart, and each stage has slots of its own, so
+/// a pipeline layout gives each binding its slots, group after group.
+namespace bgpu_hal.metal
+
+/// What writing shaders needs to know of a pipeline layout.
+struct ShaderLayout { stages: Vec<bnaga.msl.EntryPointResources>, lengths: Vec<bnaga.msl.BindingArrayLength> }
+
+fn Device.create_bind_group_layout(d: Device, desc: bgpu_hal.BindGroupLayoutDescriptor) -> bgpu_hal.BindGroupLayout {
+    let entries = desc.entries.to_vec()
+    bgpu_hal.BindGroupLayout { entry: std.sync.Shared.with_mutex(d.group_layouts, |mut t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> u32 { t.insert(move entries) }) }
+}
+
+fn Device.destroy_bind_group_layout(d: Device, layout: bgpu_hal.BindGroupLayout) {
+    std.sync.Shared.with_mutex(d.group_layouts, |mut t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| { t.remove(layout.entry) })
+}
+
+priv fn Device.entries_of(d: Device, layout: bgpu_hal.BindGroupLayout) -> Vec<bgpu_types.BindGroupLayoutEntry> {
+    let shared = std.sync.Shared.with_mutex(d.group_layouts, |mut t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| -> std.sync.Shared<Vec<bgpu_types.BindGroupLayoutEntry>> { t.get(layout.entry) })
+    let entries = std.sync.Shared.with(shared, |v: Vec<bgpu_types.BindGroupLayoutEntry>| -> Vec<bgpu_types.BindGroupLayoutEntry> { v.clone() })
+    std.sync.Shared.release(move shared)
+    entries
+}
+
+@inline priv fn is_storage_buffer(ty: bgpu_types.BindingType) -> bool { ty is .Buffer { ty: .Storage { .. }, .. } }
+
+/// Gives a binding the next slots of a stage.
+priv fn Slots.take(mut s: Slots, e: bgpu_types.BindGroupLayoutEntry) -> bnaga.msl.BindTarget {
+    let t = bnaga.msl.BindTarget {}
+    if e.count is .Some {
+        // The array is in a buffer of its own.
+        t.buffer = .Some(s.buffers.to_u8())
+        s.buffers += 1
+        return t
+    }
+    match e.ty {
+        .Buffer { ty, .. } => {
+            t.buffer = .Some(s.buffers.to_u8())
+            t.mutable = ty is .Storage { read_only: false }
+            s.buffers += 1
+        }
+        .AccelerationStructure { .. } => {
+            t.buffer = .Some(s.buffers.to_u8())
+            s.buffers += 1
+        }
+        .Sampler(_) => {
+            t.sampler = .Some(.Resource(s.samplers.to_u8()))
+            s.samplers += 1
+        }
+        .Texture { .. } => {
+            t.texture = .Some(s.textures.to_u8())
+            s.textures += 1
+        }
+        .StorageTexture { access, .. } => {
+            t.texture = .Some(s.textures.to_u8())
+            t.mutable = !(access is .ReadOnly)
+            s.textures += 1
+        }
+        .ExternalTexture => {
+            let first = s.textures.to_u8()
+            t.external_texture = .Some(bnaga.msl.ExternalTextureTarget { planes: [first, first + 1, first + 2], params: s.buffers.to_u8() })
+            s.textures += 3
+            s.buffers += 1
+        }
+    }
+    t
+}
+
+fn Device.create_pipeline_layout(d: Device, desc: bgpu_hal.PipelineLayoutDescriptor) -> bgpu_hal.PipelineLayout needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let stages = naga_stages()
+    let slots: [Slots; 5] = [Slots {}; 5]
+    let record = LayoutRecord { immediates: desc.immediate_size / 4 }
+    let out = ShaderLayout { stages: [], lengths: [] }
+    let wants_sizes: [bool; 5] = [true, false, false, false, false]
+    for s in 0..STAGES {
+        let r = bnaga.msl.EntryPointResources {}
+        if desc.immediate_size != 0 {
+            r.immediates_buffer = .Some(0)
+            record.immediates_slot = 0
+            slots[s].buffers = 1
+        }
+        out.stages.push(move r)
+    }
+    for g in 0..std.num.min(desc.bind_group_layouts.len(), bgpu_hal.MAX_BIND_GROUPS) {
+        let .Some(layout) = desc.bind_group_layouts[g] else { continue }
+        record.groups[g].stages = slots
+        for e in d.entries_of(layout) {
+            let binding = bnaga.ResourceBinding { group: g.to_u32(), binding: e.binding }
+            if e.count is .Some(count) && is_storage_buffer(e.ty) { out.lengths.push(bnaga.msl.BindingArrayLength { binding, count }) }
+            for s in 0..STAGES {
+                if e.visibility & bgpu_hal.map_naga_stage(stages[s]) == 0 { continue }
+                if is_storage_buffer(e.ty) { wants_sizes[s] = true }
+                let one = slots[s]
+                out.stages[s].resources.push(bnaga.msl.BoundResource { binding, target: one.take(e) })
+                slots[s] = one
+            }
+        }
+    }
+    for s in 0..STAGES { if wants_sizes[s] { out.stages[s].sizes_buffer = .Some(slots[s].buffers.to_u8()) } }
+    let raw = record.keep()?
+    bgpu_hal.PipelineLayout { raw, entry: std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: bgpu_hal.dx12.SharedTable<ShaderLayout>| -> u32 { t.insert(move out) }) }
+}
+
+fn Device.destroy_pipeline_layout(d: Device, layout: bgpu_hal.PipelineLayout) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: bgpu_hal.dx12.SharedTable<ShaderLayout>| { t.remove(layout.entry) })
+    forget(layout.raw)
+}
+
+/// A bind group while it is put together.
+struct GroupBuilder {
+    record: GroupRecord = GroupRecord {}
+    buffers: Vec<u64> = []
+    textures: Vec<u64> = []
+    samplers: Vec<u64> = []
+    sizes: Vec<u64> = []
+    /// Pairs: a resource, and how it is used.
+    uses: Vec<u64> = []
+    owned: Vec<u64> = []
+}
+
+priv fn GroupBuilder.buffer(mut b: GroupBuilder, stage: u64, object: u64, offset: u64, dynamic: u64) {
+    b.buffers.push(object)
+    b.buffers.push(offset)
+    b.buffers.push(dynamic)
+    b.record.stages[stage].buffers += 1
+}
+
+/// `useResource` in one word: the usage, the render stages from bit 16 on, and whether compute shaders see it in bit 32.
+priv fn use_of(e: bgpu_types.BindGroupLayoutEntry) -> u64 {
+    map_resource_usage(e.ty).raw | (map_render_stages(e.visibility).raw << 16) | (if e.visibility & bgpu_types.ShaderStages.COMPUTE != 0 { 1u64 << 32 } else { 0 })
+}
+
+/// The array of a binding: a buffer with an identifier or an address for each element.
+priv fn Device.fill_array(d: Device, mut b: GroupBuilder, desc: bgpu_hal.BindGroupDescriptor, x: bgpu_hal.BindGroupEntry, e: bgpu_types.BindGroupLayoutEntry) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let o = d.c.objc.clone()
+    let array = d.c.device.new_buffer_with_length_options(o, 8 * x.count.to_u64(), bgpu_metal.MTLResourceOptions.HazardTrackingModeUntracked.or(bgpu_metal.MTLResourceOptions.StorageModeShared))
+    if array.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    b.owned.push(array.raw)
+    let words: Vec<u64> = []
+    let how = use_of(e)
+    for i in x.resource_index.to_u64()..x.resource_index.to_u64() + x.count.to_u64() {
+        let object = match e.ty {
+            .Texture { .. } | .StorageTexture { .. } => {
+                words.push(bgpu_metal.MTLTexture { raw: desc.textures[i].view.raw }.gpu_resource_id(o).impl_)
+                desc.textures[i].view.raw
+            }
+            .Sampler(_) => {
+                words.push(bgpu_metal.MTLSamplerState { raw: desc.samplers[i].raw }.gpu_resource_id(o).impl_)
+                continue
+            }
+            .Buffer { .. } => {
+                words.push(bgpu_metal.MTLBuffer { raw: desc.buffers[i].buffer.raw }.gpu_address(o) + desc.buffers[i].offset)
+                desc.buffers[i].buffer.raw
+            }
+            .AccelerationStructure { .. } => {
+                words.push(bgpu_metal.MTLAccelerationStructure { raw: desc.acceleration_structures[i].raw }.gpu_resource_id(o).impl_)
+                desc.acceleration_structures[i].raw
+            }
+            .ExternalTexture => continue,
+        }
+        b.uses.push(object)
+        b.uses.push(how)
+    }
+    array.contents(o).write_words(words)
+    array.raw
+}
+
+fn Device.create_bind_group(d: Device, desc: bgpu_hal.BindGroupDescriptor) -> bgpu_hal.BindGroup needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let b = GroupBuilder {}
+    let pool = d.c.objc.open_pool()
+    defer d.c.objc.close_pool(move pool)
+    let raw = try {
+        d.fill_group(mut b, desc)?
+        let words = b.buffers.clone()
+        words.append_copy(b.textures)
+        words.append_copy(b.samplers)
+        words.append_copy(b.sizes)
+        words.append_copy(b.uses)
+        words.append_copy(b.owned)
+        b.record.sizes = (b.sizes.len() / 2).to_u32()
+        b.record.uses = (b.uses.len() / 2).to_u32()
+        b.record.owned = b.owned.len().to_u32()
+        b.record.keep(words)?
+    } catch {
+        e => {
+            for x in b.owned { d.c.objc.release(x) }
+            fail e
+        }
+    }
+    bgpu_hal.BindGroup { raw }
+}
+
+priv fn Device.fill_group(d: Device, mut b: GroupBuilder, desc: bgpu_hal.BindGroupDescriptor) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let stages = naga_stages()
+    let entries = d.entries_of(desc.layout)
+    // Which entry of the layout each binding is, the number of its dynamic offset, and its array once it is made.
+    let of: Vec<u64> = []
+    let dynamic: Vec<u64> = []
+    let arrays: Vec<u64> = []
+    let offsets: u64 = 0
+    for i in 0..desc.entries.len() {
+        let x = desc.entries[i]
+        let at: u64 = 0
+        while at < entries.len() && entries[at].binding != x.binding { at += 1 }
+        assert at < entries.len()
+        let e = entries[at]
+        of.push(at)
+        dynamic.push(if e.ty.has_dynamic_offset() { offsets } else { NO_DYNAMIC_OFFSET })
+        if e.ty.has_dynamic_offset() { offsets += 1 }
+        arrays.push(if e.count is .Some { d.fill_array(mut b, desc, x, e)? } else { 0 })
+        if is_storage_buffer(e.ty) {
+            for k in 0..(if e.count is .Some { x.count } else { 1 }) {
+                b.sizes.push((e.binding.to_u64() << 32) | k.to_u64())
+                b.sizes.push(desc.buffers[(x.resource_index + k).to_u64()].size)
+            }
+        }
+    }
+    for s in 0..STAGES {
+        let bit = bgpu_hal.map_naga_stage(stages[s])
+        for i in 0..desc.entries.len() {
+            let e = entries[of[i]]
+            if e.visibility & bit == 0 { continue }
+            if arrays[i] != 0 {
+                b.buffer(s, arrays[i], 0, NO_DYNAMIC_OFFSET)
+                continue
+            }
+            let at = desc.entries[i].resource_index.to_u64()
+            match e.ty {
+                .Buffer { .. } => b.buffer(s, desc.buffers[at].buffer.raw, desc.buffers[at].offset, dynamic[i]),
+                .AccelerationStructure { .. } => b.buffer(s, desc.acceleration_structures[at].raw, 0, IS_STRUCTURE),
+                .Sampler(_) => {
+                    b.samplers.push(desc.samplers[at].raw)
+                    b.record.stages[s].samplers += 1
+                }
+                .Texture { .. } | .StorageTexture { .. } => {
+                    b.textures.push(desc.textures[at].view.raw)
+                    b.record.stages[s].textures += 1
+                }
+                .ExternalTexture => {
+                    let x = desc.external_textures[at]
+                    for p in 0..3 { b.textures.push(x.planes[p].view.raw) }
+                    b.record.stages[s].textures += 3
+                    b.buffer(s, x.params.buffer.raw, x.params.offset, NO_DYNAMIC_OFFSET)
+                }
+            }
+        }
+    }
+}
+
+fn Device.destroy_bind_group(d: Device, group: bgpu_hal.BindGroup) needs { bgpu_hal.Gpu } {
+    if group.raw == 0 { return }
+    let x = GroupRecord {}
+    let words: Vec<u64> = []
+    x.load(group.raw, mut words)
+    for i in 0..x.owned.to_u64() { d.c.objc.release(words[x.words - 1 - i]) }
+    forget(group.raw)
+}

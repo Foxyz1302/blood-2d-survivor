@@ -1,0 +1,45 @@
+/// Which expressions some statements depend on.
+namespace bnaga
+
+/// Marks each expression of `f` that `block` and `extra` refer to, directly or not, and each that an
+/// `Emit` in `block` evaluates. What only an expression marked in `stop` depends on is left out.
+pub fn Module.exprs_used(m: Module, f: Function, block: Run, extra: Option<ExprId>, stop: Vec<bool>) -> Vec<bool> {
+    let c = Compactor {
+        types: no_ids(m.types.items.len()), globals: no_ids(m.globals.len()), constants: no_ids(m.constants.len()),
+        overrides: no_ids(m.overrides.len()), functions: no_ids(m.functions.len()), global_exprs: no_ids(m.global_exprs.items.len()),
+        exprs: no_ids(f.exprs.items.len()),
+    }
+    use_block(mut c, f.body, block)
+    let _ = use_opt_expr(mut c, extra)
+    let i = f.exprs.items.len()
+    while i > 0 {
+        i -= 1
+        if !stop[i] { trace_exprs(mut c, m, f.exprs, i, i + 1) }
+    }
+    [n != 0 for n in c.exprs]
+}
+
+/// Marks what the statements of `block` refer to, whatever their depth.
+priv fn use_block(mut c: Compactor, b: Body, block: Run) {
+    for k in block.start.to_u64()..(block.start + block.len).to_u64() {
+        let s = b.stmts[b.lists[k].to_u64()]
+        let _ = use_statement(mut c, s)
+        if argument_list(s) is .Some(run) {
+            for i in 0..run.len { let _ = use_id(false, mut c.exprs, b.lists[(run.start + i).to_u64()]) }
+        }
+        match s {
+            .Emit { start, end } => for i in start.to_u64()..end.to_u64() { c.exprs[i] = 1 }
+            .Block(run) => use_block(mut c, b, run)
+            .If { accept, reject, .. } => {
+                use_block(mut c, b, accept)
+                use_block(mut c, b, reject)
+            }
+            .Switch { cases, .. } => for i in cases.start.to_u64()..(cases.start + cases.len).to_u64() { use_block(mut c, b, b.cases[i].body) }
+            .Loop { body, continuing, .. } => {
+                use_block(mut c, b, body)
+                use_block(mut c, b, continuing)
+            }
+            _ => {}
+        }
+    }
+}

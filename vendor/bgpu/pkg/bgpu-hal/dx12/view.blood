@@ -1,0 +1,167 @@
+/// How views of textures are described to Direct3D, which wants one kind of view for each shape of texture.
+namespace bgpu_hal.dx12
+
+@derive(Copy) struct ViewDescriptor {
+    dimension: bgpu_types.TextureViewDimension
+    /// `FormatAspects` bits.
+    aspects: u8
+    rtv_dsv_format: bgpu_d3d12.DXGI_FORMAT
+    /// `.None` for depth and stencil at once, which no shader can read.
+    srv_uav_format: Option<bgpu_d3d12.DXGI_FORMAT>
+    multisampled: bool
+    array_layer_base: u32
+    array_layer_count: u32
+    mip_level_base: u32
+    mip_level_count: u32
+    swizzle: bgpu_types.TextureComponentSwizzle
+    plane_slice: u32
+}
+
+/// The plane an aspect is in: stencil comes after depth, and chroma after luma.
+fn aspects_to_plane(aspects: u8) -> u32 {
+    if aspects == bgpu_hal.FormatAspects.STENCIL || aspects == bgpu_hal.FormatAspects.PLANE_1 { return 1 }
+    if aspects == bgpu_hal.FormatAspects.PLANE_2 { 2 } else { 0 }
+}
+
+fn ViewDescriptor.new(t: bgpu_hal.Texture, sample_count: u32, d: bgpu_hal.TextureViewDescriptor) -> ViewDescriptor {
+    let aspects = bgpu_hal.FormatAspects.new(t.format, d.range.aspect)
+    ViewDescriptor {
+        dimension: d.dimension, aspects, rtv_dsv_format: map_texture_format(d.format), srv_uav_format: map_texture_format_for_srv_uav(d.format, aspects),
+        multisampled: sample_count > 1, array_layer_base: d.range.base_array_layer, array_layer_count: d.range.array_layer_count ?? u32.MAX,
+        mip_level_base: d.range.base_mip_level, mip_level_count: d.range.mip_level_count ?? u32.MAX, swizzle: d.swizzle,
+        plane_slice: plane_slice_override(t) ?? aspects_to_plane(aspects),
+    }
+}
+
+/// Whether a 2D view must say which layers it has.
+@inline priv fn ViewDescriptor.is_array(v: ViewDescriptor) -> bool { v.dimension == bgpu_types.TextureViewDimension.D2Array || v.array_layer_base != 0 }
+
+fn ViewDescriptor.to_srv(v: ViewDescriptor) -> Option<bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let .Some(format) = v.srv_uav_format else { return .None }
+    // Direct3D has stencil in the green component, and WebGPU in the red one.
+    let swizzle = if v.aspects == bgpu_hal.FormatAspects.STENCIL { bgpu_types.TextureComponentSwizzle { r: .G, g: .Zero, b: .Zero, a: .One }.compose(v.swizzle) } else { v.swizzle }
+    let d = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC { format, shader4_component_mapping: map_texture_component_swizzle(swizzle) }
+    let (mip, mips, layer, layers) = (v.mip_level_base, v.mip_level_count, v.array_layer_base, v.array_layer_count)
+    match v.dimension {
+        .D1 => {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE1D
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture1d: bgpu_d3d12.D3D12_TEX1D_SRV { most_detailed_mip: mip, mip_levels: mips } }
+        }
+        .D2 | .D2Array => if v.multisampled && !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE2DMS
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture2d_ms: bgpu_d3d12.D3D12_TEX2DMS_SRV {} }
+        } else if v.multisampled {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture2d_ms_array: bgpu_d3d12.D3D12_TEX2DMS_ARRAY_SRV { first_array_slice: layer, array_size: layers } }
+        } else if !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE2D
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_SRV { most_detailed_mip: mip, mip_levels: mips, plane_slice: v.plane_slice } }
+        } else {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                texture2d_array: bgpu_d3d12.D3D12_TEX2D_ARRAY_SRV { most_detailed_mip: mip, mip_levels: mips, first_array_slice: layer, array_size: layers, plane_slice: v.plane_slice },
+            }
+        },
+        .D3 => {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURE3D
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture3d: bgpu_d3d12.D3D12_TEX3D_SRV { most_detailed_mip: mip, mip_levels: mips } }
+        }
+        .Cube | .CubeArray => if v.dimension == bgpu_types.TextureViewDimension.Cube && layer == 0 {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURECUBE
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 { texture_cube: bgpu_d3d12.D3D12_TEXCUBE_SRV { most_detailed_mip: mip, mip_levels: mips } }
+        } else {
+            d.view_dimension = bgpu_d3d12.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY
+            let cubes = if layers == u32.MAX { layers } else { layers / 6 }
+            d.anonymous = bgpu_d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                texture_cube_array: bgpu_d3d12.D3D12_TEXCUBE_ARRAY_SRV { most_detailed_mip: mip, mip_levels: mips, first2d_array_face: layer, num_cubes: cubes },
+            }
+        },
+    }
+    .Some(d)
+}
+
+fn ViewDescriptor.to_uav(v: ViewDescriptor) -> Option<bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    let .Some(format) = v.srv_uav_format else { return .None }
+    let d = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC { format }
+    let mip_slice = v.mip_level_base
+    match v.dimension {
+        .D1 => {
+            d.view_dimension = bgpu_d3d12.D3D12_UAV_DIMENSION_TEXTURE1D
+            d.anonymous = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { texture1d: bgpu_d3d12.D3D12_TEX1D_UAV { mip_slice } }
+        }
+        .D2 | .D2Array => if !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_UAV_DIMENSION_TEXTURE2D
+            d.anonymous = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_UAV { mip_slice, plane_slice: v.plane_slice } }
+        } else {
+            d.view_dimension = bgpu_d3d12.D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+            d.anonymous = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                texture2d_array: bgpu_d3d12.D3D12_TEX2D_ARRAY_UAV { mip_slice, first_array_slice: v.array_layer_base, array_size: v.array_layer_count, plane_slice: v.plane_slice },
+            }
+        },
+        .D3 => {
+            d.view_dimension = bgpu_d3d12.D3D12_UAV_DIMENSION_TEXTURE3D
+            d.anonymous = bgpu_d3d12.D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { texture3d: bgpu_d3d12.D3D12_TEX3D_UAV { mip_slice, first_w_slice: 0, w_size: u32.MAX } }
+        }
+        // No shader writes to a cube.
+        .Cube | .CubeArray => { assert false }
+    }
+    .Some(d)
+}
+
+fn ViewDescriptor.to_rtv(v: ViewDescriptor) -> bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC {
+    let d = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC { format: v.rtv_dsv_format }
+    let mip_slice = v.mip_level_base
+    match v.dimension {
+        .D1 => {
+            d.view_dimension = bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE1D
+            d.anonymous = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 { texture1d: bgpu_d3d12.D3D12_TEX1D_RTV { mip_slice } }
+        }
+        .D2 | .D2Array => if v.multisampled && !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE2DMS
+            d.anonymous = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 { texture2d_ms: bgpu_d3d12.D3D12_TEX2DMS_RTV {} }
+        } else if v.multisampled {
+            d.view_dimension = bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY
+            d.anonymous = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 { texture2d_ms_array: bgpu_d3d12.D3D12_TEX2DMS_ARRAY_RTV { first_array_slice: v.array_layer_base, array_size: v.array_layer_count } }
+        } else if !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE2D
+            d.anonymous = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_RTV { mip_slice, plane_slice: v.plane_slice } }
+        } else {
+            d.view_dimension = bgpu_d3d12.D3D12_RTV_DIMENSION_TEXTURE2DARRAY
+            d.anonymous = bgpu_d3d12.D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                texture2d_array: bgpu_d3d12.D3D12_TEX2D_ARRAY_RTV { mip_slice, first_array_slice: v.array_layer_base, array_size: v.array_layer_count, plane_slice: v.plane_slice },
+            }
+        },
+        // Slices of 3D textures get theirs when a pass begins, and cubes cannot be drawn on.
+        .D3 | .Cube | .CubeArray => { assert false }
+    }
+    d
+}
+
+fn ViewDescriptor.to_dsv(v: ViewDescriptor, depth_read_only: bool, stencil_read_only: bool) -> bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC {
+    let d = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC { format: v.rtv_dsv_format }
+    if depth_read_only && v.aspects & bgpu_hal.FormatAspects.DEPTH != 0 { d.flags = d.flags.or(bgpu_d3d12.D3D12_DSV_FLAG_READ_ONLY_DEPTH) }
+    if stencil_read_only && v.aspects & bgpu_hal.FormatAspects.STENCIL != 0 { d.flags = d.flags.or(bgpu_d3d12.D3D12_DSV_FLAG_READ_ONLY_STENCIL) }
+    let mip_slice = v.mip_level_base
+    match v.dimension {
+        .D1 => {
+            d.view_dimension = bgpu_d3d12.D3D12_DSV_DIMENSION_TEXTURE1D
+            d.anonymous = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC_0 { texture1d: bgpu_d3d12.D3D12_TEX1D_DSV { mip_slice } }
+        }
+        .D2 | .D2Array => if v.multisampled && !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_DSV_DIMENSION_TEXTURE2DMS
+            d.anonymous = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC_0 { texture2d_ms: bgpu_d3d12.D3D12_TEX2DMS_DSV {} }
+        } else if v.multisampled {
+            d.view_dimension = bgpu_d3d12.D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY
+            d.anonymous = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC_0 { texture2d_ms_array: bgpu_d3d12.D3D12_TEX2DMS_ARRAY_DSV { first_array_slice: v.array_layer_base, array_size: v.array_layer_count } }
+        } else if !v.is_array() {
+            d.view_dimension = bgpu_d3d12.D3D12_DSV_DIMENSION_TEXTURE2D
+            d.anonymous = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC_0 { texture2d: bgpu_d3d12.D3D12_TEX2D_DSV { mip_slice } }
+        } else {
+            d.view_dimension = bgpu_d3d12.D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+            d.anonymous = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC_0 { texture2d_array: bgpu_d3d12.D3D12_TEX2D_ARRAY_DSV { mip_slice, first_array_slice: v.array_layer_base, array_size: v.array_layer_count } }
+        },
+        // Neither volumes nor cubes hold depth to draw on.
+        .D3 | .Cube | .CubeArray => { assert false }
+    }
+    d
+}

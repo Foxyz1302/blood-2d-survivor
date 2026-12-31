@@ -1,0 +1,42 @@
+/// Why an adapter can be used or not, for programs that gather that from many machines.
+namespace bgpu_hal.dx12
+
+@derive(Copy) pub enum AdapterOutcome {
+    /// The device could not be made.
+    CreateDeviceError(bgpu_d3d12.HRESULT),
+    UnknownFeatureLevel(i32),
+    /// It has no unbounded arrays of samplers.
+    ResourceBindingTier2Requirement,
+    /// DXC was asked for, and the driver takes nothing that it writes.
+    ShaderModel6Requirement,
+    /// What the device has, whatever the compiler can make of it.
+    Success { feature_level: bgpu_d3d12.D3D_FEATURE_LEVEL, shader_model: bnaga.hlsl.ShaderModel },
+}
+
+@derive(Copy) pub struct AdapterReport {
+    pub desc: bgpu_d3d12.DXGI_ADAPTER_DESC2
+    /// `.None` if the driver does not say.
+    pub driver_version: Option<[u64; 4]>
+    pub outcome: AdapterOutcome
+}
+
+/// Looks at every adapter again and says what came of it, also of those that `enumerate_adapters` leaves out.
+pub fn report_adapters(i: bgpu_hal.Instance) -> Vec<AdapterReport> needs { bgpu_hal.Gpu, std.Log } {
+    let .Dx12(x) = i else { return [] }
+    let out: Vec<AdapterReport> = []
+    for a in x.find_adapters(.None) {
+        let outcome = AdapterOutcome.ShaderModel6Requirement
+        let _ = x.expose(a, mut outcome)
+        out.push(AdapterReport { desc: a.as_adapter2().get_desc2() ?? bgpu_d3d12.DXGI_ADAPTER_DESC2 {}, driver_version: driver_version(a), outcome })
+    }
+    out
+}
+
+/// Has the debug layer print what objects of the device there still are. Nothing happens without the layer.
+pub fn report_live_objects(a: bgpu_hal.Adapter) needs { bgpu_hal.Gpu, std.Log } {
+    let .Dx12(x) = a else { return }
+    let debug: bgpu_d3d12.ID3D12DebugDevice = x.device.cast() ?? bgpu_d3d12.ID3D12DebugDevice {}
+    if debug.is_null() { return }
+    try { debug.report_live_device_objects(bgpu_d3d12.D3D12_RLDO_SUMMARY.or(bgpu_d3d12.D3D12_RLDO_IGNORE_INTERNAL))? } catch { bgpu_d3d12.Error { .. } => std.Log.warn("The debug layer could not list the objects of the device") }
+    release(debug.raw)
+}

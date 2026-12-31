@@ -1,0 +1,176 @@
+/// Bottom level acceleration structures: geometry that rays can hit.
+namespace bgpu_core
+
+struct Blas {
+    raw: bgpu_hal.AccelerationStructure = bgpu_hal.AccelerationStructure {}
+    label: str = ""
+    sizes: bgpu_types.BlasGeometrySizeDescriptors = .Triangles { descriptors: [] }
+    build_sizes: bgpu_hal.AccelerationStructureBuildSizes = bgpu_hal.AccelerationStructureBuildSizes {}
+    /// `AccelerationStructureFlags` bits.
+    flags: u8 = 0
+    /// Where the GPU writes how large it would be if it was compacted.
+    size_buffer: Option<bgpu_hal.Buffer> = .None
+    compaction: Compaction = .Idle
+}
+
+/// What a build of instances reads of each of them, and a submission of each build. They are small and next to each other,
+/// because there can be very many.
+@derive(Copy) struct BlasFacts {
+    /// What instances name it by.
+    address: u64 = 0
+    /// The number of the build that made what it is now, or 0: see [[State.next_build]].
+    built: u64 = 0
+    /// The last top level structure to be built that was found to have it, by [[State.tlas_mark]].
+    seen_in: u64 = 0
+    /// `AccelerationStructureFlags` bits.
+    flags: u8 = 0
+    has_boxes: bool = false
+    /// It has a `size_buffer`, so that it can be on its way to being compacted.
+    can_compact: bool = false
+}
+
+@derive(Copy, Eq) enum Compaction {
+    Idle,
+    /// The size is read when a submission is done. The number tells requests apart, since a build takes them back.
+    Waiting(u64),
+    Ready { size: u64 },
+    Failed,
+    /// It was made by compacting another.
+    Compacted,
+}
+
+/// How far a bottom level structure is on its way to being compacted.
+@derive(Copy, Eq, Show) pub enum CompactionStatus {
+    /// Nothing was asked for, or it was built again since.
+    Idle,
+    Waiting,
+    /// [[Device.compact_blas]] will do it.
+    Ready,
+    /// Its size could not be read.
+    Failed,
+    /// It is a compacted one.
+    Compacted,
+}
+
+/// Puts a structure in, and says where. `built` is as in [[BlasFacts]].
+fn State.insert_blas(mut s: State, g: Gear, move b: Blas, valid: bool, built: u64 = 0) -> u32 needs { bgpu_hal.Gpu } {
+    let facts = BlasFacts { address: if valid { g.hal.get_acceleration_structure_device_address(b.raw) } else { 0 }, built, flags: b.flags, has_boxes: b.sizes is .AABBs { .. }, can_compact: b.size_buffer.is_some() }
+    let i = s.blases.insert(move b, valid)
+    if i.to_u64() < s.blas_facts.len() { s.blas_facts[i.to_u64()] = facts } else { s.blas_facts.push(facts) }
+    i
+}
+
+fn State.blas_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .Blas, label: s.blases.items[i.to_u64()].label.clone() } }
+
+/// `sizes` has the most that it will ever be built with. It has nothing in it until it is built.
+pub fn Device.create_blas(d: Device, desc: bgpu_types.CreateBlasDescriptor, sizes: bgpu_types.BlasGeometrySizeDescriptors) -> BlasId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BlasId {
+        let i = add_blas(mut l.state[0], l.gear[0], desc, sizes)
+        if l.state[0].trace.is_on { l.state[0].trace_blas(i, desc, sizes) }
+        BlasId { at: l.state[0].blases.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_blas(mut s: State, g: Gear, desc: bgpu_types.CreateBlasDescriptor, sizes: bgpu_types.BlasGeometrySizeDescriptors) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    match move try { make_blas(mut s, g, desc, sizes)? } {
+        .Ok(b) => s.insert_blas(g, move b, true),
+        .Err(e) => {
+            s.handle_error(ErrorSource.CreateBlas(move e), desc.label, "Device::create_blas")
+            s.insert_blas(g, Blas { label: desc.label.clone(), flags: desc.flags }, false)
+        }
+    }
+}
+
+priv fn make_blas(mut s: State, g: Gear, desc: bgpu_types.CreateBlasDescriptor, sizes: bgpu_types.BlasGeometrySizeDescriptors) -> Blas needs { bgpu_hal.Gpu, std.Log } fails { CreateBlasError } {
+    if !s.valid { fail CreateBlasError.Device(.Lost) }
+    if s.lacks_acceleration_structures() is .Some(m) { fail CreateBlasError.MissingFeatures(m) }
+    if desc.flags & bgpu_types.AccelerationStructureFlags.ALLOW_RAY_HIT_VERTEX_RETURN != 0 {
+        if s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) is .Some(m) { fail CreateBlasError.MissingFeatures(m) }
+    }
+    let build_sizes = match sizes {
+        .Triangles { descriptors } => triangle_build_sizes(s, g, descriptors, desc.flags)?,
+        .AABBs { descriptors } => box_build_sizes(s, g, descriptors, desc.flags)?,
+    }
+    let can_compact = desc.flags & bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION != 0
+    let hal_desc = bgpu_hal.AccelerationStructureDescriptor { label: s.label(desc.label), size: build_sizes.acceleration_structure_size, format: .BottomLevel, allow_compaction: can_compact }
+    let raw = try { g.hal.create_acceleration_structure(hal_desc)? } catch { e => fail CreateBlasError.Device(s.hal_error_unless_oom(e)) }
+    let size_buffer: Option<bgpu_hal.Buffer> = .None
+    if can_compact {
+        let buffer = bgpu_hal.BufferDescriptor {
+            label: s.label("(wgpu internal) compaction read-back buffer"), size: 8,
+            usage: bgpu_types.BufferUses.ACCELERATION_STRUCTURE_QUERY | bgpu_types.BufferUses.MAP_READ, memory_flags: bgpu_hal.MemoryFlags.PREFER_COHERENT,
+        }
+        let (b, _) = try { g.hal.create_buffer(buffer)? } catch { e => {
+            g.hal.destroy_acceleration_structure(raw)
+            fail CreateBlasError.Device(DeviceError.from_hal(e))
+        } }
+        size_buffer = .Some(b)
+    }
+    Blas { raw, label: desc.label.clone(), sizes: sizes.clone(), build_sizes, flags: desc.flags, size_buffer }
+}
+
+priv fn State.check_geometry_count(s: State, n: u64) fails { CreateBlasError } {
+    let limit = s.facts.limits.max_blas_geometry_count
+    if n > limit.to_u64() { fail CreateBlasError.TooManyGeometries { limit, given: n.to_u32() } }
+}
+
+priv fn triangle_build_sizes(s: State, g: Gear, all: Vec<bgpu_types.BlasTriangleGeometrySizeDescriptor>, flags: u8) -> bgpu_hal.AccelerationStructureBuildSizes needs { bgpu_hal.Gpu } fails { CreateBlasError } {
+    s.check_geometry_count(all.len())?
+    let zero = s.internals.zero_buffer
+    let entries: Vec<bgpu_hal.AccelerationStructureTriangles> = Vec.with_capacity(all.len())
+    for t in all {
+        if t.index_count.is_some() != t.index_format.is_some() { fail CreateBlasError.MissingIndexData }
+        let indices: Option<bgpu_hal.AccelerationStructureTriangleIndices> = .None
+        if t.index_count is .Some(count) && t.index_format is .Some(format) { indices = .Some(bgpu_hal.AccelerationStructureTriangleIndices { format, buffer: .Some(zero), count }) }
+        let allowed = s.facts.features.allowed_vertex_formats_for_blas()
+        if !allowed.contains(t.vertex_format) { fail CreateBlasError.InvalidVertexFormat { given: t.vertex_format, allowed } }
+        let limit = s.facts.limits.max_blas_primitive_count
+        if t.vertex_count > limit { fail CreateBlasError.TooManyPrimitives { limit, given: t.vertex_count } }
+        let transform: Option<bgpu_hal.AccelerationStructureTriangleTransform> = .None
+        if flags & bgpu_types.AccelerationStructureFlags.USE_TRANSFORM != 0 { transform = .Some(bgpu_hal.AccelerationStructureTriangleTransform { buffer: zero }) }
+        entries.push(bgpu_hal.AccelerationStructureTriangles { vertex_buffer: .Some(zero), vertex_format: t.vertex_format, vertex_count: t.vertex_count, vertex_stride: 0, indices, transform, flags: t.flags })
+    }
+    g.hal.get_acceleration_structure_build_sizes(bgpu_hal.GetAccelerationStructureBuildSizesDescriptor { entries: .Triangles(entries), flags })
+}
+
+priv fn box_build_sizes(s: State, g: Gear, all: Vec<bgpu_types.BlasAABBGeometrySizeDescriptor>, flags: u8) -> bgpu_hal.AccelerationStructureBuildSizes needs { bgpu_hal.Gpu } fails { CreateBlasError } {
+    s.check_geometry_count(all.len())?
+    let entries: Vec<bgpu_hal.AccelerationStructureAABBs> = Vec.with_capacity(all.len())
+    for b in all {
+        let limit = s.facts.limits.max_blas_primitive_count
+        if b.primitive_count > limit { fail CreateBlasError.TooManyPrimitives { limit, given: b.primitive_count } }
+        entries.push(bgpu_hal.AccelerationStructureAABBs { buffer: .Some(s.internals.zero_buffer), count: b.primitive_count, stride: bgpu_types.AABB_GEOMETRY_MIN_STRIDE, flags: b.flags })
+    }
+    g.hal.get_acceleration_structure_build_sizes(bgpu_hal.GetAccelerationStructureBuildSizesDescriptor { entries: .AABBs(entries), flags })
+}
+
+/// A number that a native API may take in place of the structure. Without one that is good it is 0.
+pub fn Device.blas_handle(d: Device, id: BlasId) -> u64 {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u64 { if l.state[0].blas_at(id) is .Some(i) { l.state[0].blas_facts[i.to_u64()].address } else { 0 } })
+}
+
+fn State.blas_at(s: State, id: BlasId) -> Option<u32> { s.blases.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_blas(d: Device, id: BlasId) needs { bgpu_hal.Gpu } { d.drop_resource(.Blas, id.at) }
+
+fn free_blas(mut s: State, g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.blases.is_valid(i)
+    let b = s.blases.remove(i, Blas {})
+    if !was_valid { return }
+    g.hal.destroy_acceleration_structure(b.raw)
+    if b.size_buffer is .Some(x) { g.hal.destroy_buffer(x) }
+}
+
+/// Lets go of many at once.
+fn release_blases(mut s: State, mut g: Gear, all: [u32]) needs { bgpu_hal.Gpu } {
+    for i in all {
+        if !s.blases.let_go(i) { continue }
+        if s.clock.is_awaited(s.blases.slots[i.to_u64()].dropped_at) {
+            retire(mut s, mut g, .Blas, i)
+            continue
+        }
+        // The usual case, without going through the kinds of resources.
+        if s.trace.is_on { s.trace_gone(.Blas, i) }
+        free_blas(mut s, g, i)
+    }
+}

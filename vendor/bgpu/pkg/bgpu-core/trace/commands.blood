@@ -1,0 +1,411 @@
+/// What traces say of commands: the tape of an encoder, as wgpu would write it down.
+namespace bgpu_core
+
+/// The commands of a tape, each on lines that begin where they do in a `Submit`. It is empty if there are no commands.
+@cold
+fn State.trace_tape(s: State, t: EncoderTape) -> str {
+    let r = Ron { depth: 1 }
+    let text: u64 = 0
+    for c in t.commands { r.command(s, t, c, mut text) }
+    r.text
+}
+
+/// The same for a tape that could not be made into a command buffer because of `e`: the commands before the first one that wgpu
+/// would not have taken down, as it names what is not valid or is a pass with a mistake in it. `None` if the mistake is about
+/// the encoder, or if the device is lost.
+@cold
+fn State.trace_failed_tape(s: State, g: Gear, t: EncoderTape, e: CommandEncoderError) -> Option<str> {
+    if e is .State(_) | .Device(.Lost) || !s.trace.is_on { return .None }
+    let r = Ron { depth: 1 }
+    let text: u64 = 0
+    let clock: u64 = 0
+    for c in t.commands {
+        if c is .Clock(now) { clock = now }
+        let is_good_pass = match c {
+            .Compute(i) => t.compute_passes[i.to_u64()].error is .None,
+            .Render(i) => t.render_passes[i.to_u64()].error is .None,
+            .Rays(i) => t.ray_passes[i.to_u64()].error is .None,
+            _ => true,
+        }
+        if !is_good_pass || (try check_names(s, g, t, c, clock)) is .Err { break }
+        r.command(s, t, c, mut text)
+    }
+    .Some(r.text)
+}
+
+/// That a command buffer is submitted as part of `index`.
+@cold
+fn State.trace_submit(mut s: State, index: u64, commands: str) needs { bgpu_hal.Gpu } {
+    if commands.is_empty() {
+        s.trace.write("Submit($index, []),\n")
+        return
+    }
+    s.trace.write("Submit($index, [\n")
+    s.trace.write(commands)
+    s.trace.write("]),\n")
+}
+
+/// That the work of a command buffer was taken to be submitted, or what the submission failed of.
+@cold
+fn State.trace_taken(mut s: State, commands: str, failed: Option<QueueSubmitError>) needs { bgpu_hal.Gpu } {
+    let index = s.active_submission
+    let .Some(e) = failed else {
+        s.trace_submit(index, commands)
+        return
+    }
+    s.trace_failure(if e is .CommandEncoder(_) { .None } else { .Some(commands.clone()) }, .Some(index), e.text())
+}
+
+/// Takes the text that [[State.trace_tape]] made for a command buffer.
+@cold
+fn State.traced_commands(mut s: State, id: CommandBufferId) -> str {
+    let .Some(i) = s.command_buffers.find(id.at, s.facts.tag, s.clock.now) else { return "" }
+    std.mem.take(mut s.command_buffers.items[i.to_u64()].trace)
+}
+
+/// That commands came to nothing, when they were submitted as part of `index` or before that. `None` stands for those that
+/// were told already.
+@cold
+fn State.trace_failure(mut s: State, commands: Option<str>, index: Option<u64>, why: str) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("FailedCommands(")
+    if commands is .Some(all) {
+        if all.is_empty() {
+            r.line("commands: Some([])")
+        } else {
+            r.open("commands: Some([")
+            for l in all.lines() { if !l.is_empty() { r.text.push("    $l\n") } }
+            r.close("])")
+        }
+    } else { r.line("commands: None") }
+    r.line("failed_at_submit: ${ron_some(index)}")
+    r.line("error: ${ron_str(why)}")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+fn Tape.id(t: Tape, n: Name) -> str { trace_id(t.ref_of(n, 0)) }
+
+priv fn Ron.command(mut r: Ron, s: State, t: EncoderTape, c: Command, mut text: u64) {
+    let m = t.more
+    match c {
+        .Clock(_) => (),
+        .CopyBuffers { src, dst, src_offset, dst_offset, size } => {
+            r.open("CopyBufferToBuffer(")
+            r.line("src: ${m.id(src)}")
+            r.line("src_offset: $src_offset")
+            r.line("dst: ${m.id(dst)}")
+            r.line("dst_offset: $dst_offset")
+            r.line("size: ${ron_some(size)}")
+            r.close(")")
+        }
+        .CopyBufferToTexture(i) => r.texture_copy(m, "CopyBufferToTexture", t.copies[i.to_u64()]),
+        .CopyTextureToBuffer(i) => r.texture_copy(m, "CopyTextureToBuffer", t.copies[i.to_u64()]),
+        .CopyTextures(i) => r.texture_copy(m, "CopyTextureToTexture", t.copies[i.to_u64()]),
+        .ClearBuffer { buffer, offset, size } => {
+            r.open("ClearBuffer(")
+            r.line("dst: ${m.id(buffer)}")
+            r.line("offset: $offset")
+            r.line("size: ${ron_some(size)}")
+            r.close(")")
+        }
+        .ClearTexture(i) => {
+            let (texture, range) = t.clears[i.to_u64()]
+            r.open("ClearTexture(")
+            r.line("dst: ${m.id(texture)}")
+            r.range("subresource_range", range)
+            r.close(")")
+        }
+        .WriteTimestamp { set, index } => r.query("WriteTimestamp", m.id(set), index),
+        .ResolveQueries { set, first, count, buffer, offset } => {
+            r.open("ResolveQuerySet(")
+            r.line("query_set: ${m.id(set)}")
+            r.line("start_query: $first")
+            r.line("query_count: $count")
+            r.line("destination: ${m.id(buffer)}")
+            r.line("destination_offset: $offset")
+            r.close(")")
+        }
+        .PushGroup(n) => {
+            r.line("PushDebugGroup(${ron_str(m.label(text, n))})")
+            text += n.to_u64()
+        }
+        .PopGroup => r.line("PopDebugGroup"),
+        .Marker(n) => {
+            r.line("InsertDebugMarker(${ron_str(m.label(text, n))})")
+            text += n.to_u64()
+        }
+        .Transition { buffers, textures } => r.transition(m, buffers, textures),
+        .Compute(i) => r.compute_pass(t.compute_passes[i.to_u64()]),
+        .Render(i) => r.render_pass(s, t.render_passes[i.to_u64()]),
+        .Rays(i) => r.ray_pass(t.ray_passes[i.to_u64()]),
+        .Build(i) => if !t.rays.builds[i.to_u64()].is_native { r.build(m, t.rays, t.rays.builds[i.to_u64()]) },
+    }
+}
+
+priv fn Ron.texture_copy(mut r: Ron, m: Tape, name: str, c: TextureCopyCommand) {
+    r.open("$name(")
+    if c.src is .Some(p) { r.texture_place("src", m.ref_of(p.texture, 0), p.mip, p.origin, p.aspect) }
+    if c.src is .None || c.dst is .None {
+        r.open(if c.src is .None { "src: (" } else { "dst: (" })
+        r.line("buffer: ${m.id(c.buffer)}")
+        r.buffer_layout(c.layout)
+        r.close(")")
+    }
+    if c.dst is .Some(p) { r.texture_place("dst", m.ref_of(p.texture, 0), p.mip, p.origin, p.aspect) }
+    r.extent(c.size)
+    r.close(")")
+}
+
+fn Ron.query(mut r: Ron, name: str, set: str, index: u32) {
+    r.open("$name(")
+    r.line("query_set: $set")
+    r.line("query_index: $index")
+    r.close(")")
+}
+
+fn Ron.transition(mut r: Ron, m: Tape, buffers: Span, textures: Span) {
+    r.open("TransitionResources(")
+    if r.open_list("buffer_transitions: ", buffers.count.to_u64()) {
+        for i in buffers.first..buffers.end() {
+            let b = m.buffer_states[i.to_u64()]
+            r.open("(")
+            r.line("buffer: ${m.id(b.buffer)}")
+            r.line("state: \"${bgpu_types.BufferUses.text(b.state)}\"")
+            r.close(")")
+        }
+        r.close("]")
+    }
+    if r.open_list("texture_transitions: ", textures.count.to_u64()) {
+        for i in textures.first..textures.end() {
+            let t = m.texture_states[i.to_u64()]
+            r.open("(")
+            r.line("texture: ${m.id(t.texture)}")
+            if t.selector is .Some(x) {
+                r.open("selector: Some((")
+                r.span("mips", x.mips)
+                r.span("layers", x.layers)
+                r.close("))")
+            } else { r.line("selector: None") }
+            r.line("state: \"${bgpu_types.TextureUses.text(t.state)}\"")
+            r.close(")")
+        }
+        r.close("]")
+    }
+    r.close(")")
+}
+
+priv fn Ron.span(mut r: Ron, name: str, x: bgpu_types.MipRange) {
+    r.open("$name: (")
+    r.line("start: ${x.start}")
+    r.line("end: ${x.end}")
+    r.close(")")
+}
+
+fn Ron.set_group(mut r: Ron, index: u32, offsets: u32, group: str) {
+    r.open("SetBindGroup(")
+    r.line("index: $index")
+    r.line("num_dynamic_offsets: $offsets")
+    r.line("bind_group: $group")
+    r.close(")")
+}
+
+fn Ron.set_immediates(mut r: Ron, offset: u32, words: [u32]) {
+    r.open("SetImmediate(")
+    r.line("offset: $offset")
+    r.numbers("data", words)
+    r.close(")")
+}
+
+/// `PushDebugGroup` and `InsertDebugMarker` in a pass, whose labels are in one list.
+fn Ron.named_text(mut r: Ron, name: str, length: u32) {
+    r.open("$name(")
+    r.line("color: 0")
+    r.line("len: $length")
+    r.close(")")
+}
+
+/// What ends the commands of any pass.
+fn Ron.end_pass(mut r: Ron, offsets: [u32], text: str) {
+    r.numbers("dynamic_offsets", offsets)
+    r.bytes("string_data", text)
+}
+
+fn Ron.timestamps(mut r: Ron, m: Tape, t: Option<NamedTimestamps>) {
+    let .Some(x) = t else {
+        r.line("timestamp_writes: None")
+        return
+    }
+    r.open("timestamp_writes: Some((")
+    r.line("query_set: ${m.id(x.set)}")
+    r.line("beginning_of_pass_write_index: ${ron_some(x.begin)}")
+    r.line("end_of_pass_write_index: ${ron_some(x.end)}")
+    r.close("))")
+}
+
+/// The start of a pass, down to its commands. The answer is whether there are any.
+fn Ron.open_pass(mut r: Ron, name: str, label: str, commands: u64) -> bool {
+    r.open("$name(")
+    r.open("pass: (")
+    r.line("label: ${ron_label(label)}")
+    r.open_list("commands: ", commands)
+}
+
+priv fn Ron.compute_pass(mut r: Ron, p: ComputeRun) {
+    let t = p.tape
+    let m = t.more
+    let count: u64 = 0
+    for c in t.commands { if !(c is .Clock(_)) { count += 1 } }
+    let words: u64 = 0
+    if r.open_pass("RunComputePass", p.label, count) {
+        for c in t.commands {
+            match c {
+                .Clock(_) => (),
+                .SetPipeline(n) => r.line("SetPipeline(${m.id(n)})"),
+                .SetGroup { index, offsets, group } => r.set_group(index, offsets, "Some(${m.id(group)})"),
+                .ClearGroup { index, offsets } => r.set_group(index, offsets, "None"),
+                .SetImmediates { offset, words: n } => {
+                    r.set_immediates(offset, t.words.view_of()[words..words + n.to_u64()])
+                    words += n.to_u64()
+                }
+                .Dispatch { x, y, z } => r.line("DispatchWorkgroups(($x, $y, $z))"),
+                .DispatchIndirect { buffer, offset } => {
+                    r.open("DispatchWorkgroupsIndirect(")
+                    r.line("buffer: ${m.id(buffer)}")
+                    r.line("offset: $offset")
+                    r.close(")")
+                }
+                .PushGroup(n) => r.named_text("PushDebugGroup", n),
+                .PopGroup => r.line("PopDebugGroup"),
+                .Marker(n) => r.named_text("InsertDebugMarker", n),
+                .WriteTimestamp { set, index } => r.query("WriteTimestamp", m.id(set), index),
+                .BeginStatistics { set, index } => r.query("BeginPipelineStatisticsQuery", m.id(set), index),
+                .EndStatistics => r.line("EndPipelineStatisticsQuery"),
+                .Transition { buffers, textures } => r.transition(m, buffers, textures),
+            }
+        }
+        r.close("]")
+    }
+    r.end_pass(t.offsets, m.text)
+    r.close(")")
+    r.timestamps(m, p.timestamps)
+    r.close(")")
+}
+
+priv fn Ron.ray_pass(mut r: Ron, p: RayRun) {
+    let t = p.tape
+    let m = t.more
+    let count: u64 = 0
+    for c in t.commands { if !(c is .Clock(_)) { count += 1 } }
+    let words: u64 = 0
+    if r.open_pass("RunRayTracingPass", p.label, count) {
+        for c in t.commands {
+            match c {
+                .Clock(_) => (),
+                .SetPipeline(n) => r.line("SetPipeline(${m.id(n)})"),
+                .SetGroup { index, offsets, group } => r.set_group(index, offsets, "Some(${m.id(group)})"),
+                .ClearGroup { index, offsets } => r.set_group(index, offsets, "None"),
+                .SetImmediates { offset, words: n } => {
+                    r.set_immediates(offset, t.words.view_of()[words..words + n.to_u64()])
+                    words += n.to_u64()
+                }
+                .Trace { x, y, z } => r.line("TraceRays(($x, $y, $z))"),
+                .TraceIndirect { buffer, offset } => {
+                    r.open("TraceRaysIndirect(")
+                    r.line("buffer: ${m.id(buffer)}")
+                    r.line("offset: $offset")
+                    r.close(")")
+                }
+                .PushGroup(n) => r.named_text("PushDebugGroup", n),
+                .PopGroup => r.line("PopDebugGroup"),
+                .Marker(n) => r.named_text("InsertDebugMarker", n),
+            }
+        }
+        r.close("]")
+    }
+    r.end_pass(t.offsets, m.text)
+    r.close(")")
+    r.close(")")
+}
+
+priv fn Ron.build(mut r: Ron, m: Tape, t: BuildTape, b: BuildRecord) {
+    r.open("BuildAccelerationStructures(")
+    if r.open_list("blas: ", b.blases.count.to_u64()) {
+        for i in b.blases.first..b.blases.end() {
+            let x = t.blases[i.to_u64()]
+            r.open("(")
+            r.line("blas: ${m.id(x.blas)}")
+            let kind = if x.has_boxes { "AabbGeometries" } else { "TriangleGeometries" }
+            if x.parts.count == 0 {
+                r.line("geometries: $kind([])")
+            } else {
+                r.open("geometries: $kind([")
+                for k in x.parts.first..x.parts.end() { if x.has_boxes { r.boxes(m, t.boxes[k.to_u64()]) } else { r.triangles(m, t.triangles[k.to_u64()]) } }
+                r.close("])")
+            }
+            r.close(")")
+        }
+        r.close("]")
+    }
+    if r.open_list("tlas: ", b.tlases.count.to_u64()) {
+        for i in b.tlases.first..b.tlases.end() { r.tlas_package(m, t, t.tlases[i.to_u64()]) }
+        r.close("]")
+    }
+    r.close(")")
+}
+
+priv fn option_name(m: Tape, n: Option<Name>) -> str { if n is .Some(x) { "Some(${m.id(x)})" } else { "None" } }
+
+priv fn Ron.triangles(mut r: Ron, m: Tape, g: TriangleRecord) {
+    r.open("(")
+    r.open("size: (")
+    r.triangles_size(g.size)
+    r.close(")")
+    r.line("vertex_buffer: ${m.id(g.vertices)}")
+    r.line("index_buffer: ${option_name(m, g.indices)}")
+    r.line("transform_buffer: ${option_name(m, g.transform)}")
+    r.line("first_vertex: ${g.first_vertex}")
+    r.line("vertex_stride: ${g.stride}")
+    r.line("first_index: ${ron_some(g.first_index)}")
+    r.line("transform_buffer_offset: ${ron_some(g.transform_offset)}")
+    r.close(")")
+}
+
+priv fn Ron.boxes(mut r: Ron, m: Tape, g: BoxRecord) {
+    r.open("(")
+    r.open("size: (")
+    r.boxes_size(g.size)
+    r.close(")")
+    r.line("stride: ${g.stride}")
+    r.line("aabb_buffer: ${m.id(g.boxes)}")
+    r.line("primitive_offset: ${g.offset}")
+    r.close(")")
+}
+
+/// The tape only has the instances that there are, with the place of each. Those that were left out come back here.
+priv fn Ron.tlas_package(mut r: Ron, m: Tape, t: BuildTape, x: TlasRecord) {
+    r.open("(")
+    r.line("tlas: ${m.id(x.tlas)}")
+    if r.open_list("instances: ", x.count.to_u64()) {
+        let k = x.instances.first
+        for at in 0..x.count {
+            if k >= x.instances.end() || t.instances[k.to_u64()].at != at {
+                r.line("None")
+                continue
+            }
+            let i = t.instances[k.to_u64()]
+            k += 1
+            r.open("Some((")
+            r.line("blas: ${m.id(i.blas)}")
+            r.line("transform: ${ron_floats(i.transform)}")
+            r.line("custom_data: ${i.custom_data}")
+            r.line("mask: ${i.mask}")
+            r.line("intersection_index: ${i.index}")
+            r.line("flags: \"${bgpu_types.AccelerationStructureInstanceFlags.text(i.flags)}\"")
+            r.close("))")
+        }
+        r.close("]")
+    }
+    r.line("lowest_unmodified: 0")
+    r.close(")")
+}

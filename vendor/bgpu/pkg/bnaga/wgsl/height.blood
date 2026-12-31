@@ -1,0 +1,97 @@
+/// How high the tree of a module may be. Every step after the parser goes down it by recursion, so its height
+/// decides how much stack they take.
+///
+/// The parser's own limit is not enough: it reads `a + b + c`, `a.b.c` and `else if` in loops, but each link
+/// puts all that came before it, or all that comes after, one level deeper.
+namespace bnaga.wgsl
+
+/// How many levels a function's body or an expression may have. The hungriest step takes less than 5 KiB of stack for
+/// each, or 8 KiB without optimization, and a thread usually has 8 MiB.
+priv const MAX_HEIGHT: u32 = 1024
+
+/// Fails if a statement or an expression of `a` is too high.
+priv fn check_height(a: Ast) fails { Error } {
+    // A tree cannot be higher than it has nodes, and most shaders are small.
+    if a.exprs.len() + a.stmts.len() <= MAX_HEIGHT.to_u64() { return }
+    // Both arenas hold what a node is made of before the node, so one pass over each is enough.
+    let exprs = Vec.with_capacity<u32>(a.exprs.len())
+    for i in 0..a.exprs.len() {
+        let below = match a.exprs[i] {
+            .Bool(_) | .Number(_) | .Text(_) => 0
+            .Name(n) => name_height(a, exprs, n)
+            .Unary { expr, .. } => height(exprs, expr)
+            .AddrOf(x) | .Deref(x) => height(exprs, x)
+            .Binary { left, right, .. } => std.num.max(height(exprs, left), height(exprs, right))
+            .Call { callee, args } => std.num.max(name_height(a, exprs, callee), run_height(a, exprs, args))
+            .Index { base, index } => std.num.max(height(exprs, base), height(exprs, index))
+            .Member { base, .. } => height(exprs, base)
+        }
+        if below >= MAX_HEIGHT { fail too_high(a.expr_spans[i]) }
+        exprs.push(below + 1)
+    }
+    let stmts = Vec.with_capacity<u32>(a.stmts.len())
+    for s in a.stmts {
+        let below = stmt_height(a, exprs, stmts, s.kind)
+        if below >= MAX_HEIGHT { fail too_high(s.span) }
+        stmts.push(below + 1)
+    }
+}
+
+@inline
+priv fn height(exprs: Vec<u32>, e: ExprId) -> u32 { exprs[e.ix.to_u64()] }
+
+priv fn optional_height(exprs: Vec<u32>, e: Option<ExprId>) -> u32 { if e is .Some(x) { height(exprs, x) } else { 0 } }
+
+/// The height of the highest of the nodes that `run` lists.
+priv fn run_height(a: Ast, heights: Vec<u32>, run: bnaga.Run) -> u32 {
+    let most = 0u32
+    for i in 0..run.len { most = std.num.max(most, heights[a.item(run, i).to_u64()]) }
+    most
+}
+
+priv fn name_height(a: Ast, exprs: Vec<u32>, n: NameId) -> u32 { run_height(a, exprs, a.names[n.ix.to_u64()].args) }
+
+/// The height of what a statement is made of.
+priv fn stmt_height(a: Ast, exprs: Vec<u32>, stmts: Vec<u32>, s: StmtKind) -> u32 {
+    match s {
+        .Local(id) => {
+            let l = a.locals[id.ix.to_u64()]
+            let ty = if l.ty is .Some(n) { name_height(a, exprs, n) } else { 0 }
+            std.num.max(ty, optional_height(exprs, l.init))
+        }
+        .Block(run) => run_height(a, stmts, run)
+        .If { condition, accept, reject } => {
+            std.num.max(height(exprs, condition), std.num.max(run_height(a, stmts, accept), run_height(a, stmts, reject)))
+        }
+        .Switch { selector, cases } => {
+            let most = height(exprs, selector)
+            for i in 0..cases.len {
+                let c = a.cases[a.item(cases, i).to_u64()]
+                most = std.num.max(most, std.num.max(optional_height(exprs, c.value), run_height(a, stmts, c.body)))
+            }
+            most
+        }
+        .Loop { body, continuing, break_if } => {
+            std.num.max(optional_height(exprs, break_if), std.num.max(run_height(a, stmts, body), run_height(a, stmts, continuing)))
+        }
+        .While { condition, body, .. } => std.num.max(height(exprs, condition), run_height(a, stmts, body))
+        .For { init, condition, update, body, .. } => {
+            let most = std.num.max(optional_height(exprs, condition), run_height(a, stmts, body))
+            if init is .Some(x) { most = std.num.max(most, stmts[x.ix.to_u64()]) }
+            if update is .Some(x) { most = std.num.max(most, stmts[x.ix.to_u64()]) }
+            most
+        }
+        .Return(value) => optional_height(exprs, value)
+        .Call { callee, args } => std.num.max(name_height(a, exprs, callee), run_height(a, exprs, args))
+        .Assign { target, value, .. } => std.num.max(height(exprs, target), height(exprs, value))
+        .Increment(e) | .Decrement(e) | .Phony(e) | .ConstAssert(e) => height(exprs, e)
+        .Break | .Continue | .Discard => 0
+    }
+}
+
+@cold
+priv fn too_high(at: bnaga.Span) -> Error {
+    let e = error_at(at, "the code is nested too deeply", "more than $MAX_HEIGHT levels")
+    e.notes.push("Each link of a chain such as `a + b + c`, `a.b.c` or `if … else if …` counts as one level")
+    e
+}

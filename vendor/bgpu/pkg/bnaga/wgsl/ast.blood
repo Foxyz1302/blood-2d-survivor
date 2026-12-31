@@ -1,0 +1,296 @@
+/// WGSL syntax trees. Every node is a small record in one of [[Ast]]'s arenas, and nodes
+/// refer to each other by index.
+namespace bnaga.wgsl
+
+@derive(Copy, Eq, Show) pub struct ExprId { pub ix: u32 }
+@derive(Copy, Eq, Show) pub struct NameId { pub ix: u32 }
+@derive(Copy, Eq, Show) pub struct StmtId { pub ix: u32 }
+@derive(Copy, Eq, Show) pub struct LocalId { pub ix: u32 }
+
+/// A word where it is written.
+@derive(Copy, Eq, Show)
+pub struct Word {
+    pub sym: u32
+    pub span: bnaga.Span
+}
+
+/// A use of a declared name, perhaps with template arguments: `x`, `f32`, `array<vec3<f32>, 4>`.
+@derive(Copy)
+pub struct Name {
+    pub word: Word
+    /// The local it means. `None` is a module-scope or predeclared name, resolved once the whole
+    /// module is known.
+    pub local: Option<LocalId>
+    /// Template arguments: expression indices in [[Ast]]`.lists`.
+    pub args: bnaga.Run
+    pub args_span: bnaga.Span
+}
+
+@derive(Copy)
+pub enum Expr {
+    Bool(bool)
+    /// An index into [[Ast]]`.numbers`.
+    Number(u32)
+    Text(bnaga.Span)
+    Name(NameId)
+    Unary { op: bnaga.UnaryOp, expr: ExprId }
+    AddrOf(ExprId)
+    Deref(ExprId)
+    Binary { op: bnaga.BinaryOp, left: ExprId, right: ExprId }
+    /// A function call or a value constructor; only resolution can tell. `args` lie in `lists`.
+    Call { callee: NameId, args: bnaga.Run }
+    Index { base: ExprId, index: ExprId }
+    Member { base: ExprId, field: Word }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LocalKind { Param, Var, Let, Const }
+
+/// A parameter or a function-scope declaration.
+@derive(Copy)
+pub struct Local {
+    pub kind: LocalKind
+    pub name: Word
+    pub ty: Option<NameId>
+    pub init: Option<ExprId>
+}
+
+/// A block is the [[Run]] of its statements' indices in `lists`.
+@derive(Copy)
+pub enum StmtKind {
+    Local(LocalId)
+    Block(bnaga.Run)
+    /// An `else if` is a `reject` holding one `If`.
+    If { condition: ExprId, accept: bnaga.Run, reject: bnaga.Run }
+    /// `cases` holds indices into [[Ast]]`.cases`, in `lists`.
+    Switch { selector: ExprId, cases: bnaga.Run }
+    Loop { body: bnaga.Run, continuing: bnaga.Run, break_if: Option<ExprId> }
+    /// `head` is naga's span for the condition: all that comes after `while`, or in a `for` after the
+    /// first semicolon, spaces included. `block` is the body with its braces.
+    While { condition: ExprId, head: bnaga.Span, body: bnaga.Run, block: bnaga.Span }
+    For {
+        init: Option<StmtId>
+        condition: Option<ExprId>
+        head: bnaga.Span
+        update: Option<StmtId>
+        body: bnaga.Run
+        block: bnaga.Span
+    }
+    Break
+    Continue
+    Return(Option<ExprId>)
+    Discard
+    Call { callee: NameId, args: bnaga.Run }
+    Assign { target: ExprId, op: Option<bnaga.BinaryOp>, value: ExprId }
+    Increment(ExprId)
+    Decrement(ExprId)
+    /// `_ = value;`
+    Phony(ExprId)
+    ConstAssert(ExprId)
+}
+
+@derive(Copy)
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: bnaga.Span
+}
+
+@derive(Copy)
+pub struct Case {
+    /// `None` is `default`.
+    pub value: Option<ExprId>
+    pub body: bnaga.Run
+    /// Whether the next case shares its body: `case 1, 2` is two cases.
+    pub fall_through: bool
+}
+
+/// How a parameter, result or member meets the pipeline.
+@derive(Copy)
+pub enum Binding {
+    BuiltIn(bnaga.BuiltIn)
+    Location {
+        location: ExprId
+        interpolation: Option<bnaga.Interpolation>
+        sampling: Option<bnaga.Sampling>
+        blend_src: Option<ExprId>
+        per_primitive: bool
+    }
+}
+
+@derive(Copy)
+pub struct Param {
+    pub local: LocalId
+    pub binding: Option<Binding>
+}
+
+@derive(Copy)
+pub struct FnResult {
+    pub ty: NameId
+    pub binding: Option<Binding>
+    pub must_use: bool
+}
+
+@derive(Copy)
+pub struct WorkgroupSize {
+    pub x: ExprId
+    pub y: Option<ExprId>
+    pub z: Option<ExprId>
+}
+
+pub struct EntryPoint {
+    pub stage: bnaga.ShaderStage
+    pub early_depth_test: Option<bnaga.EarlyDepthTest>
+    pub workgroup_size: Option<WorkgroupSize>
+    pub mesh_output: Option<Word>
+    pub task_payload: Option<Word>
+    pub incoming_payload: Option<Word>
+}
+
+pub struct Function {
+    pub name: Word
+    /// In [[Ast]]`.params`.
+    pub params: bnaga.Run
+    pub result: Option<FnResult>
+    pub body: bnaga.Run
+    pub entry: Option<EntryPoint>
+    /// The innermost diagnostic filter in force: an index into [[Ast]]`.filters`.
+    pub filter: Option<u32>
+}
+
+@derive(Copy)
+pub struct Global {
+    pub name: Word
+    /// The address space and access mode, as expression indices in `lists`.
+    pub space: bnaga.Run
+    pub group: Option<ExprId>
+    pub binding: Option<ExprId>
+    pub ty: Option<NameId>
+    pub init: Option<ExprId>
+    pub coherent: bool
+    pub volatile: bool
+}
+
+@derive(Copy)
+pub struct Const {
+    pub name: Word
+    pub ty: Option<NameId>
+    pub init: ExprId
+}
+
+@derive(Copy)
+pub struct Override {
+    pub name: Word
+    pub id: Option<ExprId>
+    pub ty: Option<NameId>
+    pub init: Option<ExprId>
+}
+
+pub struct Member {
+    pub name: Word
+    pub ty: NameId
+    pub binding: Option<Binding>
+    pub align: Option<ExprId>
+    pub size: Option<ExprId>
+    /// Doc comments, in [[Ast]]`.docs`.
+    pub docs: bnaga.Run
+}
+
+@derive(Copy)
+pub struct Struct {
+    pub name: Word
+    /// In [[Ast]]`.members`.
+    pub members: bnaga.Run
+}
+
+@derive(Copy)
+pub struct Alias {
+    pub name: Word
+    pub ty: NameId
+}
+
+/// Each payload is an index into the arena of that kind.
+@derive(Copy)
+pub enum DeclKind {
+    Fn(u32)
+    Var(u32)
+    Const(u32)
+    Override(u32)
+    Struct(u32)
+    Alias(u32)
+    ConstAssert(ExprId)
+}
+
+/// A module-scope declaration.
+@derive(Copy)
+pub struct Decl {
+    pub kind: DeclKind
+    pub span: bnaga.Span
+    /// The non-local names it uses, each once, in [[Ast]]`.deps`.
+    pub deps: bnaga.Run
+    pub docs: bnaga.Run
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterRule {
+    DerivativeUniformity
+    /// A rule WGSL does not define, by symbol.
+    Unknown(u32)
+    /// `owner.rule`, by symbol.
+    User { owner: u32, rule: u32 }
+}
+
+/// One `diagnostic(severity, rule)`, linked to the filter around it.
+@derive(Copy)
+pub struct Filter {
+    pub severity: bnaga.Severity
+    pub rule: FilterRule
+    pub parent: Option<u32>
+    pub span: bnaga.Span
+}
+
+/// A parsed module.
+pub struct Ast {
+    pub src: str
+    pub symbols: Symbols
+    pub numbers: Vec<Number>
+    pub extensions: Extensions = Extensions {}
+    pub exprs: Vec<Expr> = []
+    /// Parallel to `exprs`.
+    pub expr_spans: Vec<bnaga.Span> = []
+    pub names: Vec<Name> = []
+    pub stmts: Vec<Stmt> = []
+    pub cases: Vec<Case> = []
+    pub locals: Vec<Local> = []
+    /// Indices of whatever arena the [[Run]]'s owner says.
+    pub lists: Vec<u32> = []
+    pub decls: Vec<Decl> = []
+    pub functions: Vec<Function> = []
+    pub params: Vec<Param> = []
+    pub globals: Vec<Global> = []
+    pub consts: Vec<Const> = []
+    pub overrides: Vec<Override> = []
+    pub structs: Vec<Struct> = []
+    pub members: Vec<Member> = []
+    pub aliases: Vec<Alias> = []
+    pub deps: Vec<Word> = []
+    pub filters: Vec<Filter> = []
+    /// The innermost module-scope diagnostic filter.
+    pub filter: Option<u32> = .None
+    pub docs: Vec<bnaga.Span> = []
+    /// The module's own doc comments, in `docs`.
+    pub module_docs: bnaga.Run = bnaga.Run {}
+    /// Problems that do not stop the parse.
+    pub warnings: Vec<Error> = []
+}
+
+/// The text of `s`.
+pub fn Ast.text(a: Ast, s: bnaga.Span) -> view str { a.src[s.start.to_u64()..s.end.to_u64()] }
+
+/// Item `i` of `run` in `lists`.
+pub fn Ast.item(a: Ast, run: bnaga.Run, i: u32) -> u32 { a.lists[(run.start + i).to_u64()] }
+
+/// The word `sym` stands for.
+pub fn Ast.symbol(a: Ast, sym: u32) -> str {
+    if is_reserved(sym) { return RESERVED[sym.to_u64()].clone() }
+    a.text(a.symbols.first[sym.to_u64()]).to_owned()
+}

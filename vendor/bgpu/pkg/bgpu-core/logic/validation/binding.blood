@@ -1,0 +1,136 @@
+/// Whether the entry of a layout is what a shader needs, and what entry it would need.
+namespace bgpu_core
+
+priv const LOAD_STORE: u32 = bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE
+
+priv fn ResourceType.name(t: ResourceType) -> BindingTypeName {
+    match t {
+        .Buffer { .. } => .Buffer,
+        .Texture { class, .. } => if class is .External { .ExternalTexture } else { .Texture },
+        .Sampler { .. } => .Sampler,
+        .AccelerationStructure { .. } => .AccelerationStructure,
+    }
+}
+
+priv fn binding_type_name(t: bgpu_types.BindingType) -> BindingTypeName {
+    match t {
+        .Buffer { .. } => .Buffer,
+        .Texture { .. } | .StorageTexture { .. } => .Texture,
+        .Sampler(_) => .Sampler,
+        .AccelerationStructure { .. } => .AccelerationStructure,
+        .ExternalTexture => .ExternalTexture,
+    }
+}
+
+/// Requires `entry` to give the shader what `r` is.
+pub fn ShaderResource.check_binding_use(r: ShaderResource, entry: bgpu_types.BindGroupLayoutEntry) fails { BindingError } {
+    let wrong = BindingError.WrongType { binding: binding_type_name(entry.ty), shader: r.ty.name() }
+    match r.ty {
+        .Buffer { minimum_binding_size } => {
+            let .Buffer { ty, min_binding_size, .. } = entry.ty else { fail wrong }
+            let space: bnaga.AddressSpace = match ty {
+                .Uniform => .Uniform,
+                .Storage { read_only } => .Storage { access: if read_only { bnaga.ACCESS_LOAD } else { LOAD_STORE } },
+            }
+            if r.space != space { fail .WrongAddressSpace { binding: space, shader: r.space } }
+            if min_binding_size is .Some(n) && n < minimum_binding_size { fail .WrongBufferSize { buffer_size: minimum_binding_size, min_binding_size: n } }
+        }
+        .Sampler { comparison } => {
+            let .Sampler(kind) = entry.ty else { fail wrong }
+            if (kind is .Comparison) != comparison { fail .WrongSamplerComparison }
+        }
+        .Texture { dim, arrayed, class } => {
+            let view: bgpu_types.TextureViewDimension = match entry.ty {
+                .Texture { view_dimension, .. } => view_dimension,
+                .StorageTexture { view_dimension, .. } => view_dimension,
+                .ExternalTexture => .D2,
+                _ => fail .WrongTextureViewDimension { dim, is_array: false, binding: entry.ty },
+            }
+            if view_dimension_of(dim, arrayed) != Option<bgpu_types.TextureViewDimension>.Some(view) {
+                fail .WrongTextureViewDimension { dim, is_array: arrayed, binding: entry.ty }
+            }
+            check_texture_class(class, entry.ty)?
+        }
+        .AccelerationStructure { vertex_return } => {
+            let .AccelerationStructure { vertex_return: given } = entry.ty else { fail wrong }
+            if given != vertex_return { fail wrong }
+        }
+    }
+}
+
+priv fn view_dimension_of(dim: bnaga.ImageDimension, arrayed: bool) -> Option<bgpu_types.TextureViewDimension> {
+    match (dim, arrayed) {
+        (.D1, false) => .Some(.D1),
+        (.D2, false) => .Some(.D2),
+        (.D2, true) => .Some(.D2Array),
+        (.D3, false) => .Some(.D3),
+        (.Cube, false) => .Some(.Cube),
+        (.Cube, true) => .Some(.CubeArray),
+        (.D1 | .D3, true) => .None,
+    }
+}
+
+/// `binding` is some kind of texture.
+priv fn check_texture_class(shader: bnaga.ImageClass, binding: bgpu_types.BindingType) fails { BindingError } {
+    let class: bnaga.ImageClass = match binding {
+        .Texture { sample_type, multisampled: multi, .. } => match sample_type {
+            .Float { .. } => .Sampled { kind: .Float, multi },
+            .Sint => .Sampled { kind: .Sint, multi },
+            .Uint => .Sampled { kind: .Uint, multi },
+            .Depth => .Depth { multi },
+        },
+        .StorageTexture { access, format, .. } => {
+            let .Some(f) = storage_format(format) else { fail .BadStorageFormat(format) }
+            let bits = match access {
+                .ReadOnly => bnaga.ACCESS_LOAD,
+                .WriteOnly => bnaga.ACCESS_STORE,
+                .ReadWrite => LOAD_STORE,
+                .Atomic => bnaga.ACCESS_ATOMIC | LOAD_STORE,
+            }
+            // A shader that only writes may have more access than it needs. One that only reads may not.
+            if shader is .Storage { format: g, access: bnaga.ACCESS_STORE } && g == f && bits == LOAD_STORE { return }
+            .Storage { format: f, access: bits }
+        }
+        _ => .External,
+    }
+    if shader != class { fail .WrongTextureClass { binding: class, shader } }
+}
+
+/// The type of the entry the shader needs. `sampled` says that the entry point uses the texture with a sampler.
+pub fn ShaderResource.derive_binding_type(r: ShaderResource, sampled: bool) -> bgpu_types.BindingType fails { BindingError } {
+    match r.ty {
+        .Buffer { minimum_binding_size } => {
+            let ty: bgpu_types.BufferBindingType = match r.space {
+                .Uniform => .Uniform,
+                .Storage { access } => .Storage { read_only: access == bnaga.ACCESS_LOAD },
+                _ => fail .WrongBufferAddressSpace { space: r.space },
+            }
+            .Buffer { ty, has_dynamic_offset: false, min_binding_size: .Some(minimum_binding_size) }
+        }
+        .Sampler { comparison } => .Sampler(if comparison { .Comparison } else { .Filtering }),
+        .Texture { dim, arrayed, class } => {
+            // Textures of one and three dimensions have no arrays: naga sees to it.
+            let view_dimension = view_dimension_of(dim, arrayed) ?? (if dim is .D1 { bgpu_types.TextureViewDimension.D1 } else { bgpu_types.TextureViewDimension.D3 })
+            match class {
+                .Sampled { kind, multi } => {
+                    let sample_type: bgpu_types.TextureSampleType = match kind {
+                        .Sint => .Sint,
+                        .Uint => .Uint,
+                        _ => .Float { filterable: sampled },
+                    }
+                    .Texture { sample_type, view_dimension, multisampled: multi }
+                }
+                .Depth { multi } => .Texture { sample_type: .Depth, view_dimension, multisampled: multi },
+                .Storage { format, access } => {
+                    let how: bgpu_types.StorageTextureAccess = if access & bnaga.ACCESS_ATOMIC != 0 { .Atomic }
+                        else if access == bnaga.ACCESS_LOAD { .ReadOnly }
+                        else if access == bnaga.ACCESS_STORE { .WriteOnly }
+                        else { .ReadWrite }
+                    .StorageTexture { access: how, format: texture_format(format), view_dimension }
+                }
+                .External => .ExternalTexture,
+            }
+        }
+        .AccelerationStructure { vertex_return } => .AccelerationStructure { vertex_return },
+    }
+}

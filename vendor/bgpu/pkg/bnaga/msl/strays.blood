@@ -1,0 +1,77 @@
+/// Variables for pointers out of bounds.
+///
+/// Loads can give zero and stores can do nothing, but a function that takes a pointer must get one.
+/// When the pointer may be out of bounds, it gets that of a variable made for this.
+namespace bnaga.msl
+
+/// The types such variables need, in the order of [[StraySet]].
+///
+/// Like naga, this only looks at the statements of the outermost block. A call further in fails when
+/// it is written.
+priv fn stray_types(c: Ctx) -> Vec<bnaga.TypeId> {
+    let set = StraySet {}
+    if !(c.o.bounds_checks.index is .ReadZeroSkipWrite) { return [] }
+    let b = c.f.body
+    for k in b.root.start..b.root.start + b.root.len {
+        let .Call { function, arguments, .. } = b.stmts[b.lists[k.to_u64()].to_u64()] else { continue }
+        let callee = c.m.functions[function.ix.to_u64()]
+        for i in 0..arguments.len {
+            let .Pointer { base, .. } = c.m.types.inner(callee.arguments[i.to_u64()].ty) else { continue }
+            let at = bnaga.ExprId { ix: b.lists[(arguments.start + i).to_u64()] }
+            if next_check(mut at, c).is_some() { set.insert(base.ix) }
+        }
+    }
+    [bnaga.TypeId { ix: s - 1 } for s in set.slots if s != 0]
+}
+
+/// A set of ids that lists them in the order of Rust's `hashbrown::HashSet` with `FxHasher`, which is
+/// where naga keeps these types: the order of their slots. That is a matter of the ids and of the
+/// order they are added in, so it is the same on every machine with 16-byte groups, as x86-64 has.
+priv struct StraySet {
+    /// An id plus one, or 0.
+    slots: Vec<u32> = []
+    len: u64 = 0
+}
+
+/// The slot where `key`, an id plus one, goes: the first free one of the first group of 16 with any.
+@overflow(wrap)
+priv fn free_slot(slots: Vec<u32>, key: u32) -> u64 {
+    let mask = slots.len() - 1
+    let at = key.to_u64() * 0x517C_C1B7_2722_0A95 & mask
+    let stride: u64 = 0
+    loop {
+        for i in 0..std.num.min(slots.len(), 16) {
+            let k = (at + i) & mask
+            if slots[k] == 0 { return k }
+        }
+        stride += 16
+        at = (at + stride) & mask
+    }
+}
+
+priv fn StraySet.insert(mut s: StraySet, id: u32) {
+    // Up to 7/8 of the slots are used, or all but one of up to 8. The table grows before looking
+    // whether the id is new.
+    let n = s.slots.len()
+    if s.len == (if n <= 8 { std.num.max(n, 1) - 1 } else { n / 8 * 7 }) {
+        let bigger: Vec<u32> = Vec.filled(if n == 0 { 4 } else { n * 2 }, 0)
+        for key in s.slots { if key != 0 { bigger[free_slot(bigger, key)] = key } }
+        s.slots = bigger
+    }
+    if s.slots.contains(id + 1) { return }
+    s.slots[free_slot(s.slots, id + 1)] = id + 1
+    s.len += 1
+}
+
+priv fn listed(s: StraySet) -> Vec<u32> { [k - 1 for k in s.slots if k != 0] }
+
+test "types keep the order of naga's hash set" {
+    // What a Rust program with `hashbrown` 0.17 and `rustc-hash` 1.1 prints.
+    let set = StraySet {}
+    for id in [4u32, 0, 9, 4, 2] { set.insert(id) }
+    assert listed(set) == [4u32, 9, 0, 2]
+    for id in 0..20u32 { set.insert(id) }
+    assert listed(set) == [19u32, 16, 13, 10, 7, 4, 1, 18, 15, 12, 9, 6, 3, 0, 17, 14, 11, 8, 5, 2]
+    for i in 0..60u32 { set.insert(159 - i) }
+    assert listed(set).slice(0, 12) == [127u32, 121, 115, 109, 103, 158, 152, 18, 146, 12, 140, 6]
+}

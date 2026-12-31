@@ -1,0 +1,56 @@
+/// `bgpu_hal`: one interface over the graphics APIs, ported from wgpu-hal.
+///
+/// - The interface is portable: proper use gives equivalent results whatever the back end.
+/// - It checks next to nothing. What the caller must guarantee is written on each function, and getting it wrong is
+///   undefined behaviour in the driver. `bgpu-core` is what checks, tracks and keeps things alive.
+/// - Errors only cover what the caller cannot foresee: memory that runs out, a device that is lost.
+/// - The set of back ends is closed. Each operation matches once on the back end and calls it.
+/// - Resources are small values that copy. They do not own what they name: destroy each one once, with the device that
+///   made it, when the GPU has finished with it.
+/// - Mapped memory stays mapped while the GPU uses it, and the caller says when data must cross.
+/// - Barriers between different uses of a resource are the caller's to record.
+///
+/// A program starts with `Instance.init`, picks an adapter from `enumerate_adapters`, and opens it. A root wires what
+/// the functions need with `provide { std.Unsafe } { provide { bgpu_hal.Gpu, LOG } { .. } }`, where LOG is a layer for
+/// `std.Log`.
+namespace bgpu_hal
+
+/// What it takes to call a GPU.
+pub bundle Gpu = { bgpu_vk.Driver, bgpu_hal.vulkan.System, bgpu_hal.dxgi.Com, bgpu_d3d12.Driver, bgpu_hal.dx12.System, bgpu_gl.Driver, bgpu_hal.gles.System, bgpu_metal.Driver, bgpu_hal.metal.System, bgpu_hal.metal.Callback, bgpu_hal.web.Js }
+
+/// The most shader stages one bind group can be visible to at once.
+pub const MAX_CONCURRENT_SHADER_STAGES: u64 = 3
+pub const MAX_ANISOTROPY: u8 = 16
+pub const MAX_BIND_GROUPS: u64 = 8
+pub const MAX_VERTEX_BUFFERS: u64 = 16
+pub const MAX_COLOR_ATTACHMENTS: u64 = 8
+pub const MAX_MIP_LEVELS: u32 = 16
+/// The size of one query's result, in bytes.
+pub const QUERY_SIZE: u64 = 8
+/// The size of the parameters of an external texture.
+pub const EXTERNAL_TEXTURE_PARAMS_SIZE: u64 = 208
+pub const UNIVERSAL_BUFFER_SIZE_ALIGNMENT: u64 = 256
+
+/// A back end this package has.
+@derive(Copy, Eq, Show) pub enum Backend { Noop, Vulkan, Dx12, Gles, Metal, Web }
+
+pub fn Backend.to_types(b: Backend) -> bgpu_types.Backend {
+    match b {
+        .Noop => .Noop,
+        .Vulkan => .Vulkan,
+        .Dx12 => .Dx12,
+        .Gles => .Gl,
+        .Metal => .Metal,
+        .Web => .BrowserWebGpu,
+    }
+}
+
+/// A stretch of a buffer, in bytes.
+@derive(Copy, Eq) pub struct MemoryRange { pub start: u64, pub end: u64 }
+
+/// Integers from `start` up to, and not including, `end`.
+@derive(Copy, Eq) pub struct IndexRange { pub start: u32, pub end: u32 }
+
+@derive(Copy) pub struct Rect<T> { pub x: T, pub y: T, pub w: T, pub h: T }
+
+@derive(Copy) pub struct StateTransition<T> { pub from: T, pub to: T }

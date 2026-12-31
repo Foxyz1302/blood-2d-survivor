@@ -1,0 +1,59 @@
+/// What the comparison with naga does not show well: errors and options one at a time.
+namespace bnaga.hlsl
+
+priv fn compiled(src: str) -> bnaga.Specialized fails { bnaga.wgsl.Error, bnaga.ValidationError } {
+    let module = bnaga.lower(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)?
+    let info = bnaga.validate(module, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })?
+    bnaga.Specialized { module, info }
+}
+
+priv const TWO_BUFFERS: str = """
+    @group(0) @binding(0) var<uniform> a: vec4<f32>;
+    @group(1) @binding(2) var<storage> b: array<f32>;
+    @compute @workgroup_size(1) fn first() { _ = a.x; }
+    @compute @workgroup_size(1) fn second() { _ = b[1]; }
+    """
+
+test "an entry point without its bindings fails alone" {
+    let s = compiled(TWO_BUFFERS)?
+    let here = bnaga.ResourceBinding { group: 0, binding: 0 }
+    let bound: Vec<Bound> = [Bound { resource: here, target: BindTarget { register: 9 } }, Bound { resource: here, target: BindTarget { register: 5, space: 3 } }]
+    let out = write(s.module, s.info, Options { fake_missing_bindings: false, binding_map: bound }, PipelineOptions {}, .None)?
+    // The last binding for a resource is the one that counts.
+    assert out.text.contains("cbuffer a : register(b5, space3) { float4 a; }")
+    assert !out.text.contains("second")
+    assert out.entry_points.len() == 2
+    assert out.entry_points[0] is .Ok(_)
+    let .Err(e) = out.entry_points[1] else { assert false; return }
+    assert e.text() == "mapping of ResourceBinding { group: 1, binding: 2 } is missing"
+}
+
+test "only the entry point asked for is written" {
+    let s = compiled(TWO_BUFFERS)?
+    let only = PipelineOptions { entry_point: .Some(bnaga.EntryPointName { stage: .Compute, name: "second" }) }
+    let out = write(s.module, s.info, Options {}, only, .None)?
+    assert out.text.contains("void second()") && !out.text.contains("void first()")
+    let lost = PipelineOptions { entry_point: .Some(bnaga.EntryPointName { stage: .Vertex, name: "second" }) }
+    let why = try { write(s.module, s.info, Options {}, lost, .None)?.text } catch { e => e.text() }
+    assert why == "entry point with stage Vertex and name 'second' not found"
+}
+
+test "errors say what is missing" {
+    let s = compiled("override n: u32; @compute @workgroup_size(1) fn main() { var x = n; }")?
+    let why = try { write(s.module, s.info, Options {}, PipelineOptions {}, .None)?.text } catch { e => e.text() }
+    assert why == "overrides should not be present at this stage"
+    let i = compiled("var<immediate> x: u32; @compute @workgroup_size(1) fn main() { _ = x; }")?
+    let unbound = try { write(i.module, i.info, Options {}, PipelineOptions {}, .None)?.text } catch { e => e.text() }
+    assert unbound == "An immediate without a binding cannot be written in HLSL"
+    assert Error.ShaderModelTooLow { reason: "x", needed: .V6_5 }.text() == "requires shader model V6_5 for reason: x"
+    assert Error.UnsupportedScalar(bnaga.Scalar { kind: .Sint, width: 1 }).text()
+        == "A scalar with an unsupported width was requested: Scalar { kind: Sint, width: 1 }"
+}
+
+test "a vertex shader leaves out what its fragment shader does not read" {
+    let v = compiled("struct Out { @builtin(position) p: vec4f, @location(0) a: f32, @location(1) b: f32 } @vertex fn vs() -> Out { return Out(); }")?
+    let f = compiled("@fragment fn fs(@location(1) b: f32) -> @location(0) vec4f { return vec4f(b); }")?
+    assert FragmentEntryPoint.find(v.module, "vs").is_none()
+    let out = write(v.module, v.info, Options {}, PipelineOptions {}, FragmentEntryPoint.find(f.module, "fs"))?
+    assert out.text.contains("struct VertexOutput_vs {\n    float b : LOC1;\n    float4 p : SV_Position;\n};")
+}

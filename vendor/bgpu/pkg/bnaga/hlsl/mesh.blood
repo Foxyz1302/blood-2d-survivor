@@ -1,0 +1,175 @@
+/// Mesh and task shaders. The shader's own code goes in a function that the entry point calls: the
+/// entry point then copies the results to where HLSL wants them.
+namespace bnaga.hlsl
+
+priv fn put_mesh_struct(mut w: Writer, c: Ctx, name: str, primitive: bool, ty: bnaga.TypeId) -> InterfaceStruct fails { Error } {
+    let .Struct { members: run, .. } = c.m.types.inner(ty) else { fail unsupported("A mesh shader without a struct for its outputs") }
+    let members: Vec<InterfaceMember> = []
+    for i in 0..run.len {
+        let x = c.m.types.member(run, i)
+        let b = x.binding
+        // Indices are an output of their own.
+        if b is .Some(.BuiltIn(.PointIndex)) || b is .Some(.BuiltIn(.LineIndices)) || b is .Some(.BuiltIn(.TriangleIndices)) { continue }
+        let called = w.namer.call_or(x.name, "member")
+        members.push(InterfaceMember { name: called, ty: x.ty, binding: b, index: i })
+    }
+    let label = if primitive { "MeshPrimitiveOutput_$name" } else { "MeshVertexOutput_$name" }
+    let argument = if primitive { "primitives" } else { "vertices" }
+    let io: Io = if primitive { .MeshPrimitives } else { .MeshVertices }
+    put_interface_struct(mut w, c, label, .Some(argument), members, .Mesh, io)?
+}
+
+priv fn mesh_indices(mut w: Writer, t: bnaga.MeshOutputTopology) -> InterfaceStruct fails { Error } {
+    match t {
+        .Points => fail unsupported("A mesh of points")
+        .Lines => InterfaceStruct { argument: w.namer.call("lineIndices"), ty: "uint2" }
+        .Triangles => InterfaceStruct { argument: w.namer.call("triangleIndices"), ty: "uint3" }
+    }
+}
+
+/// How the function with the shader's code is called.
+priv struct NestedCall {
+    name: str
+    arguments: Vec<str> = []
+    payload: Option<str> = .None
+    /// The variable with the index of the invocation in its workgroup.
+    local_index: str
+    /// Whether that is an argument of its own.
+    extra_index: bool = false
+}
+
+priv fn put_nested_call(mut w: Writer, k: NestedCall) {
+    put(mut w, k.name)
+    put(mut w, "(")
+    let first = true
+    for a in k.arguments {
+        if !first { put(mut w, ", ") }
+        first = false
+        put(mut w, a)
+    }
+    if k.payload is .Some(p) {
+        if !first { put(mut w, ", ") }
+        first = false
+        put(mut w, p)
+    }
+    if k.extra_index {
+        if !first { put(mut w, ", ") }
+        put(mut w, k.local_index)
+    }
+    put(mut w, ");\n    GroupMemoryBarrierWithGroupSync();\n")
+}
+
+/// Writes the entry point itself.
+priv fn put_nested_entry(mut w: Writer, c: Ctx, index: u64, header: str, name: str, zero_memory: bool, k: NestedCall) fails { Error } {
+    let e = c.m.entry_points[index]
+    put(mut w, header)
+    fill(mut w, "void @(", [name])
+    let first = true
+    if c.shared.interfaces[index].input is .Some(input) {
+        fill(mut w, "@ #", [input.ty, input.argument])
+        first = false
+    } else {
+        for i in 0..e.function.arguments.len() {
+            if !first { put(mut w, ", ") }
+            first = false
+            put_plain_argument(mut w, c, e.function.arguments[i], c.names.entry_points[index].arguments[i])?
+        }
+    }
+    if k.extra_index {
+        if !first { put(mut w, ", ") }
+        first = false
+        fill(mut w, "uint @ : SV_GroupIndex", [k.local_index])
+    }
+    if e.stage is .Mesh { put_mesh_wrapper(mut w, c, index, zero_memory, k, first)? } else { put_task_wrapper(mut w, c, index, zero_memory, k)? }
+    put(mut w, "}\n")
+}
+
+/// Writes `, out vertices T name[4]`.
+priv fn put_mesh_output(mut w: Writer, kind: str, x: Option<InterfaceStruct>, count: u32, first: bool) {
+    let .Some(s) = x else { return }
+    if !first { put(mut w, ", ") }
+    fill(mut w, "out @ # `[", [kind, s.ty, s.argument])
+    number(mut w, count)
+    put(mut w, "]")
+}
+
+/// The name of the member of struct `ty` that has the value `b`.
+priv fn member_with(c: Ctx, ty: bnaga.TypeId, b: bnaga.BuiltIn) -> view str from { c } fails { Error } {
+    if c.m.types.inner(ty) is .Struct { members, .. } {
+        for i in 0..members.len {
+            if c.m.types.member(members, i).binding is .Some(.BuiltIn(x)) && x == b { return c.names.member(members, i) }
+        }
+    }
+    fail unsupported("A mesh shader without all of its outputs")
+}
+
+priv fn put_mesh_wrapper(mut w: Writer, c: Ctx, index: u64, zero_memory: bool, k: NestedCall, first: bool) fails { Error } {
+    let e = c.m.entry_points[index]
+    let .Some(mesh) = e.mesh_info else { fail unsupported("A mesh shader without an output variable") }
+    let io = c.shared.interfaces[index]
+    put_mesh_output(mut w, "indices", io.indices, mesh.max_primitives, first)
+    put_mesh_output(mut w, "vertices", io.vertices, mesh.max_vertices, false)
+    put_mesh_output(mut w, "primitives", io.primitives, mesh.max_primitives, false)
+    if e.task_payload is .Some(g) {
+        put(mut w, ", in payload ")
+        let ty = c.m.globals[g.ix.to_u64()].ty
+        put_type(mut w, c, ty)?
+        put(mut w, " ")
+        put(mut w, c.names.global(g))
+        put_lengths(mut w, c, ty)?
+    }
+    put(mut w, ") {\n")
+    if zero_memory { put_zero_memory(mut w, c, index, k.local_index)? }
+    indent(mut w, 1)
+    put_nested_call(mut w, k)
+
+    let variable: view str = c.names.global(mesh.output_variable)
+    let ty = c.m.globals[mesh.output_variable.ix.to_u64()].ty
+    let vertex_count: view str = member_with(c, ty, .VertexCount)?
+    let primitive_count: view str = member_with(c, ty, .PrimitiveCount)?
+    fill(mut w, "    SetMeshOutputCounts(@.#, @.`);\n", [variable, vertex_count, primitive_count])
+    let step = invocations(e.workgroup_size)
+    for primitive in [false, true] {
+        let maybe = if primitive { io.primitives } else { io.vertices }
+        let .Some(out) = maybe else { continue }
+        let i = w.namer.call(if primitive { "primIndex" } else { "vertIndex" })
+        let count = if primitive { "$variable.$primitive_count" } else { "$variable.$vertex_count" }
+        fill(mut w, "    for (int @ = #; @ < `; @ += ", [i, k.local_index, count])
+        number(mut w, step)
+        put(mut w, ") {\n")
+        let array = if primitive { member_with(c, ty, .Primitives)?.to_owned() } else { member_with(c, ty, .Vertices)?.to_owned() }
+        let item = "$variable.$array[$i]"
+        let element = if primitive { mesh.primitive_output_type } else { mesh.vertex_output_type }
+        let .Struct { members, .. } = c.m.types.inner(element) else { continue }
+        for x in out.members {
+            fill(mut w, "        @[#].` = ", [out.argument, i, x.name])
+            fill(mut w, "@.#;\n", [item, c.names.member(members, x.index)])
+        }
+        if primitive && io.indices is .Some(indices) {
+            let b: bnaga.BuiltIn = if mesh.topology is .Lines { .LineIndices } else { .TriangleIndices }
+            fill(mut w, "        @[#] = `.", [indices.argument, i, item])
+            fill(mut w, "@;\n", [member_with(c, element, b)?])
+        }
+        put(mut w, "    }\n")
+    }
+}
+
+priv fn put_task_wrapper(mut w: Writer, c: Ctx, index: u64, zero_memory: bool, k: NestedCall) fails { Error } {
+    put(mut w, ") {\n")
+    if zero_memory { put_zero_memory(mut w, c, index, k.local_index)? }
+    let grid = w.namer.call("gridSize")
+    fill(mut w, "    uint3 @ = ", [grid])
+    put_nested_call(mut w, k)
+    if c.o.task_dispatch_limits is .Some(limits) {
+        // Keeps the products below from wrapping.
+        let side = "${std.num.min(limits.max_mesh_workgroups_per_dim, 4194304)}"
+        let total = "${limits.max_mesh_workgroups_total}"
+        put(mut w, "    if (\n")
+        fill(mut w, "        @.x > # ||\n        @.y > # ||\n        @.z > # ||\n", [grid, side])
+        fill(mut w, "        ((uint64_t)@.x) * ((uint64_t)@.y) > # ||\n", [grid, total])
+        fill(mut w, "        ((uint64_t)@.x) * ((uint64_t)@.y) * ((uint64_t)@.z) > #\n", [grid, total])
+        fill(mut w, "    ) {\n        @ = uint3(0, 0, 0);\n    }\n", [grid])
+    }
+    let .Some(payload) = c.m.entry_points[index].task_payload else { fail unsupported("A task shader without a payload") }
+    fill(mut w, "    DispatchMesh(@.x, @.y, @.z, #);\n", [grid, c.names.global(payload)])
+}

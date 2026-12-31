@@ -1,0 +1,173 @@
+/// Descriptors: heaps the GPU reads them from, and pools of those only the CPU does.
+namespace bgpu_hal.dx12
+
+/// A heap the GPU sees. Recording needs no more of it than this.
+@derive(Copy) struct DescriptorHeap {
+    raw: bgpu_d3d12.ID3D12DescriptorHeap = bgpu_d3d12.ID3D12DescriptorHeap {}
+    handle_size: u64 = 0
+    total: u32 = 0
+    cpu: u64 = 0
+    gpu: u64 = 0
+}
+
+fn DescriptorHeap.new(l: Libraries, device: bgpu_d3d12.ID3D12Device, ty: bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> DescriptorHeap needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let desc = bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_DESC { r#type: ty, num_descriptors: total, flags: bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE }
+    let raw: bgpu_d3d12.ID3D12DescriptorHeap = try { device.create_descriptor_heap(desc)? } catch { e => fail l.failed("Descriptor heap creation", e) }
+    DescriptorHeap {
+        raw, handle_size: device.get_descriptor_handle_increment_size(ty).to_u64(), total,
+        cpu: raw.get_cpu_descriptor_handle_for_heap_start().ptr, gpu: raw.get_gpu_descriptor_handle_for_heap_start().ptr,
+    }
+}
+
+@inline fn DescriptorHeap.cpu_at(h: DescriptorHeap, i: u64) -> bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE { bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.cpu + h.handle_size * i } }
+@inline fn DescriptorHeap.gpu_at(h: DescriptorHeap, i: u64) -> u64 { h.gpu + h.handle_size * i }
+
+/// Numbers from zero up to a total, given out in runs. Ported from `range-alloc` 0.1.5 (the gfx-rs developers, MIT or
+/// Apache-2.0).
+struct RangeAllocator { free: Vec<bgpu_hal.IndexRange> }
+
+fn RangeAllocator.new(total: u32) -> RangeAllocator { RangeAllocator { free: [bgpu_hal.IndexRange { start: 0, end: total }] } }
+
+/// Takes `count` numbers in a row from the smallest run that has them, and gives the first.
+fn RangeAllocator.take(mut a: RangeAllocator, count: u32) -> Option<u32> {
+    let best: Option<u64> = .None
+    let best_length: u32 = u32.MAX
+    for i in 0..a.free.len() {
+        let length = a.free[i].end - a.free[i].start
+        if length < count || (best is .Some && length >= best_length) { continue }
+        best = .Some(i)
+        best_length = length
+        if length == count { break }
+    }
+    let .Some(at) = best else { return .None }
+    let first = a.free[at].start
+    if best_length == count {
+        let _ = a.free.remove(at) ?? bgpu_hal.IndexRange { start: 0, end: 0 }
+    } else {
+        a.free[at].start = first + count
+    }
+    .Some(first)
+}
+
+/// Gives a run back, and joins it to those beside it.
+fn RangeAllocator.give(mut a: RangeAllocator, first: u32, count: u32) {
+    let end = first + count
+    // Where the first run after it is.
+    let low: u64 = 0
+    let high = a.free.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if a.free[middle].start < first { low = middle + 1 } else { high = middle }
+    }
+    let joins_left = low > 0 && a.free[low - 1].end == first
+    let joins_right = low < a.free.len() && a.free[low].start == end
+    if joins_left && joins_right {
+        a.free[low - 1].end = a.free[low].end
+        let _ = a.free.remove(low) ?? bgpu_hal.IndexRange { start: 0, end: 0 }
+    } else if joins_left {
+        a.free[low - 1].end = end
+    } else if joins_right {
+        a.free[low].start = first
+    } else {
+        a.free.insert(low, bgpu_hal.IndexRange { start: first, end }) ?? ()
+    }
+}
+
+/// How many descriptors each heap of a pool has.
+priv const HEAP_SIZE_FIXED: u32 = 64
+
+/// A bit of `free` is set for each descriptor that is not taken.
+@derive(Copy) priv struct FixedHeap { raw: bgpu_d3d12.ID3D12DescriptorHeap, start: u64, free: u64 = 0xFFFF_FFFF_FFFF_FFFF }
+
+/// Descriptors that only the CPU reads, one at a time.
+struct CpuPool {
+    device: bgpu_d3d12.ID3D12Device
+    ty: bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE
+    handle_size: u64
+    heaps: Vec<FixedHeap> = []
+    /// No heap before this one has a free descriptor.
+    first_free: u64 = 0
+}
+
+fn CpuPool.new(device: bgpu_d3d12.ID3D12Device, ty: bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_TYPE) -> CpuPool needs { bgpu_hal.Gpu } {
+    CpuPool { device, ty, handle_size: device.get_descriptor_handle_increment_size(ty).to_u64() }
+}
+
+fn CpuPool.destroy(p: CpuPool) needs { bgpu_hal.Gpu } { for h in p.heaps { release(h.raw.raw) } }
+
+fn CpuPool.take(mut p: CpuPool, l: Libraries) -> Handle needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let at = p.first_free
+    while at < p.heaps.len() && p.heaps[at].free == 0 { at += 1 }
+    p.first_free = at
+    if at == p.heaps.len() {
+        let desc = bgpu_d3d12.D3D12_DESCRIPTOR_HEAP_DESC { r#type: p.ty, num_descriptors: HEAP_SIZE_FIXED }
+        let raw: bgpu_d3d12.ID3D12DescriptorHeap = try { p.device.create_descriptor_heap(desc)? } catch { e => fail l.failed("Descriptor heap creation", e) }
+        p.heaps.push(FixedHeap { raw, start: raw.get_cpu_descriptor_handle_for_heap_start().ptr })
+    }
+    let slot = p.heaps[at].free.trailing_zeros().to_u32()
+    p.heaps[at].free = p.heaps[at].free ^ (1u64 << slot)
+    Handle { ptr: p.heaps[at].start + p.handle_size * slot.to_u64(), heap: at }
+}
+
+fn CpuPool.give(mut p: CpuPool, h: Handle) {
+    if h.ptr == 0 { return }
+    let slot = ((h.ptr - p.heaps[h.heap].start) / p.handle_size).to_u32()
+    assert slot < HEAP_SIZE_FIXED && p.heaps[h.heap].free & (1u64 << slot) == 0
+    p.heaps[h.heap].free = p.heaps[h.heap].free | (1u64 << slot)
+    p.first_free = std.num.min(p.first_free, h.heap)
+}
+
+/// What two samplers must have in common to be the same. Floats go by their bits, and `-0.0` as `0.0`.
+@derive(Copy, Eq, Hash) priv struct SamplerKey { filter: i32, address: [i32; 3], anisotropy: u32, comparison: i32, border: [u32; 4], lod: [u32; 3] }
+
+priv fn bits(x: f32) -> u32 { (x + 0.0f32).to_bits() }
+
+priv fn SamplerKey.of(d: bgpu_d3d12.D3D12_SAMPLER_DESC) -> SamplerKey {
+    let b = d.border_color
+    SamplerKey {
+        filter: d.filter.raw, address: [d.address_u.raw, d.address_v.raw, d.address_w.raw], anisotropy: d.max_anisotropy, comparison: d.comparison_func.raw,
+        border: [bits(b[0]), bits(b[1]), bits(b[2]), bits(b[3])], lod: [bits(d.mip_lod_bias), bits(d.min_lod), bits(d.max_lod)],
+    }
+}
+
+@derive(Copy) priv struct SamplerEntry { key: SamplerKey, users: u32 }
+
+/// Every different sampler of the device, in one heap that all shaders index. There may be few of them, so equal ones
+/// share a place.
+struct SamplerHeap { places: Map<SamplerKey, u32>, entries: Vec<SamplerEntry> = [], free: Vec<u32> = [] }
+
+fn SamplerHeap.new() -> SamplerHeap {
+    let places: Map<SamplerKey, u32> = Map.new()
+    SamplerHeap { places: move places }
+}
+
+/// The place of the sampler `d` in `heap`. Give it back as many times as it was taken.
+fn SamplerHeap.take(mut s: SamplerHeap, heap: DescriptorHeap, device: bgpu_d3d12.ID3D12Device, d: bgpu_d3d12.D3D12_SAMPLER_DESC) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let key = SamplerKey.of(d)
+    if s.places.lookup(key) is .Some(at) {
+        s.entries[at.to_u64()].users += 1
+        return at
+    }
+    let at = s.entries.len().to_u32()
+    if s.free.try_pop() is .Some(old) {
+        at = old
+        s.entries[at.to_u64()] = SamplerEntry { key, users: 1 }
+    } else {
+        if at == heap.total {
+            std.Log.error("There is no more room in the global sampler heap for more unique samplers. Your device supports a maximum of $at unique samplers.")
+            fail bgpu_hal.DeviceError.OutOfMemory
+        }
+        s.entries.push(SamplerEntry { key, users: 1 })
+    }
+    device.create_sampler(d, heap.cpu_at(at.to_u64()))
+    let _ = s.places.insert(key, at)
+    at
+}
+
+fn SamplerHeap.give(mut s: SamplerHeap, at: u32) {
+    let i = at.to_u64()
+    s.entries[i].users -= 1
+    if s.entries[i].users > 0 { return }
+    let _ = s.places.remove(s.entries[i].key)
+    s.free.push(at)
+}

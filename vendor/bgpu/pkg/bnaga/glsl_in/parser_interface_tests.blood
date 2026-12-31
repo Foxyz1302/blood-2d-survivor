@@ -1,0 +1,114 @@
+/// naga's `front/glsl/parser_tests/matrix_interfaces.rs`.
+namespace bnaga.glsl_in
+
+/// The location bindings of the entry point's arguments, or of its result's members.
+priv fn locations_of(src: str, stage: bnaga.ShaderStage, outputs: bool)
+    -> Vec<(u32, Option<bnaga.Interpolation>, Option<bnaga.Sampling>)> {
+    let out: Vec<(u32, Option<bnaga.Interpolation>, Option<bnaga.Sampling>)> = []
+    let m = try { parse_stage(src, stage)? } catch { e => return instead(e, out) }
+    try { let _ = bnaga.validate(m, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })? } catch { e => return instead(e, out) }
+    let bindings: Vec<bnaga.Binding> = []
+    if !outputs {
+        for i in 0..m.entry_points[0].function.arguments.len() {
+            if m.entry_points[0].function.arguments[i].binding is .Some(b) { bindings.push(b) }
+        }
+    } else if m.entry_points[0].function.result is .Some(result) {
+        if m.types.inner(result.ty) is .Struct { members, .. } {
+            for i in 0..members.len {
+                if m.types.member(members, i).binding is .Some(b) { bindings.push(b) }
+            }
+        }
+    }
+    for b in bindings {
+        if b is .Location { location, interpolation, sampling, .. } { out.push((location, interpolation, sampling)) }
+    }
+    out
+}
+
+test "matrix interface locations" {
+    let found = locations_of("""
+#version 450
+layout(location=0) flat in mat3x2 transforms[2];
+layout(location=6) in Block {
+    mat2 basis;
+    vec2 offset;
+} data;
+layout(location=0) out vec4 color;
+void main() {
+    color = vec4(transforms[0][1] + transforms[1][2], data.basis[1] + data.offset);
+}
+""", .Fragment, false)
+    assert found.len() == 9
+    for i in 0..found.len() {
+        let wanted: bnaga.Interpolation = if i < 6 { .Flat } else { .Perspective }
+        assert found[i].0 == i.to_u32() && found[i].1 == Option<bnaga.Interpolation>.Some(wanted)
+    }
+    let overflow = "#version 450\nlayout(location=4294967295u) in mat2 m;\nvoid main() { gl_Position = vec4(m[0], m[1]); }"
+    assert errors_of(overflow).contains(" interface location overflow\n")
+    let linear = locations_of("#version 450\nlayout(location=0) noperspective centroid in mat2 m[2];\nvoid main() {}", .Fragment, false)
+    assert linear.len() == 4
+    for i in 0..linear.len() {
+        assert linear[i].1 == Option<bnaga.Interpolation>.Some(.Linear) && linear[i].2 == Option<bnaga.Sampling>.Some(.Centroid)
+    }
+}
+
+test "interface sampling qualifiers" {
+    let qualifiers: [str; 3] = ["", "centroid", "sample"]
+    let samplings: [bnaga.Sampling; 3] = [.Center, .Centroid, .Sample]
+    for q in 0..3u64 {
+        let word = qualifiers[q]
+        let found = locations_of("""
+#version 450
+layout(location=0) $word in float scalar;
+layout(location=1) $word in vec2 vector;
+layout(location=2) $word in mat2 matrix;
+layout(location=4) $word in mat2 matrices[2];
+void main() {}
+""", .Fragment, false)
+        assert found.len() == 8
+        for i in 0..found.len() {
+            assert found[i].0 == i.to_u32() && found[i].1 == Option<bnaga.Interpolation>.Some(.Perspective)
+            assert found[i].2 == Option<bnaga.Sampling>.Some(samplings[q])
+        }
+    }
+}
+
+test "matrix output locations" {
+    let found = locations_of("""
+#version 450
+layout(location=2) flat out mat2x3 m[2];
+void main() {
+    m[0] = mat2x3(1.0);
+    m[1] = mat2x3(2.0);
+    gl_Position = vec4(0.0);
+}
+""", .Vertex, true)
+    assert found.len() == 4
+    for i in 0..found.len() { assert found[i].0 == i.to_u32() + 2 }
+}
+
+test "integer outputs default to flat" {
+    let found = locations_of("""
+#version 450
+layout(location=0) out int scalar;
+layout(location=1) out ivec2 array[2];
+layout(location=3) out Block { uint index; vec2 uv; } block;
+layout(location=5) centroid out int centroid_scalar;
+layout(location=6) flat sample out vec2 flat_sample;
+void main() {
+    centroid_scalar = 0;
+    flat_sample = vec2(0.0);
+    scalar = 0;
+    array[0] = ivec2(0);
+    array[1] = ivec2(0);
+    block.index = 0u;
+    block.uv = vec2(0.0);
+    gl_Position = vec4(0.0);
+}
+""", .Vertex, true)
+    assert found.len() == 7
+    for i in 0..found.len() {
+        let wanted: bnaga.Interpolation = if i == 4 { .Perspective } else { .Flat }
+        assert found[i].1 == Option<bnaga.Interpolation>.Some(wanted)
+    }
+}

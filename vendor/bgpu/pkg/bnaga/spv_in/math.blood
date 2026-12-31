@@ -1,0 +1,353 @@
+/// Operators, conversions and functions of values.
+namespace bnaga.spv_in
+
+/// `x`, of type `type_id`, as a `target` if that is not the type `wanted`.
+priv fn cast_unless(mut p: Parser, x: bnaga.ExprId, type_id: u32, wanted: u32, target: bnaga.Scalar) -> bnaga.ExprId {
+    if type_id == wanted { x } else { add(mut p, .As { expr: x, target }) }
+}
+
+/// An operator whose operand may have another sign than its result.
+priv fn parse_signed_unary(mut p: Parser, op: bnaga.UnaryOp) fails { Error } {
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let arg = next(mut p)?
+    let v = value_of(p, arg)?
+    let e = reach(mut p, arg, v)?
+    let target = scalar_of(p, type_of(p, type_id)?)?
+    let expr = cast_unless(mut p, e, v.type_id, type_id, target)
+    let x = add(mut p, .Unary { op, expr })
+    define(mut p, id, x, type_id)
+}
+
+/// How the operands of a binary operator are converted first.
+@derive(Copy)
+priv enum Convert {
+    No
+    /// To the type of the result.
+    ToResult
+    /// To the type of the left one.
+    ToLeft
+    /// To this kind of integer.
+    ToKind(bnaga.ScalarKind)
+    /// The right one to an unsigned integer.
+    Shift
+}
+
+@derive(Copy)
+priv struct Operator { op: bnaga.BinaryOp, convert: Convert = .No }
+
+priv fn operator_of(op: u32) -> Operator {
+    match op {
+        OP_F_ADD => Operator { op: .Add }
+        OP_F_SUB => Operator { op: .Subtract }
+        OP_F_MUL | OP_VECTOR_TIMES_SCALAR | OP_MATRIX_TIMES_SCALAR | OP_VECTOR_TIMES_MATRIX | OP_MATRIX_TIMES_VECTOR | OP_MATRIX_TIMES_MATRIX =>
+            Operator { op: .Multiply }
+        OP_F_DIV | OP_U_DIV => Operator { op: .Divide }
+        OP_U_MOD | OP_F_REM => Operator { op: .Modulo }
+        OP_I_ADD => Operator { op: .Add, convert: .ToResult }
+        OP_I_SUB => Operator { op: .Subtract, convert: .ToResult }
+        OP_I_MUL => Operator { op: .Multiply, convert: .ToResult }
+        OP_S_DIV => Operator { op: .Divide, convert: .ToResult }
+        OP_S_REM => Operator { op: .Modulo, convert: .ToResult }
+        OP_BITWISE_OR => Operator { op: .InclusiveOr, convert: .ToResult }
+        OP_BITWISE_XOR => Operator { op: .ExclusiveOr, convert: .ToResult }
+        OP_BITWISE_AND => Operator { op: .And, convert: .ToResult }
+        OP_I_EQUAL => Operator { op: .Equal, convert: .ToLeft }
+        OP_I_NOT_EQUAL => Operator { op: .NotEqual, convert: .ToLeft }
+        OP_S_GREATER_THAN => Operator { op: .Greater, convert: .ToKind(.Sint) }
+        OP_S_GREATER_THAN_EQUAL => Operator { op: .GreaterEqual, convert: .ToKind(.Sint) }
+        OP_S_LESS_THAN => Operator { op: .Less, convert: .ToKind(.Sint) }
+        OP_S_LESS_THAN_EQUAL => Operator { op: .LessEqual, convert: .ToKind(.Sint) }
+        OP_U_GREATER_THAN => Operator { op: .Greater, convert: .ToKind(.Uint) }
+        OP_U_GREATER_THAN_EQUAL => Operator { op: .GreaterEqual, convert: .ToKind(.Uint) }
+        OP_U_LESS_THAN => Operator { op: .Less, convert: .ToKind(.Uint) }
+        OP_U_LESS_THAN_EQUAL => Operator { op: .LessEqual, convert: .ToKind(.Uint) }
+        OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC => Operator { op: .ShiftRight, convert: .Shift }
+        OP_SHIFT_LEFT_LOGICAL => Operator { op: .ShiftLeft, convert: .Shift }
+        OP_LOGICAL_OR => Operator { op: .LogicalOr }
+        OP_LOGICAL_AND => Operator { op: .LogicalAnd }
+        OP_F_ORD_EQUAL | OP_F_UNORD_EQUAL | OP_LOGICAL_EQUAL => Operator { op: .Equal }
+        OP_F_ORD_NOT_EQUAL | OP_F_UNORD_NOT_EQUAL | OP_LOGICAL_NOT_EQUAL => Operator { op: .NotEqual }
+        OP_F_ORD_LESS_THAN | OP_F_UNORD_LESS_THAN => Operator { op: .Less }
+        OP_F_ORD_LESS_THAN_EQUAL | OP_F_UNORD_LESS_THAN_EQUAL => Operator { op: .LessEqual }
+        OP_F_ORD_GREATER_THAN | OP_F_UNORD_GREATER_THAN => Operator { op: .Greater }
+        _ => Operator { op: .GreaterEqual }
+    }
+}
+
+priv fn parse_binary(mut p: Parser, op: u32) fails { Error } {
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let ids: [u32; 2] = [next(mut p)?, next(mut p)?]
+    let a = value_of(p, ids[0])?
+    let left = reach(mut p, ids[0], a)?
+    if op == OP_S_MOD || op == OP_F_MOD {
+        let right = operand(mut p, ids[1])?
+        let x = if op == OP_S_MOD { signed_modulo(mut p, type_id, left, right)? } else { float_modulo(mut p, left, right) }
+        return define(mut p, id, x, type_id)
+    }
+    let o = operator_of(op)
+    match o.convert {
+        .No => {
+            let right = operand(mut p, ids[1])?
+            let x = add(mut p, .Binary { op: o.op, left, right })
+            define(mut p, id, x, type_id)
+        }
+        .ToResult | .ToLeft => {
+            let b = value_of(p, ids[1])?
+            let right = reach(mut p, ids[1], b)?
+            let wanted = if o.convert is .ToLeft { a.type_id } else { type_id }
+            let target = scalar_of(p, type_of(p, wanted)?)?
+            left = cast_unless(mut p, left, a.type_id, wanted, target)
+            right = cast_unless(mut p, right, b.type_id, wanted, target)
+            let x = add(mut p, .Binary { op: o.op, left, right })
+            define(mut p, id, x, type_id)
+        }
+        .ToKind(kind) => {
+            let s = scalar_of(p, type_of(p, a.type_id)?)?
+            let b = value_of(p, ids[1])?
+            let right = reach(mut p, ids[1], b)?
+            let t = scalar_of(p, type_of(p, b.type_id)?)?
+            if s.kind != kind { left = add(mut p, .As { expr: left, target: bnaga.Scalar { kind, width: s.width } }) }
+            if t.kind != kind { right = add(mut p, .As { expr: right, target: bnaga.Scalar { kind, width: t.width } }) }
+            let x = add(mut p, .Binary { op: o.op, left, right })
+            define(mut p, id, x, type_id)
+        }
+        .Shift => {
+            let b = value_of(p, ids[1])?
+            let by = reach(mut p, ids[1], b)?
+            let t = scalar_of(p, type_of(p, b.type_id)?)?
+            let right = add(mut p, .As { expr: by, target: bnaga.Scalar { kind: .Uint, width: t.width } })
+            let x = add(mut p, .Binary { op: o.op, left, right })
+            define(mut p, id, x, type_id)
+        }
+    }
+}
+
+/// `a - b * floor(a / b)`.
+priv fn float_modulo(mut p: Parser, left: bnaga.ExprId, right: bnaga.ExprId) -> bnaga.ExprId {
+    let quotient = add(mut p, .Binary { op: .Divide, left, right })
+    let whole = add(mut p, math1(.Floor, quotient))
+    let product = add(mut p, .Binary { op: .Multiply, left: whole, right })
+    add(mut p, .Binary { op: .Subtract, left, right: product })
+}
+
+/// [[float_modulo]] for integers, which are divided as floats.
+priv fn signed_modulo(mut p: Parser, type_id: u32, left: bnaga.ExprId, right: bnaga.ExprId) -> bnaga.ExprId fails { Error } {
+    let ty = type_of(p, type_id)?
+    let s = scalar_of(p, ty)?
+    // naga takes the size of the whole type for the width.
+    let width: u8 = match p.m.types.inner(ty) {
+        .Vector { size, .. } => (size.count() * s.width.to_u32()).to_u8()
+        .Matrix { columns, rows, .. } => ((if rows is .Bi { 2u32 } else { 4 }) * s.width.to_u32() * columns.count()).to_u8()
+        _ => s.width
+    }
+    let float = bnaga.Scalar { kind: .Float, width }
+    let a = add(mut p, .As { expr: left, target: float })
+    let b = add(mut p, .As { expr: right, target: float })
+    let quotient = add(mut p, .Binary { op: .Divide, left: a, right: b })
+    let floor = add(mut p, math1(.Floor, quotient))
+    let whole = add(mut p, .As { expr: floor, target: bnaga.Scalar { kind: s.kind, width } })
+    let product = add(mut p, .Binary { op: .Multiply, left: whole, right })
+    add(mut p, .Binary { op: .Subtract, left, right: product })
+}
+
+priv fn parse_plain_math(mut p: Parser, i: Inst) fails { Error } {
+    let two = i.op == OP_DOT || i.op == OP_OUTER_PRODUCT
+    expect(i, if two { 5 } else { 4 })?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let fun: bnaga.MathFunction = match i.op {
+        OP_TRANSPOSE => .Transpose
+        OP_BIT_REVERSE => .ReverseBits
+        OP_BIT_COUNT => .CountOneBits
+        OP_DOT => .Dot
+        _ => .Outer
+    }
+    let first = next(mut p)?
+    if !two {
+        let x = math1(fun, operand(mut p, first)?)
+        let e = add(mut p, x)
+        return define(mut p, id, e, type_id)
+    }
+    let second = next(mut p)?
+    let arg = operand(mut p, first)?
+    let arg1 = operand(mut p, second)?
+    let x = add(mut p, .Math { fun, arg, arg1: .Some(arg1), arg2: .None, arg3: .None })
+    define(mut p, id, x, type_id)
+}
+
+/// `x` as a `u32`, unless it is unsigned already.
+priv fn as_u32(mut p: Parser, x: bnaga.ExprId, kind: bnaga.ScalarKind) -> bnaga.ExprId {
+    if kind is .Uint { x } else { add(mut p, .As { expr: x, target: bnaga.U32 }) }
+}
+
+priv fn parse_bit_field(mut p: Parser, i: Inst) fails { Error } {
+    let insert = i.op == OP_BIT_FIELD_INSERT
+    expect(i, if insert { 7 } else { 6 })?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let base = next(mut p)?
+    let inserted = if insert { next(mut p)? } else { 0 }
+    let offset_id = next(mut p)?
+    let count_id = next(mut p)?
+    let arg = operand(mut p, base)?
+    let new: Option<bnaga.ExprId> = .None
+    if insert { new = .Some(operand(mut p, inserted)?) }
+    let o = value_of(p, offset_id)?
+    let offset = reach(mut p, offset_id, o)?
+    let offset_type = type_of(p, o.type_id)?
+    let c = value_of(p, count_id)?
+    let count = reach(mut p, count_id, c)?
+    let count_type = type_of(p, c.type_id)?
+    let offset_kind = scalar_of(p, offset_type)?.kind
+    let count_kind = scalar_of(p, count_type)?.kind
+    offset = as_u32(mut p, offset, offset_kind)
+    count = as_u32(mut p, count, count_kind)
+    let x = add(mut p, if insert {
+        .Math { fun: .InsertBits, arg, arg1: new, arg2: .Some(offset), arg3: .Some(count) }
+    } else {
+        .Math { fun: .ExtractBits, arg, arg1: .Some(offset), arg2: .Some(count), arg3: .None }
+    })
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_conversion(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 4)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let value = next(mut p)?
+    let v = value_of(p, value)?
+    let ty = type_of(p, type_id)?
+    let target: bnaga.Scalar = match p.m.types.inner(ty) {
+        .Scalar(s) => s
+        .Vector { scalar, .. } => scalar
+        .Matrix { scalar, .. } => scalar
+        _ => fail .InvalidAsType(ty)
+    }
+    let expr = reach(mut p, value, v)?
+    let x = add(mut p, if i.op == OP_BITCAST { .Bitcast { expr, ty } } else { .As { expr, target } })
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_derivative(mut p: Parser, axis: bnaga.DerivativeAxis, ctrl: bnaga.DerivativeControl) fails { Error } {
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let expr = next_operand(mut p)?
+    let x = add(mut p, .Derivative { axis, ctrl, expr })
+    define(mut p, id, x, type_id)
+}
+
+// ---------------------------------------------------------------- extended instructions
+
+@derive(Copy)
+priv struct Extended { fun: bnaga.MathFunction, arguments: u32 }
+
+/// The function that an instruction of `GLSL.std.450` is, unless the IR has none for it.
+priv fn glsl_function(n: u32) -> Option<Extended> {
+    let one: Option<bnaga.MathFunction> = match n {
+        GL_ROUND | GL_ROUND_EVEN => .Some(.Round)
+        GL_TRUNC => .Some(.Trunc)
+        GL_F_ABS | GL_S_ABS => .Some(.Abs)
+        GL_F_SIGN | GL_S_SIGN => .Some(.Sign)
+        GL_FLOOR => .Some(.Floor)
+        GL_CEIL => .Some(.Ceil)
+        GL_FRACT => .Some(.Fract)
+        GL_SIN => .Some(.Sin)
+        GL_COS => .Some(.Cos)
+        GL_TAN => .Some(.Tan)
+        GL_ASIN => .Some(.Asin)
+        GL_ACOS => .Some(.Acos)
+        GL_ATAN => .Some(.Atan)
+        GL_SINH => .Some(.Sinh)
+        GL_COSH => .Some(.Cosh)
+        GL_TANH => .Some(.Tanh)
+        GL_ASINH => .Some(.Asinh)
+        GL_ACOSH => .Some(.Acosh)
+        GL_ATANH => .Some(.Atanh)
+        GL_RADIANS => .Some(.Radians)
+        GL_DEGREES => .Some(.Degrees)
+        GL_EXP => .Some(.Exp)
+        GL_LOG => .Some(.Log)
+        GL_EXP2 => .Some(.Exp2)
+        GL_LOG2 => .Some(.Log2)
+        GL_SQRT => .Some(.Sqrt)
+        GL_INVERSE_SQRT => .Some(.InverseSqrt)
+        GL_MATRIX_INVERSE => .Some(.Inverse)
+        GL_DETERMINANT => .Some(.Determinant)
+        GL_MODF_STRUCT => .Some(.Modf)
+        GL_FREXP_STRUCT => .Some(.Frexp)
+        GL_LENGTH => .Some(.Length)
+        GL_NORMALIZE => .Some(.Normalize)
+        GL_PACK_UNORM4X8 => .Some(.Pack4x8unorm)
+        GL_PACK_SNORM4X8 => .Some(.Pack4x8snorm)
+        GL_PACK_HALF2X16 => .Some(.Pack2x16float)
+        GL_PACK_UNORM2X16 => .Some(.Pack2x16unorm)
+        GL_PACK_SNORM2X16 => .Some(.Pack2x16snorm)
+        GL_UNPACK_UNORM4X8 => .Some(.Unpack4x8unorm)
+        GL_UNPACK_SNORM4X8 => .Some(.Unpack4x8snorm)
+        GL_UNPACK_HALF2X16 => .Some(.Unpack2x16float)
+        GL_UNPACK_UNORM2X16 => .Some(.Unpack2x16unorm)
+        GL_UNPACK_SNORM2X16 => .Some(.Unpack2x16snorm)
+        GL_FIND_I_LSB => .Some(.FirstTrailingBit)
+        GL_FIND_U_MSB | GL_FIND_S_MSB => .Some(.FirstLeadingBit)
+        _ => .None
+    }
+    if one is .Some(fun) { return .Some(Extended { fun, arguments: 1 }) }
+    let two: Option<bnaga.MathFunction> = match n {
+        GL_ATAN2 => .Some(.Atan2)
+        GL_POW => .Some(.Pow)
+        GL_F_MIN | GL_U_MIN | GL_S_MIN | GL_N_MIN => .Some(.Min)
+        GL_F_MAX | GL_U_MAX | GL_S_MAX | GL_N_MAX => .Some(.Max)
+        GL_STEP => .Some(.Step)
+        GL_LDEXP => .Some(.Ldexp)
+        GL_DISTANCE => .Some(.Distance)
+        GL_CROSS => .Some(.Cross)
+        GL_REFLECT => .Some(.Reflect)
+        _ => .None
+    }
+    if two is .Some(fun) { return .Some(Extended { fun, arguments: 2 }) }
+    let three: Option<bnaga.MathFunction> = match n {
+        GL_F_CLAMP | GL_U_CLAMP | GL_S_CLAMP | GL_N_CLAMP => .Some(.Clamp)
+        GL_F_MIX => .Some(.Mix)
+        GL_SMOOTH_STEP => .Some(.SmoothStep)
+        GL_FMA => .Some(.Fma)
+        GL_FACE_FORWARD => .Some(.FaceForward)
+        GL_REFRACT => .Some(.Refract)
+        _ => .None
+    }
+    if three is .Some(fun) { return .Some(Extended { fun, arguments: 3 }) }
+    .None
+}
+
+priv fn parse_ext_inst(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 5)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let set = next(mut p)?
+    if p.non_semantic == Option<u32>.Some(set) { return skip(mut p, i.len - 4)? }
+    if p.glsl == Option<u32>.Some(set) {
+        let n = next(mut p)?
+        let .Some(f) = glsl_function(n) else { fail .UnsupportedExtInst(n) }
+        expect(i, 5 + f.arguments)?
+        let arg = next_operand(mut p)?
+        let more: [Option<bnaga.ExprId>; 2] = [.None, .None]
+        for k in 1..f.arguments { more[(k - 1).to_u64()] = .Some(next_operand(mut p)?) }
+        let x = add(mut p, .Math { fun: f.fun, arg, arg1: more[0], arg2: more[1], arg3: .None })
+        return define(mut p, id, x, type_id)
+    }
+    if p.debug_printf != Option<u32>.Some(set) { fail .UnsupportedExtInstSet(set) }
+    let n = next(mut p)?
+    if n != PRINTF_DEBUG_PRINTF { fail .UnsupportedExtInst(n) }
+    let count = at_least(i, 6)?
+    let text = next(mut p)?
+    let k = p.items[at(p, text)].text
+    if k == NONE { fail .InvalidId(text) }
+    let start = p.f.body.lists.len().to_u32()
+    for _ in 0..count {
+        let x = next_operand(mut p)?
+        p.f.body.lists.push(x.ix)
+    }
+    p.f.body.formats.push(p.texts[k.to_u64()].clone())
+    effect(mut p, .DebugPrintf { format: (p.f.body.formats.len() - 1).to_u32(), arguments: bnaga.Run { start, len: count } })
+}

@@ -1,0 +1,249 @@
+/// The features and limits of a context, by its version, its extensions and what it answers.
+namespace bgpu_hal.gles
+
+/// The answers several features and limits depend on.
+@derive(Copy) struct Asked {
+    c: view bgpu_gl.Context
+    version: ContextVersion
+    is_angle: bool
+    supports_storage: bool
+    supports_compute: bool
+    vertex_storage_blocks: u32
+    fragment_storage_blocks: u32
+    vertex_images: u32
+    fragment_images: u32
+    max_storage_block_size: i32
+}
+
+@inline priv fn Asked.integer(a: Asked, parameter: u32) -> i32 needs { bgpu_hal.Gpu } { a.c.gl.integer(parameter) }
+priv fn Asked.number(a: Asked, parameter: u32) -> u32 needs { bgpu_hal.Gpu } { a.c.gl.integer(parameter).to_u32() }
+priv fn Asked.has_any(a: Asked, names: [str]) -> bool {
+    for n in names { if a.c.has(n) { return true } }
+    false
+}
+priv fn Asked.has_all(a: Asked, names: [str]) -> bool {
+    for n in names { if !a.c.has(n) { return false } }
+    true
+}
+
+fn Asked.of(c: bgpu_gl.Context, version: ContextVersion, renderer: str) -> Asked needs { bgpu_hal.Gpu } {
+    let has_newer = version.has((3, 1), (4, 3))
+    let supports_storage = has_newer || c.has("GL_ARB_shader_storage_buffer_object")
+    let a = Asked {
+        c, version, is_angle: renderer.contains("ANGLE"), supports_storage, supports_compute: has_newer || c.has("GL_ARB_compute_shader"),
+        vertex_storage_blocks: 0, fragment_storage_blocks: 0, vertex_images: 0, fragment_images: 0, max_storage_block_size: 0,
+    }
+    if supports_storage {
+        a.vertex_storage_blocks = a.number(bgpu_gl.MAX_VERTEX_SHADER_STORAGE_BLOCKS)
+        // With the extension there are some, so zero says nothing. Take what compute shaders have.
+        if a.vertex_storage_blocks == 0 && c.has("GL_ARB_shader_storage_buffer_object") { a.vertex_storage_blocks = a.number(bgpu_gl.MAX_COMPUTE_SHADER_STORAGE_BLOCKS) }
+        a.fragment_storage_blocks = a.number(bgpu_gl.MAX_FRAGMENT_SHADER_STORAGE_BLOCKS)
+        a.vertex_images = a.number(bgpu_gl.MAX_VERTEX_IMAGE_UNIFORMS)
+        a.fragment_images = a.number(bgpu_gl.MAX_FRAGMENT_IMAGE_UNIFORMS)
+        a.max_storage_block_size = a.integer(bgpu_gl.MAX_SHADER_STORAGE_BLOCK_SIZE)
+    }
+    a
+}
+
+/// What both stages have, unless the vertex stage says none: then what the fragment stage has.
+priv fn shared_count(vertex: u32, fragment: u32) -> u32 { if vertex == 0 { fragment } else { std.num.min(vertex, fragment) } }
+
+/// Whether vertex shaders can use storage buffers.
+///
+/// A context that has none there but has images can read buffers and not write them, which OpenGL ES has no other way to say.
+priv fn Asked.has_vertex_storage(a: Asked) -> bool {
+    a.max_storage_block_size != 0 && shared_count(a.vertex_storage_blocks, a.fragment_storage_blocks) != 0 && (a.vertex_storage_blocks != 0 || a.vertex_images != 0)
+}
+
+/// `DownlevelFlags` bits, without those that depend on features.
+fn Asked.downlevel_flags(a: Asked, glsl: bnaga.glsl_out.Version) -> u32 needs { bgpu_hal.Gpu } {
+    let v = a.version
+    let flags = bgpu_types.DownlevelFlags.COMPARISON_SAMPLERS | bgpu_types.DownlevelFlags.MSL2_1 | bgpu_types.DownlevelFlags.NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
+        | bgpu_types.DownlevelFlags.UNRESTRICTED_POINTER_PARAMETERS | bgpu_types.DownlevelFlags.UNRESTRICTED_INDEX_BUFFER | bgpu_types.DownlevelFlags.UNRESTRICTED_EXTERNAL_TEXTURE_COPIES
+    if v.has((3, 2), (4, 0)) || (v.has((3, 1), (4, 0)) && a.c.has("GL_EXT_texture_cube_map_array")) { flags |= bgpu_types.DownlevelFlags.CUBE_ARRAY_TEXTURES }
+    if a.supports_compute { flags |= bgpu_types.DownlevelFlags.COMPUTE_SHADERS }
+    if a.max_storage_block_size != 0 { flags |= bgpu_types.DownlevelFlags.FRAGMENT_WRITABLE_STORAGE }
+    if v.has((3, 1), (4, 3)) || (a.c.has("GL_ARB_draw_indirect") && a.supports_compute) { flags |= bgpu_types.DownlevelFlags.INDIRECT_EXECUTION }
+    if v.has((3, 2), (3, 2)) { flags |= bgpu_types.DownlevelFlags.BASE_VERTEX }
+    if v.has((3, 2), (4, 0)) || a.c.has("GL_EXT_draw_buffers_indexed") { flags |= bgpu_types.DownlevelFlags.INDEPENDENT_BLEND }
+    if a.has_vertex_storage() { flags |= bgpu_types.DownlevelFlags.VERTEX_STORAGE }
+    if a.supports_storage { flags |= bgpu_types.DownlevelFlags.FRAGMENT_STORAGE }
+    if a.has_any(["EXT_texture_filter_anisotropic", "GL_EXT_texture_filter_anisotropic"]) && a.number(bgpu_gl.MAX_TEXTURE_MAX_ANISOTROPY_EXT) >= 16 {
+        flags |= bgpu_types.DownlevelFlags.ANISOTROPIC_FILTERING
+    }
+    if !a.is_angle { flags |= bgpu_types.DownlevelFlags.BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED }
+    if a.number(bgpu_gl.MAX_ELEMENT_INDEX) == u32.MAX { flags |= bgpu_types.DownlevelFlags.FULL_DRAW_INDEX_UINT32 }
+    if v.has((3, 2), (4, 0)) || a.c.has("OES_sample_variables") { flags |= bgpu_types.DownlevelFlags.MULTISAMPLED_SHADING }
+    // The shading language of OpenGL ES has no `noperspective`.
+    if !glsl.is_es() { flags |= bgpu_types.DownlevelFlags.LINEAR_INTERPOLATION }
+    if a.has_query_buffers() { flags |= bgpu_types.DownlevelFlags.NONBLOCKING_QUERY_RESOLVE }
+    flags
+}
+
+priv fn Asked.has_query_buffers(a: Asked) -> bool { a.has_any(["GL_ARB_query_buffer_object", "GL_AMD_query_buffer_object"]) }
+
+/// Desktop OpenGL has them since 3.1.
+priv fn Asked.has_norm16(a: Asked) -> bool { !a.version.is_es || a.has_any(["GL_EXT_texture_norm16", "EXT_texture_norm16"]) }
+
+/// Whether the device can sample textures of a family of compressed formats that counts as WebGPU's compression.
+fn has_texture_compression(f: bgpu_types.Features) -> bool {
+    bgpu_hal.vulkan.has(f, bgpu_types.Features.TEXTURE_COMPRESSION_BC)
+        || (bgpu_hal.vulkan.has(f, bgpu_types.Features.TEXTURE_COMPRESSION_ETC2) && bgpu_hal.vulkan.has(f, bgpu_types.Features.TEXTURE_COMPRESSION_ASTC))
+}
+
+fn Asked.features(a: Asked) -> bgpu_types.Features needs { bgpu_hal.Gpu } {
+    let v = a.version
+    let f = bgpu_types.Features {
+        features_wgpu: bgpu_types.FeaturesWGPU.CLEAR_TEXTURE | bgpu_types.FeaturesWGPU.PASSTHROUGH_SHADERS
+            | bgpu_types.FeaturesWGPU.TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | bgpu_types.FeaturesWGPU.UNRESTRICTED_BYTES_PER_ROW,
+        features_webgpu: bgpu_types.FeaturesWebGPU.DEPTH32FLOAT_STENCIL8 | bgpu_types.FeaturesWebGPU.IMMEDIATES,
+    }
+    f.set(bgpu_types.Features.TEXTURE_FORMAT_16BIT_NORM, a.has_norm16())
+    let clamps = a.has_any(["GL_EXT_texture_border_clamp", "GL_ARB_texture_border_clamp"])
+    f.set(bgpu_types.Features.ADDRESS_MODE_CLAMP_TO_BORDER, clamps)
+    f.set(bgpu_types.Features.ADDRESS_MODE_CLAMP_TO_ZERO, clamps)
+    f.set(bgpu_types.Features.DEPTH_CLIP_CONTROL, a.has_any(["GL_EXT_depth_clamp", "GL_ARB_depth_clamp"]))
+    f.set(bgpu_types.Features.VERTEX_WRITABLE_STORAGE, a.has_vertex_storage() && a.vertex_images != 0)
+    f.set(bgpu_types.Features.MULTIVIEW, a.has_any(["OVR_multiview2", "GL_OVR_multiview2"]))
+    f.set(bgpu_types.Features.DUAL_SOURCE_BLENDING, a.has_any(["GL_EXT_blend_func_extended", "GL_ARB_blend_func_extended"]))
+    f.set(bgpu_types.Features.CLIP_DISTANCES, !v.is_es || a.c.has("GL_EXT_clip_cull_distance"))
+    f.set(bgpu_types.Features.PRIMITIVE_INDEX, v.has((3, 2), (3, 2)) || a.has_any(["OES_geometry_shader", "GL_ARB_geometry_shader4"]))
+    f.set(bgpu_types.Features.SHADER_EARLY_DEPTH_TEST, v.has((3, 1), (4, 2)) || a.c.has("GL_ARB_shader_image_load_store"))
+    if a.c.has("GL_ARB_timer_query") {
+        f.set(bgpu_types.Features.TIMESTAMP_QUERY, true)
+        f.set(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_ENCODERS, true)
+        f.set(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_PASSES, true)
+    }
+    let bc = if v.is_es {
+        a.has_all(["GL_EXT_texture_compression_s3tc_srgb", "GL_EXT_texture_compression_rgtc", "GL_EXT_texture_compression_bptc"])
+    } else {
+        a.has_all(["GL_EXT_texture_compression_s3tc", "GL_EXT_texture_compression_rgtc", "GL_ARB_texture_compression_bptc"])
+    }
+    f.set(bgpu_types.Features.TEXTURE_COMPRESSION_BC, bc)
+    f.set(bgpu_types.Features.TEXTURE_COMPRESSION_BC_SLICED_3D, bc)
+    f.set(bgpu_types.Features.TEXTURE_COMPRESSION_ETC2, v.is_es || a.c.has("GL_ARB_ES3_compatibility"))
+    // The first of these has all of ASTC. The others have it in parts.
+    let astc = a.has_any(["WEBGL_compressed_texture_astc", "GL_OES_texture_compression_astc"])
+    let ldr = a.c.has("GL_KHR_texture_compression_astc_ldr")
+    f.set(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC, astc || ldr)
+    f.set(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC_SLICED_3D, astc || (ldr && a.c.has("GL_KHR_texture_compression_astc_sliced_3d")))
+    f.set(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC_HDR, astc || a.c.has("GL_KHR_texture_compression_astc_hdr"))
+    f.set(bgpu_types.Features.FLOAT32_FILTERABLE, a.has_any(["GL_ARB_color_buffer_float", "GL_EXT_color_buffer_float", "OES_texture_float_linear"]))
+    f.set(bgpu_types.Features.POLYGON_MODE_LINE, !v.is_es)
+    f.set(bgpu_types.Features.POLYGON_MODE_POINT, !v.is_es)
+    // `coherent` and `volatile` came with storage buffers.
+    f.set(bgpu_types.Features.MEMORY_DECORATION_COHERENT, a.supports_storage)
+    f.set(bgpu_types.Features.MEMORY_DECORATION_VOLATILE, a.supports_storage)
+    f
+}
+
+/// `PrivateCapabilities` bits.
+fn Asked.private_caps(a: Asked, context: AdapterContext, options: bgpu_types.GlBackendOptions, renderer: str) -> u32 needs { bgpu_hal.Gpu } {
+    let v = a.version
+    let caps = PrivateCapabilities.INDEX_BUFFER_ROLE_CHANGE
+    if context.kind == ContextKind.Egl && !(std.os.target() is std.os.Os.Windows) {
+        let names = context.egl.calls.query_string(context.egl.display, bgpu_gl.EGL_EXTENSIONS).to_str().split(" ")
+        if names.contains("EGL_EXT_image_dma_buf_import") { caps |= PrivateCapabilities.EGL_IMAGE_DMA_BUF_IMPORT }
+        if names.contains("EGL_EXT_image_dma_buf_import_modifiers") { caps |= PrivateCapabilities.EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS }
+    }
+    let float = a.has_any(["GL_EXT_color_buffer_float", "GL_ARB_color_buffer_float", "EXT_color_buffer_float"])
+    let half_float = float || a.has_any(["GL_EXT_color_buffer_half_float", "GL_ARB_half_float_pixel"])
+    let norm16 = a.has_norm16()
+    let has_images = if v.is_es { a.c.has("GL_NV_image_formats") } else { v.at_least(4, 2) || a.c.has("GL_ARB_shader_image_load_store") }
+    let debugs = a.c.supports_debug() && match options.debug_fns {
+        .Auto => !std.text.lower(renderer).contains("mali"),
+        .ForceEnabled => true,
+        .Disabled => false,
+    }
+    if a.has_any(["GL_EXT_buffer_storage", "GL_ARB_buffer_storage"]) { caps |= PrivateCapabilities.BUFFER_ALLOCATION }
+    if a.supports_compute { caps |= PrivateCapabilities.SHADER_BINDING_LAYOUT }
+    if a.c.has("GL_EXT_texture_shadow_lod") { caps |= PrivateCapabilities.SHADER_TEXTURE_SHADOW_LOD }
+    if v.has((3, 1), (4, 2)) { caps |= PrivateCapabilities.MEMORY_BARRIERS }
+    if v.has((3, 1), (4, 3)) || a.c.has("GL_ARB_vertex_attrib_binding") { caps |= PrivateCapabilities.VERTEX_BUFFER_LAYOUT }
+    if !v.is_es { caps |= PrivateCapabilities.GET_BUFFER_SUB_DATA | PrivateCapabilities.QUERY_64BIT }
+    if half_float { caps |= PrivateCapabilities.COLOR_BUFFER_HALF_FLOAT }
+    if float { caps |= PrivateCapabilities.COLOR_BUFFER_FLOAT }
+    if a.has_query_buffers() { caps |= PrivateCapabilities.QUERY_BUFFERS }
+    if v.has((3, 0), (4, 2)) { caps |= PrivateCapabilities.TEXTURE_STORAGE }
+    if debugs { caps |= PrivateCapabilities.DEBUG_FNS }
+    if v.has((3, 0), (4, 3)) { caps |= PrivateCapabilities.INVALIDATE_FRAMEBUFFER }
+    if a.c.has("GL_EXT_multisampled_render_to_texture") { caps |= PrivateCapabilities.MULTISAMPLED_RENDER_TO_TEXTURE }
+    if norm16 { caps |= PrivateCapabilities.TEXTURE_FORMAT_NORM16 }
+    if norm16 && a.has_any(["GL_EXT_render_snorm", "EXT_render_snorm"]) { caps |= PrivateCapabilities.TEXTURE_FORMAT_SNORM16_RENDERABLE }
+    if norm16 && has_images { caps |= PrivateCapabilities.TEXTURE_FORMAT_NORM16_STORAGE }
+    caps
+}
+
+/// The least of the three.
+priv fn Asked.least_of_axes(a: Asked, parameter: u32) -> u32 needs { bgpu_hal.Gpu } {
+    let g = a.c.calls()
+    std.num.min(g.indexed_integer(parameter, 0), std.num.min(g.indexed_integer(parameter, 1), g.indexed_integer(parameter, 2))).to_u32()
+}
+
+/// The most bytes from one vertex to the next. Versions that do not say have at least 2048.
+priv fn Asked.max_vertex_stride(a: Asked, caps: u32) -> u32 needs { bgpu_hal.Gpu } {
+    if caps & PrivateCapabilities.VERTEX_BUFFER_LAYOUT == 0 { return u32.MAX }
+    if a.version.is_es { return a.number(bgpu_gl.MAX_VERTEX_ATTRIB_STRIDE) }
+    if !a.version.at_least(4, 4) { return 2048 }
+    let said = a.number(bgpu_gl.MAX_VERTEX_ATTRIB_STRIDE)
+    if said == 0 { 2048 } else { said }
+}
+
+fn Asked.limits(a: Asked, caps: u32) -> bgpu_types.Limits needs { bgpu_hal.Gpu } {
+    let g = a.c.calls()
+    let texture_size = a.number(bgpu_gl.MAX_TEXTURE_SIZE)
+    let uniform_buffers = std.num.min(a.integer(bgpu_gl.MAX_VERTEX_UNIFORM_BLOCKS), a.integer(bgpu_gl.MAX_FRAGMENT_UNIFORM_BLOCKS)).to_u32()
+    let storage_buffers = shared_count(a.vertex_storage_blocks, a.fragment_storage_blocks)
+    let color_attachments = std.num.min(a.integer(bgpu_gl.MAX_COLOR_ATTACHMENTS), a.integer(bgpu_gl.MAX_DRAW_BUFFERS)).to_u32()
+    // A core context may not know the question, which is an old one.
+    let varying_components = a.number(bgpu_gl.MAX_VARYING_COMPONENTS)
+    let raw = bgpu_types.Limits {
+        max_texture_dimension_1d: texture_size,
+        max_texture_dimension_2d: texture_size,
+        max_texture_dimension_3d: a.number(bgpu_gl.MAX_3D_TEXTURE_SIZE),
+        max_texture_array_layers: a.number(bgpu_gl.MAX_ARRAY_TEXTURE_LAYERS),
+        max_bind_groups: u32.MAX,
+        max_bind_groups_plus_vertex_buffers: u32.MAX,
+        max_bindings_per_bind_group: u32.MAX,
+        max_dynamic_uniform_buffers_per_pipeline_layout: uniform_buffers,
+        max_dynamic_storage_buffers_per_pipeline_layout: storage_buffers,
+        max_sampled_textures_per_shader_stage: MAX_TEXTURE_SLOTS.to_u32(),
+        max_samplers_per_shader_stage: MAX_SAMPLERS.to_u32(),
+        max_storage_buffers_per_shader_stage: storage_buffers,
+        max_storage_buffers_in_vertex_stage: 0,
+        max_storage_buffers_in_fragment_stage: 0,
+        max_storage_textures_per_shader_stage: shared_count(a.vertex_images, a.fragment_images),
+        max_storage_textures_in_vertex_stage: 0,
+        max_storage_textures_in_fragment_stage: 0,
+        max_uniform_buffers_per_shader_stage: uniform_buffers,
+        max_uniform_buffer_binding_size: a.integer(bgpu_gl.MAX_UNIFORM_BLOCK_SIZE).to_u64(),
+        max_storage_buffer_binding_size: a.max_storage_block_size.to_u64(),
+        max_vertex_buffers: if caps & PrivateCapabilities.VERTEX_BUFFER_LAYOUT != 0 { a.number(bgpu_gl.MAX_VERTEX_ATTRIB_BINDINGS) } else { 16 },
+        max_buffer_size: 0x7FFF_FFFF,
+        max_vertex_attributes: std.num.min(a.number(bgpu_gl.MAX_VERTEX_ATTRIBS), MAX_VERTEX_ATTRIBUTES.to_u32()),
+        max_vertex_buffer_array_stride: a.max_vertex_stride(caps),
+        max_inter_stage_shader_variables: if varying_components == 0 { 15 } else { varying_components / 4 },
+        min_uniform_buffer_offset_alignment: a.number(bgpu_gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT),
+        min_storage_buffer_offset_alignment: if a.supports_storage { a.number(bgpu_gl.SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT) } else { 256 },
+        max_color_attachments: color_attachments,
+        max_color_attachment_bytes_per_sample: color_attachments * bgpu_types.TextureFormat.MAX_TARGET_PIXEL_BYTE_COST,
+        max_compute_workgroup_storage_size: 0,
+        max_compute_invocations_per_workgroup: 0,
+        max_compute_workgroup_size_x: 0,
+        max_compute_workgroup_size_y: 0,
+        max_compute_workgroup_size_z: 0,
+        max_compute_workgroups_per_dimension: 0,
+        max_immediate_size: MAX_IMMEDIATES.to_u32() * 4,
+        max_non_sampler_bindings: u32.MAX,
+        max_buffers_and_acceleration_structures_per_shader_stage: u32.MAX,
+    }
+    if a.supports_compute {
+        raw.max_compute_workgroup_storage_size = a.number(bgpu_gl.MAX_COMPUTE_SHARED_MEMORY_SIZE)
+        raw.max_compute_invocations_per_workgroup = a.number(bgpu_gl.MAX_COMPUTE_WORK_GROUP_INVOCATIONS)
+        raw.max_compute_workgroup_size_x = g.indexed_integer(bgpu_gl.MAX_COMPUTE_WORK_GROUP_SIZE, 0).to_u32()
+        raw.max_compute_workgroup_size_y = g.indexed_integer(bgpu_gl.MAX_COMPUTE_WORK_GROUP_SIZE, 1).to_u32()
+        raw.max_compute_workgroup_size_z = g.indexed_integer(bgpu_gl.MAX_COMPUTE_WORK_GROUP_SIZE, 2).to_u32()
+        raw.max_compute_workgroups_per_dimension = a.least_of_axes(bgpu_gl.MAX_COMPUTE_WORK_GROUP_COUNT)
+    }
+    bgpu_hal.adjust_raw_limits(raw)
+}

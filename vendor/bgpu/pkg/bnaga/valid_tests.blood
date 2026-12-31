@@ -1,0 +1,60 @@
+/// Validation. `tools/parity.sh` compares whole shaders with naga; these pin down one rule each.
+namespace bnaga
+
+/// Why `src` is not valid, from the outside in.
+priv fn faults(src: str, capabilities: u64) -> str fails { bnaga.wgsl.Error } {
+    let m = lower(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)?
+    try {
+        let _ = validate(m, ValidationOptions { capabilities })?
+        "valid"
+    } catch { e => std.text.join(e.chain, ": ") }
+}
+
+test "a capability the device lacks is refused by name" {
+    let src = "enable f16; @group(0) @binding(0) var<uniform> x: f16;"
+    assert faults(src, CAP_ALL)? == "valid"
+    assert faults(src, CAP_DEFAULT)?.contains("requires the `naga::valid::Capabilities::FLOAT16` flag")
+}
+
+test "uniform buffers need 16-byte array strides" {
+    let src = "struct S { a: array<f32, 4> } @group(0) @binding(0) var<uniform> x: S;"
+    assert faults(src, CAP_ALL)?.ends_with("The array stride 4 is not a multiple of the required alignment 16")
+    assert faults(src.replace("<uniform>", "<storage>"), CAP_ALL)? == "valid"
+}
+
+test "stages may only use what they have" {
+    let body = "fn f() -> f32 { return dpdx(1.0); }"
+    assert faults("$body @compute @workgroup_size(1) fn main() { _ = f(); }", CAP_ALL)?.ends_with("Uses operations forbidden at this stage")
+    assert faults("$body @fragment fn main() { _ = f(); }", CAP_ALL)? == "valid"
+}
+
+test "two resources of an entry point cannot share a binding" {
+    let vars = "@group(0) @binding(0) var<uniform> a: f32; @group(0) @binding(0) var<uniform> b: f32;"
+    assert faults("$vars @fragment fn main() { _ = a; }", CAP_ALL)? == "valid"
+    assert faults("$vars @fragment fn main() { _ = a; _ = b; }", CAP_ALL)?.ends_with("Bindings for [1] conflict with other resource")
+}
+
+test "uses of global variables are counted through calls" {
+    let m = lower(bnaga.wgsl.parse("""
+        @group(0) @binding(0) var<storage, read_write> a: array<u32>;
+        @group(0) @binding(1) var<storage> b: array<u32>;
+        fn copy(i: u32) { a[i] = b[i]; }
+        @compute @workgroup_size(1) fn main() { copy(arrayLength(&b)); }
+    """, bnaga.wgsl.Options {})?)?
+    let info = validate(m, ValidationOptions {})?
+    assert info.entry_points[0].global_uses == [USE_WRITE, USE_READ | USE_QUERY]
+    assert info.functions[0].global_uses == [USE_WRITE, USE_READ]
+}
+
+test "types may not nest without end" {
+    let structs = "struct S1 { a: f32 }\n"
+    for i in 2..1000u64 { structs.push("struct S$i { a: S${i - 1} }\n") }
+    assert faults("$structs var<private> s: S999;", CAP_ALL)? == "valid"
+    assert faults("$structs struct S1000 { a: S999 } var<private> s: S1000;", CAP_ALL)?.contains("nests more than 1000 types")
+}
+
+test "values print as Rust prints them" {
+    assert debug("${TypeInner.Vector { size: .Tri, scalar: F32 }}") == "Vector { size: Tri, scalar: Scalar { kind: Float, width: 4 } }"
+    assert debug("${TypeInner.Pointer { base: TypeId { ix: 3 }, space: .Storage { access: 3 } }}") == "Pointer { base: [3], space: Storage { access: StorageAccess(LOAD | STORE) } }"
+    assert debug("${Option<SwitchValue>.Some(.I32(-3))}") == "Some(I32(-3))"
+}

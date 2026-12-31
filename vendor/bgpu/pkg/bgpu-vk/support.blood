@@ -1,0 +1,185 @@
+/// What ash adds to Vulkan by hand: errors, versions, strings, chains, and memory the driver maps.
+namespace bgpu_vk
+
+/// A Vulkan call that failed, with the code it gave.
+@derive(Copy, Eq)
+pub struct Error { pub result: VkResult }
+
+/// The function called is not in the table: its extension is not enabled, or the version is too low.
+@cold
+pub fn Error.missing() -> Error { Error { result: VkResult.ERROR_EXTENSION_NOT_PRESENT } }
+
+/// Fails for every code but `SUCCESS`, as ash does.
+@inline
+pub fn Error.check(result: VkResult) fails { Error } {
+    if result.raw != 0 { fail Error { result } }
+}
+
+pub const API_VERSION_1_0: u32 = 0x0040_0000
+pub const API_VERSION_1_1: u32 = 0x0040_1000
+pub const API_VERSION_1_2: u32 = 0x0040_2000
+pub const API_VERSION_1_3: u32 = 0x0040_3000
+
+pub fn api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
+    (variant << 29) | (major << 22) | (minor << 12) | patch
+}
+pub fn api_version_variant(version: u32) -> u32 { version >> 29 }
+pub fn api_version_major(version: u32) -> u32 { (version >> 22) & 0x7f }
+pub fn api_version_minor(version: u32) -> u32 { (version >> 12) & 0x3ff }
+pub fn api_version_patch(version: u32) -> u32 { version & 0xfff }
+
+/// 24 bits below 8 bits in one word, as in `AccelerationStructureInstanceKHR`.
+pub fn packed24_8(low_24: u32, high_8: u8) -> u32 { (low_24 & 0x00ff_ffff) | (high_8.to_u32() << 24) }
+
+pub const ColorComponentFlags.RGBA: ColorComponentFlags = ColorComponentFlags { bits: 0xf }
+
+/// An address of anything (`void *`), or null.
+@derive(Copy, Eq) @repr(transparent) pub struct Ptr { pub addr: u64 = 0 }
+@inline pub fn Ptr.is_null(p: Ptr) -> bool { p.addr == 0 }
+@inline pub fn Ptr.add(p: Ptr, bytes: u64) -> Ptr { Ptr { addr: p.addr + bytes } }
+
+/// The address of a function, or null. For a callback, `Pfn.of` a `@c_symbol` op.
+@derive(Copy, Eq) @repr(transparent) pub struct Pfn { pub addr: u64 = 0 }
+@inline pub fn Pfn.is_null(p: Pfn) -> bool { p.addr == 0 }
+pub fn Pfn.of<F>(f: std.ffi.CFn<F>) -> Pfn { Pfn { addr: f.raw() } }
+
+/// The address of a C string, or null.
+@derive(Copy, Eq) @repr(transparent) pub struct CStrPtr { pub addr: u64 = 0 }
+@inline pub fn CStrPtr.is_null(p: CStrPtr) -> bool { p.addr == 0 }
+@inline pub fn CStrPtr.any(p: CStrPtr) -> Ptr { Ptr { addr: p.addr } }
+
+/// `c"main"` lives as long as the program; a string from an arena, as long as the arena.
+@inline pub fn CStrPtr.of(s: std.ffi.CStr) -> CStrPtr { CStrPtr { addr: s.as_ptr() } }
+
+/// Copies a string of the driver's, as in a debug callback. Null is empty.
+pub fn CStrPtr.to_str(p: CStrPtr) -> str needs { std.Unsafe } {
+    let bytes: Vec<u8> = []
+    if p.addr == 0 { return "" }
+    let from = std.ffi.Ptr.from_raw<u8>(p.addr)
+    let i: u64 = 0
+    loop {
+        let b = from.read_at(i)
+        if b == 0 { break () }
+        bytes.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The text of a fixed array such as `device_name`: up to its first zero.
+pub fn text(bytes: [u8]) -> str {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+/// Whether such an array holds exactly `s`. Allocates nothing.
+pub fn text_is(bytes: [u8], s: str) -> bool {
+    let want: [u8] = s
+    want.len() < bytes.len() && bytes[want.len()] == 0 && bytes[0..want.len()] == want
+}
+
+/// Keeps `x` alive up to here. Blood frees a `Vec`, or anything else that owns memory, after the last use it can see, and
+/// it cannot see Vulkan use an address. So whatever owns memory whose address went into a struct needs a later use:
+/// `defer bgpu_vk.keep(xs)`, or a plain `keep` after the call. Arrays and structs on the stack stay without it.
+@inline pub fn keep<T: ?Discard>(_x: T) {}
+
+/// C strings kept together, for a debug name or a list of extensions. Clear it and use it again to stop allocating.
+pub struct CStrings { priv bytes: std.bytes.Bytes, priv starts: Vec<u64> = [], priv pointers: Vec<CStrPtr> = [] }
+
+pub fn CStrings.new() -> CStrings { CStrings { bytes: std.bytes.Bytes.new() } }
+pub fn CStrings.len(s: CStrings) -> u64 { s.starts.len() }
+pub fn CStrings.clear(mut s: CStrings) { s.bytes.clear(); s.starts.clear(); s.pointers.clear() }
+
+/// Adds a string. It ends at a zero byte if it holds one, as it does for any C program.
+pub fn CStrings.push(mut s: CStrings, value: str) {
+    s.starts.push(s.bytes.len())
+    s.bytes.push_str(value)
+    s.bytes.push_byte(0)
+}
+
+/// The address of string `i`, good until the next `push` or `clear`. `keep` the strings past the call that reads it.
+pub fn CStrings.at(s: CStrings, i: u64) -> CStrPtr needs { At } {
+    CStrPtr { addr: At.u8_slice(s.bytes.view_of()).addr + s.starts[i] }
+}
+
+/// The addresses of all of them, for `pp_enabled_extension_names`; good until the next `push` or `clear`.
+/// `keep` the strings past the call that reads them.
+pub fn CStrings.list(mut s: CStrings) -> CStrPtrPtr needs { At } {
+    let base = At.u8_slice(s.bytes.view_of()).addr
+    s.pointers.clear()
+    for start in s.starts { s.pointers.push(CStrPtr { addr: base + start }) }
+    At.c_str_ptr_slice(s.pointers)
+}
+
+/// Puts `chain` in front of `existing`, the `p_next` of a struct, and gives the new `p_next`. `chain` must not be null,
+/// and every struct in it must still be alive.
+pub fn splice_chain(chain: Ptr, existing: Ptr) -> Ptr needs { std.Unsafe } {
+    let tail = std.ffi.MutPtr.from_raw<BaseOutStructure>(chain.addr)
+    loop {
+        let link = tail.read()
+        if link.p_next.addr == 0 {
+            link.p_next = BaseOutStructurePtr { addr: existing.addr }
+            tail.write(link)
+            break ()
+        }
+        tail = std.ffi.MutPtr.from_raw<BaseOutStructure>(link.p_next.addr)
+    }
+    chain
+}
+
+/// The struct of type `s_type` in a chain, or null.
+pub fn find_in_chain(chain: Ptr, s_type: StructureType) -> Ptr needs { std.Unsafe } {
+    let at = chain
+    while at.addr != 0 {
+        let link = std.ffi.Ptr.from_raw<BaseOutStructure>(at.addr).read()
+        if link.s_type == s_type { break () }
+        at = link.p_next.any()
+    }
+    at
+}
+
+/// Copies between Blood's memory and memory Vulkan has mapped.
+pub shareable extern service Memory {
+    // On wasm there is no C: `bgpu.js` has these, for addresses of 32 bits.
+    @target(os: "wasm") priv fn web_put_u8(to: u32, @ptr xs: [u8], bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_put_u32(to: u32, @ptr xs: [u32], bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_put_f32(to: u32, @ptr xs: [f32], bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_get_u8(@ptr mut xs: [u8], from_: u32, bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_get_u32(@ptr mut xs: [u32], from_: u32, bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_get_f32(@ptr mut xs: [f32], from_: u32, bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_move(to: u32, from_: u32, bytes: u32) = "bgpu_web_copy"
+    @target(os: "wasm") priv fn web_fill(to: u32, value: u32, bytes: u32) = "bgpu_web_fill"
+    @target(os: "wasm") priv fn web_alloc(bytes: u32) -> u32 = "bgpu_web_alloc"
+    @target(os: "wasm") priv fn web_free(at: u32) = "bgpu_web_free"
+    priv fn put_u8(to: Ptr, @ptr xs: [u8], bytes: u64) -> Ptr = "memcpy"
+    priv fn put_u32(to: Ptr, @ptr xs: [u32], bytes: u64) -> Ptr = "memcpy"
+    priv fn put_f32(to: Ptr, @ptr xs: [f32], bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u32(@ptr mut xs: [u32], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_f32(@ptr mut xs: [f32], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn move_bytes(to: Ptr, from_: Ptr, bytes: u64) -> Ptr = "memmove"
+    priv fn set_bytes(to: Ptr, value: i32, bytes: u64) -> Ptr = "memset"
+    priv fn calloc(count: u64, size: u64) -> Ptr = "calloc"
+    priv fn free(p: Ptr) = "free"
+}
+
+/// `bytes` zeros that C's heap keeps until `free_heap`, or null if it has no room.
+pub fn Ptr.alloc_zeroed(bytes: u64) -> Ptr needs { Memory } {
+    if std.os.target() is .Wasm { return Ptr { addr: Memory.web_alloc(std.num.max(bytes, 1).to_u32()).to_u64() } }
+    Memory.calloc(std.num.max(bytes, 1), 1)
+}
+pub fn Ptr.free_heap(p: Ptr) needs { Memory } { if std.os.target() is .Wasm { Memory.web_free(p.addr.to_u32()) } else { Memory.free(p) } }
+
+/// Copies `bytes` bytes between two places, which may overlap.
+pub fn Ptr.copy_from(p: Ptr, source: Ptr, bytes: u64) needs { Memory } { if std.os.target() is .Wasm { Memory.web_move(p.addr.to_u32(), source.addr.to_u32(), bytes.to_u32()) } else { let _ = Memory.move_bytes(p, source, bytes) } }
+pub fn Ptr.fill(p: Ptr, value: u8, bytes: u64) needs { Memory } { if std.os.target() is .Wasm { Memory.web_fill(p.addr.to_u32(), value.to_u32(), bytes.to_u32()) } else { let _ = Memory.set_bytes(p, value.to_i32(), bytes) } }
+
+/// Copies `xs` to mapped memory, which must have room for it.
+pub fn Ptr.upload_u8(p: Ptr, xs: [u8]) needs { Memory } { if std.os.target() is .Wasm { Memory.web_put_u8(p.addr.to_u32(), xs, xs.len().to_u32()) } else { let _ = Memory.put_u8(p, xs, xs.len()) } }
+pub fn Ptr.upload_u32(p: Ptr, xs: [u32]) needs { Memory } { if std.os.target() is .Wasm { Memory.web_put_u32(p.addr.to_u32(), xs, xs.len().to_u32() * 4) } else { let _ = Memory.put_u32(p, xs, xs.len() * 4) } }
+pub fn Ptr.upload_f32(p: Ptr, xs: [f32]) needs { Memory } { if std.os.target() is .Wasm { Memory.web_put_f32(p.addr.to_u32(), xs, xs.len().to_u32() * 4) } else { let _ = Memory.put_f32(p, xs, xs.len() * 4) } }
+
+/// Fills `xs` from mapped memory, which must hold as much.
+pub fn Ptr.download_u8(p: Ptr, mut xs: [u8]) needs { Memory } { let n = xs.len(); if std.os.target() is .Wasm { Memory.web_get_u8(mut xs, p.addr.to_u32(), n.to_u32()) } else { let _ = Memory.get_u8(mut xs, p, n) } }
+pub fn Ptr.download_u32(p: Ptr, mut xs: [u32]) needs { Memory } { let n = xs.len() * 4; if std.os.target() is .Wasm { Memory.web_get_u32(mut xs, p.addr.to_u32(), n.to_u32()) } else { let _ = Memory.get_u32(mut xs, p, n) } }
+pub fn Ptr.download_f32(p: Ptr, mut xs: [f32]) needs { Memory } { let n = xs.len() * 4; if std.os.target() is .Wasm { Memory.web_get_f32(mut xs, p.addr.to_u32(), n.to_u32()) } else { let _ = Memory.get_f32(mut xs, p, n) } }

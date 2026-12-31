@@ -1,0 +1,495 @@
+/// Pointers, indices and the checks on them.
+namespace bnaga.spv
+
+@derive(Copy)
+priv enum Index { Known(u32), Expr(bnaga.ExprId) }
+
+/// `e` as an index, by its value if that is constant.
+priv fn index_of(m: bnaga.Module, f: bnaga.Function, e: bnaga.ExprId) -> Index {
+    if m.const_u32(f.exprs, e) is .Some(n) { .Known(n) } else { .Expr(e) }
+}
+
+/// Which type a pointer gets.
+@derive(Copy)
+priv enum Adjust {
+    None
+    /// The expression is a value, and this storage class is where it lies.
+    Pointer(u32)
+    /// The type declared instead, for uniform buffers.
+    Std140
+}
+
+/// An index after its check.
+@derive(Copy)
+priv enum Checked {
+    Known(u32)
+    Computed(u32)
+    /// Only good if `condition` holds.
+    If { condition: u32, index: u32 }
+}
+
+/// A pointer, which may only be used if a condition holds.
+priv struct Pointer {
+    id: u32
+    /// The condition, or 0 if there is none.
+    condition: u32 = 0
+    /// The instruction that makes it, to be written once the condition is known to hold.
+    access: Vec<u32> = []
+}
+
+@inline
+priv fn value_id(w: Writer, e: bnaga.ExprId) -> u32 { w.values[e.ix.to_u64()] }
+
+@inline
+priv fn inner_of(m: bnaga.Module, i: bnaga.FunctionInfo, e: bnaga.ExprId) -> bnaga.TypeInner { m.types.resolve(i.types[e.ix.to_u64()]) }
+
+// ---------------------------------------------------------------- doing something only if a check passes
+
+/// A chain of checks. The first that fails skips to the end, where each way there has its own value.
+priv struct Selection {
+    /// The label where all ways meet, or 0 before the first check.
+    merge: u32 = 0
+    /// The type of the value, or 0 if there is none.
+    ty: u32 = 0
+    /// Pairs of a value and the label of the block it comes from.
+    values: Vec<u32> = []
+}
+
+/// Goes on only if `condition` holds. `otherwise` is the value if it does not.
+priv fn only_if(mut w: Writer, mut c: Code, mut b: Block, mut s: Selection, condition: u32, otherwise: u32) {
+    s.values.push(otherwise)
+    s.values.push(b.label)
+    if s.merge == 0 {
+        s.merge = new_id(mut w)
+        put(mut b.body, OP_SELECTION_MERGE, [s.merge, 0])
+    }
+    let next = new_id(mut w)
+    end_block(mut c, mut b, next, OP_BRANCH_CONDITIONAL, [condition, next, s.merge])
+}
+
+/// Ends the chain. `value` is what it gives when every check has passed.
+priv fn end_selection(mut w: Writer, mut c: Code, mut b: Block, move s: Selection, value: u32) -> u32 {
+    if s.merge == 0 { return value }
+    s.values.push(value)
+    s.values.push(b.label)
+    end_block(mut c, mut b, s.merge, OP_BRANCH, [s.merge])
+    if s.ty == 0 { return 0 }
+    let id = new_id(mut w)
+    put2(mut b.body, OP_PHI, [s.ty, id], s.values)
+    id
+}
+
+// ---------------------------------------------------------------- bounds
+
+priv fn bounds_policy(w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, base: bnaga.ExprId) -> bnaga.back.BoundsCheck {
+    let t = inner_of(m, i, base)
+    if t is .BindingArray { .. } { return w.o.bounds.binding_array }
+    if t.space() is .Some(s) && s is .Storage { .. } | .Uniform { w.o.bounds.buffer } else { w.o.bounds.index }
+}
+
+/// Writes the length of the runtime array that `array` points at.
+priv fn runtime_length(mut w: Writer, m: bnaga.Module, f: bnaga.Function, mut b: Block, array: bnaga.ExprId) -> u32 fails { Error } {
+    // It is a variable, or the last member of a struct, which may be in a binding array.
+    let global: Option<bnaga.GlobalId> = .None
+    let member: Option<u32> = .None
+    let element: u32 = 0
+    match f.exprs.get(array) {
+        .GlobalVariable(g) => global = .Some(g)
+        .AccessIndex { base, index } => {
+            member = .Some(index)
+            match f.exprs.get(base) {
+                .GlobalVariable(g) => global = .Some(g)
+                .AccessIndex { base: outer, index: k } => {
+                    element = index_constant(mut w, k)
+                    if f.exprs.get(outer) is .GlobalVariable(g) { global = .Some(g) }
+                }
+                .Access { base: outer, index: k } => {
+                    element = value_id(w, k)
+                    if f.exprs.get(outer) is .GlobalVariable(g) { global = .Some(g) }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let .Some(g) = global else { fail bad_module("array length of something other than a buffer") }
+    let v = m.globals[g.ix.to_u64()]
+    let wrapped_ = needs_wrapper(m, v, .Whole)
+    if member.is_none() != wrapped_ { fail bad_module("array length expression: bad SPIR-V wrapper struct inference") }
+    let pointer = if wrapped_ { w.globals[g.ix.to_u64()].variable } else { w.globals[g.ix.to_u64()].access }
+    if element != 0 {
+        let .BindingArray { base, .. } = m.types.inner(v.ty) else { fail bad_module("array length expression: bad binding array inference") }
+        let ty = stored_pointer_type(mut w, base, storage_class(v.space))
+        let one = new_id(mut w)
+        put(mut b.body, OP_ACCESS_CHAIN, [ty, one, pointer, element])
+        pointer = one
+    }
+    let id = new_id(mut w)
+    let u = u32_type(mut w)
+    put(mut b.body, OP_ARRAY_LENGTH, [u, id, pointer, member ?? 0])
+    id
+}
+
+/// The length given for a binding array that does not say its own.
+priv fn bound_array_size(w: Writer, m: bnaga.Module, f: bnaga.Function, sequence: bnaga.ExprId) -> Option<u32> fails { Error } {
+    let .Some(g) = f.originating_global(sequence) else { return .None }
+    let v = m.globals[g.ix.to_u64()]
+    if !(m.types.inner(v.ty) is .BindingArray { .. }) { return .None }
+    let target: Option<BindingTarget> = try { binding_target(w, m, v)? } catch {
+        Error.MissingBinding(_) | Error.UnsupportedFakeBinding(_) => .None
+        e => fail e
+    }
+    if target is .Some(t) { t.array_size } else { .None }
+}
+
+/// How many elements `sequence` has: a number, or the id of one. The other is `None`.
+priv fn sequence_length(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut b: Block, sequence: bnaga.ExprId) -> Index fails { Error } {
+    let t = inner_of(m, i, sequence)
+    if t is .Pointer { base, .. } { t = m.types.inner(base) }
+    let size: bnaga.ArraySize = match t {
+        .Vector { size: n, .. } => return .Known(n.count())
+        .Matrix { columns, .. } => return .Known(columns.count())
+        .ValuePointer { size: .Some(n), .. } => return .Known(n.count())
+        .Array { size: n, .. } => n
+        .BindingArray { size: n, .. } => n
+        _ => fail bad_module("indexable length")
+    }
+    if array_size(m, size)? is .Some(n) { return .Known(n) }
+    if bound_array_size(w, m, f, sequence)? is .Some(n) { return .Known(n) }
+    .Expr(bnaga.ExprId { ix: runtime_length(mut w, m, f, mut b, sequence)? })
+}
+
+/// Clamps `index` to the last element of `sequence`.
+priv fn restrict_index(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut b: Block, sequence: bnaga.ExprId, index: Index) -> Checked fails { Error } {
+    let last: Index = match sequence_length(mut w, m, f, i, mut b, sequence)? {
+        .Known(n) => .Known(n - 1)
+        .Expr(length) => {
+            let one = index_constant(mut w, 1)
+            let id = new_id(mut w)
+            let u = u32_type(mut w)
+            put(mut b.body, OP_I_SUB, [u, id, length.ix, one])
+            .Expr(bnaga.ExprId { ix: id })
+        }
+    }
+    if index is .Known(k) && last is .Known(n) { return .Known(std.num.min(k, n)) }
+    let given = index_id(mut w, index)
+    let most = if last is .Known(n) { index_constant(mut w, n) } else if last is .Expr(e) { e.ix } else { 0 }
+    let id = new_id(mut w)
+    let u = u32_type(mut w)
+    put(mut b.body, OP_EXT_INST, [u, id, w.gl, GL_U_MIN, given, most])
+    .Computed(id)
+}
+
+priv fn index_id(mut w: Writer, index: Index) -> u32 {
+    match index {
+        .Known(n) => index_constant(mut w, n)
+        .Expr(e) => value_id(w, e)
+    }
+}
+
+/// Compares `index` with the length of `sequence`.
+priv fn compare_index(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut b: Block, sequence: bnaga.ExprId, index: Index) -> Checked fails { Error } {
+    let length = sequence_length(mut w, m, f, i, mut b, sequence)?
+    if index is .Known(k) && length is .Known(n) && k < n { return .Known(k) }
+    let given = index_id(mut w, index)
+    let limit = if length is .Known(n) { index_constant(mut w, n) } else if length is .Expr(e) { e.ix } else { 0 }
+    let id = new_id(mut w)
+    let boolean = bool_type(mut w)
+    put(mut b.body, OP_U_LESS_THAN, [boolean, id, given, limit])
+    .If { condition: id, index: given }
+}
+
+priv fn check_index(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut b: Block, base: bnaga.ExprId, index: Index) -> Checked fails { Error } {
+    let at = if index is .Expr(e) { index_of(m, f, e) } else { index }
+    match bounds_policy(w, m, i, base) {
+        .Restrict => restrict_index(mut w, m, f, i, mut b, base, at)?
+        .ReadZeroSkipWrite => compare_index(mut w, m, f, i, mut b, base, at)?
+        .Unchecked => match at {
+            .Known(n) => .Known(n)
+            .Expr(e) => .Computed(value_id(w, e))
+        }
+    }
+}
+
+/// Element `index` of the vector `base`, or of `vector` if that is not 0.
+priv fn vector_element(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, ty: u32, base: bnaga.ExprId, vector: u32, index: Index) -> u32 fails { Error } {
+    let from = if vector != 0 { vector } else { value_id(w, base) }
+    match check_index(mut w, m, f, i, mut b, base, index)? {
+        .Known(n) => {
+            let id = new_id(mut w)
+            put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, id, from, n])
+            id
+        }
+        .Computed(k) => {
+            let id = new_id(mut w)
+            put(mut b.body, OP_VECTOR_EXTRACT_DYNAMIC, [ty, id, from, k])
+            id
+        }
+        .If { condition, index: k } => {
+            let zero = null_constant(mut w, ty)
+            let s = Selection { ty }
+            only_if(mut w, mut c, mut b, mut s, condition, zero)
+            let id = new_id(mut w)
+            put(mut b.body, OP_VECTOR_EXTRACT_DYNAMIC, [ty, id, from, k])
+            end_selection(mut w, mut c, mut b, move s, id)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pointers
+
+/// Whether this picks a resource with an index that differs between invocations.
+priv fn is_non_uniform_binding(m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, base: bnaga.ExprId, index: bnaga.ExprId) -> bool {
+    let .GlobalVariable(g) = f.exprs.get(base) else { return false }
+    m.types.inner(m.globals[g.ix.to_u64()].ty) is .BindingArray { .. } && i.exprs[index.ix.to_u64()].non_uniform.is_some()
+}
+
+/// The id of a checked index, adding any condition to those in `all`.
+priv fn chain_index(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut b: Block, base: bnaga.ExprId, index: Index, mut all: u32) -> u32 fails { Error } {
+    match check_index(mut w, m, f, i, mut b, base, index)? {
+        .Known(n) => index_constant(mut w, n)
+        .Computed(id) => id
+        .If { condition, index: id } => {
+            if all == 0 { all = condition } else {
+                let both = new_id(mut w)
+                let boolean = bool_type(mut w)
+                put(mut b.body, OP_LOGICAL_AND, [boolean, both, all, condition])
+                all = both
+            }
+            id
+        }
+    }
+}
+
+/// Writes the pointer that `e` stands for.
+priv fn pointer_to(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, e: bnaga.ExprId, how: Adjust) -> Pointer fails { Error } {
+    let r = i.types[e.ix.to_u64()]
+    let ty = match how {
+        .None => value_type(mut w, r)
+        .Pointer(class) => {
+            let base = value_type(mut w, r)
+            pointer_type(mut w, base, class)
+        }
+        .Std140 => {
+            let .Pointer { base, .. } = m.types.resolve(r) else { fail bad_module("uniform pointer expected") }
+            pointer_type(mut w, std140_type(w, base) ?? 0, CLASS_UNIFORM)
+        }
+    }
+    let condition: u32 = 0
+    let non_uniform = false
+    // The column of a two-row matrix whose columns are members of the struct it is in.
+    let column: Option<u32> = .None
+    let indices: Vec<u32> = []
+    let at = e
+    let root = loop {
+        if c.spilled[at.ix.to_u64()] != 0 { break c.spilled[at.ix.to_u64()] }
+        match f.exprs.get(at) {
+            .Access { base, index } => {
+                if is_non_uniform_binding(m, f, i, base, index) { non_uniform = true }
+                indices.push(chain_index(mut w, m, f, i, mut b, base, .Expr(index), mut condition)?)
+                at = base
+            }
+            .AccessIndex { base, index } => {
+                let whole = i.types[base.ix.to_u64()]
+                let stored: Option<bnaga.TypeId> = if whole is .Stored(id) { .Some(id) } else { .None }
+                let t = m.types.resolve(whole)
+                let uniform = false
+                if t is .Pointer { base: p, space } {
+                    t = m.types.inner(p)
+                    stored = .Some(p)
+                    uniform = space is .Uniform
+                }
+                if t is .Struct { .. } {
+                    let n = index
+                    if uniform && stored is .Some(id) && std140_type(w, id).is_some() {
+                        n = w.std140[(w.std140_ids[id.ix.to_u64()] - 1).to_u64()].members[index.to_u64()] + (column ?? 0)
+                        column = .None
+                    }
+                    indices.push(index_constant(mut w, n))
+                } else if is_split_matrix(m, f, i, base) {
+                    column = .Some(index)
+                } else {
+                    indices.push(chain_index(mut w, m, f, i, mut b, base, .Known(index), mut condition)?)
+                }
+                at = base
+            }
+            .GlobalVariable(g) => break w.globals[g.ix.to_u64()].access
+            .LocalVariable(v) => break c.local_ids[v.ix.to_u64()]
+            .FunctionArgument(a) => break parameter_id(c, a)
+            _ => fail bad_module("unexpected pointer expression")
+        }
+    }
+    if indices.is_empty() {
+        if non_uniform { decorate_non_uniform(mut w, root)? }
+        return Pointer { id: root }
+    }
+    indices.reverse()
+    let id = new_id(mut w)
+    let out = Pointer { id, condition }
+    if condition == 0 { put2(mut b.body, OP_ACCESS_CHAIN, [ty, id, root], indices) } else { put2(mut out.access, OP_ACCESS_CHAIN, [ty, id, root], indices) }
+    if non_uniform { decorate_non_uniform(mut w, id)? }
+    out
+}
+
+/// The scope and semantics of an atomic operation on memory in `space`.
+priv fn atomic_scope(mut w: Writer, space: bnaga.AddressSpace) -> (u32, u32) {
+    let scope = match space {
+        .Storage { .. } | .Uniform | .Handle => SCOPE_DEVICE
+        .WorkGroup => SCOPE_WORKGROUP
+        _ => SCOPE_INVOCATION
+    }
+    let s = scalar_constant(mut w, .I32(scope.to_i32()))
+    (s, index_constant(mut w, 0))
+}
+
+/// The space of the atomic that `t` points at.
+priv fn atomic_space(m: bnaga.Module, t: bnaga.TypeInner) -> Option<bnaga.AddressSpace> {
+    if t is .Pointer { base, space } && m.types.inner(base) is .Atomic(_) { .Some(space) } else { .None }
+}
+
+/// Loads what `pointer` points at.
+priv fn checked_load(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, pointer: bnaga.ExprId, how: Adjust, ty: u32) -> u32 fails { Error } {
+    if immediate_element(mut w, m, f, i, mut c, mut b, pointer)? is .Some(id) { return id }
+    if uniform_column(mut w, m, f, i, mut c, mut b, pointer)? is .Some(id) { return id }
+    if is_split_matrix(m, f, i, pointer) { return split_matrix(mut w, m, f, i, mut c, mut b, pointer)? }
+    let t = inner_of(m, i, pointer)
+    let load_ty = ty
+    let adjust = how
+    let convert: u32 = 0
+    if t is .Pointer { base, space: .Uniform } && std140_type(w, base) is .Some(stored) {
+        load_ty = stored
+        adjust = .Std140
+        convert = w.wrapped.lookup(.FromStd140(base)) ?? 0
+    }
+    let p = pointer_to(mut w, m, f, i, mut c, mut b, pointer, adjust)?
+    let id: u32 = 0
+    if p.condition == 0 {
+        id = new_id(mut w)
+        if atomic_space(m, t) is .Some(space) {
+            let (scope, semantics) = atomic_scope(mut w, space)
+            put(mut b.body, OP_ATOMIC_LOAD, [ty, id, p.id, scope, semantics])
+        } else {
+            put(mut b.body, OP_LOAD, [load_ty, id, p.id])
+        }
+    } else {
+        let zero = null_constant(mut w, load_ty)
+        let s = Selection { ty: load_ty }
+        only_if(mut w, mut c, mut b, mut s, p.condition, zero)
+        let loaded = new_id(mut w)
+        b.body.append_copy(p.access)
+        put(mut b.body, OP_LOAD, [load_ty, loaded, p.id])
+        id = end_selection(mut w, mut c, mut b, move s, loaded)
+    }
+    if convert == 0 { return id }
+    let out = new_id(mut w)
+    put(mut b.body, OP_FUNCTION_CALL, [ty, out, convert, id])
+    out
+}
+
+/// A component of a vector of immediates, by an index only known at run time. Some drivers cannot
+/// index those in place, so the whole vector is loaded.
+priv fn immediate_element(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, pointer: bnaga.ExprId) -> Option<u32> fails { Error } {
+    let .Access { base, index } = f.exprs.get(pointer) else { return .None }
+    if index_of(m, f, index) is .Known(_) { return .None }
+    let t = inner_of(m, i, base)
+    if !(t.space() is .Some(.Immediate)) { return .None }
+    let .Some(r) = t.pointee() else { return .None }
+    let .Vector { size, scalar } = m.types.resolve(r) else { return .None }
+    let vector = vector_type(mut w, size, scalar)
+    let component = scalar_type(mut w, scalar)
+    let whole = checked_load(mut w, m, f, i, mut c, mut b, base, .None, vector)?
+    .Some(vector_element(mut w, m, f, i, mut c, mut b, component, base, whole, .Expr(index))?)
+}
+
+/// A column of a two-row matrix in a uniform buffer, or a component of one, by a column index only
+/// known at run time.
+priv fn uniform_column(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, pointer: bnaga.ExprId) -> Option<u32> fails { Error } {
+    let .Some(r) = inner_of(m, i, pointer).pointee() else { return .None }
+    let column = pointer
+    let component: Option<Index> = .None
+    match m.types.resolve(r) {
+        .Scalar(_) => match f.exprs.get(pointer) {
+            .Access { base, index } => {
+                column = base
+                component = .Some(.Expr(index))
+            }
+            .AccessIndex { base, index } => {
+                column = base
+                component = .Some(.Known(index))
+            }
+            _ => return .None
+        }
+        .Vector { .. } => {}
+        _ => return .None
+    }
+    let .Access { base: matrix, index } = f.exprs.get(column) else { return .None }
+    let .Pointer { base: ty, space: .Uniform } = inner_of(m, i, matrix) else { return .None }
+    let .Matrix { columns, rows: .Bi, scalar } = m.types.inner(ty) else { return .None }
+    let matrix_ty = numeric_type(mut w, .Matrix { columns, rows: .Bi, scalar })
+    let column_ty = vector_type(mut w, .Bi, scalar)
+    let component_ty = scalar_type(mut w, scalar)
+    let whole = checked_load(mut w, m, f, i, mut c, mut b, matrix, .None, matrix_ty)?
+    let at = value_id(w, index)
+    if inner_of(m, i, index) is .Scalar(s) && s.kind is .Sint {
+        let cast = new_id(mut w)
+        let u = u32_type(mut w)
+        put(mut b.body, OP_BITCAST, [u, cast, at])
+        at = cast
+    }
+    let id = new_id(mut w)
+    put(mut b.body, OP_FUNCTION_CALL, [column_ty, id, w.wrapped.lookup(.GetColumn(ty)) ?? 0, whole, at])
+    let .Some(k) = component else { return .Some(id) }
+    .Some(vector_element(mut w, m, f, i, mut c, mut b, component_ty, column, id, k)?)
+}
+
+/// A two-row matrix in a struct of a uniform buffer, from the members its columns became.
+priv fn split_matrix(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, pointer: bnaga.ExprId) -> u32 fails { Error } {
+    let .Pointer { base: matrix, .. } = inner_of(m, i, pointer) else { fail bad_module("matrix pointer expected") }
+    let .Matrix { columns, scalar, .. } = m.types.inner(matrix) else { fail bad_module("matrix expected") }
+    let .AccessIndex { base: parent, index: member } = f.exprs.get(pointer) else { fail bad_module("matrix member expected") }
+    let .Pointer { base: outer, .. } = inner_of(m, i, parent) else { fail bad_module("struct pointer expected") }
+    let ty = numeric_type(mut w, .Matrix { columns, rows: .Bi, scalar })
+    let column_ty = vector_type(mut w, .Bi, scalar)
+    let pointer_ty = pointer_type(mut w, column_ty, CLASS_UNIFORM)
+    let first = w.std140[(w.std140_ids[outer.ix.to_u64()] - 1).to_u64()].members[member.to_u64()]
+    let indices: Vec<u32> = []
+    for k in 0..columns.count() { indices.push(index_constant(mut w, first + k)) }
+    let p = pointer_to(mut w, m, f, i, mut c, mut b, parent, .Std140)?
+    let s = Selection { ty }
+    if p.condition != 0 {
+        let zero = null_constant(mut w, ty)
+        only_if(mut w, mut c, mut b, mut s, p.condition, zero)
+        b.body.append_copy(p.access)
+    }
+    let ids: Vec<u32> = []
+    for k in indices {
+        let at = new_id(mut w)
+        put(mut b.body, OP_ACCESS_CHAIN, [pointer_ty, at, p.id, k])
+        let column = new_id(mut w)
+        put(mut b.body, OP_LOAD, [column_ty, column, at])
+        ids.push(column)
+    }
+    let id = new_id(mut w)
+    put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id], ids)
+    end_selection(mut w, mut c, mut b, move s, id)
+}
+
+// ---------------------------------------------------------------- composites indexed at run time
+
+/// Stores `base` in a variable, since only memory can be indexed by a value.
+priv fn spill(mut w: Writer, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, base: bnaga.ExprId) {
+    let k = base.ix.to_u64()
+    if c.spilled[k] == 0 {
+        let ty = value_type(mut w, i.types[k])
+        let pointer = pointer_type(mut w, ty, CLASS_FUNCTION)
+        c.spilled[k] = new_id(mut w)
+        put(mut c.spills, OP_VARIABLE, [pointer, c.spilled[k], CLASS_FUNCTION])
+    }
+    put(mut b.body, OP_STORE, [c.spilled[k], w.values[k]])
+}
+
+/// The value of `access`, a part of a composite in such a variable; or 0 if only its own parts are used.
+priv fn spilled_part(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, access: bnaga.ExprId, ty: u32) -> u32 fails { Error } {
+    if c.access_uses[access.ix.to_u64()] == i.exprs[access.ix.to_u64()].refs { return 0 }
+    checked_load(mut w, m, f, i, mut c, mut b, access, .Pointer(CLASS_FUNCTION), ty)?
+}

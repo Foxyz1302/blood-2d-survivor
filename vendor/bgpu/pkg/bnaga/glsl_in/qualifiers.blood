@@ -1,0 +1,280 @@
+/// Type and layout qualifiers, naga's `TypeQualifiers` and `parser/types.rs`.
+namespace bnaga.glsl_in
+
+@derive(Copy, Eq)
+priv enum StructLayout { Std140, Std430 }
+
+/// What a layout qualifier is filed under.
+@derive(Copy, Eq)
+priv enum QualifierKey {
+    Name(u32)
+    Layout
+    Format
+    Index
+}
+
+@derive(Copy)
+priv enum QualifierValue {
+    None
+    Uint(u32)
+    Layout(StructLayout)
+    Format(bnaga.StorageFormat)
+}
+
+@derive(Copy)
+priv struct LayoutEntry {
+    key: QualifierKey
+    value: QualifierValue
+    meta: bnaga.Span
+}
+
+priv struct Qualifiers {
+    span: bnaga.Span = bnaga.Span {}
+    storage: Storage = .Space(.Function)
+    storage_meta: bnaga.Span = bnaga.Span {}
+    invariant: Option<bnaga.Span> = .None
+    interpolation: Option<(Interp, bnaga.Span)> = .None
+    precision: Option<(PrecisionLevel, bnaga.Span)> = .None
+    sampling: Option<(Sample, bnaga.Span)> = .None
+    storage_access: Option<(u32, bnaga.Span)> = .None
+    /// In the order written; a key appears once. naga keeps these in a hash map.
+    layout: Vec<LayoutEntry> = []
+}
+
+/// The span from the start of one to the end of the other.
+priv fn subsume(a: bnaga.Span, b: bnaga.Span) -> bnaga.Span {
+    if a == (bnaga.Span {}) { return b }
+    if b == (bnaga.Span {}) { return a }
+    bnaga.Span { start: std.num.min(a.start, b.start), end: std.num.max(a.end, b.end) }
+}
+
+priv fn put_qualifier(mut q: Qualifiers, entry: LayoutEntry) {
+    for i in 0..q.layout.len() {
+        if q.layout[i].key == entry.key {
+            q.layout[i] = entry
+            return
+        }
+    }
+    q.layout.push(entry)
+}
+
+priv fn take_qualifier(mut q: Qualifiers, key: QualifierKey) -> Option<LayoutEntry> {
+    for i in 0..q.layout.len() {
+        if q.layout[i].key == key {
+            let entry = q.layout[i]
+            for k in i + 1..q.layout.len() { q.layout[k - 1] = q.layout[k] }
+            q.layout.truncate(q.layout.len() - 1)
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+priv fn take_named(mut p: Front, mut q: Qualifiers, name: str) -> Option<LayoutEntry> {
+    for i in 0..q.layout.len() {
+        if q.layout[i].key is .Name(id) && name_of(p, id) == name { return take_qualifier(mut q, .Name(id)) }
+    }
+    .None
+}
+
+priv fn uint_qualifier(mut p: Front, mut q: Qualifiers, name: str) -> Option<u32> {
+    let .Some(entry) = take_named(mut p, mut q, name) else { return .None }
+    if entry.value is .Uint(v) { return .Some(v) }
+    push_error(mut p, semantic_str("Qualifier expects a uint value", entry.meta))
+    .Some(0)
+}
+
+priv fn none_qualifier(mut p: Front, mut q: Qualifiers, name: str) -> bool {
+    let .Some(entry) = take_named(mut p, mut q, name) else { return false }
+    if !(entry.value is .None) { push_error(mut p, semantic_str("Qualifier doesn't expect a value", entry.meta)) }
+    true
+}
+
+priv fn unused_errors(mut p: Front, q: Qualifiers) {
+    if q.invariant is .Some(meta) {
+        push_error(mut p, semantic_str("Invariant qualifier can only be used in in/out variables", meta))
+    }
+    if q.interpolation is .Some((_, meta)) {
+        push_error(mut p, semantic_str("Interpolation qualifiers can only be used in in/out variables", meta))
+    }
+    if q.sampling is .Some((_, meta)) {
+        push_error(mut p, semantic_str("Sampling qualifiers can only be used in in/out variables", meta))
+    }
+    if q.storage_access is .Some((_, meta)) {
+        push_error(mut p, semantic_str("Memory qualifiers can only be used in storage variables", meta))
+    }
+    for i in 0..q.layout.len() { push_error(mut p, semantic_str("Unexpected qualifier", q.layout[i].meta)) }
+}
+
+priv fn starts_type_qualifier(t: Tok) -> bool {
+    match t {
+        .Invariant | .Interpolation(_) | .Sampling(_) | .PrecisionQualifier(_) | .Const | .In | .Out | .Uniform
+            | .Shared | .Buffer | .Restrict | .MemoryQualifier(_) | .Layout => true
+        _ => false
+    }
+}
+
+priv fn peek_type_qualifier(mut p: Front) -> bool {
+    if peek(mut p) is .Some(t) { starts_type_qualifier(t.value) } else { false }
+}
+
+priv fn only_one(mut p: Front, what: str, meta: bnaga.Span) {
+    push_error(mut p, semantic("Cannot use more than one $what qualifier per declaration", meta))
+}
+
+priv fn parse_type_qualifiers(mut p: Front) -> Qualifiers fails { Error } {
+    let q = Qualifiers {}
+    while peek_type_qualifier(mut p) {
+        let token = bump(mut p)?
+        if token.value is .Layout {
+            parse_layout_list(mut p, mut q)?
+            continue
+        }
+        q.span = subsume(q.span, token.meta)
+        let storage: Storage = .Const
+        match token.value {
+            .Invariant => {
+                if q.invariant.is_some() { only_one(mut p, "invariant", token.meta) }
+                q.invariant = .Some(token.meta)
+                continue
+            }
+            .Interpolation(i) => {
+                if q.interpolation.is_some() { only_one(mut p, "interpolation", token.meta) }
+                q.interpolation = .Some((i, token.meta))
+                continue
+            }
+            .Sampling(s) => {
+                if q.sampling.is_some() { only_one(mut p, "sampling", token.meta) }
+                q.sampling = .Some((s, token.meta))
+                continue
+            }
+            .PrecisionQualifier(level) => {
+                if q.precision.is_some() { only_one(mut p, "precision", token.meta) }
+                q.precision = .Some((level, token.meta))
+                continue
+            }
+            .MemoryQualifier(access) => {
+                memory_qualifier(mut p, mut q, access, token.meta)
+                continue
+            }
+            .Const => storage = .Const
+            .In => storage = .Input
+            .Out => storage = .Output
+            .Uniform => storage = .Space(.Uniform)
+            .Shared => storage = .Space(.WorkGroup)
+            .Buffer => storage = .Space(.Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
+            _ => continue
+        }
+        if !(q.storage is .Space(.Function)) { only_one(mut p, "storage", token.meta) }
+        q.storage = storage
+        q.storage_meta = token.meta
+    }
+    q
+}
+
+priv fn memory_qualifier(mut p: Front, mut q: Qualifiers, access: u32, meta: bnaga.Span) {
+    let load_store = bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE
+    let (allowed, span) = q.storage_access ?? (load_store, bnaga.Span {})
+    let missing = ~access & load_store
+    if allowed & missing != missing {
+        push_error(mut p, semantic_str("The same memory qualifier can only be used once", meta))
+    }
+    q.storage_access = .Some((allowed & access, subsume(span, meta)))
+}
+
+priv fn parse_layout_list(mut p: Front, mut q: Qualifiers) fails { Error } {
+    let _ = expect(mut p, .LeftParen)?
+    loop {
+        parse_layout_id(mut p, mut q)?
+        if bump_if(mut p, .Comma).is_none() { break }
+    }
+    let token = expect(mut p, .RightParen)?
+    q.span = subsume(q.span, token.meta)
+}
+
+priv fn parse_layout_id(mut p: Front, mut q: Qualifiers) fails { Error } {
+    let token = bump(mut p)?
+    let .Identifier(id) = token.value else {
+        let wanted: [Expected; 1] = [.Identifier]
+        let e = mismatch(p, token, wanted)
+        push_error(mut p, move e)
+        return
+    }
+    let meta = token.meta
+    let word = name_of(p, id)
+    let key: QualifierKey = .Name(id)
+    let value: QualifierValue = .None
+    if word == "std140" {
+        key = .Layout
+        value = .Layout(.Std140)
+    } else if word == "std430" {
+        key = .Layout
+        value = .Layout(.Std430)
+    } else if word == "index" {
+        let _ = expect(mut p, .Assign)?
+        let (n, end) = parse_uint_constant(mut p)?
+        meta = subsume(meta, end)
+        key = .Index
+        value = .Uint(n)
+    } else if image_format(word) is .Some(f) {
+        key = .Format
+        value = .Format(f)
+    } else if bump_if(mut p, .Assign).is_some() {
+        let n: u32 = 0
+        let end = bnaga.Span {}
+        try {
+            let (got, at) = parse_uint_constant(mut p)?
+            n = got
+            end = at
+        } catch { e => push_error(mut p, e) }
+        meta = subsume(meta, end)
+        value = .Uint(n)
+    }
+    put_qualifier(mut q, LayoutEntry { key, value, meta })
+}
+
+priv fn image_format(word: str) -> Option<bnaga.StorageFormat> {
+    .Some(match word {
+        "rgba32f" => .Rgba32Float
+        "rgba16f" => .Rgba16Float
+        "rg32f" => .Rg32Float
+        "rg16f" => .Rg16Float
+        "r11f_g11f_b10f" => .Rg11b10Ufloat
+        "r32f" => .R32Float
+        "r16f" => .R16Float
+        "rgba16" => .Rgba16Unorm
+        "rgb10_a2ui" => .Rgb10a2Uint
+        "rgb10_a2" => .Rgb10a2Unorm
+        "rgba8" => .Rgba8Unorm
+        "rg16" => .Rg16Unorm
+        "rg8" => .Rg8Unorm
+        "r16" => .R16Unorm
+        "r8" => .R8Unorm
+        "rgba16_snorm" => .Rgba16Snorm
+        "rgba8_snorm" => .Rgba8Snorm
+        "rg16_snorm" => .Rg16Snorm
+        "rg8_snorm" => .Rg8Snorm
+        "r16_snorm" => .R16Snorm
+        "r8_snorm" => .R8Snorm
+        "rgba32i" => .Rgba32Sint
+        "rgba16i" => .Rgba16Sint
+        "rgba8i" => .Rgba8Sint
+        "rg32i" => .Rg32Sint
+        "rg16i" => .Rg16Sint
+        "rg8i" => .Rg8Sint
+        "r32i" => .R32Sint
+        "r16i" => .R16Sint
+        "r8i" => .R8Sint
+        "rgba32ui" => .Rgba32Uint
+        "rgba16ui" => .Rgba16Uint
+        "rgba8ui" => .Rgba8Uint
+        "r64ui" => .R64Uint
+        "rg32ui" => .Rg32Uint
+        "rg16ui" => .Rg16Uint
+        "rg8ui" => .Rg8Uint
+        "r32ui" => .R32Uint
+        "r16ui" => .R16Uint
+        "r8ui" => .R8Uint
+        _ => return .None
+    })
+}

@@ -1,0 +1,470 @@
+/// Bind groups.
+namespace bgpu_core
+
+/// Part of a buffer. Without a size it goes to the end.
+@derive(Copy) pub struct BufferBinding { pub buffer: BufferId, pub offset: u64 = 0, pub size: Option<u64> = .None }
+
+/// What a group has at a binding. The arrays are for binding arrays.
+@derive(Copy) pub enum BindingResource {
+    Buffer(BufferBinding),
+    BufferArray([BufferBinding]),
+    Sampler(SamplerId),
+    SamplerArray([SamplerId]),
+    TextureView(TextureViewId),
+    TextureViewArray([TextureViewId]),
+    ExternalTexture(ExternalTextureId),
+    AccelerationStructure(TlasId),
+    AccelerationStructureArray([TlasId]),
+}
+
+@derive(Copy) pub struct BindGroupEntry { pub binding: u32, pub resource: BindingResource }
+
+@derive(Copy) pub struct BindGroupDescriptor { pub label: view str = "", pub layout: BindGroupLayoutId, pub entries: [BindGroupEntry] }
+
+struct BindGroup {
+    raw: bgpu_hal.BindGroup = bgpu_hal.BindGroup {}
+    label: str = ""
+    /// Held, as is all the rest.
+    layout: Option<u32> = .None
+    /// By buffer.
+    buffers: Vec<BufferUse> = []
+    views: Vec<u32> = []
+    samplers: Vec<u32> = []
+    externals: Vec<u32> = []
+    tlases: Vec<u32> = []
+    /// How the views use their textures, by texture.
+    textures: Vec<TextureUse> = []
+    buffer_inits: Vec<BufferInitAction> = []
+    texture_inits: Vec<TextureInitAction> = []
+    /// By binding.
+    dynamic: Vec<DynamicBinding> = []
+    /// The sizes of the buffers whose layout says no least size, by binding.
+    late_sizes: Vec<u64> = []
+    /// The last render pass that it was added to the uses of, and the last one that noted what it reads.
+    merged_in: u64 = 0
+    flushed_in: u64 = 0
+}
+
+/// A buffer that each `set_bind_group` gives an offset for.
+@derive(Copy) struct DynamicBinding { binding: u32, buffer_size: u64, offset: u64, end: u64, max_offset: u64, is_uniform: bool }
+
+/// What the hal is to be told of a group. It stays with the device, to use its memory again.
+@derive(std.Default) struct GroupScratch {
+    entries: Vec<bgpu_hal.BindGroupEntry> = []
+    buffers: Vec<bgpu_hal.BufferBinding> = []
+    samplers: Vec<bgpu_hal.Sampler> = []
+    textures: Vec<bgpu_hal.TextureBinding> = []
+    externals: Vec<bgpu_hal.ExternalTextureBinding> = []
+    structures: Vec<bgpu_hal.AccelerationStructure> = []
+    late: Vec<(u32, u64)> = []
+}
+
+fn State.group_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .BindGroup, label: s.groups.items[i.to_u64()].label.clone() } }
+
+pub fn Device.create_bind_group(d: Device, desc: BindGroupDescriptor) -> BindGroupId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BindGroupId {
+        let i = add_group(mut l.state[0], l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_group(i, desc) }
+        BindGroupId { at: l.state[0].groups.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_group(mut s: State, g: Gear, desc: BindGroupDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    let scratch = std.mem.take(mut s.group_scratch)
+    let made = move try { make_group(mut s, g, desc, mut scratch)? }
+    scratch.entries.clear()
+    scratch.buffers.clear()
+    scratch.samplers.clear()
+    scratch.textures.clear()
+    scratch.externals.clear()
+    scratch.structures.clear()
+    scratch.late.clear()
+    s.group_scratch = move scratch
+    match move made {
+        .Ok(x) => s.keep_group(move x),
+        .Err(e) => {
+            s.handle_error(ErrorSource.CreateBindGroup(move e), desc.label, "Device::create_bind_group")
+            let layout = s.layout_at(desc.layout)
+            if layout is .Some(l) { s.layouts.hold(l) }
+            s.groups.insert(BindGroup { label: desc.label.to_owned(), layout }, false)
+        }
+    }
+}
+
+/// Puts a group in its table, with a hold on everything in it.
+priv fn State.keep_group(mut s: State, move made: BindGroup) -> u32 {
+    let i = s.groups.insert(move made, true)
+    let at = i.to_u64()
+    let w = s.groups.weak(i)
+    if s.groups.items[at].layout is .Some(l) { s.layouts.hold(l) }
+    for b in s.groups.items[at].buffers {
+        s.buffers.hold(b.index)
+        push_weak(mut s.buffers.items[b.index.to_u64()].groups, s.groups, w)
+    }
+    for v in s.groups.items[at].views { s.views.hold(v) }
+    for t in s.groups.items[at].textures { push_weak(mut s.textures.items[t.index.to_u64()].groups, s.groups, w) }
+    for x in s.groups.items[at].samplers { s.samplers.hold(x) }
+    for x in s.groups.items[at].externals { s.external_textures.hold(x) }
+    for x in s.groups.items[at].tlases { s.tlases.hold(x) }
+    i
+}
+
+/// Holds nothing yet.
+priv fn make_group(mut s: State, g: Gear, desc: BindGroupDescriptor, mut to: GroupScratch) -> BindGroup needs { bgpu_hal.Gpu, std.Log } fails { CreateBindGroupError } {
+    if !s.valid { fail CreateBindGroupError.Device(.Lost) }
+    let .Some(layout) = s.layout_at(desc.layout) else { fail bind_error(s.bad_id(g, .BindGroupLayout, desc.layout.at, .None, false)) }
+    if !s.layouts.is_valid(layout) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.layout_ident(layout) }) }
+    let expected = s.layouts.items[layout.to_u64()].entries.len()
+    if desc.entries.len() != expected { fail CreateBindGroupError.BindingsNumMismatch { actual: desc.entries.len(), expected } }
+    let out = BindGroup { label: desc.label.to_owned(), layout: .Some(layout) }
+    for e in desc.entries {
+        let .Some(decl) = s.layouts.items[layout.to_u64()].entries.get(e.binding) else { fail CreateBindGroupError.MissingBindingDeclaration(e.binding) }
+        let (resource_index, count) = bind_resource(s, g, e.resource, decl, mut out, mut to)?
+        to.entries.push(bgpu_hal.BindGroupEntry { binding: e.binding, resource_index: resource_index.to_u32(), count: count.to_u32() })
+    }
+    sort_by_key(mut out.buffers, |b: BufferUse| -> u32 { b.index })
+    sort_by_key(mut out.textures, |t: TextureUse| -> u32 { t.index })
+    sort_by_key(mut out.dynamic, |d: DynamicBinding| -> u32 { d.binding })
+    sort_by_key(mut to.entries, |e: bgpu_hal.BindGroupEntry| -> u32 { e.binding })
+    sort_by_key(mut to.late, |l: (u32, u64)| -> u32 { l.0 })
+    for i in 1..to.entries.len() { if to.entries[i].binding == to.entries[i - 1].binding { fail CreateBindGroupError.DuplicateBinding(to.entries[i].binding) } }
+    // The elements of a binding array share one.
+    for i in 0..to.late.len() { if i + 1 == to.late.len() || to.late[i + 1].0 != to.late[i].0 { out.late_sizes.push(to.late[i].1) } }
+    let hal_desc = bgpu_hal.BindGroupDescriptor {
+        label: s.label(desc.label), layout: s.layouts.items[layout.to_u64()].raw, buffers: to.buffers, samplers: to.samplers, textures: to.textures,
+        entries: to.entries, acceleration_structures: to.structures, external_textures: to.externals,
+    }
+    out.raw = try { g.hal.create_bind_group(hal_desc)? } catch { e => fail CreateBindGroupError.Device(s.hal_error(e)) }
+    out
+}
+
+/// Lists of up to this many are sorted in their place.
+priv const SHORT_LIST: u64 = 24
+
+/// Keeps the order of equal ones. Most of these lists are short and come in order, but a binding array can have a great many.
+fn sort_by_key<T: std.Copy>(mut list: Vec<T>, key: |T| -> u32 from { key }) {
+    if list.len() > SHORT_LIST {
+        // Each key with the place of what it is of, so that no two are equal.
+        let order: Vec<u64> = Vec.with_capacity(list.len())
+        for i in 0..list.len() { order.push(key(list[i]).to_u64() << 32 | i) }
+        std.slice.sort_u64(mut order)
+        for start in 0..list.len() {
+            // What belongs here, then what belongs where that was, and so on until it comes back.
+            let at = start
+            while true {
+                let from = order[at] & 0xFFFF_FFFF
+                order[at] = at
+                if from == start { break }
+                list.swap(at, from)
+                at = from
+            }
+        }
+        return
+    }
+    for i in 1..list.len() {
+        let at = i
+        while at > 0 && key(list[at - 1]) > key(list[at]) {
+            list.swap(at, at - 1)
+            at -= 1
+        }
+    }
+}
+
+priv fn bind_error(move u: Unusable) -> CreateBindGroupError {
+    match move u { .Device(e) => .Device(move e), .Invalid(e) => .InvalidResource(move e), .Destroyed(e) => .DestroyedResource(move e) }
+}
+
+/// Answers where its resources are in the list of their type, and how many.
+priv fn bind_resource(s: State, g: Gear, r: BindingResource, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) -> (u64, u64) fails { CreateBindGroupError } {
+    match r {
+        .Buffer(b) => {
+            bind_buffer(s, g, b, decl, mut out, mut to)?
+            (to.buffers.len() - 1, 1)
+        }
+        .BufferArray(all) => {
+            s.check_array(decl.count, all.len())?
+            let first = to.buffers.len()
+            for b in all { bind_buffer(s, g, b, decl, mut out, mut to)? }
+            (first, all.len())
+        }
+        .Sampler(id) => {
+            bind_sampler(s, g, id, decl, mut out, mut to)?
+            (to.samplers.len() - 1, 1)
+        }
+        .SamplerArray(all) => {
+            s.check_array(decl.count, all.len())?
+            let first = to.samplers.len()
+            for id in all { bind_sampler(s, g, id, decl, mut out, mut to)? }
+            (first, all.len())
+        }
+        .TextureView(id) => {
+            if decl.ty is .ExternalTexture {
+                bind_view_as_external(s, g, id, decl, mut out, mut to)?
+                return (to.externals.len() - 1, 1)
+            }
+            bind_view(s, g, id, decl, mut out, mut to)?
+            (to.textures.len() - 1, 1)
+        }
+        .TextureViewArray(all) => {
+            s.check_array(decl.count, all.len())?
+            let first = to.textures.len()
+            out.views.reserve(all.len())
+            out.textures.reserve(all.len())
+            out.texture_inits.reserve(all.len())
+            for id in all { bind_view(s, g, id, decl, mut out, mut to)? }
+            (first, all.len())
+        }
+        .ExternalTexture(id) => {
+            bind_external(s, g, id, decl, mut out, mut to)?
+            (to.externals.len() - 1, 1)
+        }
+        .AccelerationStructure(id) => {
+            bind_structure(s, g, id, decl, mut out, mut to)?
+            (to.structures.len() - 1, 1)
+        }
+        .AccelerationStructureArray(all) => {
+            s.check_array(decl.count, all.len())?
+            let first = to.structures.len()
+            for id in all { bind_structure(s, g, id, decl, mut out, mut to)? }
+            (first, all.len())
+        }
+    }
+}
+
+priv fn State.check_array(s: State, count: Option<u32>, actual: u64) fails { CreateBindGroupError } {
+    let .Some(n) = count else { fail CreateBindGroupError.SingleBindingExpected }
+    let expected = n.to_u64()
+    if expected < actual { fail CreateBindGroupError.BindingArrayPartialLengthMismatch { actual, expected } }
+    if expected != actual && !s.facts.features.contains(bgpu_types.Features.PARTIALLY_BOUND_BINDING_ARRAY) { fail CreateBindGroupError.BindingArrayLengthMismatch { actual, expected } }
+    if actual == 0 { fail CreateBindGroupError.BindingArrayZeroLength }
+}
+
+/// How large the part of a buffer is that is bound. The buffer must not be destroyed.
+fn State.binding_size(s: State, i: u32, offset: u64, size: Option<u64>) -> u64 fails { BufferBindingError } {
+    if s.buffers.is_destroyed(i) { fail BufferBindingError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    if size is .Some(n) {
+        if n > buffer_size || offset > buffer_size - n { fail BufferBindingError.BindingRangeTooLarge { buffer: s.buffer_ident(i), offset, binding_size: n, buffer_size } }
+        return n
+    }
+    if offset > buffer_size { fail BufferBindingError.BindingOffsetTooLarge { buffer: s.buffer_ident(i), offset, buffer_size } }
+    buffer_size - offset
+}
+
+priv fn bind_buffer(s: State, g: Gear, b: BufferBinding, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) fails { CreateBindGroupError } {
+    let binding = decl.binding
+    let .Buffer { ty, has_dynamic_offset, min_binding_size } = decl.ty else {
+        fail CreateBindGroupError.WrongBindingType { binding, actual: decl.ty, expected: "UniformBuffer, StorageBuffer or ReadonlyStorageBuffer" }
+    }
+    let is_uniform = ty is .Uniform
+    let l = s.facts.limits
+    let (needed, state, limit, align) = match ty {
+        .Uniform => (bgpu_types.BufferUsages.UNIFORM, bgpu_types.BufferUses.UNIFORM, l.max_uniform_buffer_binding_size, l.min_uniform_buffer_offset_alignment),
+        .Storage { read_only } => (
+            bgpu_types.BufferUsages.STORAGE, if read_only { bgpu_types.BufferUses.STORAGE_READ_ONLY } else { bgpu_types.BufferUses.STORAGE_READ_WRITE },
+            l.max_storage_buffer_binding_size, l.min_storage_buffer_offset_alignment,
+        ),
+    }
+    if b.offset % align.to_u64() != 0 {
+        fail CreateBindGroupError.UnalignedBufferOffset(b.offset, if is_uniform { "min_uniform_buffer_offset_alignment" } else { "min_storage_buffer_offset_alignment" }, align)
+    }
+    let .Some(i) = s.buffer_at(b.buffer) else { fail bind_error(s.bad_id(g, .Buffer, b.buffer.at, .None, true)) }
+    if !s.buffers.is_valid(i) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.buffer_ident(i) }) }
+    try { s.check_buffer_usage(i, needed)? } catch { e => fail CreateBindGroupError.MissingBufferUsage(move e) }
+    if b.size == .Some(0) { fail CreateBindGroupError.BindingZeroSize(s.buffer_ident(i)) }
+    let size = try { s.binding_size(i, b.offset, b.size)? } catch { e => fail CreateBindGroupError.Binding(move e) }
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    if size == 0 { fail CreateBindGroupError.Binding(.BindingOffsetEqualsSize { buffer: s.buffer_ident(i), offset: b.offset, buffer_size }) }
+    if !is_uniform && size % bgpu_types.STORAGE_BINDING_SIZE_ALIGNMENT.to_u64() != 0 {
+        fail CreateBindGroupError.UnalignedEffectiveBufferBindingSizeForStorage { alignment: bgpu_types.STORAGE_BINDING_SIZE_ALIGNMENT, size }
+    }
+    if size > limit { fail CreateBindGroupError.BufferRangeTooLarge { binding, given: size, limit } }
+    let end = b.offset + size
+    if has_dynamic_offset { out.dynamic.push(DynamicBinding { binding, buffer_size, offset: b.offset, end, max_offset: buffer_size - end, is_uniform }) }
+    if min_binding_size is .Some(min) {
+        if min > size { fail CreateBindGroupError.BindingSizeTooSmall { buffer: s.buffer_ident(i), actual: size, min } }
+    } else {
+        to.late.push((binding, size))
+    }
+    // What a shader can see: a dynamic offset can lead anywhere, and bounds checks are not exact.
+    let range = bgpu_hal.MemoryRange { start: 0, end: buffer_size }
+    if !has_dynamic_offset {
+        let grain = if is_uniform { s.facts.alignments.uniform_bounds_check_alignment } else { bgpu_types.COPY_BUFFER_ALIGNMENT }
+        range = bgpu_hal.MemoryRange { start: b.offset, end: b.offset + bgpu_types.align_to(size, grain) }
+    }
+    if s.buffers.items[i.to_u64()].init.check_action(BufferInitAction { index: i, range, kind: .NeedsInitializedMemory }) is .Some(a) { out.buffer_inits.push(a) }
+    out.buffers.push(BufferUse { index: i, state })
+    to.buffers.push(bgpu_hal.BufferBinding { buffer: s.buffers.items[i.to_u64()].raw, offset: b.offset, size })
+}
+
+priv fn bind_sampler(s: State, g: Gear, id: SamplerId, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) fails { CreateBindGroupError } {
+    let binding = decl.binding
+    let .Some(i) = s.samplers.find(id.at, s.facts.tag, s.clock.now) else { fail bind_error(s.bad_id(g, .Sampler, id.at, .None, false)) }
+    let .Sampler(ty) = decl.ty else { fail CreateBindGroupError.WrongBindingType { binding, actual: decl.ty, expected: "Sampler" } }
+    let filtering = s.samplers.items[i.to_u64()].filtering
+    let comparison = s.samplers.items[i.to_u64()].comparison
+    if ty is .NonFiltering && filtering { fail CreateBindGroupError.WrongSamplerFiltering { binding, layout_flt: false, sampler_flt: true } }
+    if (ty is .Comparison) != comparison { fail CreateBindGroupError.WrongSamplerComparison { binding, layout_cmp: !comparison, sampler_cmp: comparison } }
+    if !s.samplers.is_valid(i) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.sampler_ident(i) }) }
+    out.samplers.push(i)
+    to.samplers.push(s.samplers.items[i.to_u64()].raw)
+}
+
+/// The place of a view that is good.
+priv fn State.view_to_bind(s: State, g: Gear, id: TextureViewId, valid_first: bool) -> u32 fails { CreateBindGroupError } {
+    let .Some(i) = s.view_at(id) else { fail bind_error(s.bad_id(g, .TextureView, id.at, .None, valid_first)) }
+    if !s.views.is_valid(i) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.view_ident(i) }) }
+    i
+}
+
+/// A view for the hal, or that its texture is no more.
+priv fn State.raw_view(s: State, i: u32) -> bgpu_hal.TextureView fails { CreateBindGroupError } {
+    if !s.views.is_valid(i) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.view_ident(i) }) }
+    if s.views.items[i.to_u64()].texture is .Some(t) && s.textures.is_destroyed(t) { fail CreateBindGroupError.DestroyedResource(DestroyedResource { res: s.texture_ident(t) }) }
+    s.views.items[i.to_u64()].raw
+}
+
+/// Notes that a group uses a view.
+priv fn State.use_view(s: State, i: u32, state: u32, mut out: BindGroup) {
+    let v = s.views.items[i.to_u64()]
+    let t = v.texture ?? 0
+    out.views.push(i)
+    out.textures.push(TextureUse { index: t, extent: s.textures.items[t.to_u64()].extent(), selector: v.selector, state })
+}
+
+priv fn State.init_view(s: State, i: u32, mut out: BindGroup) {
+    let v = s.views.items[i.to_u64()]
+    let t = v.texture ?? 0
+    let desc = s.textures.items[t.to_u64()].desc
+    let mips = v.range.mip_range(desc.mip_level_count)
+    let layers = v.range.layer_range(desc.array_layer_count())
+    let range = TextureInitRange { mips: bgpu_hal.IndexRange { start: mips.start, end: mips.end }, layers: bgpu_hal.IndexRange { start: layers.start, end: layers.end } }
+    out.texture_inits.push(TextureInitAction { index: t, range, kind: .NeedsInitializedMemory })
+}
+
+priv fn bind_view(s: State, g: Gear, id: TextureViewId, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) fails { CreateBindGroupError } {
+    let i = s.view_to_bind(g, id, true)?
+    let usage = view_state(s, i, decl, "SampledTexture, ReadonlyStorageTexture or WriteonlyStorageTexture")?
+    s.use_view(i, usage, mut out)
+    s.init_view(i, mut out)
+    to.textures.push(bgpu_hal.TextureBinding { view: s.raw_view(i)?, usage })
+}
+
+priv fn bind_view_as_external(s: State, g: Gear, id: TextureViewId, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) fails { CreateBindGroupError } {
+    let i = s.view_to_bind(g, id, false)?
+    let usage = view_state(s, i, decl, "SampledTexture")?
+    s.use_view(i, usage, mut out)
+    let plane = bgpu_hal.TextureBinding { view: s.raw_view(i)?, usage }
+    s.init_view(i, mut out)
+    let params = bgpu_hal.BufferBinding { buffer: s.internals.params_buffer, size: bgpu_hal.EXTERNAL_TEXTURE_PARAMS_SIZE }
+    to.externals.push(bgpu_hal.ExternalTextureBinding { planes: [plane, plane, plane], params })
+}
+
+priv fn bind_external(s: State, g: Gear, id: ExternalTextureId, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) fails { CreateBindGroupError } {
+    let .Some(i) = s.external_textures.find(id.at, s.facts.tag, s.clock.now) else { fail bind_error(s.bad_id(g, .ExternalTexture, id.at, .None, true)) }
+    if !s.external_textures.is_valid(i) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.external_texture_ident(i) }) }
+    if !(decl.ty is .ExternalTexture) { fail CreateBindGroupError.WrongBindingType { binding: decl.binding, actual: decl.ty, expected: "ExternalTexture" } }
+    out.externals.push(i)
+    let own = s.external_textures.items[i.to_u64()].planes.clone()
+    let usage = bgpu_types.TextureUses.RESOURCE
+    let planes: Vec<bgpu_hal.TextureBinding> = []
+    for n in 0u64..3 {
+        // Planes that there are not are the first once more.
+        let v = own[if n < own.len() { n } else { 0 }]
+        planes.push(bgpu_hal.TextureBinding { view: s.raw_view(v)?, usage })
+        s.use_view(v, usage, mut out)
+    }
+    for v in own { s.init_view(v, mut out) }
+    let p = s.external_textures.items[i.to_u64()].params
+    let size = try { s.binding_size(p, 0, .None)? } catch { e => fail CreateBindGroupError.Binding(move e) }
+    out.buffers.push(BufferUse { index: p, state: bgpu_types.BufferUses.UNIFORM })
+    to.externals.push(bgpu_hal.ExternalTextureBinding { planes: [planes[0], planes[1], planes[2]], params: bgpu_hal.BufferBinding { buffer: s.buffers.items[p.to_u64()].raw, size } })
+}
+
+priv fn bind_structure(s: State, g: Gear, id: TlasId, decl: bgpu_types.BindGroupLayoutEntry, mut out: BindGroup, mut to: GroupScratch) fails { CreateBindGroupError } {
+    let .Some(i) = s.tlas_at(id) else { fail bind_error(s.bad_id(g, .Tlas, id.at, .None, true)) }
+    if !s.tlases.is_valid(i) { fail CreateBindGroupError.InvalidResource(InvalidResource { res: s.tlas_ident(i) }) }
+    let .AccelerationStructure { vertex_return } = decl.ty else { fail CreateBindGroupError.WrongBindingType { binding: decl.binding, actual: decl.ty, expected: "Tlas" } }
+    if vertex_return && s.tlases.items[i.to_u64()].flags & bgpu_types.AccelerationStructureFlags.ALLOW_RAY_HIT_VERTEX_RETURN == 0 { fail CreateBindGroupError.MissingTLASVertexReturn { binding: decl.binding } }
+    out.tlases.push(i)
+    to.structures.push(s.tlases.items[i.to_u64()].raw)
+}
+
+/// The `TextureUses` bits of a view at a binding, if it can be there.
+priv fn view_state(s: State, i: u32, decl: bgpu_types.BindGroupLayoutEntry, expected: str) -> u32 fails { CreateBindGroupError } {
+    let binding = decl.binding
+    let v = s.views.items[i.to_u64()]
+    let aspects = v.aspects()
+    let both = bgpu_hal.FormatAspects.DEPTH | bgpu_hal.FormatAspects.STENCIL
+    if aspects & both == both { fail CreateBindGroupError.DepthStencilAspect }
+    match decl.ty {
+        .Texture { sample_type, view_dimension, multisampled } => {
+            if multisampled != (v.samples != 1) { fail CreateBindGroupError.InvalidTextureMultisample { binding, layout_multisampled: multisampled, view_samples: v.samples } }
+            let has = v.format.sample_type(.Some(v.range.aspect), .Some(s.facts.features)) ?? bgpu_types.TextureSampleType.Float { filterable: false }
+            let can_filter = v.features.flags & bgpu_types.TextureFormatFeatureFlags.FILTERABLE != 0
+            let fits = match sample_type {
+                .Float { filterable: true } => has is .Float { filterable } && (filterable || can_filter),
+                .Float { filterable: false } => has is .Float { .. } | .Depth,
+                other => has == other,
+            }
+            if !fits { fail CreateBindGroupError.InvalidTextureSampleType { binding, layout_sample_type: sample_type, view_format: v.format, view_sample_type: has } }
+            check_bound_dimension(s, i, binding, view_dimension)?
+            try { s.check_view_usage(i, bgpu_types.TextureUsages.TEXTURE_BINDING)? } catch { e => fail CreateBindGroupError.MissingTextureUsage(move e) }
+            let aspect = if aspects == bgpu_hal.FormatAspects.DEPTH { bgpu_types.TextureUses.DEPTH_SAMPLED } else if aspects == bgpu_hal.FormatAspects.STENCIL { bgpu_types.TextureUses.STENCIL_SAMPLED } else { 0 }
+            bgpu_types.TextureUses.RESOURCE | aspect
+        }
+        .StorageTexture { access, format, view_dimension } => {
+            if format != v.format { fail CreateBindGroupError.InvalidStorageTextureFormat { binding, layout_format: format, view_format: v.format } }
+            check_bound_dimension(s, i, binding, view_dimension)?
+            let mips = v.selector.mips.end - v.selector.mips.start
+            if mips != 1 { fail CreateBindGroupError.InvalidStorageTextureMipLevelCount { binding, mip_level_count: mips } }
+            if v.swizzle != bgpu_types.TextureComponentSwizzle.default() { fail CreateBindGroupError.InvalidStorageTextureSwizzle { swizzle: v.swizzle } }
+            try { s.check_view_usage(i, bgpu_types.TextureUsages.STORAGE_BINDING)? } catch { e => fail CreateBindGroupError.MissingTextureUsage(move e) }
+            match access {
+                .ReadOnly => bgpu_types.TextureUses.STORAGE_READ_ONLY,
+                .WriteOnly => bgpu_types.TextureUses.STORAGE_WRITE_ONLY,
+                .ReadWrite => bgpu_types.TextureUses.STORAGE_READ_WRITE,
+                .Atomic => bgpu_types.TextureUses.STORAGE_ATOMIC,
+            }
+        }
+        .ExternalTexture => {
+            if !(v.dimension is .D2) { fail CreateBindGroupError.InvalidTextureDimension { binding, layout_dimension: .D2, view_dimension: v.dimension } }
+            let mips = v.selector.mips.end - v.selector.mips.start
+            if mips != 1 { fail CreateBindGroupError.InvalidExternalTextureMipLevelCount { binding, mip_level_count: mips } }
+            if !(v.format is .Rgba8Unorm | .Bgra8Unorm | .Rgba16Float) { fail CreateBindGroupError.InvalidExternalTextureFormat { binding, format: v.format } }
+            if v.samples != 1 { fail CreateBindGroupError.InvalidTextureMultisample { binding, layout_multisampled: false, view_samples: v.samples } }
+            try { s.check_view_usage(i, bgpu_types.TextureUsages.TEXTURE_BINDING)? } catch { e => fail CreateBindGroupError.MissingTextureUsage(move e) }
+            bgpu_types.TextureUses.RESOURCE
+        }
+        _ => fail CreateBindGroupError.WrongBindingType { binding, actual: decl.ty, expected: expected.clone() },
+    }
+}
+
+priv fn check_bound_dimension(s: State, i: u32, binding: u32, wanted: bgpu_types.TextureViewDimension) fails { CreateBindGroupError } {
+    let has = s.views.items[i.to_u64()].dimension
+    if wanted != has { fail CreateBindGroupError.InvalidTextureDimension { binding, layout_dimension: wanted, view_dimension: has } }
+    let .Some(t) = s.views.items[i.to_u64()].texture else { return }
+    if s.textures.items[t.to_u64()].binding_dimension is .Some(d) && d != has { fail CreateBindGroupError.InvalidTextureBindingViewDimension { binding, view_dimension: has, texture_binding_view_dimension: d } }
+}
+
+fn State.group_at(s: State, id: BindGroupId) -> Option<u32> { s.groups.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_bind_group(d: Device, id: BindGroupId) needs { bgpu_hal.Gpu } { d.drop_resource(.BindGroup, id.at) }
+
+/// Destroys the hal's part of a group that may be gone, because something in it was destroyed.
+fn destroy_raw_group(mut s: State, g: Gear, w: WeakRef) needs { bgpu_hal.Gpu } {
+    if !s.groups.is_there(w) || !s.groups.is_usable(w.index) { return }
+    s.groups.slots[w.index.to_u64()].destroyed = true
+    g.hal.destroy_bind_group(s.groups.items[w.index.to_u64()].raw)
+}
+
+fn free_group(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if s.groups.is_usable(i) { g.hal.destroy_bind_group(s.groups.items[i.to_u64()].raw) }
+    let x = s.groups.remove(i, BindGroup {})
+    for b in x.buffers { release(mut s, mut g, .Buffer, b.index) }
+    for v in x.views { release(mut s, mut g, .TextureView, v) }
+    for v in x.samplers { release(mut s, mut g, .Sampler, v) }
+    for v in x.externals { release(mut s, mut g, .ExternalTexture, v) }
+    for v in x.tlases { release(mut s, mut g, .Tlas, v) }
+    if x.layout is .Some(l) { release(mut s, mut g, .BindGroupLayout, l) }
+}

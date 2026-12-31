@@ -1,0 +1,300 @@
+/// Beginning and ending a render pass in the hal: the attachments.
+namespace bgpu_core
+
+/// What is known of a pass once it has begun.
+struct PassInfo {
+    context: PassContext = PassContext {}
+    /// How each attachment is used, for all of the pass.
+    attachments: Vec<TextureUse> = []
+    /// Their textures must be meant for this, which is only checked at the end.
+    is_depth_read_only: bool = false
+    is_stencil_read_only: bool = false
+    extent: bgpu_types.Extent3d = bgpu_types.Extent3d {}
+    /// The view of which only one aspect is thrown away. That one is cleared after the pass, because the state of both is
+    /// kept as one.
+    divergent: Option<Divergent> = .None
+    stencil_mask: u32 = 0xFFFF_FFFF
+}
+
+@derive(Copy) struct Divergent { view: u32, is_depth: bool }
+
+/// What must be the same for all attachments, as they are gone through.
+@derive(Copy) priv struct Alike {
+    extent: Option<bgpu_types.Extent3d> = .None
+    samples: u32 = 0
+    location: AttachmentLocation = .Color { index: u64.MAX, resolve: false }
+    /// How many layers the first has, or 0 for none yet.
+    layers: u32 = 0
+}
+
+priv fn Alike.check_layers(mut a: Alike, s: State, v: TextureView) fails { RenderPassErrorInner } {
+    let layers = std.num.max(v.selector.layers.end - v.selector.layers.start, 1)
+    if layers > 1 && !(v.dimension is .D2Array) { fail RenderPassErrorInner.MultiViewDimensionMismatch }
+    if a.layers != 0 {
+        if a.layers != layers { fail RenderPassErrorInner.MultiViewMismatch }
+        return
+    }
+    if layers > 1 {
+        if s.lacks(bgpu_types.Features.MULTIVIEW) is .Some(m) { fail RenderPassErrorInner.MissingFeatures(m) }
+        if layers > s.facts.limits.max_multiview_view_count { fail RenderPassErrorInner.TooManyMultiviewViews }
+    }
+    a.layers = layers
+}
+
+priv fn extent_of(v: TextureView, location: AttachmentLocation) -> bgpu_types.Extent3d fails { RenderPassErrorInner } {
+    match v.render { .Extent(e) => e, .No(reason) => fail RenderPassErrorInner.TextureViewIsNotRenderable { location, reason } }
+}
+
+priv fn Alike.add(mut a: Alike, v: TextureView, location: AttachmentLocation) fails { RenderPassErrorInner } {
+    let extent = extent_of(v, location)?
+    if a.extent is .Some(e) {
+        if e != extent { fail RenderPassErrorInner.AttachmentsDimensionMismatch { expected_location: a.location, expected_extent: e, actual_location: location, actual_extent: extent } }
+    } else { a.extent = .Some(extent) }
+    if a.samples == 0 { a.samples = v.samples } else if a.samples != v.samples {
+        fail RenderPassErrorInner.AttachmentSampleCountMismatch { expected_location: a.location, expected_samples: a.samples, actual_location: location, actual_samples: v.samples }
+    }
+    a.location = location
+}
+
+fn State.raw_target(s: State, v: u32) -> bgpu_hal.TextureView fails { RenderPassErrorInner } {
+    let t = s.views.items[v.to_u64()].texture ?? 0
+    if s.textures.is_destroyed(t) { fail RenderPassErrorInner.DestroyedResource(DestroyedResource { res: s.texture_ident(t) }) }
+    s.views.items[v.to_u64()].raw
+}
+
+priv fn State.use_target(s: State, v: u32, state: u32) -> TextureUse {
+    let t = s.views.items[v.to_u64()].texture ?? 0
+    TextureUse { index: t, extent: s.textures.items[t.to_u64()].extent(), selector: s.views.items[v.to_u64()].selector, state }
+}
+
+/// Notes what a pass does to the contents of an attachment.
+priv fn note_contents(s: State, mut w: Work, mut discarded: Vec<SurfaceDiscard>, v: u32, is_loaded: bool, store: bgpu_types.StoreOp, slice: Option<u32>) {
+    let selector = s.views.items[v.to_u64()].selector
+    let index = s.views.items[v.to_u64()].texture ?? 0
+    let t = s.textures.items[index.to_u64()]
+    let is_3d = t.desc.dimension is .D3
+    let mip = selector.mips.start
+    let is_part = is_3d && (t.desc.mip_level_size(mip) ?? bgpu_types.Extent3d {}).depth_or_array_layers > 1
+    let range = TextureInitRange.from_view(t.desc.dimension, selector)
+    let slices: Option<bgpu_hal.IndexRange> = if slice is .Some(z) { .Some(bgpu_hal.IndexRange { start: z, end: z + 1 }) } else { .None }
+    // What was written is not known by slice, so to store one the others have to be there.
+    if is_loaded || (store is .Store && is_part) {
+        w.memory.register(mut discarded, t.init, TextureInitAction { index, range, kind: .NeedsInitializedMemory }, is_3d, slices)
+    } else if store is .Store {
+        w.memory.register(mut discarded, t.init, TextureInitAction { index, range, kind: .ImplicitlyInitialized }, is_3d, .None)
+    }
+    // It happens at the end of the pass, but nothing else can use an attachment until then.
+    if store is .Discard { w.memory.discards.push(SurfaceDiscard { index, mip, layer_or_depth_slice: slice ?? selector.layers.start }) }
+}
+
+fn hal_ops<V>(l: bgpu_types.LoadOp<V>, s: bgpu_types.StoreOp) -> u8 {
+    let load = match l {
+        .Load => bgpu_hal.AttachmentOps.LOAD,
+        .Clear(_) => bgpu_hal.AttachmentOps.LOAD_CLEAR,
+        .DontCare(_) => bgpu_hal.AttachmentOps.LOAD_DONT_CARE,
+    }
+    load | (if s is .Store { bgpu_hal.AttachmentOps.STORE } else { bgpu_hal.AttachmentOps.STORE_DISCARD })
+}
+
+priv const DEPTH_STENCIL_WRITES: u32 = bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE
+
+priv fn start_depth_stencil(s: State, mut w: Work, mut discarded: Vec<SurfaceDiscard>, mut a: Alike, mut info: PassInfo, d: DepthTarget) -> bgpu_hal.DepthStencilAttachment fails { RenderPassErrorInner } {
+    let v = s.views.items[d.view.to_u64()]
+    a.check_layers(s, v)?
+    a.add(v, .Depth)?
+    let aspects = v.aspects()
+    let is_same = d.stencil.load.eq_variant(d.depth.load) && d.stencil.store == d.depth.store
+    if aspects & bgpu_hal.FormatAspects.STENCIL == 0 || is_same {
+        note_contents(s, mut w, mut discarded, d.view, d.depth.load is .Load, d.depth.store, .None)
+    } else if aspects & bgpu_hal.FormatAspects.DEPTH == 0 {
+        note_contents(s, mut w, mut discarded, d.view, d.stencil.load is .Load, d.stencil.store, .None)
+    } else {
+        let index = v.texture ?? 0
+        let t = s.textures.items[index.to_u64()]
+        let range = TextureInitRange.from_view(t.desc.dimension, v.selector)
+        let is_loaded = d.depth.load is .Load || d.stencil.load is .Load
+        // The aspect that is cleared does not mind if the other one makes the whole be cleared before.
+        if is_loaded { w.memory.register(mut discarded, t.init, TextureInitAction { index, range, kind: .NeedsInitializedMemory }, false, .None) }
+        if d.depth.store != d.stencil.store {
+            if !is_loaded { w.memory.register(mut discarded, t.init, TextureInitAction { index, range, kind: .ImplicitlyInitialized }, false, .None) }
+            info.divergent = .Some(Divergent { view: d.view, is_depth: d.depth.store is .Discard })
+        } else if d.depth.store is .Discard {
+            w.memory.discards.push(SurfaceDiscard { index, mip: v.selector.mips.start, layer_or_depth_slice: v.selector.layers.start })
+        }
+    }
+    info.is_depth_read_only = d.depth.read_only
+    info.is_stencil_read_only = d.stencil.read_only
+    let usage = DEPTH_STENCIL_WRITES
+    if (d.depth.read_only || d.stencil.read_only) && s.facts.downlevel & bgpu_types.DownlevelFlags.READ_ONLY_DEPTH_STENCIL != 0 {
+        usage = (if d.depth.read_only { bgpu_types.TextureUses.DEPTH_READ } else { bgpu_types.TextureUses.DEPTH_WRITE })
+            | (if d.stencil.read_only { bgpu_types.TextureUses.STENCIL_READ } else { bgpu_types.TextureUses.STENCIL_WRITE })
+        // Shaders can read it at the same time, if it is meant for that.
+        if v.usage & bgpu_types.TextureUsages.TEXTURE_BINDING != 0 { usage = usage | bgpu_types.TextureUses.RESOURCE }
+    }
+    info.attachments.push(s.use_target(d.view, usage))
+    let clear_depth: f32 = if d.depth.load is .Clear(x) { x } else { 0.0 }
+    let clear_stencil: u32 = if d.stencil.load is .Clear(x) { x } else { 0 }
+    bgpu_hal.DepthStencilAttachment {
+        target: bgpu_hal.Attachment { view: s.raw_target(d.view)?, usage }, depth_ops: hal_ops(d.depth.load, d.depth.store), stencil_ops: hal_ops(d.stencil.load, d.stencil.store),
+        depth_read_only: d.depth.read_only, stencil_read_only: d.stencil.read_only, clear_depth, clear_stencil,
+    }
+}
+
+/// A layer of a mip level of a texture, or a slice.
+@derive(Copy, Eq) priv struct Subresource { texture: u32, mip: u32, layer: u32 }
+
+priv fn add_subresources(s: State, mut taken: Vec<Subresource>, view_: u32, slice: Option<u32>) fails { RenderPassErrorInner } {
+    let v = s.views.items[view_.to_u64()]
+    let first = if v.dimension is .D3 { slice ?? 0 } else { v.selector.layers.start }
+    let end = if v.dimension is .D2Array { v.selector.layers.end } else { first + 1 }
+    for layer in first..end {
+        let x = Subresource { texture: v.texture ?? 0, mip: v.range.base_mip_level, layer }
+        if taken.contains(x) { fail RenderPassErrorInner.ColorAttachment(.SubresourceOverlap { view_: s.view_ident(view_), mip_level: x.mip, depth_or_array_layer: layer }) }
+        taken.push(x)
+    }
+}
+
+priv fn start_color(s: State, mut w: Work, mut discarded: Vec<SurfaceDiscard>, mut a: Alike, mut info: PassInfo, mut taken: Vec<Subresource>, index: u64, c: ColorTarget, formats: [bgpu_types.TextureFormat]) -> bgpu_hal.ColorAttachment fails { RenderPassErrorInner } {
+    let v = s.views.items[c.view.to_u64()]
+    a.check_layers(s, v)?
+    a.add(v, .Color { index, resolve: false })?
+    let planes = bgpu_hal.FormatAspects.COLOR | bgpu_hal.FormatAspects.PLANE_0 | bgpu_hal.FormatAspects.PLANE_1 | bgpu_hal.FormatAspects.PLANE_2
+    if v.aspects() & planes == 0 { fail RenderPassErrorInner.ColorAttachment(.InvalidFormat(v.format)) }
+    if v.dimension is .D3 {
+        let .Some(given) = c.depth_slice else { fail RenderPassErrorInner.ColorAttachment(.MissingDepthSlice) }
+        let size = s.textures.items[(v.texture ?? 0).to_u64()].desc.mip_level_size(v.range.base_mip_level) ?? bgpu_types.Extent3d {}
+        if given >= size.depth_or_array_layers { fail RenderPassErrorInner.ColorAttachment(.DepthSliceLimit { given, limit: size.depth_or_array_layers }) }
+    } else if c.depth_slice.is_some() { fail RenderPassErrorInner.ColorAttachment(.UnneededDepthSlice) }
+    try { check_color_attachment_bytes_per_sample(formats, s.facts.limits.max_color_attachment_bytes_per_sample)? } catch { e => fail RenderPassErrorInner.ColorAttachment(.Limit(e)) }
+    add_subresources(s, mut taken, c.view, c.depth_slice)?
+    note_contents(s, mut w, mut discarded, c.view, c.load is .Load, c.store, c.depth_slice)
+    info.attachments.push(s.use_target(c.view, bgpu_types.TextureUses.COLOR_TARGET))
+    let resolve_target: Option<bgpu_hal.Attachment> = .None
+    if c.resolve is .Some(r) { resolve_target = .Some(start_resolve(s, mut w, mut discarded, mut a, mut info, mut taken, index, v, r)?) }
+    let clear_value = if c.load is .Clear(x) { x } else { bgpu_types.Color {} }
+    bgpu_hal.ColorAttachment {
+        target: bgpu_hal.Attachment { view: s.raw_target(c.view)?, usage: bgpu_types.TextureUses.COLOR_TARGET }, depth_slice: c.depth_slice, resolve_target, ops: hal_ops(c.load, c.store), clear_value,
+    }
+}
+
+priv fn start_resolve(s: State, mut w: Work, mut discarded: Vec<SurfaceDiscard>, mut a: Alike, mut info: PassInfo, mut taken: Vec<Subresource>, index: u64, from_: TextureView, r: u32) -> bgpu_hal.Attachment fails { RenderPassErrorInner } {
+    let to = s.views.items[r.to_u64()]
+    a.check_layers(s, to)?
+    let location = AttachmentLocation.Color { index, resolve: true }
+    // wgpu looks at whether it overlaps before it knows whether it can be drawn on at all.
+    if to.dimension is .D2 | .D2Array { add_subresources(s, mut taken, r, .None)? }
+    let extent = extent_of(to, location)?
+    let drawn = extent_of(from_, location)?
+    if drawn != extent { fail RenderPassErrorInner.AttachmentsDimensionMismatch { expected_location: a.location, expected_extent: a.extent ?? drawn, actual_location: location, actual_extent: extent } }
+    if from_.samples == 1 || to.samples != 1 { fail RenderPassErrorInner.InvalidResolveSampleCounts { location, src: from_.samples, dst: to.samples } }
+    if from_.format != to.format { fail RenderPassErrorInner.MismatchedResolveTextureFormat { location, src: from_.format, dst: to.format } }
+    if to.features.flags & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE == 0 { fail RenderPassErrorInner.UnsupportedResolveTargetFormat { location, format: to.format } }
+    if to.usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 { fail RenderPassErrorInner.InvalidTransientResolveTarget { location } }
+    let t = to.texture ?? 0
+    let texture = s.textures.items[t.to_u64()]
+    let action = TextureInitAction { index: t, range: TextureInitRange.from_view(texture.desc.dimension, to.selector), kind: .ImplicitlyInitialized }
+    w.memory.register(mut discarded, texture.init, action, texture.desc.dimension is .D3, .None)
+    info.attachments.push(s.use_target(r, bgpu_types.TextureUses.COLOR_TARGET))
+    bgpu_hal.Attachment { view: s.raw_target(r)?, usage: bgpu_types.TextureUses.COLOR_TARGET }
+}
+
+/// Checks everything the pass draws on, and begins it.
+fn start_render_pass(mut s: State, mut g: Gear, mut w: Work, mut discarded: Vec<SurfaceDiscard>, mut resets: Vec<QueryWrites>, run: RenderRun, t: PassTargets) -> PassInfo needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    let info = PassInfo {}
+    let a = Alike {}
+    let depth_stencil: Option<bgpu_hal.DepthStencilAttachment> = .None
+    if t.depth_stencil is .Some(d) {
+        depth_stencil = .Some(start_depth_stencil(s, mut w, mut discarded, mut a, mut info, d)?)
+        info.context.depth_stencil = .Some(s.views.items[d.view.to_u64()].format)
+        if s.views.items[d.view.to_u64()].format.has_stencil_aspect() { info.stencil_mask = 255 }
+    }
+    let formats: Vec<bgpu_types.TextureFormat> = []
+    for c in t.colors { if c is .Some(x) { formats.push(s.views.items[x.view.to_u64()].format) } }
+    let taken: Vec<Subresource> = []
+    let colors: Vec<Option<bgpu_hal.ColorAttachment>> = []
+    info.context.color_count = t.colors.len().to_u32()
+    for i in 0..t.colors.len() {
+        let .Some(c) = t.colors[i] else {
+            colors.push(.None)
+            continue
+        }
+        colors.push(.Some(start_color(s, mut w, mut discarded, mut a, mut info, mut taken, i, c, formats)?))
+        info.context.colors[i] = .Some(s.views.items[c.view.to_u64()].format)
+    }
+    let .Some(extent) = a.extent else { fail RenderPassErrorInner.MissingAttachments }
+    let mask = run.multiview_mask
+    if mask != 0 {
+        if 31 - mask.leading_zeros() >= a.layers { fail RenderPassErrorInner.MultiViewMismatch }
+        let all = if a.layers >= 32 { 0xFFFF_FFFFu32 } else { (1u32 << a.layers) - 1 }
+        if mask != all && s.lacks(bgpu_types.Features.SELECTIVE_MULTIVIEW) is .Some(m) { fail RenderPassErrorInner.MissingFeatures(m) }
+    }
+    info.extent = extent
+    info.context.sample_count = a.samples
+    info.context.multiview_mask = mask
+    let timestamp_writes: Option<bgpu_hal.PassTimestampWrites> = .None
+    if run.timestamps is .Some(ts) && t.timestamps is .Some(q) {
+        for x in [ts.begin, ts.end] { if x is .Some(i) {
+            let _ = use_query(mut resets, q, i)
+            w.note_query(q, i)
+        } }
+        let query_set = try { s.raw_query_set(q)? } catch { e => fail RenderPassErrorInner.DestroyedResource(move e) }
+        timestamp_writes = .Some(bgpu_hal.PassTimestampWrites { query_set, beginning_of_pass_write_index: ts.begin, end_of_pass_write_index: ts.end })
+        s.keep_query_set(mut w, q)
+    }
+    let occlusion_query_set: Option<bgpu_hal.QuerySet> = .None
+    if t.occlusion is .Some(q) {
+        occlusion_query_set = .Some(try { s.raw_query_set(q)? } catch { e => fail RenderPassErrorInner.DestroyedResource(move e) })
+        s.keep_query_set(mut w, q)
+    }
+    let desc = bgpu_hal.RenderPassDescriptor {
+        label: s.label(run.label), extent, sample_count: a.samples, color_attachments: colors, depth_stencil_attachment: depth_stencil,
+        multiview_mask: if mask == 0 { .None } else { .Some(mask) }, timestamp_writes, occlusion_query_set,
+    }
+    try { g.encoders[w.encoder.to_u64()].begin_render_pass(desc)? } catch { e => fail RenderPassErrorInner.Device(s.hal_error(e)) }
+    if t.depth_stencil is .Some(d) { s.keep_view(mut w, d.view) }
+    for c in t.colors {
+        let .Some(x) = c else { continue }
+        s.keep_view(mut w, x.view)
+        if x.resolve is .Some(r) { s.keep_view(mut w, r) }
+    }
+    info
+}
+
+fn State.keep_view(mut s: State, mut w: Work, v: u32) { if s.views.mark(v, s.mark) { w.held[0].views.push(v) } }
+
+/// Notes that a pass uses a query, and says whether it did before. Queries can only be reset before the pass.
+fn use_query(mut resets: Vec<QueryWrites>, set: u32, query: u32) -> bool {
+    for i in 0..resets.len() {
+        if resets[i].set != set { continue }
+        if resets[i].written.contains(query) { return true }
+        resets[i].written.insert(query)
+        return false
+    }
+    let written = IndexSet {}
+    written.insert(query)
+    resets.push(QueryWrites { set, written: move written })
+    false
+}
+
+/// Ends the pass, and adds its attachments to what it uses.
+fn finish_render_pass(mut s: State, mut g: Gear, w: Work, info: PassInfo, mut textures: TextureScope) needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    let e = w.encoder.to_u64()
+    g.encoders[e].end_render_pass()
+    for a in info.attachments {
+        try { s.check_texture_usage(a.index, bgpu_types.TextureUsages.RENDER_ATTACHMENT)? } catch { x => fail RenderPassErrorInner.RenderCommand(.MissingTextureUsage(move x)) }
+        try { textures.merge_single(a)? } catch { x => fail RenderPassErrorInner.ResourceUsageCompatibility(s.usage_error(x)) }
+    }
+    let .Some(d) = info.divergent else { return }
+    let clear = bgpu_hal.AttachmentOps.LOAD_CLEAR | bgpu_hal.AttachmentOps.STORE
+    let keep = bgpu_hal.AttachmentOps.LOAD | bgpu_hal.AttachmentOps.STORE
+    let mask = info.context.multiview_mask
+    let desc = bgpu_hal.RenderPassDescriptor {
+        label: s.label("(wgpu internal) Zero init discarded depth/stencil aspect"), extent: info.extent, sample_count: s.views.items[d.view.to_u64()].samples, color_attachments: [],
+        depth_stencil_attachment: .Some(bgpu_hal.DepthStencilAttachment {
+            target: bgpu_hal.Attachment { view: s.raw_target(d.view)?, usage: DEPTH_STENCIL_WRITES }, depth_ops: if d.is_depth { clear } else { keep }, stencil_ops: if d.is_depth { keep } else { clear },
+        }),
+        multiview_mask: if mask == 0 { .None } else { .Some(mask) },
+    }
+    try { g.encoders[e].begin_render_pass(desc)? } catch { x => fail RenderPassErrorInner.Device(s.hal_error(x)) }
+    g.encoders[e].end_render_pass()
+}

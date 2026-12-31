@@ -1,0 +1,40 @@
+/// `bgpu_core`: the safe layer over the hal, ported from wgpu-core. No use of what is public here can corrupt memory or
+/// give the hal something it does not allow.
+///
+/// - An [[Instance]] finds adapters, and an [[Adapter]] opens a [[Device]], which is also its queue. Every handle can be
+///   shared with other threads (`share`), and each one is closed.
+/// - What a device makes is named by a small id that copies: [[BufferId]], [[TextureId]]... An id that is no longer good
+///   is noticed and gives an error, never something else's data.
+/// - A mistake does not stop the call: it gives an id that is invalid, and the error goes to the error scope of the thread
+///   or, if there is none, to a list ([[Device.take_uncaptured_errors]]). An error is data, and `text` prints it as wgpu
+///   does.
+/// - A [[CommandEncoder]] belongs to one thread and only writes down what it is asked. `finish` checks it all.
+/// - There are no callbacks: what they would say is a status to ask for after [[Device.poll]].
+///
+/// Inside, all a device has is a [[State]] behind one lock, with a [[Table]] for each kind of resource. Functions that
+/// run with the lock held take `(mut s: State, mut g: Gear, ..)` and name resources by their index in a table. What takes
+/// long does not hold it: reading and compiling shaders ([[Making]]) and waiting for the GPU ([[Device.poll]]).
+namespace bgpu_core
+
+/// The size of the buffer of zeros that textures are cleared from.
+const ZERO_BUFFER_SIZE: u64 = 512 << 10
+
+/// How wgpu goes on about what a device cannot do.
+const DOWNLEVEL_ERROR_MESSAGE: str = "This is not an invalid use of WebGPU: the underlying API or device does not support enough features to be a fully compliant implementation. A subset of the features can still be used. If you are running this program on native and not in a browser and wish to work around this issue, call Adapter::downlevel_properties or Device::downlevel_properties to get a listing of the features the current platform supports."
+
+/// The least number that is a multiple of both.
+fn least_common_multiple(a: u32, b: u32) -> u32 {
+    let x = std.num.max(a, b)
+    let y = std.num.min(a, b)
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    a / x * b
+}
+
+/// The label for the hal: none if it is empty or the instance discards them.
+fn hal_label(flags: u32, label: view str) -> Option<view str> from { label } {
+    if label.is_empty() || flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS != 0 { .None } else { .Some(label) }
+}

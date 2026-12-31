@@ -1,0 +1,135 @@
+/// What the bindings need besides what is generated: results, identifiers, strings and memory.
+namespace bgpu_d3d12
+
+/// All a program needs to call Direct3D. A root wires it with
+/// `provide { std.Unsafe } { provide { bgpu_d3d12.Driver } { .. } }`.
+pub bundle Driver = { D3d, Unknown, Table, At, Memory, Library }
+
+/// What a function of Windows answers: an error if it is negative.
+@derive(Copy, Eq) @repr(transparent) pub struct HRESULT { pub raw: i32 = 0 }
+@inline pub fn HRESULT.is_ok(x: HRESULT) -> bool { x.raw >= 0 }
+/// `0x887a0005 DXGI_ERROR_DEVICE_REMOVED`.
+pub fn HRESULT.text(x: HRESULT) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(x.raw.to_u32().to_u64(), 8, .Lower)
+    let hex = digits.to_str() ?? "?"
+    let name = x.name()
+    "0x$hex $name"
+}
+
+/// A call that failed, with the code it gave.
+@derive(Copy, Eq) pub struct Error { pub result: HRESULT }
+
+@inline pub fn Error.check(result: HRESULT) fails { Error } {
+    if result.raw < 0 { fail Error { result } }
+}
+
+@derive(Copy, Eq) @repr(C) pub struct GUID { pub data1: u32 = 0, pub data2: u16 = 0, pub data3: u16 = 0, pub data4: [u8; 8] = [0; 8] }
+
+/// A `LUID` as the one number C passes it in.
+@inline pub fn LUID.bits(x: LUID) -> u64 { x.low_part.to_u64() | (x.high_part.to_u32().to_u64() << 32) }
+
+/// An address of anything (`void *`), or null.
+@derive(Copy, Eq) @repr(transparent) pub struct Ptr { pub addr: u64 = 0 }
+@inline pub fn Ptr.is_null(p: Ptr) -> bool { p.addr == 0 }
+@inline pub fn Ptr.add(p: Ptr, bytes: u64) -> Ptr { Ptr { addr: p.addr + bytes } }
+
+/// The address of a function, or null. For a callback, `Pfn.of` a `@c_symbol` op.
+@derive(Copy, Eq) @repr(transparent) pub struct Pfn { pub addr: u64 = 0 }
+@inline pub fn Pfn.is_null(p: Pfn) -> bool { p.addr == 0 }
+pub fn Pfn.of<F>(f: std.ffi.CFn<F>) -> Pfn { Pfn { addr: f.raw() } }
+
+/// The address of a C string (`PCSTR`), or null.
+@derive(Copy, Eq) @repr(transparent) pub struct CStrPtr { pub addr: u64 = 0 }
+@inline pub fn CStrPtr.is_null(p: CStrPtr) -> bool { p.addr == 0 }
+/// `c"main"` lives as long as the program; a string from an arena, as long as the arena.
+@inline pub fn CStrPtr.of(s: std.ffi.CStr) -> CStrPtr { CStrPtr { addr: s.as_ptr() } }
+/// Copies the string. Null is empty.
+pub fn CStrPtr.to_str(p: CStrPtr) -> str needs { Memory } {
+    if p.addr == 0 { return "" }
+    let bytes: Vec<u8> = []
+    let at = Ptr { addr: p.addr }
+    loop {
+        let b: [u8; 1] = [0]
+        at.download_u8(mut b)
+        if b[0] == 0 { break () }
+        bytes.push(b[0])
+        at = at.add(1)
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The address of a string of UTF-16 (`PCWSTR`), or null.
+@derive(Copy, Eq) @repr(transparent) pub struct WStrPtr { pub addr: u64 = 0 }
+@inline pub fn WStrPtr.is_null(p: WStrPtr) -> bool { p.addr == 0 }
+
+/// A string as Windows wants it: UTF-16 with a zero at the end. `keep` it past the call that reads it.
+pub struct WideStr { priv units: Vec<u16> = [] }
+pub fn WideStr.new(s: str) -> WideStr {
+    let w = WideStr {}
+    w.set(s)
+    w
+}
+/// Holds `s` from now on, in the same memory if it fits.
+pub fn WideStr.set(mut w: WideStr, s: str) {
+    w.units.clear()
+    std.utf16.utf8_to_utf16_into(s, mut w.units)
+    w.units.push(0)
+}
+/// How many units it has, with the zero.
+pub fn WideStr.len(w: WideStr) -> u64 { w.units.len() }
+@inline pub fn WideStr.ptr(w: WideStr) -> WStrPtr needs { At } { WStrPtr { addr: At.u16_slice(w.units).addr } }
+
+/// The text of a fixed array such as `DXGI_ADAPTER_DESC1.description`: up to its first zero.
+pub fn wide_text(units: [u16]) -> str {
+    let end: u64 = 0
+    while end < units.len() && units[end] != 0 { end += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..end])
+}
+
+/// Keeps `x` alive up to here. Blood frees a `Vec`, or anything else that owns memory, after the last use it can see, and
+/// it cannot see Direct3D use an address. So whatever owns memory whose address went into a struct needs a later use:
+/// `defer bgpu_d3d12.keep(xs)`, or a plain `keep` after the call. Arrays and structs on the stack stay without it.
+@inline pub fn keep<T: ?Discard>(_x: T) {}
+
+/// Copies between Blood's memory and memory Direct3D has mapped, or answers with.
+pub shareable extern service Memory {
+    priv fn put_u8(to: Ptr, @ptr xs: [u8], bytes: u64) -> Ptr = "memcpy"
+    priv fn put_u32(to: Ptr, @ptr xs: [u32], bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u16(@ptr mut xs: [u16], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u32(@ptr mut xs: [u32], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn move_bytes(to: Ptr, from_: Ptr, bytes: u64) -> Ptr = "memmove"
+    priv fn set_bytes(to: Ptr, value: i32, bytes: u64) -> Ptr = "memset"
+    /// Fills a struct from what is at an address, as for `ID3D12InfoQueue.get_message`.
+    priv fn get_message(mut to: D3D12_MESSAGE, from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+}
+
+/// The message at `p`.
+pub fn D3D12_MESSAGE.read(p: Ptr) -> D3D12_MESSAGE needs { Memory } {
+    let m = D3D12_MESSAGE {}
+    let _ = Memory.get_message(mut m, p, std.mem.size_of<D3D12_MESSAGE>())
+    m
+}
+
+/// Copies `bytes` bytes between two places, which may overlap.
+pub fn Ptr.copy_from(p: Ptr, source: Ptr, bytes: u64) needs { Memory } { let _ = Memory.move_bytes(p, source, bytes) }
+pub fn Ptr.fill(p: Ptr, value: u8, bytes: u64) needs { Memory } { let _ = Memory.set_bytes(p, value.to_i32(), bytes) }
+
+/// Copies `xs` to mapped memory, which must have room for it.
+pub fn Ptr.upload_u8(p: Ptr, xs: [u8]) needs { Memory } { let _ = Memory.put_u8(p, xs, xs.len()) }
+pub fn Ptr.upload_u32(p: Ptr, xs: [u32]) needs { Memory } { let _ = Memory.put_u32(p, xs, xs.len() * 4) }
+
+/// Fills `xs` from memory that holds as much.
+pub fn Ptr.download_u8(p: Ptr, mut xs: [u8]) needs { Memory } { let n = xs.len(); let _ = Memory.get_u8(mut xs, p, n) }
+pub fn Ptr.download_u16(p: Ptr, mut xs: [u16]) needs { Memory } { let n = xs.len() * 2; let _ = Memory.get_u16(mut xs, p, n) }
+pub fn Ptr.download_u32(p: Ptr, mut xs: [u32]) needs { Memory } { let n = xs.len() * 4; let _ = Memory.get_u32(mut xs, p, n) }
+pub fn Ptr.download_u64(p: Ptr, mut xs: [u64]) needs { Memory } { let n = xs.len() * 8; let _ = Memory.get_u64(mut xs, p, n) }
+
+/// Copies what a blob holds.
+pub fn ID3DBlob.bytes(b: ID3DBlob) -> Vec<u8> needs { D3d, Table, Memory } {
+    let out = Vec.filled(b.get_buffer_size(), 0u8)
+    if !out.is_empty() { b.get_buffer_pointer().download_u8(mut out) }
+    out
+}

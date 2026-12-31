@@ -1,0 +1,176 @@
+/// How many bindings of each kind layouts have, against the limits.
+namespace bgpu_core
+
+@derive(Copy, Eq) pub enum BindingZone {
+    /// `ShaderStages` bits.
+    Stage(u64),
+    Pipeline,
+}
+
+pub fn BindingZone.text(z: BindingZone) -> str {
+    match z {
+        .Stage(s) => "Stage ${rust_stages(s)}",
+        .Pipeline => "Whole pipeline",
+    }
+}
+
+@derive(Copy, Eq, Show) pub enum BindingCountKind {
+    DynamicUniformBuffers,
+    DynamicStorageBuffers,
+    SampledTextures,
+    Samplers,
+    StorageBuffers,
+    StorageTextures,
+    UniformBuffers,
+    BindingArrayElements,
+    BindingArraySamplerElements,
+    BindingArrayAccelerationStructureElements,
+    AccelerationStructures,
+    BuffersAndAccelerationStructures,
+}
+
+/// The limit it is held against.
+pub fn BindingCountKind.limit_name(k: BindingCountKind) -> str {
+    match k {
+        .DynamicUniformBuffers => "max_dynamic_uniform_buffers_per_pipeline_layout",
+        .DynamicStorageBuffers => "max_dynamic_storage_buffers_per_pipeline_layout",
+        .SampledTextures => "max_sampled_textures_per_shader_stage",
+        .Samplers => "max_samplers_per_shader_stage",
+        .StorageBuffers => "max_storage_buffers_per_shader_stage",
+        .StorageTextures => "max_storage_textures_per_shader_stage",
+        .UniformBuffers => "max_uniform_buffers_per_shader_stage",
+        .BindingArrayElements => "max_binding_array_elements_per_shader_stage",
+        .BindingArraySamplerElements => "max_binding_array_sampler_elements_per_shader_stage",
+        .BindingArrayAccelerationStructureElements => "max_binding_array_acceleration_structure_elements_per_shader_stage",
+        .AccelerationStructures => "max_acceleration_structures_per_shader_stage",
+        .BuffersAndAccelerationStructures => "max_buffers_and_acceleration_structures_per_shader_stage",
+    }
+}
+
+@derive(Copy, Eq) pub struct BindingTypeMaxCountError { pub kind: BindingCountKind, pub zone: BindingZone, pub limit: u32, pub count: u32 }
+
+pub fn BindingTypeMaxCountError.text(e: BindingTypeMaxCountError) -> str {
+    let kind = bnaga.rust_debug("${e.kind}")
+    "Too many bindings of type $kind in ${e.zone.text()}, limit is ${e.limit}, count was ${e.count}. Check the limit `${e.kind.limit_name()}` passed to `Adapter::request_device`"
+}
+fn BindingTypeMaxCountError.report(e: BindingTypeMaxCountError, mut r: Report) { r.line(e.text()) }
+
+/// How many there are in each stage: vertex, fragment, compute, and those of ray tracing.
+@derive(Copy) struct StageCounts { each: [u32; 7] = [0, 0, 0, 0, 0, 0, 0] }
+
+priv const COUNTED_STAGES: [u64; 7] = [
+    bgpu_types.ShaderStages.VERTEX, bgpu_types.ShaderStages.FRAGMENT, bgpu_types.ShaderStages.COMPUTE, bgpu_types.ShaderStages.RAY_GENERATION,
+    bgpu_types.ShaderStages.MISS, bgpu_types.ShaderStages.ANY_HIT, bgpu_types.ShaderStages.CLOSEST_HIT,
+]
+
+fn StageCounts.add(mut c: StageCounts, stages: u64, count: u32) {
+    for i in 0..7 { if stages & COUNTED_STAGES[i] != 0 { c.each[i] = c.each[i].saturating_add(count) } }
+}
+
+/// Like wgpu, it leaves the stages of ray tracing out.
+fn StageCounts.merge(mut c: StageCounts, other: StageCounts) { for i in 0..3 { c.each[i] = c.each[i].saturating_add(other.each[i]) } }
+
+fn StageCounts.most(c: StageCounts) -> u32 {
+    let most: u32 = 0
+    for n in c.each { most = std.num.max(most, n) }
+    most
+}
+
+priv fn StageCounts.check(c: StageCounts, limit: u32, kind: BindingCountKind) fails { BindingTypeMaxCountError } {
+    let count = c.most()
+    if count <= limit { return }
+    let stages: u64 = 0
+    for i in 0..7 { if c.each[i] == count { stages = stages | COUNTED_STAGES[i] } }
+    fail BindingTypeMaxCountError { kind, zone: BindingZone.Stage(stages), limit, count }
+}
+
+/// What the entries of a layout, or of several, come to.
+@derive(Copy) struct BindingCounts {
+    dynamic_uniform_buffers: u32 = 0
+    dynamic_storage_buffers: u32 = 0
+    sampled_textures: StageCounts = StageCounts {}
+    samplers: StageCounts = StageCounts {}
+    storage_buffers: StageCounts = StageCounts {}
+    storage_textures: StageCounts = StageCounts {}
+    uniform_buffers: StageCounts = StageCounts {}
+    acceleration_structures: StageCounts = StageCounts {}
+    array_elements: StageCounts = StageCounts {}
+    array_samplers: StageCounts = StageCounts {}
+    array_acceleration_structures: StageCounts = StageCounts {}
+    has_array: bool = false
+}
+
+fn BindingCounts.add(mut c: BindingCounts, e: bgpu_types.BindGroupLayoutEntry) {
+    if e.count is .Some(n) {
+        c.array_elements.add(e.visibility, n)
+        c.has_array = true
+        if e.ty is .Sampler(_) { c.array_samplers.add(e.visibility, n) }
+        if e.ty is .AccelerationStructure { .. } { c.array_acceleration_structures.add(e.visibility, n) }
+        return
+    }
+    match e.ty {
+        .Buffer { ty: .Uniform, has_dynamic_offset, .. } => {
+            c.uniform_buffers.add(e.visibility, 1)
+            if has_dynamic_offset { c.dynamic_uniform_buffers += 1 }
+        }
+        .Buffer { has_dynamic_offset, .. } => {
+            c.storage_buffers.add(e.visibility, 1)
+            if has_dynamic_offset { c.dynamic_storage_buffers += 1 }
+        }
+        .Sampler(_) => c.samplers.add(e.visibility, 1),
+        .Texture { .. } => c.sampled_textures.add(e.visibility, 1),
+        .StorageTexture { .. } => c.storage_textures.add(e.visibility, 1),
+        .AccelerationStructure { .. } => c.acceleration_structures.add(e.visibility, 1),
+        .ExternalTexture => {
+            // Three planes and a lookup table, and the parameters.
+            c.sampled_textures.add(e.visibility, 4)
+            c.samplers.add(e.visibility, 1)
+            c.uniform_buffers.add(e.visibility, 1)
+        }
+    }
+}
+
+fn BindingCounts.merge(mut c: BindingCounts, o: BindingCounts) {
+    c.dynamic_uniform_buffers += o.dynamic_uniform_buffers
+    c.dynamic_storage_buffers += o.dynamic_storage_buffers
+    c.sampled_textures.merge(o.sampled_textures)
+    c.samplers.merge(o.samplers)
+    c.storage_buffers.merge(o.storage_buffers)
+    c.storage_textures.merge(o.storage_textures)
+    c.uniform_buffers.merge(o.uniform_buffers)
+    c.acceleration_structures.merge(o.acceleration_structures)
+    c.array_elements.merge(o.array_elements)
+    c.array_samplers.merge(o.array_samplers)
+    c.array_acceleration_structures.merge(o.array_acceleration_structures)
+}
+
+/// `flags` is `InstanceFlags` bits.
+fn BindingCounts.check(c: BindingCounts, l: bgpu_types.Limits, flags: u32) fails { BindingTypeMaxCountError } {
+    let uniform = l.max_dynamic_uniform_buffers_per_pipeline_layout
+    if c.dynamic_uniform_buffers > uniform { fail BindingTypeMaxCountError { kind: .DynamicUniformBuffers, zone: .Pipeline, limit: uniform, count: c.dynamic_uniform_buffers } }
+    let storage = l.max_dynamic_storage_buffers_per_pipeline_layout
+    if c.dynamic_storage_buffers > storage { fail BindingTypeMaxCountError { kind: .DynamicStorageBuffers, zone: .Pipeline, limit: storage, count: c.dynamic_storage_buffers } }
+    c.sampled_textures.check(l.max_sampled_textures_per_shader_stage, .SampledTextures)?
+    c.samplers.check(l.max_samplers_per_shader_stage, .Samplers)?
+    c.storage_buffers.check(l.max_storage_buffers_per_shader_stage, .StorageBuffers)?
+    c.storage_textures.check(l.max_storage_textures_per_shader_stage, .StorageTextures)?
+    c.uniform_buffers.check(l.max_uniform_buffers_per_shader_stage, .UniformBuffers)?
+    c.array_elements.check(l.max_binding_array_elements_per_shader_stage, .BindingArrayElements)?
+    c.array_samplers.check(l.max_binding_array_sampler_elements_per_shader_stage, .BindingArraySamplerElements)?
+    c.array_acceleration_structures.check(l.max_binding_array_acceleration_structure_elements_per_shader_stage, .BindingArrayAccelerationStructureElements)?
+    c.acceleration_structures.check(l.max_acceleration_structures_per_shader_stage, .AccelerationStructures)?
+    if flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE == 0 {
+        c.buffers_and_acceleration_structures().check(l.max_buffers_and_acceleration_structures_per_shader_stage, .BuffersAndAccelerationStructures)?
+    }
+}
+
+priv fn BindingCounts.buffers_and_acceleration_structures(c: BindingCounts) -> StageCounts {
+    let all = StageCounts {}
+    all.merge(c.uniform_buffers)
+    all.merge(c.storage_buffers)
+    all.merge(c.acceleration_structures)
+    all
+}
+
+/// How many places for buffers of the vertex stage are taken, which vertex buffers have to share.
+fn BindingCounts.in_vertex_stage(c: BindingCounts) -> u32 { c.buffers_and_acceleration_structures().each[0] }

@@ -1,0 +1,377 @@
+/// Functions and entry points.
+namespace bnaga.spv
+
+@derive(Copy)
+priv enum Which { Function(u64), Entry(u64) }
+
+/// How an entry point meets the pipeline.
+priv struct Interface {
+    /// Whether this is an entry point at all.
+    entry: bool = false
+    stage: bnaga.ShaderStage = .Compute
+    /// Every variable it uses, which `OpEntryPoint` lists.
+    varyings: Vec<u32> = []
+    task_payload: Option<bnaga.GlobalId> = .None
+    mesh: Option<bnaga.MeshStageInfo> = .None
+    workgroup_size: bnaga.WorkgroupSize = bnaga.WorkgroupSize {}
+}
+
+priv fn is_handle(i: bnaga.TypeInner) -> bool { i is .Image { .. } | .Sampler { .. } | .AccelerationStructure { .. } }
+
+/// Writes `f` and answers its id.
+priv fn write_function(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, which: Which) -> u32 fails { Error } {
+    let none = Interface {}
+    let id = write_body(mut w, m, f, i, mut none)?
+    if which is .Function(k) { w.function_ids[k] = id }
+    id
+}
+
+priv fn write_entry_point(mut w: Writer, m: bnaga.Module, e: bnaga.EntryPoint, i: bnaga.FunctionInfo, index: u64) fails { Error } {
+    let face = Interface { entry: true, stage: e.stage, task_payload: e.task_payload, mesh: e.mesh_info, workgroup_size: e.workgroup_size }
+    let id = write_body(mut w, m, e.function, i, mut face)?
+    let size: [u32; 3] = [e.workgroup_size.x, e.workgroup_size.y, e.workgroup_size.z]
+    let model: u32 = match e.stage {
+        .Vertex => MODEL_VERTEX
+        .Fragment => {
+            put(mut w.modes, OP_EXECUTION_MODE, [id, MODE_ORIGIN_UPPER_LEFT])
+            if e.early_depth_test is .Some(t) {
+                put(mut w.modes, OP_EXECUTION_MODE, [id, match t {
+                    .Force => MODE_EARLY_FRAGMENT_TESTS
+                    .Allow { conservative: .GreaterEqual } => MODE_DEPTH_GREATER
+                    .Allow { conservative: .LessEqual } => MODE_DEPTH_LESS
+                    .Allow { conservative: .Unchanged } => MODE_DEPTH_UNCHANGED
+                }])
+            }
+            if e.function.result is .Some(r) && has_builtin(m, r.binding, r.ty, .FragDepth) { put(mut w.modes, OP_EXECUTION_MODE, [id, MODE_DEPTH_REPLACING]) }
+            MODEL_FRAGMENT
+        }
+        .Compute => {
+            put2(mut w.modes, OP_EXECUTION_MODE, [id, MODE_LOCAL_SIZE], size)
+            MODEL_GL_COMPUTE
+        }
+        .Task => {
+            put2(mut w.modes, OP_EXECUTION_MODE, [id, MODE_LOCAL_SIZE], size)
+            MODEL_TASK_EXT
+        }
+        .Mesh => {
+            put2(mut w.modes, OP_EXECUTION_MODE, [id, MODE_LOCAL_SIZE], size)
+            let .Some(mesh) = e.mesh_info else { fail bad_module("mesh shader without mesh info") }
+            put(mut w.modes, OP_EXECUTION_MODE, [id, match mesh.topology {
+                .Points => MODE_OUTPUT_POINTS
+                .Lines => MODE_OUTPUT_LINES_EXT
+                .Triangles => MODE_OUTPUT_TRIANGLES_EXT
+            }])
+            put(mut w.modes, OP_EXECUTION_MODE, [id, MODE_OUTPUT_VERTICES, mesh.max_vertices])
+            put(mut w.modes, OP_EXECUTION_MODE, [id, MODE_OUTPUT_PRIMITIVES_EXT, mesh.max_primitives])
+            MODEL_MESH_EXT
+        }
+        stage => {
+            require(mut w, "ray tracing pipelines", CAP_RAY_TRACING_KHR)?
+            match stage {
+                .RayGeneration => MODEL_RAY_GENERATION_KHR
+                .AnyHit => MODEL_ANY_HIT_KHR
+                .ClosestHit => MODEL_CLOSEST_HIT_KHR
+                _ => MODEL_MISS_KHR
+            }
+        }
+    }
+    if e.stage is .RayGeneration | .ClosestHit | .Miss && w.hit_attributes != 0 { face.varyings.push(w.hit_attributes) }
+    put_text(mut w.entry_points, OP_ENTRY_POINT, [model, id], e.name, face.varyings)
+}
+
+priv fn has_builtin(m: bnaga.Module, b: Option<bnaga.Binding>, ty: bnaga.TypeId, wanted: bnaga.BuiltIn) -> bool {
+    if b is .Some(.BuiltIn(x)) { return x == wanted }
+    let .Struct { members, .. } = m.types.inner(ty) else { return false }
+    for k in 0..members.len {
+        let f = m.types.member(members, k)
+        if has_builtin(m, f.binding, f.ty, wanted) { return true }
+    }
+    false
+}
+
+priv fn write_body(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut face: Interface) -> u32 fails { Error } {
+    write_wrapped(mut w, m, f, i)?
+    let c = Code { is_entry: face.entry }
+    let prelude = Block { label: new_id(mut w) }
+    if face.entry && face.task_payload is .Some(g) { c.task_payload = w.globals[g.ix.to_u64()].variable }
+    let parameter_types: Vec<u32> = []
+    // `local_invocation_index`: its variable and its value.
+    let index_ids: [u32; 2] = [0, 0]
+    let forwarded: Vec<bool> = if !face.entry && w.o.flags & COPY_MATRIX_PARAMETERS != 0 { forwarded_arguments(f) } else { [] }
+    for a in 0..f.arguments.len() {
+        if face.entry { write_input(mut w, m, mut c, mut prelude, mut face, f.arguments[a], mut index_ids)? } else {
+            let forward = forwarded.len() > 0 && forwarded[a]
+            write_parameter(mut w, m, mut c, mut prelude, mut parameter_types, f.arguments[a], forward)
+        }
+    }
+    let result = w.void
+    if f.result is .Some(r) {
+        if face.entry {
+            write_outputs(mut w, m, mut c, mut prelude, mut face, r)?
+            if face.stage is .Task { result = vec3u_type(mut w) }
+        } else { result = stored_type(w, r.ty) }
+    }
+    if face.entry {
+        if c.task_payload != 0 { face.varyings.push(c.task_payload) }
+        if face.mesh.is_some() && index_ids[0] == 0 {
+            let u = u32_type(mut w)
+            let p = pointer_type(mut w, u, CLASS_INPUT)
+            index_ids[0] = new_id(mut w)
+            built_in_variable(mut w, p, index_ids[0], CLASS_INPUT, BUILTIN_LOCAL_INVOCATION_INDEX)
+            face.varyings.push(index_ids[0])
+            index_ids[1] = new_id(mut w)
+            put(mut prelude.body, OP_LOAD, [u, index_ids[1], index_ids[0]])
+        }
+        write_mesh_outputs(mut w, m, mut c, mut face, index_ids[0])?
+    }
+    let id = new_id(mut w)
+    if f.name is .Some(name) { name_id(mut w, id, name) }
+    let ty = function_type(mut w, result, parameter_types)
+    put(mut c.signature, OP_FUNCTION, [result, id, 0, ty])
+    for p in 0..c.params.len() { put(mut c.signature, OP_FUNCTION_PARAMETER, [parameter_types[p], c.params[p].id]) }
+
+    load_globals(mut w, m, i, mut prelude, mut face)?
+    let n = f.exprs.items.len()
+    w.values = Vec.filled(n, 0)
+    c.spilled = Vec.filled(n, 0)
+    c.spilled_accesses = Vec.filled(n, false)
+    c.access_uses = Vec.filled(n, 0)
+    c.constant = constant_exprs(f.exprs)
+    c.named = Vec.filled(n, false)
+    for x in f.named { c.named[x.expr.ix.to_u64()] = true }
+    for k in 0..n {
+        let e = f.exprs.items[k]
+        let ready = e.needs_no_emit() && !(e is .LocalVariable(_)) && !(m.types.resolve(i.types[k]) is .Image { class: .External, .. })
+        if ready || c.constant[k] { write_expr(mut w, m, f, i, mut c, mut prelude, bnaga.ExprId { ix: k.to_u32() })? }
+    }
+    declare_locals(mut w, m, f, mut c, mut prelude)
+    for k in 0..n {
+        match f.exprs.items[k] {
+            .LocalVariable(_) => write_expr(mut w, m, f, i, mut c, mut prelude, bnaga.ExprId { ix: k.to_u32() })?
+            .Access { base, .. } => c.access_uses[base.ix.to_u64()] += 1
+            .AccessIndex { base, .. } => c.access_uses[base.ix.to_u64()] += 1
+            _ => {}
+        }
+    }
+    let next = new_id(mut w)
+    end_block(mut c, mut prelude, 0, OP_BRANCH, [next])
+    if w.o.zero_initialize is .Polyfill && face.entry && face.stage.compute_like() {
+        next = clear_workgroup_memory(mut w, m, i, mut c, next, index_ids[1], mut face)
+    }
+    write_statements(mut w, m, f, i, mut c, next)?
+    put_function(mut w.definitions, c)
+    if c.mesh is .Some(r) { return write_mesh_wrapper(mut w, r, id)? }
+    if c.task_payload != 0 { return write_task_wrapper(mut w, c.task_payload, id) }
+    id
+}
+
+/// Which arguments `f` passes on to other functions.
+priv fn forwarded_arguments(f: bnaga.Function) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.arguments.len(), false)
+    for s in f.body.stmts {
+        let .Call { arguments, .. } = s else { continue }
+        for k in 0..arguments.len {
+            if f.exprs.items[f.body.lists[(arguments.start + k).to_u64()].to_u64()] is .FunctionArgument(a) { out[a.to_u64()] = true }
+        }
+    }
+    out
+}
+
+/// Which expressions are constants of the module.
+priv fn constant_exprs(e: bnaga.Exprs) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(e.items.len())
+    for x in e.items {
+        out.push(match x {
+            .Literal(_) | .ZeroValue(_) | .Constant(_) => true
+            .Compose { components, .. } => for k in 0..components.len {
+                if !out[e.item(components, k).ix.to_u64()] { break false }
+            } else { true }
+            .Splat { value, .. } => out[value.ix.to_u64()]
+            _ => false
+        })
+    }
+    out
+}
+
+priv fn write_parameter(mut w: Writer, m: bnaga.Module, mut c: Code, mut prelude: Block, mut types: Vec<u32>, a: bnaga.FunctionArgument, forward: bool) {
+    c.offsets.push(c.params.len().to_u32())
+    let i = m.types.inner(a.ty)
+    if is_external(m, a.ty) { return write_external_parameters(mut w, m, mut c, mut prelude, mut types, a.name) }
+    let handle = is_handle(i)
+    let ty = if handle { stored_pointer_type(mut w, a.ty, CLASS_UNIFORM_CONSTANT) } else { stored_type(w, a.ty) }
+    let p = Param { id: new_id(mut w) }
+    if a.name is .Some(name) { name_id(mut w, p.id, name) }
+    if forward && i is .Matrix { .. } {
+        let pointer = pointer_type(mut w, ty, CLASS_FUNCTION)
+        let v = new_id(mut w)
+        put(mut c.parameter_copies, OP_VARIABLE, [pointer, v, CLASS_FUNCTION])
+        put(mut prelude.body, OP_STORE, [v, p.id])
+        p.copy = new_id(mut w)
+        put(mut prelude.body, OP_LOAD, [ty, p.copy, v])
+    }
+    if handle {
+        p.handle = new_id(mut w)
+        put(mut prelude.body, OP_LOAD, [stored_type(w, a.ty), p.handle, p.id])
+    }
+    c.params.push(p)
+    types.push(ty)
+}
+
+/// An external texture is passed as its three planes and its parameters.
+priv fn write_external_parameters(mut w: Writer, m: bnaga.Module, mut c: Code, mut prelude: Block, mut types: Vec<u32>, name: Option<str>) {
+    let plane = local_type(mut w, .Image(EXTERNAL_PLANE))
+    let pointer = pointer_type(mut w, plane, CLASS_UNIFORM_CONSTANT)
+    for k in 0..3 {
+        let p = Param { id: new_id(mut w) }
+        if name is .Some(n) { name_id(mut w, p.id, "${n}_plane$k") }
+        p.handle = new_id(mut w)
+        put(mut prelude.body, OP_LOAD, [plane, p.handle, p.id])
+        c.params.push(p)
+        types.push(pointer)
+    }
+    let p = Param { id: new_id(mut w) }
+    if name is .Some(n) { name_id(mut w, p.id, "${n}_params") }
+    c.params.push(p)
+    types.push(stored_type(w, external_params(m)))
+}
+
+priv fn declare_locals(mut w: Writer, m: bnaga.Module, f: bnaga.Function, mut c: Code, mut prelude: Block) {
+    let n = f.locals.len()
+    c.query_state_ids = Vec.filled(n, 0)
+    c.query_t_max_ids = Vec.filled(n, 0)
+    for k in 0..n {
+        let v = f.locals[k]
+        let i = m.types.inner(v.ty)
+        let id = new_id(mut w)
+        if v.name is .Some(name) { name_id(mut w, id, name) }
+        let pointer = stored_pointer_type(mut w, v.ty, CLASS_FUNCTION)
+        c.local_ids.push(id)
+        if i is .RayQuery { .. } | .HitObject { put(mut c.variables, OP_VARIABLE, [pointer, id, CLASS_FUNCTION]) } else {
+            let init = if v.init is .Some(e) { w.values[e.ix.to_u64()] } else { fresh_null(mut w, stored_type(w, v.ty)) }
+            put(mut c.variables, OP_VARIABLE, [pointer, id, CLASS_FUNCTION, init])
+        }
+        if i is .RayQuery { .. } {
+            let u = u32_type(mut w)
+            let pu = pointer_type(mut w, u, CLASS_FUNCTION)
+            c.query_state_ids[k] = new_id(mut w)
+            let zero = index_constant(mut w, 0)
+            put(mut c.query_states, OP_VARIABLE, [pu, c.query_state_ids[k], CLASS_FUNCTION, zero])
+            let t = f32_type(mut w)
+            let pt = pointer_type(mut w, t, CLASS_FUNCTION)
+            c.query_t_max_ids[k] = new_id(mut w)
+            let none = scalar_constant(mut w, .F32(0.0))
+            put(mut c.query_t_max, OP_VARIABLE, [pt, c.query_t_max_ids[k], CLASS_FUNCTION, none])
+        }
+        if i is .HitObject { put(mut prelude.body, OP_HIT_OBJECT_RECORD_EMPTY_EXT, [id]) }
+    }
+}
+
+// ---------------------------------------------------------------- global variables
+
+/// Loads or points into the global variables that `i` uses.
+priv fn load_globals(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut prelude: Block, mut face: Interface) fails { Error } {
+    for g in mut w.globals {
+        g.handle = 0
+        g.access = 0
+    }
+    // From SPIR-V 1.4 on, an entry point lists everything it uses, not only inputs and outputs.
+    let listed = face.entry && w.o.minor >= 4
+    for k in 0..m.globals.len() {
+        if i.global_uses[k] == 0 { continue }
+        let v = m.globals[k]
+        if is_external(m, v.ty) {
+            let .Some(ids) = w.external.lookup(k.to_u32()) else { fail bad_module("external texture without variables") }
+            if listed { for one in ids { face.varyings.push(one.variable) } }
+            for p in 0..3u32 { ids[p.to_u64()] = load_global(mut w, m, v, .Plane(p), ids[p.to_u64()], mut prelude)? }
+            ids[3] = load_global(mut w, m, v, .Params, ids[3], mut prelude)?
+            let _ = w.external.insert(k.to_u32(), ids)
+            continue
+        }
+        if listed && face.task_payload != Option<bnaga.GlobalId>.Some(bnaga.GlobalId { ix: k.to_u32() }) { face.varyings.push(w.globals[k].variable) }
+        w.globals[k] = load_global(mut w, m, v, .Whole, w.globals[k], mut prelude)?
+    }
+}
+
+priv fn load_global(mut w: Writer, m: bnaga.Module, v: bnaga.GlobalVariable, part: Part, ids: GlobalIds, mut prelude: Block) -> GlobalIds fails { Error } {
+    let r = resolve_global(w, m, v, part)?
+    let out = GlobalIds { variable: ids.variable, access: ids.variable }
+    if binding_array_base(m, r.ty).is_none() {
+        if r.space is .Handle {
+            let ty = lookup_type(mut w, r.ty)
+            out.handle = new_id(mut w)
+            put(mut prelude.body, OP_LOAD, [ty, out.handle, ids.variable])
+        } else if needs_wrapper(m, v, part) && r.ty is .Stored(ty) {
+            let class = storage_class(r.space)
+            let inner = if r.space is .Uniform { std140_type(w, ty) ?? stored_type(w, ty) } else { stored_type(w, ty) }
+            let pointer = pointer_type(mut w, inner, class)
+            let zero = index_constant(mut w, 0)
+            out.access = new_id(mut w)
+            put(mut prelude.body, OP_ACCESS_CHAIN, [pointer, out.access, ids.variable, zero])
+        }
+    }
+    if part is .Params {
+        let ty = external_params(m)
+        let t = stored_type(w, ty)
+        let raw = new_id(mut w)
+        if std140_type(w, ty) is .Some(stored) {
+            put(mut prelude.body, OP_LOAD, [stored, raw, out.access])
+            out.handle = new_id(mut w)
+            put(mut prelude.body, OP_FUNCTION_CALL, [t, out.handle, w.wrapped.lookup(.FromStd140(ty)) ?? 0, raw])
+        } else {
+            put(mut prelude.body, OP_LOAD, [t, raw, out.access])
+            out.handle = raw
+        }
+    }
+    out
+}
+
+/// Zeroes the workgroup memory that `i` uses, before anything else runs. Answers the label of the
+/// block that comes next.
+priv fn clear_workgroup_memory(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut c: Code, start: u32, index: u32, mut face: Interface) -> u32 {
+    let stores: Vec<u32> = []
+    for k in 0..m.globals.len() {
+        let space = m.globals[k].space
+        if i.global_uses[k] == 0 || !(space is .WorkGroup || space is .TaskPayload && face.stage is .Task) { continue }
+        let zero = null_constant(mut w, stored_type(w, m.globals[k].ty))
+        put(mut stores, OP_STORE, [w.globals[k].variable, zero])
+    }
+    if stores.is_empty() { return start }
+    let b = Block { label: start }
+    let mine = index
+    if mine == 0 {
+        let v = new_id(mut w)
+        let u = u32_type(mut w)
+        let p = pointer_type(mut w, u, CLASS_INPUT)
+        built_in_variable(mut w, p, v, CLASS_INPUT, BUILTIN_LOCAL_INVOCATION_INDEX)
+        face.varyings.push(v)
+        mine = new_id(mut w)
+        put(mut b.body, OP_LOAD, [u, mine, v])
+    }
+    let zero = index_constant(mut w, 0)
+    let first = new_id(mut w)
+    let boolean = bool_type(mut w)
+    put(mut b.body, OP_I_EQUAL, [boolean, first, mine, zero])
+    let merge = new_id(mut w)
+    put(mut b.body, OP_SELECTION_MERGE, [merge, 0])
+    let accept = new_id(mut w)
+    end_block(mut c, mut b, accept, OP_BRANCH_CONDITIONAL, [first, accept, merge])
+    b.body.append_copy(stores)
+    end_block(mut c, mut b, merge, OP_BRANCH, [merge])
+    write_barrier(mut w, mut b, bnaga.BARRIER_WORK_GROUP, true)
+    let next = new_id(mut w)
+    end_block(mut c, mut b, 0, OP_BRANCH, [next])
+    next
+}
+
+/// Waits for memory, and for the other invocations too if `control`.
+priv fn write_barrier(mut w: Writer, mut b: Block, flags: u32, control: bool) {
+    let has = flags
+    let semantics = SEM_ACQUIRE_RELEASE | (if has & bnaga.BARRIER_STORAGE != 0 { SEM_UNIFORM_MEMORY } else { 0 })
+        | (if has & bnaga.BARRIER_WORK_GROUP != 0 { SEM_WORKGROUP_MEMORY } else { 0 }) | (if has & bnaga.BARRIER_SUB_GROUP != 0 { SEM_SUBGROUP_MEMORY } else { 0 })
+        | (if has & bnaga.BARRIER_TEXTURE != 0 { SEM_IMAGE_MEMORY } else { 0 })
+    let subgroup = has & bnaga.BARRIER_SUB_GROUP != 0
+    let waits: u32 = if control { index_constant(mut w, if subgroup { SCOPE_SUBGROUP } else { SCOPE_WORKGROUP }) } else { 0 }
+    let memory = index_constant(mut w, if has & bnaga.BARRIER_STORAGE != 0 { SCOPE_DEVICE } else if subgroup { SCOPE_SUBGROUP } else { SCOPE_WORKGROUP })
+    let what = index_constant(mut w, semantics)
+    if control { put(mut b.body, OP_CONTROL_BARRIER, [waits, memory, what]) } else { put(mut b.body, OP_MEMORY_BARRIER, [memory, what]) }
+}

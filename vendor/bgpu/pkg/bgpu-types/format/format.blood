@@ -1,0 +1,169 @@
+/// Texture formats: the list, their aspects and their planes.
+namespace bgpu_types
+
+/// The block size of an ASTC format, in texels.
+@derive(Copy, Eq, Hash, Show) pub enum AstcBlock { B4x4, B5x4, B5x5, B6x5, B6x6, B8x5, B8x6, B8x8, B10x5, B10x6, B10x8, B10x10, B12x10, B12x12 }
+
+@derive(Copy, Eq, Hash, Show) pub enum AstcChannel { Unorm, UnormSrgb, Hdr }
+
+@derive(Copy, Eq, Hash) pub enum TextureFormat {
+    R8Unorm,
+    R8Snorm,
+    R8Uint,
+    R8Sint,
+    R16Uint,
+    R16Sint,
+    R16Unorm,
+    R16Snorm,
+    R16Float,
+    Rg8Unorm,
+    Rg8Snorm,
+    Rg8Uint,
+    Rg8Sint,
+    R32Uint,
+    R32Sint,
+    R32Float,
+    Rg16Uint,
+    Rg16Sint,
+    Rg16Unorm,
+    Rg16Snorm,
+    Rg16Float,
+    Rgba8Unorm,
+    Rgba8UnormSrgb,
+    Rgba8Snorm,
+    Rgba8Uint,
+    Rgba8Sint,
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+    Rgb9e5Ufloat,
+    Rgb10a2Uint,
+    Rgb10a2Unorm,
+    Rg11b10Ufloat,
+    R64Uint,
+    Rg32Uint,
+    Rg32Sint,
+    Rg32Float,
+    Rgba16Uint,
+    Rgba16Sint,
+    Rgba16Unorm,
+    Rgba16Snorm,
+    Rgba16Float,
+    Rgba32Uint,
+    Rgba32Sint,
+    Rgba32Float,
+    Stencil8,
+    Depth16Unorm,
+    Depth24Plus,
+    Depth24PlusStencil8,
+    Depth32Float,
+    Depth32FloatStencil8,
+    NV12,
+    P010,
+    Bc1RgbaUnorm,
+    Bc1RgbaUnormSrgb,
+    Bc2RgbaUnorm,
+    Bc2RgbaUnormSrgb,
+    Bc3RgbaUnorm,
+    Bc3RgbaUnormSrgb,
+    Bc4RUnorm,
+    Bc4RSnorm,
+    Bc5RgUnorm,
+    Bc5RgSnorm,
+    Bc6hRgbUfloat,
+    Bc6hRgbFloat,
+    Bc7RgbaUnorm,
+    Bc7RgbaUnormSrgb,
+    Etc2Rgb8Unorm,
+    Etc2Rgb8UnormSrgb,
+    Etc2Rgb8A1Unorm,
+    Etc2Rgb8A1UnormSrgb,
+    Etc2Rgba8Unorm,
+    Etc2Rgba8UnormSrgb,
+    EacR11Unorm,
+    EacR11Snorm,
+    EacRg11Unorm,
+    EacRg11Snorm,
+    Astc { block: AstcBlock, channel: AstcChannel },
+}
+
+/// The format of one aspect of `f`, or `.None` if it has no such aspect or no single format for it.
+pub fn TextureFormat.aspect_specific_format(f: TextureFormat, aspect: TextureAspect) -> Option<TextureFormat> {
+    match (f, aspect) {
+        (.Stencil8, .StencilOnly) => .Some(f),
+        (.Depth16Unorm | .Depth24Plus | .Depth32Float, .DepthOnly) => .Some(f),
+        (.Depth24PlusStencil8 | .Depth32FloatStencil8, .StencilOnly) => .Some(.Stencil8),
+        (.Depth24PlusStencil8, .DepthOnly) => .Some(.Depth24Plus),
+        (.Depth32FloatStencil8, .DepthOnly) => .Some(.Depth32Float),
+        (.NV12, .Plane0) => .Some(.R8Unorm),
+        (.NV12, .Plane1) => .Some(.Rg8Unorm),
+        (.P010, .Plane0) => .Some(.R16Unorm),
+        (.P010, .Plane1) => .Some(.Rg16Unorm),
+        (_, .All) => if f.is_multi_planar_format() { .None } else { .Some(f) },
+        _ => .None,
+    }
+}
+
+/// Whether `f` is the depth or the stencil part of `combined`.
+pub fn TextureFormat.is_depth_stencil_component(f: TextureFormat, combined: TextureFormat) -> bool {
+    match (combined, f) {
+        (.Depth24PlusStencil8, .Depth24Plus | .Stencil8) => true,
+        (.Depth32FloatStencil8, .Depth32Float | .Stencil8) => true,
+        _ => false,
+    }
+}
+
+@inline pub fn TextureFormat.is_depth_stencil_format(f: TextureFormat) -> bool { f.channels() & TextureChannel.DEPTH_STENCIL != 0 }
+
+@inline pub fn TextureFormat.is_combined_depth_stencil_format(f: TextureFormat) -> bool {
+    f.channels() & TextureChannel.DEPTH_STENCIL == TextureChannel.DEPTH_STENCIL
+}
+
+@inline pub fn TextureFormat.is_multi_planar_format(f: TextureFormat) -> bool { f is .NV12 | .P010 }
+
+pub fn TextureFormat.planes(f: TextureFormat) -> Option<u32> {
+    match f {
+        .NV12 | .P010 => .Some(2),
+        _ => .None,
+    }
+}
+
+/// How many texels of the whole texture one texel of `plane` covers. A multi-planar format needs a plane it has.
+pub fn TextureFormat.subsampling_factors(f: TextureFormat, plane: Option<u32>) -> (u32, u32) {
+    match f {
+        .NV12 | .P010 => match plane {
+            .Some(p) => {
+                assert p < 2
+                if p == 0 { (1, 1) } else { (2, 2) }
+            },
+            .None => {
+                assert plane.is_some()
+                (1, 1)
+            },
+        },
+        _ => (1, 1),
+    }
+}
+
+/// The `TextureChannel` bits of `f`.
+pub fn TextureFormat.channels(f: TextureFormat) -> u16 {
+    match f {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .R16Uint | .R16Sint | .R16Unorm | .R16Snorm | .R32Uint | .R32Sint
+            | .R32Float | .R16Float | .R64Uint | .Bc4RUnorm | .Bc4RSnorm | .EacR11Unorm | .EacR11Snorm => TextureChannel.RED,
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .Rg16Uint | .Rg16Sint | .Rg16Unorm | .Rg16Snorm | .Rg16Float
+            | .Rg32Uint | .Rg32Sint | .Rg32Float | .Bc5RgUnorm | .Bc5RgSnorm | .EacRg11Unorm | .EacRg11Snorm => TextureChannel.RG,
+        .Rgb9e5Ufloat | .Rg11b10Ufloat | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb => TextureChannel.RGB,
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint | .Bgra8Unorm | .Bgra8UnormSrgb
+            | .Rgb10a2Uint | .Rgb10a2Unorm | .Rgba16Uint | .Rgba16Sint | .Rgba16Unorm | .Rgba16Snorm | .Rgba16Float
+            | .Rgba32Uint | .Rgba32Sint | .Rgba32Float | .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc2RgbaUnorm
+            | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb | .Bc7RgbaUnorm | .Bc7RgbaUnormSrgb
+            | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb | .Etc2Rgba8Unorm | .Etc2Rgba8UnormSrgb | .Astc { .. } => TextureChannel.RGBA,
+        .Stencil8 => TextureChannel.STENCIL,
+        .Depth16Unorm | .Depth24Plus | .Depth32Float => TextureChannel.DEPTH,
+        .Depth24PlusStencil8 | .Depth32FloatStencil8 => TextureChannel.DEPTH_STENCIL,
+        .NV12 | .P010 => TextureChannel.LUMINANCE_CHROMINANCE,
+    }
+}
+
+@inline pub fn TextureFormat.has_color_aspect(f: TextureFormat) -> bool { f.channels() & TextureChannel.RGBA != 0 }
+@inline pub fn TextureFormat.has_depth_aspect(f: TextureFormat) -> bool { f.channels() & TextureChannel.DEPTH != 0 }
+@inline pub fn TextureFormat.has_stencil_aspect(f: TextureFormat) -> bool { f.channels() & TextureChannel.STENCIL != 0 }

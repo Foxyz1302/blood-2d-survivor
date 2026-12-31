@@ -1,0 +1,70 @@
+/// The GLSL front end: reads a Vulkan-flavoured GLSL 440+ shader into a [[bnaga.Module]].
+///
+/// A port of naga's `front/glsl` and of the preprocessor and lexer it uses, the `pp-rs` crate
+/// (version 0.2.1, BSD-3-Clause; see the `pp_*.blood` files).
+namespace bnaga.glsl_in
+
+/// What the shader does not say about itself.
+pub struct Options {
+    pub stage: bnaga.ShaderStage
+    /// Macros defined before the first line, as name and replacement.
+    pub defines: Vec<(str, str)> = []
+}
+
+/// A parsed shader and what its directives said.
+pub struct Parsed {
+    pub module: bnaga.Module
+    pub metadata: ShaderMetadata
+}
+
+/// The module `src` describes, or every error in it.
+pub fn parse(src: str, options: Options) -> bnaga.Module fails { ParseErrors } {
+    let Parsed { module, .. } = parse_with_metadata(src, options)?
+    module
+}
+
+/// [[parse]], with the metadata naga's `Frontend::metadata` gives.
+pub fn parse_with_metadata(src: str, options: Options) -> Parsed fails { ParseErrors } {
+    let p = new_front(src, options)
+    try { parse_module(mut p)? } catch { e => p.errors.push(e) }
+    if p.errors.len() > 0 {
+        let Front { errors, .. } = p
+        fail ParseErrors { errors }
+    }
+    let Front { s, meta, .. } = p
+    Parsed { module: s.finish(), metadata: meta }
+}
+
+priv fn new_front(src: str, options: Options) -> Front {
+    let Options { stage, defines } = options
+    let p = Front { q: Preprocessor { p: pp_new(src) } }
+    p.meta.stage = stage
+    if stage is .Compute | .Task | .Mesh {
+        p.meta.workgroup_size_x = 1
+        p.meta.workgroup_size_y = 1
+        p.meta.workgroup_size_z = 1
+    }
+    for i in 0..defines.len() {
+        let name = defines[i].0.clone()
+        let content = defines[i].1.clone()
+        try { add_define(mut p.q.p, name, content)? } catch {
+            e => push_error(mut p, error_of(.PreprocessorError, pp_error_debug(p.q.p.names, e.error), location_span(e.at)))
+        }
+    }
+    p
+}
+
+priv fn parse_module(mut p: Front) fails { Error } {
+    let _ = open_context(mut p, false)?
+    while peek(mut p).is_some() { parse_external_declaration(mut p)? }
+    if p.function_ids.lookup("main") is .Some(decl) {
+        for i in 0..p.functions[decl].overloads.len() {
+            if p.functions[decl].overloads[i].parameters.len() != 0 || !p.functions[decl].overloads[i].defined { continue }
+            if p.functions[decl].overloads[i].kind is .Call(handle) {
+                add_entry_point(mut p, handle)?
+                return
+            }
+        }
+    }
+    push_error(mut p, semantic_str("Missing entry point", bnaga.Span {}))
+}

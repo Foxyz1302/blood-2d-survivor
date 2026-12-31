@@ -1,0 +1,421 @@
+/// Statements and function bodies, naga's `parser/functions.rs`.
+///
+/// A terminator is the length of the block just after the first statement that leaves it; what
+/// follows is dropped.
+namespace bnaga.glsl_in
+
+priv fn peek_parameter_qualifier(mut p: Front) -> bool {
+    if peek(mut p) is .Some(t) { t.value is .In | .Out | .InOut | .Const } else { false }
+}
+
+priv fn parse_parameter_qualifier(mut p: Front) -> ParameterQualifier {
+    if !peek_parameter_qualifier(mut p) { return .In }
+    let .Some(t) = next_token(mut p) else { return .In }
+    match t.value { .Out => .Out, .InOut => .InOut, .Const => .Const, _ => .In }
+}
+
+priv fn note_terminator(p: Front, mut terminator: Option<u64>) {
+    if terminator.is_none() { terminator = .Some(body_len(p)) }
+}
+
+priv fn leave_statement(mut p: Front, stmt: bnaga.Stmt, mut terminator: Option<u64>) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    push_stmt(mut p, stmt, meta)
+    note_terminator(p, mut terminator)
+    expect(mut p, .Semicolon)?.meta
+}
+
+/// A parenthesized or bare expression lowered to a value.
+priv fn lowered_expression(mut p: Front) -> (bnaga.ExprId, bnaga.Span) fails { Error } {
+    let expr = parse_expression(mut p)?
+    lower_expect(mut p, expr, .Rhs)?
+}
+
+/// `if (!condition) break;`
+priv fn break_unless(mut p: Front, expr: bnaga.ExprId, meta: bnaga.Span) fails { Error } {
+    let condition = add_expression(mut p, .Unary { op: .LogicalNot, expr }, meta)?
+    emit_restart(mut p)
+    let outer = begin_body(mut p)
+    push_stmt(mut p, .Break, bnaga.Span {})
+    let accept = close_run(mut p, end_body(mut p, outer))
+    push_stmt(mut p, .If { condition, accept, reject: bnaga.Run {} }, bnaga.Span {})
+}
+
+/// One statement's span.
+priv fn parse_statement(mut p: Front, mut terminator: Option<u64>, is_inside_loop: bool) -> Option<bnaga.Span> fails { Error } {
+    enter_level(mut p)?
+    let out = statement(mut p, mut terminator, is_inside_loop)?
+    leave_level(mut p)
+    out
+}
+
+priv fn statement(mut p: Front, mut terminator: Option<u64>, is_inside_loop: bool) -> Option<bnaga.Span> fails { Error } {
+    if peek_type_qualifier(mut p) { return parse_declaration(mut p, false, is_inside_loop)? }
+    if peek_type_name(mut p) {
+        let token = bump(mut p)?
+        let declaration = !(expect_peek(mut p)?.value is .LeftParen)
+        backtrack(mut p, token)?
+        if declaration { return parse_declaration(mut p, false, is_inside_loop)? }
+    }
+    let first = expect_peek(mut p)?
+    let meta = first.meta
+    let rest = meta
+    match first.value {
+        .Continue => rest = leave_statement(mut p, .Continue, mut terminator)?
+        .Break => rest = leave_statement(mut p, .Break, mut terminator)?
+        .Discard => rest = leave_statement(mut p, .Kill, mut terminator)?
+        .Return => rest = return_statement(mut p, mut terminator)?
+        .If => {
+            rest = if_statement(mut p, is_inside_loop)?
+            meta = rest
+        }
+        .Switch => {
+            rest = switch_statement(mut p, is_inside_loop)?
+            meta = rest
+        }
+        .While => {
+            rest = while_statement(mut p)?
+            meta = rest
+        }
+        .Do => {
+            rest = do_statement(mut p)?
+            meta = rest
+        }
+        .For => {
+            rest = for_statement(mut p, is_inside_loop)?
+            meta = rest
+        }
+        .LeftBrace => {
+            rest = block_statement(mut p, mut terminator, is_inside_loop)?
+            meta = rest
+        }
+        .Semicolon => rest = bump(mut p)?.meta
+        _ => {
+            let expr = parse_expression(mut p)?
+            let _ = lower(mut p, expr, .Rhs)?
+            rest = expect(mut p, .Semicolon)?.meta
+        }
+    }
+    .Some(subsume(meta, rest))
+}
+
+priv fn return_statement(mut p: Front, mut terminator: Option<u64>) -> bnaga.Span fails { Error } {
+    let _ = bump(mut p)?
+    let value: Option<bnaga.ExprId> = .None
+    let meta = bnaga.Span {}
+    if expect_peek(mut p)?.value is .Semicolon {
+        meta = bump(mut p)?.meta
+    } else {
+        let expr = parse_expression(mut p)?
+        let _ = expect(mut p, .Semicolon)?
+        let (handle, at) = lower_expect(mut p, expr, .Rhs)?
+        value = .Some(handle)
+        meta = at
+    }
+    emit_restart(mut p)
+    push_stmt(mut p, .Return { value }, meta)
+    note_terminator(p, mut terminator)
+    meta
+}
+
+/// The statement in a block of its own, growing `meta`.
+priv fn nested_body(mut p: Front, mut meta: bnaga.Span, is_inside_loop: bool) -> Vec<u32> fails { Error } {
+    let outer = begin_body(mut p)
+    let ignored: Option<u64> = .None
+    if parse_statement(mut p, mut ignored, is_inside_loop)? is .Some(more) { meta = subsume(meta, more) }
+    end_body(mut p, outer)
+}
+
+priv fn if_statement(mut p: Front, is_inside_loop: bool) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    let _ = expect(mut p, .LeftParen)?
+    let (condition, more) = lowered_expression(mut p)?
+    meta = subsume(meta, more)
+    let _ = expect(mut p, .RightParen)?
+    let accept = nested_body(mut p, mut meta, is_inside_loop)?
+    let outer = begin_body(mut p)
+    if bump_if(mut p, .Else).is_some() {
+        let ignored: Option<u64> = .None
+        if parse_statement(mut p, mut ignored, is_inside_loop)? is .Some(more) { meta = subsume(meta, more) }
+    }
+    let reject = end_body(mut p, outer)
+    let accept = close_run(mut p, accept)
+    let reject = close_run(mut p, reject)
+    push_stmt(mut p, .If { condition, accept, reject }, meta)
+    meta
+}
+
+priv struct Case {
+    value: bnaga.SwitchValue
+    body: Vec<u32>
+    fall_through: bool
+}
+
+priv fn case_value(mut p: Front, uint: bool) -> bnaga.SwitchValue fails { Error } {
+    let (expr, meta) = parse_constant_expression(mut p)?
+    let x = p.s.b.m.global_exprs.items[expr.ix.to_u64()]
+    if x is .Literal(.I32(v)) { return if uint { .U32(reinterpret_u32(v)) } else { .I32(v) } }
+    if x is .Literal(.U32(v)) { return .U32(v) }
+    push_error(mut p, semantic_str("Case values can only be integers", meta))
+    .I32(0)
+}
+
+priv fn switch_statement(mut p: Front, is_inside_loop: bool) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    let end = bnaga.Span {}
+    let _ = expect(mut p, .LeftParen)?
+    let (selector, at) = lowered_expression(mut p)?
+    let uint = if scalar_of(resolve_type(mut p, selector, at)?) is .Some(s) { s.kind is .Uint } else { false }
+    let _ = expect(mut p, .RightParen)?
+    emit_restart(mut p)
+    let cases: Vec<Case> = []
+    let default_present = false
+    let _ = expect(mut p, .LeftBrace)?
+    loop {
+        let value: bnaga.SwitchValue = .Default
+        let next = expect_peek(mut p)?.value
+        if next is .Case {
+            let _ = bump(mut p)?
+            value = case_value(mut p, uint)?
+        } else if next is .Default {
+            let _ = bump(mut p)?
+            default_present = true
+        } else if next is .RightBrace {
+            end = bump(mut p)?.meta
+            break
+        } else {
+            let token = bump(mut p)?
+            let wanted: [Expected; 3] = [.Token(.Case), .Token(.Default), .Token(.RightBrace)]
+            fail mismatch(p, token, wanted)
+        }
+        let _ = expect(mut p, .Colon)?
+        if cases.len() > 10000 { fail internal("Too many cases", meta) }
+        cases.push(case_body(mut p, value, is_inside_loop)?)
+    }
+    meta = subsume(meta, end)
+    if cases.len() > 0 {
+        let last = cases.len() - 1
+        if cases[last].body.len() == 0 && cases[last].fall_through {
+            push_error(mut p, semantic_str("last case/default label must be followed by statements", meta))
+        }
+        cases[last].fall_through = false
+    }
+    if !default_present { cases.push(Case { value: .Default, body: [], fall_through: false }) }
+    let closed: Vec<bnaga.SwitchCase> = []
+    for i in 0..cases.len() {
+        let body = close_run(mut p, cases[i].body.clone())
+        closed.push(bnaga.SwitchCase { value: cases[i].value, body, fall_through: cases[i].fall_through })
+    }
+    let run = bnaga.Run { start: p.s.b.f.body.cases.len().to_u32(), len: closed.len().to_u32() }
+    p.s.b.f.body.cases.append_copy(closed)
+    push_stmt(mut p, .Switch { selector, cases: run }, meta)
+    meta
+}
+
+priv fn case_body(mut p: Front, value: bnaga.SwitchValue, is_inside_loop: bool) -> Case fails { Error } {
+    let fall_through = true
+    let outer = begin_body(mut p)
+    let terminator: Option<u64> = .None
+    loop {
+        if expect_peek(mut p)?.value is .Case | .Default | .RightBrace { break }
+        let _ = parse_statement(mut p, mut terminator, is_inside_loop)?
+    }
+    if terminator is .Some(idx) {
+        let cut = idx
+        if statement_is_break(p, idx) {
+            fall_through = false
+            cut -= 1
+        }
+        cull(mut p, cut)
+    }
+    let body = end_body(mut p, outer)
+    Case { value, body, fall_through }
+}
+
+priv fn statement_is_break(p: Front, idx: u64) -> bool {
+    if idx == 0 || idx > body_len(p) { return false }
+    let at = p.s.b.scratch[p.frame.body_base + idx - 1]
+    p.s.b.f.body.stmts[at.to_u64()] is .Break
+}
+
+priv fn push_loop(mut p: Front, inner: Vec<u32>, last: Vec<u32>, meta: bnaga.Span) {
+    let body = close_run(mut p, inner)
+    let continuing = close_run(mut p, last)
+    push_stmt(mut p, .Loop { body, continuing, break_if: .None }, meta)
+}
+
+priv fn while_statement(mut p: Front) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    let outer = begin_body(mut p)
+    let _ = expect(mut p, .LeftParen)?
+    let root = parse_expression(mut p)?
+    let close = expect(mut p, .RightParen)?
+    meta = subsume(meta, close.meta)
+    let (expr, expr_meta) = lower_expect(mut p, root, .Rhs)?
+    break_unless(mut p, expr, expr_meta)?
+    meta = subsume(meta, expr_meta)
+    let ignored: Option<u64> = .None
+    if parse_statement(mut p, mut ignored, true)? is .Some(more) { meta = subsume(meta, more) }
+    let body = end_body(mut p, outer)
+    push_loop(mut p, body, [], meta)
+    meta
+}
+
+priv fn do_statement(mut p: Front) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    let outer = begin_body(mut p)
+    let terminator: Option<u64> = .None
+    let _ = parse_statement(mut p, mut terminator, true)?
+    let _ = expect(mut p, .While)?
+    let _ = expect(mut p, .LeftParen)?
+    let root = parse_expression(mut p)?
+    let end = expect(mut p, .RightParen)?
+    meta = subsume(meta, end.meta)
+    let (expr, expr_meta) = lower_expect(mut p, root, .Rhs)?
+    break_unless(mut p, expr, expr_meta)?
+    if terminator is .Some(idx) { cull(mut p, idx) }
+    let body = end_body(mut p, outer)
+    push_loop(mut p, body, [], meta)
+    meta
+}
+
+/// A `for`'s condition, which may declare a variable.
+priv fn for_condition(mut p: Front) fails { Error } {
+    if bump_if(mut p, .Semicolon).is_some() { return }
+    let expr: bnaga.ExprId = bnaga.ExprId { ix: 0 }
+    let expr_meta = bnaga.Span {}
+    if peek_type_name(mut p) || peek_type_qualifier(mut p) {
+        let q = parse_type_qualifiers(mut p)?
+        let (ty, start) = parse_type_non_void(mut p)?
+        let meta = start
+        let (name, _) = expect_ident(mut p)?
+        let _ = expect(mut p, .Assign)?
+        let (value, end_meta) = parse_initializer(mut p, ty)?
+        meta = subsume(meta, end_meta)
+        let pointer = add_local_var(mut p, mut q, VarDeclaration { ty, name: .Some(name_of(p, name)), init: .None, meta })?
+        emit_restart(mut p)
+        push_stmt(mut p, .Store { pointer, value }, meta)
+        expr = value
+        expr_meta = end_meta
+    } else {
+        let root = parse_expression(mut p)?
+        let (e, m) = lower_expect(mut p, root, .Rhs)?
+        expr = e
+        expr_meta = m
+    }
+    break_unless(mut p, expr, expr_meta)?
+    let _ = expect(mut p, .Semicolon)?
+}
+
+priv fn for_statement(mut p: Front, is_inside_loop: bool) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    push_scope(mut p)
+    let _ = expect(mut p, .LeftParen)?
+    if bump_if(mut p, .Semicolon).is_none() {
+        if peek_type_name(mut p) || peek_type_qualifier(mut p) {
+            let _ = parse_declaration(mut p, false, is_inside_loop)?
+        } else {
+            let expr = parse_expression(mut p)?
+            let _ = lower(mut p, expr, .Rhs)?
+            let _ = expect(mut p, .Semicolon)?
+        }
+    }
+    let outer = begin_body(mut p)
+    for_condition(mut p)?
+    let head = end_body(mut p, outer)
+    let outer = begin_body(mut p)
+    if !(expect_peek(mut p)?.value is .RightParen) {
+        let rest = parse_expression(mut p)?
+        let _ = lower(mut p, rest, .Rhs)?
+    }
+    let continuing = end_body(mut p, outer)
+    let close = expect(mut p, .RightParen)?
+    meta = subsume(meta, close.meta)
+    let outer = reopen_body(mut p, head)
+    let ignored: Option<u64> = .None
+    if parse_statement(mut p, mut ignored, true)? is .Some(more) { meta = subsume(meta, more) }
+    let body = end_body(mut p, outer)
+    push_loop(mut p, body, continuing, meta)
+    pop_scope(mut p)
+    meta
+}
+
+priv fn block_statement(mut p: Front, mut terminator: Option<u64>, is_inside_loop: bool) -> bnaga.Span fails { Error } {
+    let meta = bump(mut p)?.meta
+    let inner: Option<u64> = .None
+    let outer = begin_body(mut p)
+    let block_meta = parse_compound_statement(mut p, meta, mut inner, is_inside_loop)?
+    meta = subsume(meta, block_meta)
+    let block = close_run(mut p, end_body(mut p, outer))
+    push_stmt(mut p, .Block(block), meta)
+    if inner.is_some() { note_terminator(p, mut terminator) }
+    meta
+}
+
+priv fn parse_compound_statement(mut p: Front, start: bnaga.Span, mut terminator: Option<u64>, is_inside_loop: bool)
+    -> bnaga.Span fails { Error } {
+    let meta = start
+    push_scope(mut p)
+    loop {
+        if bump_if(mut p, .RightBrace) is .Some(t) {
+            meta = subsume(meta, t.meta)
+            break
+        }
+        if parse_statement(mut p, mut terminator, is_inside_loop)? is .Some(more) { meta = subsume(meta, more) }
+    }
+    if terminator is .Some(idx) { cull(mut p, idx) }
+    pop_scope(mut p)
+    meta
+}
+
+priv fn parse_function_args(mut p: Front) fails { Error } {
+    if bump_if(mut p, .Void).is_some() { return }
+    loop {
+        if !(peek_type_name(mut p) || peek_parameter_qualifier(mut p)) { return }
+        if p.frame.parameters.len() > 1000 { fail internal("Too many parameters", p.last_meta) }
+        let qualifier = parse_parameter_qualifier(mut p)
+        let (ty, _) = parse_type_non_void(mut p)?
+        let next = expect_peek(mut p)?.value
+        if next is .Comma {
+            let _ = bump(mut p)?
+            add_function_arg(mut p, .None, ty, bnaga.Span {}, qualifier)?
+            continue
+        }
+        if !(next is .Identifier(_)) { return }
+        let (name, at) = expect_ident(mut p)?
+        let meta = at
+        parse_array_specifier(mut p, mut meta, mut ty)?
+        add_function_arg(mut p, .Some(name_of(p, name)), ty, meta, qualifier)?
+        if bump_if(mut p, .Comma).is_none() { return }
+    }
+}
+
+priv fn add_function_arg(mut p: Front, name: Option<str>, ty: bnaga.TypeId, meta: bnaga.Span,
+    qualifier: ParameterQualifier) fails { Error } {
+    let index = p.s.b.f.arguments.len()
+    p.frame.parameters.push(ty)
+    let opaque = type_inner(p, ty) is .Image { .. } | .Sampler { .. }
+    let arg_ty = ty
+    if is_lhs(qualifier) {
+        let at = p.s.b.m.types.spans[ty.ix.to_u64()]
+        arg_ty = insert_type(mut p, .None, .Pointer { base: ty, space: .Function }, at)
+    }
+    let arg_name: Option<str> = .None
+    if name is .Some(n) { arg_name = .Some(n.clone()) }
+    p.s.b.f.arguments.push(bnaga.FunctionArgument { name: arg_name, ty: arg_ty, binding: .None })
+    p.frame.parameters_info.push(ParameterInfo { qualifier, depth: false })
+    let .Some(word) = name else { return }
+    let expr = add_expression(mut p, .FunctionArgument(index.to_u32()), meta)?
+    let mutable = qualifier != ParameterQualifier.Const && !opaque
+    let load = is_lhs(qualifier)
+    let var = VarRef { expr, load, mutable, constant: .None, entry_arg: .None }
+    if mutable && !load {
+        p.s.b.f.locals.push(bnaga.LocalVariable { name: .Some(word.clone()), ty, init: .None, span: meta })
+        let local = bnaga.LocalId { ix: (p.s.b.f.locals.len() - 1).to_u32() }
+        let local_expr = add_expression(mut p, .LocalVariable(local), meta)?
+        emit_restart(mut p)
+        push_stmt(mut p, .Store { pointer: local_expr, value: expr }, meta)
+        var = VarRef { expr: local_expr, load: true, mutable, constant: .None, entry_arg: .None }
+    }
+    let _ = add_symbol(mut p, word, var)
+}

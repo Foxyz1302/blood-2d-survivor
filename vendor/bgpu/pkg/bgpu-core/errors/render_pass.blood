@@ -1,0 +1,287 @@
+/// Errors of render passes.
+namespace bgpu_core
+
+/// Which attachment, for [[RenderPassErrorInner]].
+@derive(Copy) pub enum AttachmentLocation {
+    Color { index: u64, resolve: bool },
+    Depth,
+}
+
+pub fn AttachmentLocation.text(l: AttachmentLocation) -> str {
+    match l {
+        .Color { index, resolve: false } => "color attachment at index $index's texture view",
+        .Color { index, resolve: true } => "color attachment at index $index's resolve texture view",
+        .Depth => "depth attachment's texture view",
+    }
+}
+
+/// How `{:?}` shows the operations of an attachment. `V` is what it is cleared to.
+priv fn load_text<V: std.Copy>(l: bgpu_types.LoadOp<V>, value: V -> str) -> str {
+    match l {
+        .Clear(v) => "Clear(${value(v)})",
+        .Load => "Load",
+        .DontCare(_) => "DontCare(LoadOpDontCare { _private: () })",
+    }
+}
+priv fn store_text(s: bgpu_types.StoreOp) -> str { bnaga.rust_debug("$s") }
+priv fn some(v: Option<str>) -> str { if v is .Some(x) { "Some($x)" } else { "None" } }
+
+fn color_ops_text(l: bgpu_types.LoadOp<bgpu_types.Color>, s: bgpu_types.StoreOp) -> str {
+    let load = load_text(l, { c => "Color { r: ${bnaga.back.f64_debug(c.r)}, g: ${bnaga.back.f64_debug(c.g)}, b: ${bnaga.back.f64_debug(c.b)}, a: ${bnaga.back.f64_debug(c.a)} }" })
+    "($load, ${store_text(s)})"
+}
+priv fn depth_load(l: bgpu_types.LoadOp<Option<f32>>) -> str { load_text(l, { v => some(if v is .Some(x) { .Some(bnaga.back.f32_debug(x)) } else { .None }) }) }
+priv fn stencil_load(l: bgpu_types.LoadOp<Option<u32>>) -> str { load_text(l, { v => rust_option_u32(v) }) }
+fn depth_ops_text(l: bgpu_types.LoadOp<Option<f32>>, s: bgpu_types.StoreOp) -> str { "(${depth_load(l)}, ${store_text(s)})" }
+fn stencil_ops_text(l: bgpu_types.LoadOp<Option<u32>>, s: bgpu_types.StoreOp) -> str { "(${stencil_load(l)}, ${store_text(s)})" }
+fn optional_depth_ops_text(l: Option<bgpu_types.LoadOp<Option<f32>>>, s: Option<bgpu_types.StoreOp>) -> str {
+    "(${some(if l is .Some(x) { .Some(depth_load(x)) } else { .None })}, ${some(if s is .Some(x) { .Some(store_text(x)) } else { .None })})"
+}
+fn optional_stencil_ops_text(l: Option<bgpu_types.LoadOp<Option<u32>>>, s: Option<bgpu_types.StoreOp>) -> str {
+    "(${some(if l is .Some(x) { .Some(stencil_load(x)) } else { .None })}, ${some(if s is .Some(x) { .Some(store_text(x)) } else { .None })})"
+}
+
+pub enum ColorAttachmentError {
+    InvalidFormat(bgpu_types.TextureFormat),
+    Limit(ColorLimitError),
+    DepthSliceLimit { given: u32, limit: u32 },
+    MissingDepthSlice,
+    UnneededDepthSlice,
+    SubresourceOverlap { view_: ResourceIdent, mip_level: u32, depth_or_array_layer: u32 },
+    /// The operations as text.
+    InvalidTransientAttachmentOp(str),
+    LoadOpDontCareUnderStrictWebgpuCompliance,
+}
+
+pub fn ColorAttachmentError.text(e: ColorAttachmentError) -> str {
+    match e {
+        .InvalidFormat(f) => "Attachment format ${format_debug(f)} is not a color format",
+        .Limit(x) => x.text(),
+        .DepthSliceLimit { given, limit } => "Depth slice must be less than $limit but is $given",
+        .MissingDepthSlice => "Color attachment's view is 3D and requires depth slice to be provided",
+        .UnneededDepthSlice => "Depth slice was provided but the color attachment's view is not 3D",
+        .SubresourceOverlap { view_, mip_level, depth_or_array_layer } => "${view_.text()}'s subresource at mip $mip_level and depth/array layer $depth_or_array_layer is already attached to this render pass",
+        .InvalidTransientAttachmentOp(ops) => transient_text("Color", ops),
+        .LoadOpDontCareUnderStrictWebgpuCompliance => "Color attachment's load op is `LoadOp::DontCare` but `InstanceFlags::STRICT_WEBGPU_COMPLIANCE` is set",
+    }
+}
+
+priv fn transient_text(kind: str, ops: str) -> str {
+    "$kind attachment with `TRANSIENT_ATTACHMENT` usage can only be used with `LoadOp::Clear` or `LoadOp::DontCare` (if it is available) and  `StoreOp::Discard`. Operations `$ops` were provided"
+}
+
+/// Mistakes in how a depth and stencil attachment is described. Operations are given as text.
+pub enum AttachmentError {
+    InvalidDepthStencilAttachmentFormat(bgpu_types.TextureFormat),
+    InvalidTransientDepthAttachmentOps(str),
+    ReadOnlyTransientDepthAttachment,
+    InvalidTransientStencilAttachmentOps(str),
+    ReadOnlyTransientStencilAttachment,
+    ReadOnlyWithLoad,
+    ReadOnlyWithStore,
+    DepthOpsWithoutAspect { format: bgpu_types.TextureFormat, ops: str },
+    StencilOpsWithoutAspect { format: bgpu_types.TextureFormat, ops: str },
+    NoLoad,
+    NoStore,
+    NoClearValue,
+    ClearValueOutOfRange(f32),
+    LoadOpDontCareUnderStrictWebgpuCompliance,
+}
+
+pub fn AttachmentError.text(e: AttachmentError) -> str {
+    match e {
+        .InvalidDepthStencilAttachmentFormat(f) => "The format of the depth-stencil attachment (${format_debug(f)}) is not a depth-or-stencil format",
+        .InvalidTransientDepthAttachmentOps(ops) => transient_text("Depth", ops),
+        .ReadOnlyTransientDepthAttachment => "Depth attachment with `TRANSIENT_ATTACHMENT` usage cannot be read-only",
+        .InvalidTransientStencilAttachmentOps(ops) => transient_text("Stencil", ops),
+        .ReadOnlyTransientStencilAttachment => "Stencil attachment with `TRANSIENT_ATTACHMENT` usage cannot be read-only",
+        .ReadOnlyWithLoad => "LoadOp must be None for read-only attachments",
+        .ReadOnlyWithStore => "StoreOp must be None for read-only attachments",
+        .DepthOpsWithoutAspect { format, ops } => "Depth `LoadOp` and `StoreOp` (`$ops`) must be `None` for attachments (`${format_debug(format)}`) without depth aspect",
+        .StencilOpsWithoutAspect { format, ops } => "Stencil `LoadOp` and `StoreOp` (`$ops`) must be `None` for attachments (`${format_debug(format)}`) without stencil aspect",
+        .NoLoad => "Attachment without load",
+        .NoStore => "Attachment without store",
+        .NoClearValue => "LoadOp is `Clear` but no clear value was provided",
+        .ClearValueOutOfRange(v) => "Clear value (${rust_f32(v)}) must be between 0.0 and 1.0, inclusive",
+        .LoadOpDontCareUnderStrictWebgpuCompliance => "Load op is `DontCare` but `InstanceFlags::STRICT_WEBGPU_COMPLIANCE` is set",
+    }
+}
+
+pub enum RenderPassErrorInner {
+    Device(DeviceError),
+    ColorAttachment(ColorAttachmentError),
+    InvalidAttachment(AttachmentError),
+    EncoderState(EncoderStateError),
+    DebugGroupError(DebugGroupError),
+    UnsupportedResolveTargetFormat { location: AttachmentLocation, format: bgpu_types.TextureFormat },
+    InvalidTransientResolveTarget { location: AttachmentLocation },
+    MissingAttachments,
+    TextureViewIsNotRenderable { location: AttachmentLocation, reason: TextureViewNotRenderableReason },
+    AttachmentsDimensionMismatch { expected_location: AttachmentLocation, expected_extent: bgpu_types.Extent3d, actual_location: AttachmentLocation, actual_extent: bgpu_types.Extent3d },
+    AttachmentSampleCountMismatch { expected_location: AttachmentLocation, expected_samples: u32, actual_location: AttachmentLocation, actual_samples: u32 },
+    InvalidResolveSampleCounts { location: AttachmentLocation, src: u32, dst: u32 },
+    MismatchedResolveTextureFormat { location: AttachmentLocation, src: bgpu_types.TextureFormat, dst: bgpu_types.TextureFormat },
+    MissingFeatures(MissingFeatures),
+    MissingDownlevelFlags(MissingDownlevelFlags),
+    IndirectCountBufferOverrun { count_bytes: u64, begin_count_offset: u64, count_buffer_size: u64 },
+    ResourceUsageCompatibility(ResourceUsage),
+    IncompatibleBundleTargets(PassCompatibilityError),
+    IncompatibleBundleReadOnlyDepthStencil { pass_depth: bool, pass_stencil: bool, bundle_depth: bool, bundle_stencil: bool },
+    RenderCommand(RenderCommandError),
+    Draw(DrawError),
+    Bind(BindError),
+    QueryUse(QueryUseError),
+    MultiViewMismatch,
+    MultiViewDimensionMismatch,
+    TooManyMultiviewViews,
+    MissingOcclusionQuerySet,
+    DestroyedResource(DestroyedResource),
+    InvalidResource(InvalidResource),
+    TimestampWrites(TimestampWritesError),
+}
+
+pub fn RenderPassErrorInner.text(e: RenderPassErrorInner) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn RenderPassErrorInner.report(e: RenderPassErrorInner, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .ColorAttachment(x) => r.line(x.text()),
+        .InvalidAttachment(x) => r.line(x.text()),
+        .EncoderState(x) => x.report(mut r),
+        .DebugGroupError(x) => x.report(mut r),
+        .UnsupportedResolveTargetFormat { location, format } => r.line("The format of the ${location.text()} (${format_debug(format)}) is not resolvable"),
+        .InvalidTransientResolveTarget { location } => r.line("The ${location.text()} is not valid, because the texture has `TRANSIENT_ATTACHMENT` usage"),
+        .MissingAttachments => r.line("No color attachments or depth attachments were provided, at least one attachment of any kind must be provided"),
+        .TextureViewIsNotRenderable { location, reason } => {
+            r.line("The ${location.text()} is not renderable:")
+            r.enter()
+            r.line(reason.text())
+            r.leave()
+        }
+        .AttachmentsDimensionMismatch { expected_location, expected_extent, actual_location, actual_extent } => {
+            r.line("Attachments have differing sizes: the ${expected_location.text()} has extent ${rust_extent(expected_extent)} but is followed by the ${actual_location.text()} which has ${rust_extent(actual_extent)}")
+        }
+        .AttachmentSampleCountMismatch { expected_location, expected_samples, actual_location, actual_samples } => {
+            r.line("Attachments have differing sample counts: the ${expected_location.text()} has count $expected_samples but is followed by the ${actual_location.text()} which has count $actual_samples")
+        }
+        .InvalidResolveSampleCounts { location, src, dst } => {
+            r.line("The resolve source, ${location.text()}, must be multi-sampled (has $src samples) while the resolve destination must not be multisampled (has $dst samples)")
+        }
+        .MismatchedResolveTextureFormat { location, src, dst } => r.line("Resource source, ${location.text()}, format (${format_debug(src)}) must match the resolve destination format (${format_debug(dst)})"),
+        .MissingFeatures(x) => x.report(mut r),
+        .MissingDownlevelFlags(x) => x.report(mut r),
+        .IndirectCountBufferOverrun { count_bytes, begin_count_offset, count_buffer_size } => r.line("Indirect draw count of $count_bytes bytes starting at $begin_count_offset would overrun buffer of size $count_buffer_size"),
+        .ResourceUsageCompatibility(x) => x.report(mut r),
+        .IncompatibleBundleTargets(x) => {
+            r.line("Render bundle has incompatible targets, ${x.text()}")
+            r.enter()
+            r.line(x.text())
+            r.leave()
+        }
+        .IncompatibleBundleReadOnlyDepthStencil { pass_depth, pass_stencil, bundle_depth, bundle_stencil } => {
+            r.line("Render bundle has incompatible read-only flags: bundle has flags depth = $bundle_depth and stencil = $bundle_stencil, while the pass has flags depth = $pass_depth and stencil = $pass_stencil. Read-only renderpasses are only compatible with read-only bundles for that aspect.")
+        }
+        .RenderCommand(x) => x.report(mut r),
+        .Draw(x) => x.report(mut r),
+        .Bind(x) => x.report(mut r),
+        .QueryUse(x) => x.report(mut r),
+        .MultiViewMismatch => r.line("Multiview layer count must match"),
+        .MultiViewDimensionMismatch => r.line("Multiview pass texture views with more than one array layer must have D2Array dimension"),
+        .TooManyMultiviewViews => r.line("Multiview view count limit violated"),
+        .MissingOcclusionQuerySet => r.line("missing occlusion query set"),
+        .DestroyedResource(x) => x.report(mut r),
+        .InvalidResource(x) => x.report(mut r),
+        .TimestampWrites(x) => x.report(mut r),
+    }
+}
+
+pub fn RenderPassErrorInner.error_type(e: RenderPassErrorInner) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .QueryUse(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+/// An error of a render pass, and where in the pass.
+pub struct RenderPassError { pub scope: PassErrorScope, pub inner: RenderPassErrorInner }
+pub fn RenderPassError.text(e: RenderPassError) -> str { e.scope.text() }
+fn RenderPassError.report(e: RenderPassError, mut r: Report) {
+    r.line(e.scope.text())
+    r.enter()
+    e.inner.report(mut r)
+    r.leave()
+}
+pub fn RenderPassError.error_type(e: RenderPassError) -> bgpu_types.ErrorType { e.inner.error_type() }
+
+/// Something was destroyed, which is told when the command buffer is submitted.
+fn RenderPassError.is_destroyed_error(e: RenderPassError) -> bool {
+    e.inner is .DestroyedResource(_) | .RenderCommand(.DestroyedResource(_)) | .RenderCommand(.Binding(.DestroyedResource(_)))
+}
+
+/// A bundle encoder that cannot be made.
+pub enum CreateRenderBundleError {
+    ColorAttachment(ColorLimitError),
+    FormatNotColor(bgpu_types.TextureFormat),
+    FormatNotRenderable(bgpu_types.TextureFormat),
+    FormatNotDepthOrStencil(bgpu_types.TextureFormat),
+    NoAttachment,
+    MissingFeatures(MissingFeatures),
+    Device(DeviceError),
+}
+
+pub fn CreateRenderBundleError.text(e: CreateRenderBundleError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreateRenderBundleError.report(e: CreateRenderBundleError, mut r: Report) {
+    match e {
+        .ColorAttachment(x) => r.line(x.text()),
+        .FormatNotColor(f) => r.line("Format ${format_debug(f)} does not have a color aspect"),
+        .FormatNotRenderable(f) => r.line("Color attachment format ${format_debug(f)} is not renderable"),
+        .FormatNotDepthOrStencil(f) => r.line("Format ${format_debug(f)} is not a depth/stencil format"),
+        .NoAttachment => r.line("Render bundle must have at least one attachment (color or depth/stencil)"),
+        .MissingFeatures(x) => x.report(mut r),
+        .Device(x) => x.report(mut r),
+    }
+}
+
+pub fn CreateRenderBundleError.error_type(e: CreateRenderBundleError) -> bgpu_types.ErrorType { if e is .Device(x) { x.error_type() } else { .Validation } }
+
+pub enum RenderBundleErrorInner {
+    DebugGroup(DebugGroupError),
+    Device(DeviceError),
+    RenderCommand(RenderCommandError),
+    Draw(DrawError),
+    MissingDownlevelFlags(MissingDownlevelFlags),
+    Bind(BindError),
+    /// The encoder could not be made.
+    Ended,
+}
+
+/// An error of a render bundle, and where in the bundle.
+pub struct RenderBundleError { pub scope: PassErrorScope, pub inner: RenderBundleErrorInner }
+pub fn RenderBundleError.text(e: RenderBundleError) -> str { e.scope.text() }
+
+fn RenderBundleError.report(e: RenderBundleError, mut r: Report) {
+    r.line(e.scope.text())
+    r.enter()
+    match e.inner {
+        .DebugGroup(x) => x.report(mut r),
+        .Device(x) => x.report(mut r),
+        .RenderCommand(x) => x.report(mut r),
+        .Draw(x) => x.report(mut r),
+        .MissingDownlevelFlags(x) => x.report(mut r),
+        .Bind(x) => x.report(mut r),
+        .Ended => r.line("Render bundle encoder has already ended"),
+    }
+    r.leave()
+}
+
+pub fn RenderBundleError.error_type(e: RenderBundleError) -> bgpu_types.ErrorType { if e.inner is .Device(x) { x.error_type() } else { .Validation } }

@@ -1,0 +1,52 @@
+/// Writing down what render passes do.
+namespace bgpu_hal.noop
+
+priv fn number_or(v: Option<u32>) -> str { if v is .Some(n) { "$n" } else { "-" } }
+
+priv fn Journal.attachment(j: Journal, a: bgpu_hal.Attachment) -> str { "${j.live("v", a.view.id.to_u32())}:${a.usage}" }
+
+priv fn Journal.color(j: Journal, color: Option<bgpu_hal.ColorAttachment>) -> str {
+    let .Some(c) = color else { return "-" }
+    let k = c.clear_value
+    let clear = "${bnaga.back.f64_debug(k.r)}/${bnaga.back.f64_debug(k.g)}/${bnaga.back.f64_debug(k.b)}/${bnaga.back.f64_debug(k.a)}"
+    "${j.attachment(c.target)}:${c.ops}:$clear:${number_or(c.depth_slice)}:${if c.resolve_target is .Some(r) { j.attachment(r) } else { "-" }}"
+}
+
+fn CommandEncoder.begin_render_pass(e: CommandEncoder, d: bgpu_hal.RenderPassDescriptor) {
+    e.note(|mut j: Journal| -> str {
+        let colors: Vec<str> = []
+        for i in 0..d.color_attachments.len() { colors.push(j.color(d.color_attachments[i])) }
+        let depth = if d.depth_stencil_attachment is .Some(a) {
+            "${j.attachment(a.target)}:${a.depth_ops}:${a.stencil_ops}:${bnaga.back.f32_debug(a.clear_depth)}:${a.clear_stencil}:${a.depth_read_only}:${a.stencil_read_only}"
+        } else { "-" }
+        let times = if d.timestamp_writes is .Some(t) { "${j.live("q", t.query_set.raw.to_u32())}:${number_or(t.beginning_of_pass_write_index)}:${number_or(t.end_of_pass_write_index)}" } else { "-" }
+        let occlusion = if d.occlusion_query_set is .Some(q) { j.live("q", q.raw.to_u32()) } else { "-" }
+        let size = "${d.extent.width}x${d.extent.height}x${d.extent.depth_or_array_layers}*${d.sample_count}"
+        "render $size colors=${std.text.join(colors, ",")} depth=$depth views=${number_or(d.multiview_mask)} times=$times occlusion=$occlusion"
+    })
+}
+
+priv fn Journal.binding(j: Journal, b: bgpu_hal.BufferBinding) -> str { "${j.buffer(b.buffer)}+${b.offset}+${b.size}" }
+
+@inline(never) fn CommandEncoder.set_index_buffer(e: CommandEncoder, b: bgpu_hal.BufferBinding, f: bgpu_types.IndexFormat) { e.note(|mut j: Journal| -> str { "index ${j.binding(b)} ${bnaga.rust_debug("$f")}" }) }
+@inline(never) fn CommandEncoder.set_vertex_buffer(e: CommandEncoder, i: u32, b: bgpu_hal.BufferBinding) { e.note(|mut j: Journal| -> str { "vertex $i ${j.binding(b)}" }) }
+
+fn CommandEncoder.set_viewport(e: CommandEncoder, r: bgpu_hal.Rect<f32>, min_depth: f32, max_depth: f32) {
+    e.note(|mut _j: Journal| -> str {
+        let rect = "${bnaga.back.f32_debug(r.x)} ${bnaga.back.f32_debug(r.y)} ${bnaga.back.f32_debug(r.w)} ${bnaga.back.f32_debug(r.h)}"
+        "viewport $rect ${bnaga.back.f32_debug(min_depth)} ${bnaga.back.f32_debug(max_depth)}"
+    })
+}
+
+@inline(never) fn CommandEncoder.set_pipeline(e: CommandEncoder, kind: str, raw: u64) { e.note(|mut j: Journal| -> str { "pipeline ${j.live(kind, raw.to_u32())}" }) }
+@inline(never) fn CommandEncoder.draw(e: CommandEncoder, first_vertex: u32, vertices: u32, first_instance: u32, instances: u32) { e.note(|mut _j: Journal| -> str { "draw $first_vertex+$vertices $first_instance+$instances" }) }
+@inline(never) fn CommandEncoder.draw_indexed(e: CommandEncoder, first_index: u32, indices: u32, base_vertex: i32, first_instance: u32, instances: u32) {
+    e.note(|mut _j: Journal| -> str { "draw_indexed $first_index+$indices $base_vertex $first_instance+$instances" })
+}
+@inline(never) fn CommandEncoder.dispatch_workgroups(e: CommandEncoder, x: u32, y: u32, z: u32) { e.note(|mut _j: Journal| -> str { "dispatch [$x, $y, $z]" }) }
+
+/// The arguments of indirect draws.
+fn CommandEncoder.draw_indirect(e: CommandEncoder, what: str, b: bgpu_hal.Buffer, offset: u64, count: u32) { e.note(|mut j: Journal| -> str { "$what ${j.buffer(b)}+$offset $count" }) }
+fn CommandEncoder.draw_indirect_count(e: CommandEncoder, what: str, b: bgpu_hal.Buffer, offset: u64, c: bgpu_hal.Buffer, count_offset: u64, max: u32) {
+    e.note(|mut j: Journal| -> str { "$what ${j.buffer(b)}+$offset ${j.buffer(c)}+$count_offset $max" })
+}

@@ -1,0 +1,193 @@
+/// Recording builds of acceleration structures.
+namespace bgpu_core
+
+/// Triangles for a bottom level structure.
+@derive(Copy) pub struct BlasTriangleGeometry {
+    /// No more than what the structure was made for, and of the same formats.
+    pub size: bgpu_types.BlasTriangleGeometrySizeDescriptor
+    pub vertex_buffer: BufferId
+    pub first_vertex: u32 = 0
+    pub vertex_stride: u64
+    /// Goes with `first_index`.
+    pub index_buffer: Option<BufferId> = .None
+    pub first_index: Option<u32> = .None
+    /// Three rows of four numbers, which move the vertices. They go with the flag `USE_TRANSFORM`.
+    pub transform_buffer: Option<BufferId> = .None
+    pub transform_buffer_offset: Option<u64> = .None
+}
+
+/// Boxes for a bottom level structure. In the buffer each is its least corner and its greatest, of three `f32` each.
+@derive(Copy) pub struct BlasAabbGeometry {
+    pub size: bgpu_types.BlasAABBGeometrySizeDescriptor
+    pub stride: u64 = bgpu_types.AABB_GEOMETRY_MIN_STRIDE
+    pub aabb_buffer: BufferId
+    /// In bytes.
+    pub primitive_offset: u32 = 0
+}
+
+@derive(Copy) pub enum BlasGeometries { Triangles([BlasTriangleGeometry]), Aabbs([BlasAabbGeometry]) }
+
+@derive(Copy) pub struct BlasBuildEntry { pub blas: BlasId, pub geometries: BlasGeometries }
+
+/// A bottom level structure as it appears in a top level one.
+@derive(Copy) pub struct TlasInstance {
+    pub blas: BlasId
+    /// Three rows of four, from the structure to the world.
+    pub transform: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    /// 24 bits that shaders see.
+    pub custom_data: u32 = 0
+    /// Rays only meet it if theirs has a bit of these.
+    pub mask: u8 = 0xFF
+    /// The hit group of a ray tracing pipeline that it takes.
+    pub intersection_index: u32 = 0
+    /// `AccelerationStructureInstanceFlags` bits.
+    pub flags: u8 = 0
+}
+
+/// `instances` that are `.None` are left out.
+@derive(Copy) pub struct TlasBuildEntry { pub tlas: TlasId, pub instances: [Option<TlasInstance>] }
+
+@derive(Copy) struct TriangleRecord { size: bgpu_types.BlasTriangleGeometrySizeDescriptor, vertices: Name, first_vertex: u32, stride: u64, indices: Option<Name>, first_index: Option<u32>, transform: Option<Name>, transform_offset: Option<u64> }
+@derive(Copy) struct BoxRecord { size: bgpu_types.BlasAABBGeometrySizeDescriptor, stride: u64, boxes: Name, offset: u32 }
+/// `parts` are of [[BuildTape.triangles]] or of [[BuildTape.boxes]].
+@derive(Copy) struct BlasRecord { blas: Name, has_boxes: bool, parts: Span }
+/// `at` is its place among those the caller gave, with those that were left out.
+@derive(Copy) struct InstanceRecord { at: u32, blas: Name, transform: [f32; 12], custom_data: u32, mask: u8, index: u32, flags: u8 }
+/// `count` is how many there were with those that were left out.
+@derive(Copy) struct TlasRecord { tlas: Name, instances: Span, count: u32 }
+/// One call. If it `is_native`, native commands build them, and this only says so.
+@derive(Copy) struct BuildRecord { blases: Span, tlases: Span, is_native: bool = false }
+
+@derive(std.Default) struct BuildTape {
+    builds: Vec<BuildRecord> = []
+    blases: Vec<BlasRecord> = []
+    triangles: Vec<TriangleRecord> = []
+    boxes: Vec<BoxRecord> = []
+    tlases: Vec<TlasRecord> = []
+    instances: Vec<InstanceRecord> = []
+}
+
+fn BuildTape.clear(mut t: BuildTape) {
+    t.builds.clear()
+    t.blases.clear()
+    t.triangles.clear()
+    t.boxes.clear()
+    t.tlases.clear()
+    t.instances.clear()
+}
+
+priv fn Tape.name_or(mut t: Tape, b: Option<BufferId>, tag: u32) -> Option<Name> { if b is .Some(x) { .Some(t.name(x.at, tag)) } else { .None } }
+
+/// Builds bottom level structures, and then top level ones, which can have instances of the first.
+///
+/// - A bottom level structure is made anew, whatever it was. Any top level one that has it must be built again as well
+///   before it is used.
+/// - The buffers need the usage `BLAS_INPUT`.
+pub fn CommandEncoder.build_acceleration_structures(mut e: CommandEncoder, blases: [BlasBuildEntry], tlases: [TlasBuildEntry]) {
+    let tag = e.link.tag
+    let first_blas = e.tape.rays.blases.len().to_u32()
+    for b in blases {
+        let parts = Span {}
+        let has_boxes = false
+        match b.geometries {
+            .Triangles(all) => {
+                parts = Span { first: e.tape.rays.triangles.len().to_u32(), count: all.len().to_u32() }
+                for g in all {
+                    let vertices = e.tape.more.name(g.vertex_buffer.at, tag)
+                    let indices = e.tape.more.name_or(g.index_buffer, tag)
+                    let transform = e.tape.more.name_or(g.transform_buffer, tag)
+                    e.tape.rays.triangles.push(TriangleRecord {
+                        size: g.size, vertices, first_vertex: g.first_vertex, stride: g.vertex_stride, indices, first_index: g.first_index, transform, transform_offset: g.transform_buffer_offset,
+                    })
+                }
+            }
+            .Aabbs(all) => {
+                has_boxes = true
+                parts = Span { first: e.tape.rays.boxes.len().to_u32(), count: all.len().to_u32() }
+                for g in all {
+                    let boxes = e.tape.more.name(g.aabb_buffer.at, tag)
+                    e.tape.rays.boxes.push(BoxRecord { size: g.size, stride: g.stride, boxes, offset: g.primitive_offset })
+                }
+            }
+        }
+        let blas = e.tape.more.name(b.blas.at, tag)
+        e.tape.rays.blases.push(BlasRecord { blas, has_boxes, parts })
+    }
+    let first_tlas = e.tape.rays.tlases.len().to_u32()
+    for t in tlases {
+        let first = e.tape.rays.instances.len().to_u32()
+        for k in 0..t.instances.len() {
+            let .Some(i) = t.instances[k] else { continue }
+            let blas = e.tape.more.name(i.blas.at, tag)
+            e.tape.rays.instances.push(InstanceRecord { at: k.to_u32(), blas, transform: i.transform, custom_data: i.custom_data, mask: i.mask, index: i.intersection_index, flags: i.flags })
+        }
+        let tlas = e.tape.more.name(t.tlas.at, tag)
+        e.tape.rays.tlases.push(TlasRecord { tlas, instances: Span { first, count: e.tape.rays.instances.len().to_u32() - first }, count: t.instances.len().to_u32() })
+    }
+    e.tape.rays.builds.push(BuildRecord { blases: Span { first: first_blas, count: blases.len().to_u32() }, tlases: Span { first: first_tlas, count: tlases.len().to_u32() } })
+    e.push(.Build((e.tape.rays.builds.len() - 1).to_u32()), "CommandEncoder::build_acceleration_structures")
+}
+
+/// Says that native commands of this encoder ([[CommandEncoder.open_hal]]) build these structures, the bottom level ones
+/// before the top level ones that have them. Whoever says it has to see to it that what a top level one has stays there.
+pub fn CommandEncoder.mark_acceleration_structures_built(mut e: CommandEncoder, blases: [BlasId], tlases: [TlasId]) needs { std.Log, std.Unsafe } {
+    let missing = std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| -> Option<BuildAccelerationStructureError> {
+        if !l.state[0].valid { return .Some(.Device(.Lost)) }
+        if l.state[0].lacks_acceleration_structures() is .Some(m) { .Some(.MissingFeatures(m)) } else { .None }
+    })
+    if e.state is .Recording {
+        if e.has_own_commands() { stop_mixing() }
+        if move missing is .Some(x) {
+            e.invalidate(.BuildAccelerationStructure(move x))
+            return
+        }
+    }
+    let tag = e.link.tag
+    let first_blas = e.tape.rays.blases.len().to_u32()
+    for b in blases {
+        let blas = e.tape.more.name(b.at, tag)
+        e.tape.rays.blases.push(BlasRecord { blas, has_boxes: false, parts: Span {} })
+    }
+    let first_tlas = e.tape.rays.tlases.len().to_u32()
+    for t in tlases {
+        let tlas = e.tape.more.name(t.at, tag)
+        e.tape.rays.tlases.push(TlasRecord { tlas, instances: Span {}, count: 0 })
+    }
+    e.tape.rays.builds.push(BuildRecord { blases: Span { first: first_blas, count: blases.len().to_u32() }, tlases: Span { first: first_tlas, count: tlases.len().to_u32() }, is_native: true })
+    e.push(.Build((e.tape.rays.builds.len() - 1).to_u32()), "CommandEncoder::mark_acceleration_structures_built")
+}
+
+/// Whether it has taken commands of this package, which cannot go with native ones.
+fn CommandEncoder.has_own_commands(e: CommandEncoder) -> bool {
+    for c in e.tape.commands {
+        match c {
+            .Clock(_) => (),
+            .Build(i) => if !e.tape.rays.builds[i.to_u64()].is_native { return true },
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Requires that all that a build names is valid.
+fn check_build_names(s: State, g: Gear, m: Tape, t: BuildTape, b: BuildRecord, clock: u64) fails { InvalidResource } {
+    for i in b.blases.first..b.blases.end() {
+        let r = t.blases[i.to_u64()]
+        for k in r.parts.first..r.parts.end() {
+            if r.has_boxes {
+                s.check_name(g, m, .Buffer, t.boxes[k.to_u64()].boxes, clock)?
+                continue
+            }
+            let x = t.triangles[k.to_u64()]
+            s.check_name(g, m, .Buffer, x.vertices, clock)?
+            if x.indices is .Some(n) { s.check_name(g, m, .Buffer, n, clock)? }
+            if x.transform is .Some(n) { s.check_name(g, m, .Buffer, n, clock)? }
+        }
+        s.check_name(g, m, .Blas, r.blas, clock)?
+    }
+    for i in b.tlases.first..b.tlases.end() {
+        let r = t.tlases[i.to_u64()]
+        s.check_name(g, m, .Tlas, r.tlas, clock)?
+        for k in r.instances.first..r.instances.end() { s.check_name(g, m, .Blas, t.instances[k.to_u64()].blas, clock)? }
+    }
+}

@@ -1,0 +1,146 @@
+/// For programs that use the native API beside this: bringing in what they made with it, and getting at what is behind the
+/// things of this package. `bgpu_hal` has the other half, in `bgpu_hal.vulkan`, `bgpu_hal.dx12` and `bgpu_hal.gles`.
+///
+/// All of it is for callers who know what they do. What they get is not theirs to destroy, and has to be left as it was
+/// found. What they bring in must be what they say it is.
+namespace bgpu_core
+
+/// An instance of one API that was made by other means.
+pub fn Instance.from_hal(move raw: bgpu_hal.Instance, flags: u32 = bgpu_types.InstanceFlags.VALIDATION_INDIRECT_CALL) -> Instance needs { std.Unsafe } {
+    let bit = bgpu_types.Backends.from_backend(raw.backend().to_types())
+    let backends: Vec<bgpu_hal.Instance> = []
+    backends.push(move raw)
+    Instance { link: std.sync.Shared.new_mutex(move InstanceState { backends: move backends, requested: bit, supported: bit, flags, display: .None, devices: Vec.new_linear() }) }
+}
+
+/// An adapter that the hal found, taken as it is.
+pub fn Instance.create_adapter_from_hal(i: Instance, move raw: bgpu_hal.ExposedAdapter) -> Adapter needs { std.Unsafe } {
+    Adapter { exposed: move raw, instance: i.link.share(), consumed: std.sync.Atomic.new(false) }
+}
+
+/// Makes a device of one that was opened on this adapter with the features and limits of `desc`, which nobody checks.
+pub fn Adapter.create_device_from_hal(a: Adapter, move raw: bgpu_hal.OpenDevice, desc: bgpu_types.DeviceDescriptor) -> Device needs { bgpu_hal.Gpu, std.Log, std.Unsafe } fails { RequestDeviceError } {
+    a.device_of(move raw, desc, desc.required_features, desc.required_limits.clone())?
+}
+
+/// Runs `f` with what is behind an instance, which nobody else can use until it returns: `f` must not use the instance
+/// itself. [[InstanceState.place_of]] says which of `backends` is of an API.
+pub fn Instance.with_hal<R>(i: Instance, f: |mut InstanceState| -> R from { f }) -> R needs { std.Unsafe } { std.sync.Shared.with_mutex(i.link, f) }
+
+pub fn InstanceState.place_of(s: InstanceState, backend: bgpu_types.Backend) -> Option<u64> {
+    for k in 0..s.backends.len() { if s.backends[k].backend().to_types() == backend { return .Some(k) } }
+    .None
+}
+
+pub fn Adapter.as_hal(a: Adapter) -> view bgpu_hal.Adapter from { a } needs { std.Unsafe } { a.exposed.adapter }
+
+/// Runs `f` with what is behind a device, which nobody else can use until it returns: `f` must not use the device itself.
+/// Its `gear` has the device and the queue of the hal. Only what does not need the lock goes on: threads that make shader
+/// modules, pipelines and pipeline caches or wait for the GPU, which the hal lets any thread do.
+pub fn Device.with_hal<R>(d: Device, f: |mut Locked| -> R from { f }) -> R needs { std.Unsafe } { std.sync.Shared.with_mutex(d.link.locked, f) }
+
+/// The fence that says which submissions are done.
+pub fn Locked.fence(l: Locked) -> bgpu_hal.Fence { l.state[0].fence }
+
+/// Runs `f` with what is behind a surface, which nobody else can use until it returns: `f` must not use the surface itself.
+/// [[SurfaceState.place_of]] says which of `raws` is of an API.
+pub fn Surface.with_hal<R>(s: Surface, f: |mut SurfaceState| -> R from { f }) -> R needs { std.Unsafe } { std.sync.Shared.with_mutex(s.locked, f) }
+
+pub fn SurfaceState.place_of(s: SurfaceState, backend: bgpu_types.Backend) -> Option<u64> {
+    for k in 0..s.raws.len_linear() { if s.raws[k].backend().to_types() == backend { return .Some(k) } }
+    .None
+}
+
+/// What the back end has for a resource, or `.None` if it was made with an error, was destroyed or is gone. Whoever uses it
+/// has to keep the resource meanwhile. So for the others.
+pub fn Device.buffer_as_hal(d: Device, id: BufferId) -> Option<bgpu_hal.Buffer> needs { std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_hal.Buffer> {
+        let .Some(i) = l.state[0].buffer_at(id) else { return .None }
+        if l.state[0].buffers.is_usable(i) { .Some(l.state[0].buffers.items[i.to_u64()].raw) } else { .None }
+    })
+}
+
+pub fn Device.texture_as_hal(d: Device, id: TextureId) -> Option<bgpu_hal.Texture> needs { std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_hal.Texture> {
+        let .Some(i) = l.state[0].texture_at(id) else { return .None }
+        if l.state[0].textures.is_usable(i) { .Some(l.state[0].textures.items[i.to_u64()].raw) } else { .None }
+    })
+}
+
+pub fn Device.view_as_hal(d: Device, id: TextureViewId) -> Option<bgpu_hal.TextureView> needs { std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_hal.TextureView> { l.state[0].view_for_hal(id) })
+}
+
+pub fn Device.blas_as_hal(d: Device, id: BlasId) -> Option<bgpu_hal.AccelerationStructure> needs { std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_hal.AccelerationStructure> {
+        let .Some(i) = l.state[0].blas_at(id) else { return .None }
+        if l.state[0].blases.is_valid(i) { .Some(l.state[0].blases.items[i.to_u64()].raw) } else { .None }
+    })
+}
+
+pub fn Device.tlas_as_hal(d: Device, id: TlasId) -> Option<bgpu_hal.AccelerationStructure> needs { std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<bgpu_hal.AccelerationStructure> {
+        let .Some(i) = l.state[0].tlas_at(id) else { return .None }
+        if l.state[0].tlases.is_valid(i) { .Some(l.state[0].tlases.items[i.to_u64()].raw) } else { .None }
+    })
+}
+
+/// Has the encoder of the back end record, and answers its place in the `encoders` of [[Device.with_hal]], where native
+/// commands can be written to it until this one is finished. `.None` if this one cannot record.
+///
+/// An encoder takes either commands of this package or native ones: to mix them stops the program.
+pub fn CommandEncoder.open_hal(mut e: CommandEncoder) -> Option<u64> needs { bgpu_hal.Gpu, std.Log, std.Unsafe } {
+    if e.state is .Locked { let _ = e.fail_locked() }
+    let .Some(raw) = e.raw else { return .None }
+    if !(e.state is .Recording) { return .None }
+    if e.has_own_commands() { stop_mixing() }
+    if !e.is_native {
+        let label = e.label.clone()
+        e.is_native = std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| -> bool {
+            try {
+                l.gear[0].encoders[raw.to_u64()].begin_encoding(l.state[0].label(label))?
+                true
+            } catch { x => {
+                let _ = l.state[0].hal_error(x)
+                false
+            } }
+        })
+    }
+    if e.is_native { .Some(raw.to_u64()) } else { .None }
+}
+
+@cold
+fn stop_mixing() needs { std.Log } {
+    std.Log.error("Mixing the wgpu encoding API with the raw encoding API is not permitted")
+    assert false
+}
+
+/// Makes a buffer of one that the hal has, of `desc.size` bytes, a multiple of 4 and not 0. All of it must have been written.
+pub fn Device.create_buffer_from_hal(d: Device, raw: bgpu_hal.Buffer, desc: bgpu_types.BufferDescriptor) -> BufferId needs { bgpu_hal.Gpu, std.Log, std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BufferId {
+        let i = adopt_buffer(mut l.state[0], l.gear[0], raw, desc)
+        if l.state[0].trace.is_on { l.state[0].trace_buffer(i, desc) }
+        BufferId { at: l.state[0].buffers.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+/// Makes a texture of one that the hal has, which is in the state `initial_state` (`TextureUses` bits). Unless it
+/// `is_written`, it counts as never written, and cannot be read before all of it is.
+pub fn Device.create_texture_from_hal(d: Device, raw: bgpu_hal.Texture, desc: bgpu_types.TextureDescriptor, initial_state: u32, is_written: bool) -> TextureId needs { bgpu_hal.Gpu, std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> TextureId {
+        let i = adopt_texture(mut l.state[0], l.gear[0], raw, desc, initial_state, is_written)
+        if l.state[0].trace.is_on { l.state[0].trace_texture(i, desc) }
+        TextureId { at: l.state[0].textures.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+/// Takes all of a texture as written, so that it is never filled with zeros. It must be.
+pub fn Device.mark_texture_externally_initialized(d: Device, id: TextureId) needs { std.Unsafe } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].texture_at(id) else {
+            l.state[0].report_bad_id(l.gear[0], .Texture, id.at, "Texture::mark_externally_initialized")
+            return
+        }
+        l.state[0].textures.items[i.to_u64()].mark_written()
+    })
+}

@@ -1,0 +1,63 @@
+/// What the debug layer says, which it raises as exceptions that a debugger would show.
+namespace bgpu_hal.dx12
+
+/// How a message starts, and what is written in its place. What is less than a warning is not written: the layer tells of
+/// each object made.
+priv const KINDS: [(str, str); 5] = [("CORRUPTION", "ERROR"), ("ERROR", "ERROR"), ("WARNING", "WARN"), ("INFO", ""), ("MESSAGE", "")]
+
+/// The message without what surrounds it, or `.None` if Direct3D 12 did not write it.
+fn message_of(text: str) -> Option<str> {
+    let s = try { std.text.strip_prefix(text, "D3D12 ")? } catch { std.NotFound { .. } => return .None }
+    let tail = "[ STATE_CREATION WARNING #0: UNKNOWN]"
+    while s.ends_with("\n\0") { s = std.text.strip_suffix(s, "\n\0") ?? "" }
+    while s.ends_with(tail) { s = std.text.strip_suffix(s, tail) ?? "" }
+    .Some(s)
+}
+
+/// The line to write for a message, empty if there is none, or `.None` if the message is not to be touched.
+fn line_of(message: str) -> Option<str> {
+    for (start, kind) in KINDS {
+        if !message.starts_with(start) { continue }
+        let rest = std.text.strip_prefix(message, start) ?? ""
+        if kind == "WARN" {
+            // 82 is a clear with a value other than the one the texture was made with; to have none is not worth a warning.
+            // An empty scissor rectangle is how WebGPU says to draw nothing.
+            if message.contains("#82") || message.contains("DRAW_EMPTY_SCISSOR_RECTANGLE") { return .None }
+        }
+        if kind == "" { return .Some("") }
+        // What follows is a colon and a space.
+        let bytes: [u8] = rest
+        let said = std.text.from_utf8_lossy(bytes[std.num.min(2, bytes.len())..])
+        return .Some("$kind [D3D12] $said\n")
+    }
+    .Some("")
+}
+
+/// Handles only the messages of the debug layer. Everything else goes on to the next handler.
+@c_fn("bgpu_hal_dx12_exception")
+pub fn exception_handler(info: Option<std.ffi.Ptr<bgpu_d3d12.EXCEPTION_POINTERS>>) -> i32 {
+    let .Some(at) = info else { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
+    provide { std.Unsafe } {
+        provide { bgpu_hal.Gpu } {
+            let r = bgpu_d3d12.EXCEPTION_RECORD {}
+            let _ = System.get_exception(mut r, bgpu_vk.Ptr { addr: at.read().exception_record.addr }, std.mem.size_of<bgpu_d3d12.EXCEPTION_RECORD>())
+            if r.number_parameters != 2 { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
+            let (length, text) = (r.exception_information[0], bgpu_d3d12.Ptr { addr: r.exception_information[1] })
+            let said = if r.exception_code == bgpu_d3d12.DBG_PRINTEXCEPTION_C {
+                let bytes = Vec.filled(length, 0u8)
+                text.download_u8(mut bytes)
+                std.text.from_utf8_lossy(bytes)
+            } else if r.exception_code == bgpu_d3d12.DBG_PRINTEXCEPTION_WIDE_C {
+                let units = Vec.filled(length, 0u16)
+                text.download_u16(mut units)
+                std.utf16.utf16_to_utf8_lossy(units)
+            } else {
+                return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH
+            }
+            let .Some(message) = message_of(said) else { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
+            let .Some(line) = line_of(message) else { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
+            if line != "" { bgpu_vk.print_error(line) }
+        }
+    }
+    bgpu_d3d12.EXCEPTION_CONTINUE_EXECUTION
+}

@@ -1,0 +1,154 @@
+/// Making a pipeline, which can take long, while others use the device.
+///
+/// The device is locked first to check what needs it, to look up what the pipeline is made of, and to hold that, for others may
+/// drop it or destroy the device meanwhile. Then the shaders are checked and compiled without the lock. It is taken again to
+/// settle the layout, let go while the driver makes the pipeline, and taken once more to add what came of it. So what a call
+/// does to the device, and the order of its errors, are as if it had kept the lock.
+namespace bgpu_core
+
+/// The shader module of a stage, as it was found.
+linear struct StageSource {
+    /// Why it is no good, for when its turn comes.
+    error: Option<CreatePipelineError> = .None
+    label: str = ""
+    checks: bgpu_types.ShaderRuntimeChecks = bgpu_types.ShaderRuntimeChecks {}
+    /// None for one that is passed through.
+    shader: Option<std.sync.Shared<bgpu_hal.NagaShader>> = .None
+    /// Only for one that is passed through.
+    raw: bgpu_hal.ShaderModule = bgpu_hal.ShaderModule {}
+    entry_points: Vec<str> = []
+}
+
+/// What a pipeline that is being made is made of, all of it held.
+linear struct Making {
+    hal: std.sync.Shared<bgpu_hal.Device>
+    limits: bgpu_types.Limits
+    /// `InstanceFlags` bits.
+    flags: u32
+    /// The pipeline layout, if one was given.
+    layout: Option<u32> = .None
+    cache: Option<u32> = .None
+    raw_cache: Option<bgpu_hal.PipelineCache> = .None
+    cache_error: Option<CreatePipelineError> = .None
+    /// In the order in which they are compiled.
+    sources: Vec<StageSource>
+    /// The good ones of `sources`.
+    modules: Vec<u32> = []
+}
+
+fn Making.new(s: State, g: Gear) -> Making {
+    Making { hal: g.unlocked.share(), limits: s.facts.limits.clone(), flags: s.facts.flags, sources: Vec.new_linear() }
+}
+
+/// Finds the layout, which may not be valid.
+fn Making.take_layout(mut m: Making, mut s: State, g: Gear, id: Option<PipelineLayoutId>) fails { CreatePipelineError } {
+    let .Some(i) = s.named_layout(g, id)? else { return }
+    s.pipeline_layouts.hold(i)
+    m.layout = .Some(i)
+}
+
+/// Finds the cache. If it is no good, that is said when its turn comes.
+fn Making.take_cache(mut m: Making, mut s: State, g: Gear, id: Option<PipelineCacheId>) {
+    let .Some(cache) = id else { return }
+    let i = try { s.good_cache(g, cache)? } catch { e => {
+        m.cache_error = .Some(move e)
+        return
+    } }
+    s.caches.hold(i)
+    m.cache = .Some(i)
+    m.raw_cache = .Some(s.caches.items[i.to_u64()].raw)
+}
+
+fn Making.good_cache(m: Making) -> Option<bgpu_hal.PipelineCache> fails { CreatePipelineError } {
+    if m.cache_error is .Some(e) { fail e.clone() }
+    m.raw_cache
+}
+
+/// Finds the shader module of the next stage. If it is no good, that is said when its turn comes.
+fn Making.take_stage(mut m: Making, mut s: State, g: Gear, stage: bnaga.ShaderStage, id: ShaderModuleId) {
+    let i = match try { s.good_module(g, stage, id)? } {
+        .Ok(i) => i,
+        .Err(e) => {
+            m.sources.push_linear(move StageSource { error: .Some(e) })
+            return
+        }
+    }
+    s.shaders.hold(i)
+    m.modules.push(i)
+    let label = s.shaders.items[i.to_u64()].label.clone()
+    m.sources.push_linear(match s.shaders.items[i.to_u64()].code {
+        .None => move StageSource { label },
+        .Naga { checks } => move StageSource { label, checks, shader: g.shader(i) },
+        .Passthrough { raw, entry_points } => move StageSource { label, raw, entry_points: entry_points.clone() },
+    })
+}
+
+priv fn State.good_module(s: State, g: Gear, stage: bnaga.ShaderStage, id: ShaderModuleId) -> u32 fails { CreatePipelineError } {
+    let bit = stage_bit(stage)
+    let .Some(i) = s.shader_at(id) else {
+        match s.bad_id(g, .ShaderModule, id.at, .None, true) {
+            .Device(e) => fail CreatePipelineError.Device(e),
+            .Invalid(e) => fail CreatePipelineError.StageModule { stage: bit, error: e },
+            .Destroyed(e) => fail CreatePipelineError.StageModule { stage: bit, error: InvalidResource { res: e.res.clone() } },
+        }
+    }
+    if !s.shaders.is_valid(i) || s.shaders.items[i.to_u64()].code is .None { fail CreatePipelineError.StageModule { stage: bit, error: InvalidResource { res: s.shader_ident(i) } } }
+    i
+}
+
+/// Lets go of everything, or of all but the shader modules if the pipeline that was made has them now.
+fn Making.finish(move m: Making, mut s: State, mut g: Gear, keeps_modules: bool) needs { bgpu_hal.Gpu } {
+    let Making { hal, layout, cache, sources, modules, .. } = move m
+    sources.drain_with(|move x: StageSource| {
+        let StageSource { shader, .. } = move x
+        release_shader(move shader)
+    })
+    if !keeps_modules { for i in modules { release(mut s, mut g, .ShaderModule, i) } }
+    if layout is .Some(i) { release(mut s, mut g, .PipelineLayout, i) }
+    if cache is .Some(i) { release(mut s, mut g, .PipelineCache, i) }
+    close_unlocked(move hal)
+}
+
+/// The layout that a pipeline ends up with, held for it, and what it keeps of what its shaders need.
+struct Settled { layout: u32, raw: bgpu_hal.PipelineLayout, minimum: PipelineResources, immediates: ImmediateSlots, late_sizes: Vec<Vec<u64>> }
+
+/// Settles the layout once all the shaders are known: the one that was given, or one that is made for them.
+fn settle(mut s: State, mut g: Gear, m: Making, mut c: StageCompiler) -> Settled needs { bgpu_hal.Gpu, std.Log } fails { CreatePipelineError } {
+    let resources = std.mem.replace(mut c.resources, PipelineResources {})
+    let immediates = resources.immediates.slots ?? ImmediateSlots {}
+    let minimum = PipelineResources { minimum_binding_sizes: resources.minimum_binding_sizes.clone() }
+    let layout = hold_layout(mut s, mut g, m.layout, move resources)?
+    let late_sizes = s.late_sizes(minimum, layout)
+    Settled { layout, raw: s.pipeline_layouts.items[layout.to_u64()].raw, minimum: move minimum, immediates, late_sizes: move late_sizes }
+}
+
+/// Notes what the hal said of a pipeline, and gives up the layout that was held for it.
+@cold
+fn Device.pipeline_failed(d: Device, layout: u32, e: bgpu_hal.PipelineError, label: view str = "") -> CreatePipelineError needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> CreatePipelineError {
+        // The driver label may have been discarded. Keep the application label for retries.
+        let out = if e is .BinaryArchiveMiss { why, .. } {
+            CreatePipelineError.BinaryArchiveMiss { label: label.to_owned(), why: why.clone() }
+        } else { l.state[0].pipeline_hal_error(e) }
+        release(mut l.state[0], mut l.gear[0], .PipelineLayout, layout)
+        out
+    })
+}
+
+/// [[State.hal_error]] for who does not have the lock.
+@cold
+fn Device.hal_failed(d: Device, e: bgpu_hal.DeviceError) -> DeviceError needs { std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> DeviceError { l.state[0].hal_error(e) })
+}
+
+/// Does `f` with the hal's device while others can use this one. What `f` uses of it must be held.
+fn Device.unlocked<R>(d: Device, f: |bgpu_hal.Device| -> R from { f }) -> R needs { bgpu_hal.Gpu } {
+    let hal = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> std.sync.Shared<bgpu_hal.Device> { l.gear[0].unlocked.share() })
+    let out = std.sync.Shared.with(hal, f)
+    close_unlocked(move hal)
+    out
+}
+
+fn close_unlocked(move hal: std.sync.Shared<bgpu_hal.Device>) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.release_with(move hal, |move h: bgpu_hal.Device| { bgpu_hal.Device.close(move h) })
+}

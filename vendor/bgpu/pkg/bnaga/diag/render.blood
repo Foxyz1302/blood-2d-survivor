@@ -1,0 +1,284 @@
+/// Diagnostics on top of the source, the same bytes as `codespan-reporting` writes for naga's: every
+/// label is a primary one, and nothing is colored.
+namespace bnaga.diag
+
+/// A character of a line, with the columns it takes.
+@derive(Copy)
+priv struct Cell {
+    at: u64
+    len: u64
+    width: u64
+    c: u32
+}
+
+priv fn cells(line: view str) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let at: u64 = 0
+    let column: u64 = 0
+    for c in line.chars() {
+        let len: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        let width = if c == '\t' { 4 - column % 4 } else { width_of(c) }
+        out.push(Cell { at, len, width, c })
+        column += width
+        at += len
+    }
+    out
+}
+
+priv fn repeat(mut out: str, text: view str, n: u64) {
+    for _ in 0..n { out.push(text) }
+}
+
+/// The space where line numbers go.
+priv fn margin(mut out: str, padding: u64) { repeat(mut out, " ", padding + 1) }
+
+/// The columns of the labels of several lines, on a row that starts or ends none.
+priv fn gutter(mut out: str, columns: u64, multis: [Multi]) {
+    let next: u64 = 0
+    for column in 0..columns {
+        if next < multis.len() && multis[next].column == column {
+            out.push(if multis[next].edge is .Top { "  " } else { " │" })
+            next += 1
+        } else {
+            out.push("  ")
+        }
+    }
+}
+
+priv fn row_start(mut out: str, padding: u64, columns: u64, multis: [Multi]) {
+    margin(mut out, padding)
+    out.push("│")
+    gutter(mut out, columns, multis)
+}
+
+priv fn source_row(mut out: str, s: Snippet, number: u64, text: view str, multis: [Multi]) {
+    let shown = "$number"
+    repeat(mut out, " ", s.padding - shown.len())
+    out.push(shown)
+    out.push(" │")
+    let indent = text.len() - text.trim_start().len()
+    let next: u64 = 0
+    for column in 0..s.columns {
+        if next < multis.len() && multis[next].column == column {
+            out.push(match multis[next].edge {
+                .Top => if multis[next].at <= indent { " ╭" } else { "  " }
+                .Left | .Bottom => " │"
+            })
+            next += 1
+        } else {
+            out.push("  ")
+        }
+    }
+    out.push(" ")
+    for cell in cells(text) {
+        if cell.c == '\t' { repeat(mut out, " ", cell.width) } else { std.text.push_char(mut out, std.text.Char(cell.c)) }
+    }
+    out.push("\n")
+}
+
+priv fn covers(l: Single, cell: Cell) -> bool { std.num.max(l.start, cell.at) < std.num.min(l.end, cell.at + cell.len) }
+
+/// The carets under a line, and the texts of its labels.
+priv fn single_rows(mut out: str, s: Snippet, text: view str, singles: [Single], multis: [Multi]) {
+    let last_start: u64 = 0
+    let last_end: u64 = 0
+    let texts: u64 = 0
+    // The label whose text goes right after the carets: none unless it is clear of the others.
+    let trailing: Option<u64> = .None
+    for i in 0..singles.len() {
+        if !singles[i].text.is_empty() { texts += 1 }
+        last_start = std.num.max(last_start, singles[i].start)
+        last_end = std.num.max(last_end, singles[i].end)
+        if singles[i].end == last_end { trailing = if singles[i].text.is_empty() { .None } else { .Some(i) } }
+    }
+    if trailing is .Some(t) {
+        for i in 0..singles.len() {
+            if i != t && std.num.max(singles[i].start, singles[t].start) < std.num.min(singles[i].end, singles[t].end) {
+                trailing = .None
+                break
+            }
+        }
+    }
+
+    row_start(mut out, s.padding, s.columns, multis)
+    out.push(" ")
+    let row = cells(text)
+    row.push(Cell { at: text.len(), len: 1, width: 1, c: 0 })
+    for cell in row {
+        let under = for l in singles { if covers(l, cell) { break true } } else { false }
+        if under {
+            repeat(mut out, "^", cell.width)
+        } else if cell.at < last_end {
+            repeat(mut out, " ", cell.width)
+        }
+    }
+    if trailing is .Some(t) {
+        out.push(" ")
+        out.push(singles[t].text)
+    }
+    out.push("\n")
+    if texts <= if trailing.is_some() { 1 } else { 0 } { return }
+
+    // The rest hang below, the last first, each from a line down to its own.
+    let hanging: Vec<u64> = []
+    for i in 0..singles.len() {
+        let is_trailing = if trailing is .Some(t) { i == t } else { false }
+        if !singles[i].text.is_empty() && !is_trailing { hanging.push(i) }
+    }
+    row_start(mut out, s.padding, s.columns, multis)
+    out.push(" ")
+    pointers(mut out, text, text.len(), last_start, singles, hanging)
+    out.push("\n")
+    for n in 0..hanging.len() {
+        let l = hanging[hanging.len() - 1 - n]
+        row_start(mut out, s.padding, s.columns, multis)
+        out.push(" ")
+        pointers(mut out, text, singles[l].start, last_start, singles, hanging)
+        out.push(singles[l].text)
+        out.push("\n")
+    }
+}
+
+/// The lines that lead down to hanging texts, over the characters that start before `upto`.
+priv fn pointers(mut out: str, text: view str, upto: u64, last_start: u64, singles: [Single], hanging: [u64]) {
+    for cell in cells(text) {
+        if cell.at >= upto { break }
+        let starts_here = for i in hanging {
+            if singles[i].start >= cell.at && singles[i].start < cell.at + cell.len { break true }
+        } else { false }
+        let spaces = cell.width
+        if starts_here {
+            out.push("│")
+            spaces = if cell.width > 0 { cell.width - 1 } else { 0 }
+        }
+        if cell.at <= last_start { repeat(mut out, " ", spaces) }
+    }
+}
+
+/// The rows that open and close the labels of several lines.
+priv fn multi_rows(mut out: str, s: Snippet, text: view str, multis: [Multi]) {
+    let indent = text.len() - text.trim_start().len()
+    for row in 0..multis.len() {
+        let edge = multis[row].edge
+        if edge is .Left { continue }
+        if edge is .Top && multis[row].at <= indent { continue }
+        margin(mut out, s.padding)
+        out.push("│")
+        // What fills the columns to the right of the one that opens or closes.
+        let line: view str = "  "
+        let lead: view str = " "
+        let next: u64 = 0
+        for column in 0..s.columns {
+            if next < multis.len() && multis[next].column == column {
+                let other = multis[next].edge
+                if other is .Left || (other is .Top && row > next) || (other is .Bottom && row < next) {
+                    out.push(lead)
+                    out.push("│")
+                } else if row == next {
+                    out.push(if other is .Top { " ╭" } else { " ╰" })
+                    lead = "─"
+                    line = "──"
+                } else {
+                    out.push(line)
+                }
+                next += 1
+            } else {
+                out.push(line)
+            }
+        }
+        let upto = multis[row].at + if edge is .Top { 1 } else { 0 }
+        for cell in cells(text) {
+            if cell.at >= upto { break }
+            repeat(mut out, "─", cell.width)
+        }
+        out.push("^")
+        if edge is .Bottom && !multis[row].text.is_empty() {
+            out.push(" ")
+            out.push(multis[row].text)
+        }
+        out.push("\n")
+    }
+}
+
+priv fn text_of(starts: [u64], source: str, line: u64) -> view str from { source } {
+    let from = starts[line]
+    let to = line_end(starts, source, line)
+    let b: [u8] = source
+    while to > from && (b[to - 1] == '\n' || b[to - 1] == '\r' || b[to - 1] == 0) { to -= 1 }
+    source[from..to]
+}
+
+priv fn shown_line(mut out: str, s: Snippet, starts: [u64], source: str, at: u64) {
+    let text = text_of(starts, source, s.lines[at].index)
+    source_row(mut out, s, s.lines[at].index + 1, text, s.lines[at].multis)
+    if !s.lines[at].singles.is_empty() { single_rows(mut out, s, text, s.lines[at].singles, s.lines[at].multis) }
+    multi_rows(mut out, s, text, s.lines[at].multis)
+}
+
+priv fn snippet(mut out: str, s: Snippet, source: str, starts: [u64], path: view str, notes: bool) {
+    let line = line_of(starts, s.first)
+    margin(mut out, s.padding)
+    out.push("┌─ ")
+    out.push(path)
+    out.push(":${line + 1}:${column_of(starts, source, line, s.first)}\n")
+    row_start(mut out, s.padding, s.columns, [])
+    out.push("\n")
+    let previous: Option<u64> = .None
+    for at in 0..s.lines.len() {
+        if !s.lines[at].shown { continue }
+        if previous is .Some(p) {
+            let before = s.lines[p].index
+            if s.lines[at].index == before + 2 {
+                // A single line between two that show is shown too.
+                let between = text_of(starts, source, before + 1)
+                if s.lines[p + 1].index == before + 1 {
+                    source_row(mut out, s, before + 2, between, s.lines[p + 1].multis)
+                    multi_rows(mut out, s, between, s.lines[p + 1].multis)
+                } else {
+                    source_row(mut out, s, before + 2, between, [])
+                }
+            } else if s.lines[at].index != before + 1 {
+                margin(mut out, s.padding)
+                out.push("·")
+                gutter(mut out, s.columns, s.lines[at].multis)
+                out.push("\n")
+            }
+        }
+        shown_line(mut out, s, starts, source, at)
+        previous = .Some(at)
+    }
+    if notes {
+        row_start(mut out, s.padding, s.columns, [])
+        out.push("\n")
+    }
+}
+
+/// `error: message`, the source under each label with its text, and the notes.
+/// `path` is what the source is called. Labels of nothing are left out.
+pub fn emit(message: view str, labels: [bnaga.wgsl.Label], notes: [str], source: view str, path: view str) -> str {
+    let text = without_control_chars(source)
+    let out = "error: "
+    out.push(message)
+    out.push("\n")
+    // A place past the end has no line to show.
+    let shown = [l.clone() for l in labels if l.span != bnaga.Span {} && l.span.end.to_u64() <= text.len()]
+    let padding: u64 = 0
+    if !shown.is_empty() {
+        let starts = line_starts(text)
+        let s = snippet_of(starts, shown)
+        padding = s.padding
+        snippet(mut out, s, text, starts, path, !notes.is_empty())
+    }
+    for note in notes {
+        let first = true
+        for line in note.lines() {
+            margin(mut out, padding)
+            out.push(if first { "= " } else { "  " })
+            out.push(line)
+            out.push("\n")
+            first = false
+        }
+    }
+    out.push("\n")
+    out
+}

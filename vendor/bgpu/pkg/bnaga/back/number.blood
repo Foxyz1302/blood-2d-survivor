@@ -1,0 +1,210 @@
+/// Floating-point numbers as Rust's `{}` and `{:?}` write them, which is how naga does.
+namespace bnaga.back
+
+/// The digits of a finite number, without leading or trailing zeros, and where the point goes: the
+/// value is `0.DIGITS * 10^point`.
+priv struct Decimal { negative: bool, digits: Vec<u8>, point: i64 }
+
+/// Takes apart the shortest spelling of a number, such as `-1.5e-7`.
+priv fn decimal_of(text: str) -> Decimal {
+    let d = Decimal { negative: false, digits: [], point: 0 }
+    let i: u64 = 0
+    if i < text.len() && text.byte(i) == '-' {
+        d.negative = true
+        i += 1
+    }
+    let seen_point = false
+    let leading: i64 = 0
+    let whole: i64 = 0
+    while i < text.len() && text.byte(i) != 'e' {
+        let c = text.byte(i)
+        if c == '.' {
+            seen_point = true
+        } else {
+            if c == '0' && d.digits.is_empty() {
+                if seen_point { leading += 1 }
+            } else {
+                d.digits.push(c)
+                if !seen_point { whole += 1 }
+            }
+        }
+        i += 1
+    }
+    let exponent: i64 = 0
+    if i < text.len() {
+        i += 1
+        let down = text.byte(i) == '-'
+        if down || text.byte(i) == '+' { i += 1 }
+        while i < text.len() {
+            exponent = exponent * 10 + (text.byte(i) - '0').to_i64()
+            i += 1
+        }
+        if down { exponent = -exponent }
+    }
+    d.point = if d.digits.is_empty() { 0 } else { whole - leading + exponent }
+    while !d.digits.is_empty() && d.digits[d.digits.len() - 1] == '0' { d.digits.truncate(d.digits.len() - 1) }
+    d
+}
+
+/// Where two shortest spellings are equally close to the number, Blood takes the even one and Rust
+/// the greater. This turns the first into the second for `mantissa * 2^exponent`.
+priv fn round_ties_up(mut d: Decimal, mantissa: u64, exponent: i64) {
+    if mantissa == 0 { return }
+    let digits: u64 = 0
+    for c in d.digits { digits = digits * 10 + (c - '0').to_u64() }
+    let zeros = mantissa.trailing_zeros()
+    let odd = mantissa >> zeros
+    // The number of digits after the point, negative when there are zeros before it.
+    let places = d.digits.len().to_i64() - d.point
+    // A tie is when twice the number, counted in units of the last digit, is `2 * digits + 1`.
+    if zeros.to_i64() + exponent + places + 1 != 0 { return }
+    let twice = odd
+    for _ in 0..places {
+        if twice > 1 << 60 { return }
+        twice *= 5
+    }
+    for _ in 0..-places {
+        if twice % 5 != 0 { return }
+        twice /= 5
+    }
+    if twice != 2 * digits + 1 { return }
+    let i = d.digits.len()
+    while i > 0 && d.digits[i - 1] == '9' { i -= 1 }
+    if i == 0 {
+        d.digits.truncate(0)
+        d.digits.push('1')
+        d.point += 1
+    } else {
+        d.digits[i - 1] += 1
+        d.digits.truncate(i)
+    }
+}
+
+priv fn push_zeros(mut out: str, n: i64) {
+    for _ in 0..n { out.push_byte('0') }
+}
+
+/// All digits, never an exponent.
+priv fn push_plain(mut out: str, d: Decimal) {
+    if d.negative { out.push_byte('-') }
+    let count = d.digits.len().to_i64()
+    if count == 0 {
+        out.push_byte('0')
+    } else if d.point <= 0 {
+        out.push("0.")
+        push_zeros(mut out, -d.point)
+        for c in d.digits { out.push_byte(c & 127) }
+    } else if d.point >= count {
+        for c in d.digits { out.push_byte(c & 127) }
+        push_zeros(mut out, d.point - count)
+    } else {
+        for i in 0..count {
+            if i == d.point { out.push_byte('.') }
+            out.push_byte(d.digits[i.to_u64()] & 127)
+        }
+    }
+}
+
+/// The digits of an `f32` or an `f64` that is not infinite or NaN.
+priv fn decimal_f32(v: f32) -> Decimal {
+    let d = decimal_of("$v")
+    let bits = v.to_bits()
+    let biased = (bits >> 23 & 0xFF).to_i64()
+    let fraction = (bits & 0x007F_FFFF).to_u64()
+    round_ties_up(mut d, if biased == 0 { fraction } else { fraction | 1 << 23 }, std.num.max(biased, 1) - 150)
+    d
+}
+
+priv fn decimal_f64(v: f64) -> Decimal {
+    let d = decimal_of("$v")
+    let bits = v.to_bits()
+    let biased = (bits >> 52 & 0x7FF).to_i64()
+    let fraction = bits & 0x000F_FFFF_FFFF_FFFF
+    round_ties_up(mut d, if biased == 0 { fraction } else { fraction | 1 << 52 }, std.num.max(biased, 1) - 1075)
+    d
+}
+
+/// Answers whether `v` was infinite or NaN, and written.
+priv fn push_special(mut out: str, v: f64) -> bool {
+    if v.is_finite() { return false }
+    out.push(if v.is_nan() { "NaN" } else if v < 0.0 { "-inf" } else { "inf" })
+    true
+}
+
+/// Rust's `{:?}`: with a fraction if `plain`, and otherwise with an exponent.
+priv fn push_debug(mut out: str, d: Decimal, plain: bool) {
+    if plain {
+        let whole = d.digits.len().to_i64() <= d.point || d.digits.is_empty()
+        push_plain(mut out, d)
+        if whole { out.push(".0") }
+        return
+    }
+    if d.negative { out.push_byte('-') }
+    out.push_byte(d.digits[0] & 127)
+    if d.digits.len() > 1 {
+        out.push_byte('.')
+        for i in 1..d.digits.len() { out.push_byte(d.digits[i] & 127) }
+    }
+    out.push_byte('e')
+    std.text.push_i64(mut out, d.point - 1)
+}
+
+/// Writes `v` and answers true if it is a whole number of up to 24 bits, as most are in shaders. Those have no
+/// shorter spelling than all their digits.
+@inline
+priv fn push_whole(mut out: str, v: f64) -> bool {
+    if !(v.abs() < 16777216.0) || v.fract() != 0.0 { return false }
+    if v == 0.0 && v.to_bits() != 0 { out.push_byte('-') }
+    std.text.push_i64(mut out, v.to_i64())
+    true
+}
+
+/// Rust's `{}` of an `f32`, which never has an exponent.
+pub fn push_f32(mut out: str, v: f32) {
+    if push_whole(mut out, v.to_f64()) { return }
+    if !push_special(mut out, v.to_f64()) { push_plain(mut out, decimal_f32(v)) }
+}
+
+/// The limits are those of the number's own type: `0.0001` as an `f32` is less than as an `f64`.
+pub fn push_f32_debug(mut out: str, v: f32) {
+    if push_whole(mut out, v.to_f64()) { return out.push(".0") }
+    let size = v.abs()
+    if !push_special(mut out, v.to_f64()) { push_debug(mut out, decimal_f32(v), size == 0.0 || size >= 1e-4 && size < 1e16) }
+}
+
+pub fn push_f64_debug(mut out: str, v: f64) {
+    if push_whole(mut out, v) { return out.push(".0") }
+    let size = v.abs()
+    if !push_special(mut out, v) { push_debug(mut out, decimal_f64(v), size == 0.0 || size >= 1e-4 && size < 1e16) }
+}
+
+/// [[push_f32_debug]] and [[push_f64_debug]], as a string.
+pub fn f32_debug(v: f32) -> str {
+    let out = ""
+    push_f32_debug(mut out, v)
+    out
+}
+
+pub fn f64_debug(v: f64) -> str {
+    let out = ""
+    push_f64_debug(mut out, v)
+    out
+}
+
+priv fn shown(v: f32) -> str {
+    let out = ""
+    push_f32(mut out, v)
+    out
+}
+
+test "floats are written as Rust does" {
+    assert shown(1.0) == "1" && shown(-0.0) == "-0" && shown(0.1) == "0.1" && shown(1e20) == "100000000000000000000"
+    // Halfway between two spellings of eight digits: Rust takes the greater.
+    assert shown(2097152.25) == "2097152.3" && shown(-2097152.75) == "-2097152.8"
+    assert f64_debug(1.0) == "1.0" && f64_debug(0.0) == "0.0" && f64_debug(1e16) == "1e16" && f64_debug(1.5e-7) == "1.5e-7"
+    assert f64_debug(1e15) == "1000000000000000.0" && f64_debug(-0.0001) == "-0.0001"
+    assert f32_debug(18.8515625) == "18.851563" && f64_debug(18.8515625) == "18.8515625"
+    assert f32_debug(0.0001) == "0.0001" && f32_debug(0.00001) == "1e-5" && f32_debug(-0.000012345) == "-1.2345e-5"
+    assert f32_debug(9.99e15) == "9990000000000000.0" && f32_debug(1e-45) == "1e-45"
+    assert f64_debug(std.f64.INFINITY) == "inf" && f64_debug(std.f64.NAN) == "NaN"
+}

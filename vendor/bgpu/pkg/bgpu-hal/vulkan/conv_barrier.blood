@@ -1,0 +1,129 @@
+/// Which stages and accesses a barrier waits for, by the states a resource goes between, and the layouts images are in.
+namespace bgpu_hal.vulkan
+
+@derive(Copy) struct StageAccess { stages: bgpu_vk.PipelineStageFlags = bgpu_vk.PipelineStageFlags {}, access: bgpu_vk.AccessFlags = bgpu_vk.AccessFlags {} }
+
+@inline priv fn StageAccess.add(mut b: StageAccess, stages: bgpu_vk.PipelineStageFlags, access: bgpu_vk.AccessFlags) {
+    b.stages = b.stages.or(stages)
+    b.access = b.access.or(access)
+}
+
+/// Every stage that runs shaders which can read what is bound.
+fn shader_stages(queue_flags: bgpu_vk.QueueFlags, features: bgpu_types.Features) -> bgpu_vk.PipelineStageFlags {
+    let stages = bgpu_vk.PipelineStageFlags {}
+    if queue_flags.contains(bgpu_vk.QueueFlags.GRAPHICS) {
+        stages = stages.or(bgpu_vk.PipelineStageFlags.VERTEX_SHADER).or(bgpu_vk.PipelineStageFlags.FRAGMENT_SHADER)
+    }
+    if queue_flags.contains(bgpu_vk.QueueFlags.COMPUTE) {
+        stages = stages.or(bgpu_vk.PipelineStageFlags.COMPUTE_SHADER)
+        if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) { stages = stages.or(bgpu_vk.PipelineStageFlags.RAY_TRACING_SHADER_KHR) }
+    }
+    stages
+}
+
+/// `usage` is `BufferUses` bits.
+fn map_buffer_usage_to_barrier(usage: u16, shaders: bgpu_vk.PipelineStageFlags) -> StageAccess {
+    let b = StageAccess {}
+    if usage & bgpu_types.BufferUses.MAP_READ != 0 { b.add(bgpu_vk.PipelineStageFlags.HOST, bgpu_vk.AccessFlags.HOST_READ) }
+    if usage & bgpu_types.BufferUses.MAP_WRITE != 0 { b.add(bgpu_vk.PipelineStageFlags.HOST, bgpu_vk.AccessFlags.HOST_WRITE) }
+    if usage & bgpu_types.BufferUses.COPY_SRC != 0 { b.add(bgpu_vk.PipelineStageFlags.TRANSFER, bgpu_vk.AccessFlags.TRANSFER_READ) }
+    if usage & bgpu_types.BufferUses.COPY_DST != 0 { b.add(bgpu_vk.PipelineStageFlags.TRANSFER, bgpu_vk.AccessFlags.TRANSFER_WRITE) }
+    if usage & bgpu_types.BufferUses.UNIFORM != 0 { b.add(shaders, bgpu_vk.AccessFlags.UNIFORM_READ) }
+    if usage & bgpu_types.BufferUses.STORAGE_READ_ONLY != 0 { b.add(shaders, bgpu_vk.AccessFlags.SHADER_READ) }
+    if usage & bgpu_types.BufferUses.STORAGE_READ_WRITE != 0 { b.add(shaders, bgpu_vk.AccessFlags.SHADER_READ.or(bgpu_vk.AccessFlags.SHADER_WRITE)) }
+    if usage & bgpu_types.BufferUses.INDEX != 0 { b.add(bgpu_vk.PipelineStageFlags.VERTEX_INPUT, bgpu_vk.AccessFlags.INDEX_READ) }
+    if usage & bgpu_types.BufferUses.VERTEX != 0 { b.add(bgpu_vk.PipelineStageFlags.VERTEX_INPUT, bgpu_vk.AccessFlags.VERTEX_ATTRIBUTE_READ) }
+    if usage & bgpu_types.BufferUses.INDIRECT != 0 { b.add(bgpu_vk.PipelineStageFlags.DRAW_INDIRECT, bgpu_vk.AccessFlags.INDIRECT_COMMAND_READ) }
+    let build = bgpu_types.BufferUses.BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT | bgpu_types.BufferUses.TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT | bgpu_types.BufferUses.ACCELERATION_STRUCTURE_SCRATCH
+    if usage & build != 0 {
+        b.add(bgpu_vk.PipelineStageFlags.ACCELERATION_STRUCTURE_BUILD_KHR, bgpu_vk.AccessFlags.ACCELERATION_STRUCTURE_READ_KHR.or(bgpu_vk.AccessFlags.ACCELERATION_STRUCTURE_WRITE_KHR).or(bgpu_vk.AccessFlags.SHADER_READ))
+    }
+    if usage & bgpu_types.BufferUses.ACCELERATION_STRUCTURE_QUERY != 0 { b.add(bgpu_vk.PipelineStageFlags.TRANSFER, bgpu_vk.AccessFlags.TRANSFER_WRITE) }
+    if usage & bgpu_types.BufferUses.RAY_TRACING_PIPELINE_SHADER_DATA != 0 { b.add(bgpu_vk.PipelineStageFlags.RAY_TRACING_SHADER_KHR, bgpu_vk.AccessFlags.SHADER_READ) }
+    b
+}
+
+/// `usage` is `TextureUses` bits. Without a store op that does nothing, a pass that only reads depth still writes it.
+fn map_texture_usage_to_barrier(usage: u32, shaders: bgpu_vk.PipelineStageFlags, store_op_none: bool) -> StageAccess {
+    if usage == bgpu_types.TextureUses.UNINITIALIZED || usage == bgpu_types.TextureUses.PRESENT {
+        return StageAccess { stages: bgpu_vk.PipelineStageFlags.TOP_OF_PIPE }
+    }
+    let b = StageAccess {}
+    if usage & bgpu_types.TextureUses.COPY_SRC != 0 { b.add(bgpu_vk.PipelineStageFlags.TRANSFER, bgpu_vk.AccessFlags.TRANSFER_READ) }
+    if usage & bgpu_types.TextureUses.COPY_DST != 0 { b.add(bgpu_vk.PipelineStageFlags.TRANSFER, bgpu_vk.AccessFlags.TRANSFER_WRITE) }
+    if usage & bgpu_types.TextureUses.RESOURCE != 0 { b.add(shaders, bgpu_vk.AccessFlags.SHADER_READ) }
+    if usage & bgpu_types.TextureUses.COLOR_TARGET != 0 {
+        b.add(bgpu_vk.PipelineStageFlags.COLOR_ATTACHMENT_OUTPUT, bgpu_vk.AccessFlags.COLOR_ATTACHMENT_READ.or(bgpu_vk.AccessFlags.COLOR_ATTACHMENT_WRITE))
+    }
+    let tests = bgpu_vk.PipelineStageFlags.EARLY_FRAGMENT_TESTS.or(bgpu_vk.PipelineStageFlags.LATE_FRAGMENT_TESTS)
+    let depth_read = bgpu_vk.AccessFlags.DEPTH_STENCIL_ATTACHMENT_READ
+    let depth_write = depth_read.or(bgpu_vk.AccessFlags.DEPTH_STENCIL_ATTACHMENT_WRITE)
+    if usage & (bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.STENCIL_READ) != 0 { b.add(tests, if store_op_none { depth_read } else { depth_write }) }
+    if usage & (bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE) != 0 { b.add(tests, depth_write) }
+    if usage & (bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE | bgpu_types.TextureUses.STORAGE_ATOMIC) != 0 {
+        b.add(shaders, bgpu_vk.AccessFlags.SHADER_READ)
+    }
+    if usage & (bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE | bgpu_types.TextureUses.STORAGE_ATOMIC) != 0 {
+        b.add(shaders, bgpu_vk.AccessFlags.SHADER_WRITE)
+    }
+    b
+}
+
+/// `usage` is `AccelerationStructureUses` bits.
+fn map_acceleration_structure_usage_to_barrier(usage: u8, features: bgpu_types.Features, queue_flags: bgpu_vk.QueueFlags) -> StageAccess {
+    let b = StageAccess {}
+    let build = bgpu_vk.PipelineStageFlags.ACCELERATION_STRUCTURE_BUILD_KHR
+    let read = bgpu_vk.AccessFlags.ACCELERATION_STRUCTURE_READ_KHR
+    if usage & (bgpu_hal.AccelerationStructureUses.BUILD_INPUT | bgpu_hal.AccelerationStructureUses.QUERY_INPUT | bgpu_hal.AccelerationStructureUses.COPY_SRC) != 0 { b.add(build, read) }
+    if usage & (bgpu_hal.AccelerationStructureUses.BUILD_OUTPUT | bgpu_hal.AccelerationStructureUses.COPY_DST) != 0 { b.add(build, bgpu_vk.AccessFlags.ACCELERATION_STRUCTURE_WRITE_KHR) }
+    if usage & bgpu_hal.AccelerationStructureUses.SHADER_INPUT != 0 {
+        if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_QUERY) { b.add(shader_stages(queue_flags, features), read) }
+        if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) { b.add(bgpu_vk.PipelineStageFlags.RAY_TRACING_SHADER_KHR, read) }
+    }
+    b
+}
+
+/// The layout an image of `format` is in while it is used as `usage`, which is `TextureUses` bits.
+fn derive_image_layout(usage: u32, format: bgpu_types.TextureFormat) -> bgpu_vk.ImageLayout {
+    let is_color = !format.is_depth_stencil_format()
+    if usage == bgpu_types.TextureUses.UNINITIALIZED { return bgpu_vk.ImageLayout.UNDEFINED }
+    if usage == bgpu_types.TextureUses.COPY_SRC { return bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL }
+    if usage == bgpu_types.TextureUses.COPY_DST { return bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL }
+    if usage == bgpu_types.TextureUses.RESOURCE && is_color { return bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL }
+    if usage == bgpu_types.TextureUses.COLOR_TARGET { return bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL }
+    if usage == bgpu_types.TextureUses.PRESENT { return bgpu_vk.ImageLayout.PRESENT_SRC_KHR }
+    if is_color { return bgpu_vk.ImageLayout.GENERAL }
+    let writes_depth = usage & bgpu_types.TextureUses.DEPTH_WRITE != 0
+    let writes_stencil = usage & bgpu_types.TextureUses.STENCIL_WRITE != 0
+    if writes_depth {
+        if writes_stencil { bgpu_vk.ImageLayout.DEPTH_STENCIL_ATTACHMENT_OPTIMAL } else { bgpu_vk.ImageLayout.DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL }
+    } else {
+        if writes_stencil { bgpu_vk.ImageLayout.DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL } else { bgpu_vk.ImageLayout.DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+    }
+}
+
+/// The part of an image of `format` that `range` names.
+fn map_subresource_range(range: bgpu_types.ImageSubresourceRange, format: bgpu_types.TextureFormat) -> bgpu_vk.ImageSubresourceRange {
+    bgpu_vk.ImageSubresourceRange {
+        aspect_mask: map_aspects(bgpu_hal.FormatAspects.new(format, range.aspect)),
+        base_mip_level: range.base_mip_level,
+        level_count: range.mip_level_count ?? bgpu_vk.REMAINING_MIP_LEVELS,
+        base_array_layer: range.base_array_layer,
+        layer_count: range.array_layer_count ?? bgpu_vk.REMAINING_ARRAY_LAYERS,
+    }
+}
+
+/// The same for a barrier: where stencil comes with depth in one image, both change together.
+fn map_subresource_range_combined_aspect(range: bgpu_types.ImageSubresourceRange, format: bgpu_types.TextureFormat, texture_s8: bool) -> bgpu_vk.ImageSubresourceRange {
+    let out = map_subresource_range(range, format)
+    if !texture_s8 && format == bgpu_types.TextureFormat.Stencil8 { out.aspect_mask = out.aspect_mask.or(bgpu_vk.ImageAspectFlags.DEPTH) }
+    out
+}
+
+fn map_queue_family(family: bgpu_hal.QueueFamily) -> u32 {
+    match family {
+        .Explicit(index) => index,
+        .External => bgpu_vk.QUEUE_FAMILY_EXTERNAL,
+        .Foreign => bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT,
+    }
+}

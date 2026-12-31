@@ -1,0 +1,105 @@
+/// For programs that also use Direct3D themselves: the objects behind the handles.
+///
+/// Objects that are given are still the back end's: add a reference to keep one. Of those it takes, it counts references
+/// of its own.
+namespace bgpu_hal.dx12
+
+/// Null, here and below, if the thing is of another back end.
+pub fn raw_factory(i: bgpu_hal.Instance) -> bgpu_d3d12.IDXGIFactory4 { if i is .Dx12(x) { x.factory } else { bgpu_d3d12.IDXGIFactory4 {} } }
+pub fn raw_adapter(a: bgpu_hal.Adapter) -> bgpu_d3d12.IDXGIAdapter3 { if a is .Dx12(x) { x.raw } else { bgpu_d3d12.IDXGIAdapter3 {} } }
+pub fn raw_device(d: bgpu_hal.Device) -> bgpu_d3d12.ID3D12Device { if d.backend is .Dx12 { d.dx12[0].c.raw } else { bgpu_d3d12.ID3D12Device {} } }
+pub fn raw_queue(q: bgpu_hal.Queue) -> bgpu_d3d12.ID3D12CommandQueue { if q.backend is .Dx12 { q.dx12[0].raw } else { bgpu_d3d12.ID3D12CommandQueue {} } }
+pub fn raw_command_list(e: bgpu_hal.CommandEncoder) -> bgpu_d3d12.ID3D12GraphicsCommandList { if e.backend is .Dx12 { e.dx12.list } else { bgpu_d3d12.ID3D12GraphicsCommandList {} } }
+/// The handle must be of this back end, here and below.
+pub fn raw_buffer(b: bgpu_hal.Buffer) -> bgpu_d3d12.ID3D12Resource { resource(b.raw) }
+pub fn raw_texture(t: bgpu_hal.Texture) -> bgpu_d3d12.ID3D12Resource { resource(t.raw) }
+pub fn raw_fence(f: bgpu_hal.Fence) -> bgpu_d3d12.ID3D12Fence { bgpu_d3d12.ID3D12Fence { raw: f.raw } }
+
+/// Null until the surface is configured.
+pub fn raw_swapchain(s: bgpu_hal.Surface) -> bgpu_d3d12.IDXGISwapChain3 {
+    if !(s.backend is .Dx12) { return bgpu_d3d12.IDXGISwapChain3 {} }
+    std.sync.Mutex.with(s.dx12[0].state, |mut state: SurfaceState| -> bgpu_d3d12.IDXGISwapChain3 { if state.swapchain is .Some(c) { c.raw } else { bgpu_d3d12.IDXGISwapChain3 {} } })
+}
+
+/// What becomes ready when the swapchain has room for a frame. Null if there is none, or the options say not to use it.
+pub fn waitable_handle(s: bgpu_hal.Surface) -> bgpu_d3d12.HANDLE {
+    if !(s.backend is .Dx12) { return bgpu_d3d12.HANDLE {} }
+    std.sync.Mutex.with(s.dx12[0].state, |mut state: SurfaceState| -> bgpu_d3d12.HANDLE { if state.swapchain is .Some(c) { c.waitable } else { bgpu_d3d12.HANDLE {} } })
+}
+
+/// Makes a buffer of one the program made. `Device.destroy_buffer` gives up the reference this adds.
+pub fn buffer_from_raw(raw: bgpu_d3d12.ID3D12Resource) -> bgpu_hal.Buffer needs { bgpu_hal.Gpu } {
+    add_ref(raw.raw)
+    bgpu_hal.Buffer { raw: raw.raw }
+}
+
+/// The same for a texture, which must have been made with `format`, `dimension` and `size`.
+pub fn texture_from_raw(raw: bgpu_d3d12.ID3D12Resource, format: bgpu_types.TextureFormat, dimension: bgpu_types.TextureDimension, size: bgpu_types.Extent3d) -> bgpu_hal.Texture needs { bgpu_hal.Gpu } {
+    add_ref(raw.raw)
+    bgpu_hal.Texture { raw: raw.raw, format, copy_size: bgpu_hal.CopyExtent.of_texture(size, dimension) }
+}
+
+/// Makes a texture of one plane mean plane `plane_slice` of a resource that has several, as a decoder of video gives.
+pub fn with_plane_slice(texture: bgpu_hal.Texture, plane_slice: u32) -> bgpu_hal.Texture {
+    assert !texture.format.is_multi_planar_format()
+    let t = texture
+    t.id = plane_slice.to_u64() + 1
+    t
+}
+
+/// Makes the next submission wait for a fence, or signal it.
+pub fn add_wait_fence(q: bgpu_hal.Queue, fence: bgpu_d3d12.ID3D12Fence, value: u64) needs { bgpu_hal.Gpu } { if q.backend is .Dx12 { q.dx12[0].add_wait(fence, value) } }
+pub fn add_signal_fence(q: bgpu_hal.Queue, fence: bgpu_d3d12.ID3D12Fence, value: u64) needs { bgpu_hal.Gpu } { if q.backend is .Dx12 { q.dx12[0].add_signal(fence, value) } }
+/// Undoes that, if nothing was submitted since. Whether it did.
+pub fn remove_wait_fence(q: bgpu_hal.Queue, fence: bgpu_d3d12.ID3D12Fence) -> bool needs { bgpu_hal.Gpu } { q.backend is .Dx12 && q.dx12[0].remove_wait(fence) }
+pub fn remove_signal_fence(q: bgpu_hal.Queue, fence: bgpu_d3d12.ID3D12Fence) -> bool needs { bgpu_hal.Gpu } { q.backend is .Dx12 && q.dx12[0].remove_signal(fence) }
+
+/// Opens a device around one the program made on this adapter, and a direct queue of it.
+pub fn device_from_raw(a: bgpu_hal.Adapter, device: bgpu_d3d12.ID3D12Device, queue: bgpu_d3d12.ID3D12CommandQueue, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Dx12(x) = a else { fail bgpu_hal.DeviceError.Unexpected }
+    let desc = try { x.raw.as_adapter2().get_desc2()? } catch { e => fail x.libraries.failed("Adapter description", e) }
+    if device.get_adapter_luid().bits() != desc.adapter_luid.bits() {
+        std.Log.error("device_from_raw: the device is of another adapter")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    if queue.get_desc().r#type != bgpu_d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT {
+        std.Log.error("device_from_raw: the queue is not a direct queue")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    let of_queue: bgpu_d3d12.ID3D12Device = try { queue.as_device_child().get_device()? } catch { e => fail x.libraries.failed("Queue device query", e) }
+    defer release(of_queue.raw)
+    if !same_object(of_queue.raw, device.raw) {
+        std.Log.error("device_from_raw: queue was not created on the given device")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    x.open_with(device, queue, features, limits, memory_hints)?
+}
+
+/// Whether two interfaces are of one object: only `IUnknown` is always the same one.
+priv fn same_object(a: u64, b: u64) -> bool needs { bgpu_hal.Gpu } {
+    let x: bgpu_d3d12.IUnknown = bgpu_d3d12.IUnknown { raw: a }.cast() ?? bgpu_d3d12.IUnknown {}
+    let y: bgpu_d3d12.IUnknown = bgpu_d3d12.IUnknown { raw: b }.cast() ?? bgpu_d3d12.IUnknown {}
+    defer release(x.raw)
+    defer release(y.raw)
+    x == y && !x.is_null()
+}
+
+priv fn surface_with(i: bgpu_hal.Instance, target: SurfaceTarget) -> bgpu_hal.Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let .Dx12(x) = i else { fail bgpu_hal.InstanceError { message: "the instance is of another back end" } }
+    bgpu_hal.Surface.from_dx12(x.surface_on(target))
+}
+
+/// Makes a surface of a visual of DirectComposition, whose content it sets. The program commits.
+pub fn create_surface_from_visual(i: bgpu_hal.Instance, visual: bgpu_d3d12.IDCompositionVisual) -> bgpu_hal.Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    add_ref(visual.raw)
+    surface_with(i, .Visual(visual))?
+}
+
+/// Makes a surface of what `DCompositionCreateSurfaceHandle` gives. The handle must live as long as the surface.
+pub fn create_surface_from_surface_handle(i: bgpu_hal.Instance, handle: bgpu_d3d12.HANDLE) -> bgpu_hal.Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } { surface_with(i, .SurfaceHandle(handle))? }
+
+/// Makes a surface of a panel of XAML.
+pub fn create_surface_from_swap_chain_panel(i: bgpu_hal.Instance, panel: bgpu_d3d12.ISwapChainPanelNative) -> bgpu_hal.Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    add_ref(panel.raw)
+    surface_with(i, .SwapChainPanel(panel))?
+}

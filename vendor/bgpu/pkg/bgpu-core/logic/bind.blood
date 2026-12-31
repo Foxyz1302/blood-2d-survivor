@@ -1,0 +1,183 @@
+/// Which bind groups are set, whether they fit the pipeline, and which the back end has to be told of again.
+namespace bgpu_core
+
+/// The bind group layouts of a pipeline layout, by index. Layouts with the same entries must have the same index, except
+/// those that were derived for a pipeline, which only fit that one.
+@derive(Copy, Eq) pub struct BoundLayout {
+    pub groups: [Option<u32>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+    pub immediate_size: u32 = 0
+}
+
+priv const GROUPS: u32 = 8
+
+priv struct BoundGroup {
+    group: u32
+    layout: u32
+    dynamic_offsets: Vec<u32> = []
+    late_sizes: Vec<u64> = []
+}
+
+priv const NO_GROUP: u32 = 0xFFFF_FFFF
+
+/// The state of `set_bind_group` in a pass or a bundle.
+pub struct Binder {
+    /// The index of the pipeline layout, and what it holds.
+    priv layout: Option<u32> = .None
+    priv expected: BoundLayout = BoundLayout {}
+    /// For each index. `group` is `NO_GROUP` if there is none.
+    priv slots: Vec<BoundGroup>
+    /// The first index the back end has to be told of again.
+    priv rebind_start: u32 = 0
+}
+
+pub fn Binder.new() -> Binder { Binder { slots: [BoundGroup { group: NO_GROUP, layout: 0 } for _ in 0..GROUPS] } }
+
+pub fn Binder.reset(mut b: Binder) {
+    b.layout = .None
+    b.expected = BoundLayout {}
+    for i in 0..GROUPS { b.clear_group(i) }
+    b.rebind_start = 0
+}
+
+pub fn Binder.pipeline_layout(b: Binder) -> Option<u32> { b.layout }
+
+/// Sets the layout of the pipeline, and answers whether it is another one.
+pub fn Binder.change_pipeline_layout(mut b: Binder, index: u32, new: BoundLayout) -> bool {
+    if b.layout is .Some(old) && old == index { return false }
+    for i in 0..GROUPS.to_u64() {
+        // One more or one less counts too.
+        if b.expected.groups[i] != new.groups[i] {
+            b.rebind_start = std.num.min(b.rebind_start, i.to_u32())
+            break
+        }
+    }
+    // Pipeline layouts with other immediates have nothing in common.
+    if b.layout is .Some(_) && b.expected.immediate_size != new.immediate_size { b.rebind_start = 0 }
+    b.layout = .Some(index)
+    b.expected = new
+    true
+}
+
+/// `late_sizes` are the sizes of the buffers in the group whose layout says no least size, in the order of
+/// [[LayoutEntries.late_sized_bindings]].
+pub fn Binder.assign_group(mut b: Binder, index: u32, group: u32, layout: u32, dynamic_offsets: [u32], late_sizes: [u64]) {
+    let i = index.to_u64()
+    b.slots[i].group = group
+    b.slots[i].layout = layout
+    b.slots[i].dynamic_offsets.clear()
+    for o in dynamic_offsets { b.slots[i].dynamic_offsets.push(o) }
+    b.slots[i].late_sizes.clear()
+    for s in late_sizes { b.slots[i].late_sizes.push(s) }
+    b.rebind_start = std.num.min(b.rebind_start, index)
+}
+
+pub fn Binder.clear_group(mut b: Binder, index: u32) {
+    b.slots[index.to_u64()].group = NO_GROUP
+    b.slots[index.to_u64()].dynamic_offsets.clear()
+    b.slots[index.to_u64()].late_sizes.clear()
+}
+
+/// The first index to set again. After this there is none until something changes.
+pub fn Binder.take_rebind_start(mut b: Binder) -> u32 {
+    let start = b.rebind_start
+    b.rebind_start = GROUPS
+    start
+}
+
+pub fn Binder.group(b: Binder, index: u32) -> Option<u32> {
+    let g = b.slots[index.to_u64()].group
+    if g == NO_GROUP { .None } else { .Some(g) }
+}
+
+pub fn Binder.dynamic_offsets(b: Binder, index: u32) -> [u32] from { b } { b.slots[index.to_u64()].dynamic_offsets.view_of() }
+
+/// The group at `index` if the pipeline uses it.
+pub fn Binder.active_group(b: Binder, index: u32) -> Option<u32> { if b.expected.groups[index.to_u64()].is_some() { b.group(index) } else { .None } }
+
+/// The group at `index` if the pipeline uses it and it fits.
+pub fn Binder.valid_group(b: Binder, index: u32) -> Option<u32> {
+    if b.expected.groups[index.to_u64()] is .Some(l) && l == b.slots[index.to_u64()].layout { b.group(index) } else { .None }
+}
+
+pub fn Binder.last_assigned_index(b: Binder) -> Option<u32> {
+    let i = GROUPS
+    while i > 0 {
+        i -= 1
+        if b.group(i) is .Some(_) { return .Some(i) }
+    }
+    .None
+}
+
+/// What keeps the pipeline from using the groups that are set.
+@derive(Copy, Eq, Show) pub enum BindProblem {
+    MissingBindGroup { index: u32 },
+    /// These are bind group layouts: [[layout_differences]] says why.
+    IncompatibleBindGroup { index: u32, expected: u32, assigned: u32 },
+    /// `nth` counts [[LayoutEntries.late_sized_bindings]].
+    BindingSizeTooSmall { index: u32, nth: u32, shader_size: u64, bound_size: u64 },
+}
+
+/// Requires every group the pipeline uses to be set and to fit. `late_sizes` are those of
+/// [[PipelineResources.late_sizes]] for each group.
+pub fn Binder.check_compatibility(b: Binder, late_sizes: Vec<Vec<u64>>) fails { BindProblem } {
+    for i in 0..GROUPS.to_u64() {
+        let .Some(expected) = b.expected.groups[i] else { continue }
+        let index = i.to_u32()
+        if b.slots[i].group == NO_GROUP { fail .MissingBindGroup { index } }
+        if b.slots[i].layout != expected { fail .IncompatibleBindGroup { index, expected, assigned: b.slots[i].layout } }
+        for n in 0..b.slots[i].late_sizes.len() {
+            let bound_size = b.slots[i].late_sizes[n]
+            if bound_size < late_sizes[i][n] { fail .BindingSizeTooSmall { index, nth: n.to_u32(), shader_size: late_sizes[i][n], bound_size } }
+        }
+    }
+}
+
+/// The message of [[BindProblem]]`.BindingSizeTooSmall`, given the binding it is about.
+@cold
+pub fn late_size_text(group: u32, binding: u32, shader_size: u64, bound_size: u64) -> str {
+    "In bind group index $group, the buffer bound at binding index $binding is bound with size $bound_size where the shader expects $shader_size."
+}
+
+/// The pipeline a bind group layout was derived for, by index. It fits no other.
+@derive(Copy, Eq, Show) pub enum ExclusivePipeline { None, Render(u32), Compute(u32), RayTracing(u32) }
+
+/// Whether layouts of these can match. wgpu never takes two of a ray tracing pipeline that are not the same layout.
+pub fn ExclusivePipeline.matches(a: ExclusivePipeline, b: ExclusivePipeline) -> bool { a == b && !(a is .RayTracing(_)) }
+
+@cold
+pub fn exclusive_pipelines_text(expected: str, assigned: str) -> str { "Exclusive pipelines don't match: expected $expected, got $assigned" }
+
+/// The messages for each way in which the layout of a bind group is not the one a pipeline wants.
+@cold
+pub fn layout_differences(expected: LayoutEntries, assigned: LayoutEntries) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in expected.entries() {
+        let start = "Entries with binding ${e.binding} differ in"
+        let .Some(a) = assigned.get(e.binding) else {
+            out.push("Expected entry with binding ${e.binding} not found in assigned bind group layout")
+            continue
+        }
+        if a.visibility != e.visibility {
+            out.push("$start visibility: expected ${stages_debug(e.visibility)}, got ${stages_debug(a.visibility)}")
+        }
+        if a.ty != e.ty { out.push("$start type: expected ${binding_type_debug(e.ty)}, got ${binding_type_debug(a.ty)}") }
+        if a.count != e.count { out.push("$start count: expected ${bnaga.rust_debug("${e.count}")}, got ${bnaga.rust_debug("${a.count}")}") }
+    }
+    for a in assigned.entries() {
+        if expected.get(a.binding).is_none() { out.push("Assigned entry with binding ${a.binding} not found in expected bind group layout") }
+    }
+    out
+}
+
+/// Layouts the user made, so that equal ones are the same.
+pub struct LayoutPool { priv by_entries: Map<LayoutEntries, u32> = Map.new() }
+
+pub fn LayoutPool.new() -> LayoutPool { LayoutPool {} }
+
+/// The index of the layout with these entries, if there is one.
+pub fn LayoutPool.find(p: LayoutPool, entries: LayoutEntries) -> Option<u32> { p.by_entries.lookup(entries) }
+
+pub fn LayoutPool.insert(mut p: LayoutPool, move entries: LayoutEntries, index: u32) { let _ = p.by_entries.insert(entries, index) }
+
+/// To call when the layout is destroyed.
+pub fn LayoutPool.remove(mut p: LayoutPool, entries: LayoutEntries) { let _ = p.by_entries.remove(entries) }

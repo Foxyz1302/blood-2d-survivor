@@ -1,0 +1,305 @@
+/// Functions, and memory that starts out zeroed.
+namespace bnaga.hlsl
+
+/// Whether the function being written is an entry point that returns nothing in the end.
+priv fn returns_nothing(c: Ctx) -> bool { c.owner is .Entry(i) && only_writes_discarded_depth(c, c.m.entry_points[i.to_u64()]) }
+
+/// Decides which expressions get a variable instead of being written where they are used.
+priv fn find_baked(mut w: Writer, c: Ctx) {
+    let count = c.f.exprs.items.len()
+    w.named = Vec.filled(count, 0)
+    w.named_order.clear()
+    w.value_names.clear()
+    w.baked = Vec.filled(count, false)
+    w.source_names = Vec.filled(count, 0)
+    for i in 0..c.f.named.len() { w.source_names[c.f.named[i].expr.ix.to_u64()] = (i + 1).to_u32() }
+    for i in 0..count {
+        let x = c.f.exprs.items[i]
+        if bnaga.back.bake_count(x) <= c.info.exprs[i].refs { w.baked[i] = true }
+        match x {
+            .Load { pointer } => if is_atomic_pointer(c, inner(c, pointer)) { w.baked[i] = true }
+            .Math { fun, arg, arg1, .. } => match fun {
+                // Polyfills use these arguments several times.
+                .Asinh | .Acosh | .Atanh | .Unpack2x16float | .Unpack2x16snorm | .Unpack2x16unorm | .Unpack4x8snorm | .Unpack4x8unorm
+                    | .Unpack4xI8 | .Unpack4xU8 | .Pack2x16float | .Pack2x16snorm | .Pack2x16unorm | .Pack4x8snorm | .Pack4x8unorm
+                    | .Pack4xI8 | .Pack4xU8 | .Pack4xI8Clamp | .Pack4xU8Clamp => w.baked[arg.ix.to_u64()] = true
+                .CountLeadingZeros => {
+                    let result = c.m.types.resolve(c.info.types[i])
+                    if result.scalar() is .Some(s) && s.kind is .Sint { w.baked[arg.ix.to_u64()] = true }
+                }
+                .Dot4U8Packed | .Dot4I8Packed => {
+                    w.baked[arg.ix.to_u64()] = true
+                    if arg1 is .Some(b) { w.baked[b.ix.to_u64()] = true }
+                }
+                _ => {}
+            }
+            .Derivative { axis: .Width, ctrl, expr: e } => if !(ctrl is .None) { w.baked[e.ix.to_u64()] = true }
+            // FXC cannot sample with an element of the heap it did not see chosen.
+            .GlobalVariable(_) => if c.m.types.resolve(c.info.types[i]) is .Sampler { .. } { w.baked[i] = true }
+            _ => {}
+        }
+    }
+    let root = c.f.body.root
+    for i in 0..root.len {
+        match statement(c, root, i) {
+            .SubgroupCollective { collective_op: .InclusiveScan, argument, .. } => w.baked[argument.ix.to_u64()] = true
+            .Atomic { fun: .Exchange { compare: .Some(e) }, .. } => w.baked[e.ix.to_u64()] = true
+            _ => {}
+        }
+    }
+    bnaga.back.cut_chains(c.m, c.f, c.info, mut w.baked)
+}
+
+priv fn statement(c: Ctx, block: bnaga.Run, i: u32) -> bnaga.Stmt { c.f.body.stmts[c.f.body.lists[(block.start + i).to_u64()].to_u64()] }
+
+/// Writes an argument of an entry point as the shader declares it.
+priv fn put_plain_argument(mut w: Writer, c: Ctx, a: bnaga.FunctionArgument, name: str) fails { Error } {
+    put_type(mut w, c, a.ty)?
+    put(mut w, " ")
+    put(mut w, name)
+    put_lengths(mut w, c, a.ty)?
+    put_semantic(mut w, c, a.binding, false)?
+}
+
+priv fn put_function_argument(mut w: Writer, c: Ctx, index: u64) fails { Error } {
+    let ty = c.f.arguments[index].ty
+    let names = c.names.of(c.owner)
+    if c.m.types.inner(ty).is_external_image() {
+        let .Some(parts) = names.external.get_view(index.to_u32()) else { fail unsupported("This external texture") }
+        let .Some(params) = c.m.special.external_texture_params else { fail unsupported("An external texture without parameters") }
+        for i in 0..3u64 { fill(mut w, "Texture2D<float4> @, ", [parts[i]]) }
+        return fill(mut w, "@ #", [c.names.ty(params), parts[3]])
+    }
+    if c.m.types.inner(ty) is .Pointer { base, .. } {
+        put(mut w, "inout ")
+        ty = base
+    }
+    put_type(mut w, c, ty)?
+    put(mut w, " ")
+    put(mut w, names.arguments[index])
+    put_lengths(mut w, c, ty)?
+}
+
+/// Writes the arguments of a function, and the task payload if it reads one.
+priv fn put_function_arguments(mut w: Writer, c: Ctx, id: bnaga.FnId) fails { Error } {
+    for i in 0..c.f.arguments.len() {
+        if i > 0 { put(mut w, ", ") }
+        put_function_argument(mut w, c, i)?
+    }
+    for i in 0..c.m.globals.len() {
+        let v = c.m.globals[i]
+        let uses = c.info.global_uses[i]
+        if !(v.space is .TaskPayload) || uses & bnaga.USE_READ == 0 || uses & bnaga.USE_WRITE != 0 { continue }
+        w.payloads[id.ix.to_u64()] = .Some(bnaga.GlobalId { ix: i.to_u32() })
+        put(mut w, if c.f.arguments.is_empty() { "in " } else { ", in " })
+        put_type(mut w, c, v.ty)?
+        put(mut w, " ")
+        put(mut w, c.names.globals[i])
+        return
+    }
+}
+
+/// Writes the arguments of entry point `index`, and answers how to call it from a function around it.
+priv fn put_entry_arguments(mut w: Writer, c: Ctx, index: u64, name: str, needs_index: bool) -> NestedCall fails { Error } {
+    let e = c.m.entry_points[index]
+    let k = NestedCall { name: name.clone(), local_index: "" }
+    let has_index = false
+    let first = true
+    if c.shared.interfaces[index].input is .Some(input) {
+        fill(mut w, "@ #", [input.ty, input.argument])
+        first = false
+        k.arguments.push(input.argument.clone())
+        if input.local_index is .Some(member) {
+            k.local_index = "${input.argument}.$member"
+            has_index = true
+        }
+    } else {
+        for i in 0..c.f.arguments.len() {
+            if !first { put(mut w, ", ") }
+            first = false
+            let a = c.f.arguments[i]
+            let called: view str = c.names.entry_points[index].arguments[i]
+            put_plain_argument(mut w, c, a, called)?
+            k.arguments.push(called.to_owned())
+            if a.binding is .Some(.BuiltIn(.LocalInvocationIndex)) {
+                k.local_index = called.to_owned()
+                has_index = true
+            }
+        }
+    }
+    if e.stage is .Mesh && e.task_payload is .Some(g) {
+        put(mut w, if first { "in " } else { ", in " })
+        first = false
+        let ty = c.m.globals[g.ix.to_u64()].ty
+        put_type(mut w, c, ty)?
+        put(mut w, " ")
+        put(mut w, c.names.global(g))
+        put_lengths(mut w, c, ty)?
+        k.payload = .Some(c.names.global(g).to_owned())
+    }
+    if needs_index && !has_index {
+        k.local_index = w.namer.call("local_invocation_index")
+        k.extra_index = true
+        if !first { put(mut w, ", ") }
+        fill(mut w, "uint @ : SV_GroupIndex", [k.local_index])
+    }
+    k
+}
+
+/// Writes the function `c` is about. `header` has the attributes of an entry point.
+priv fn put_function(mut w: Writer, c: Ctx, name: str, header: str) fails { Error } {
+    find_baked(mut w, c)
+    let stage: Option<bnaga.ShaderStage> = if c.owner is .Entry(i) { .Some(c.m.entry_points[i.to_u64()].stage) } else { .None }
+    let nested = stage is .Some(.Task) || stage is .Some(.Mesh)
+    if !nested { put(mut w, header) }
+    let result = if returns_nothing(c) { Option<bnaga.FunctionResult>.None } else { c.f.result }
+    if result is .Some(r) {
+        // Functions cannot return arrays, but they can return a type that is one.
+        let array: Option<str> = .None
+        if c.m.types.inner(r.ty) is .Array { .. } {
+            let called = w.namer.call("ret_$name")
+            put(mut w, "typedef ")
+            put_type(mut w, c, r.ty)?
+            put(mut w, " ")
+            put(mut w, called)
+            put_lengths(mut w, c, r.ty)?
+            put(mut w, ";\n")
+            array = .Some(called)
+        }
+        if r.binding is .Some(b) && b is .BuiltIn(.Position { invariant: true }) { put_modifier(mut w, c, b) }
+        if c.owner is .Entry(i) {
+            if c.shared.interfaces[i.to_u64()].output is .Some(out) { put(mut w, out.ty) } else { put_type(mut w, c, r.ty)? }
+        } else if array is .Some(called) { put(mut w, called) } else { put_type(mut w, c, r.ty)? }
+    } else { put(mut w, "void") }
+    let called = if nested { w.namer.call("_$name") } else { name.clone() }
+    fill(mut w, " @(", [called])
+
+    let zero_memory = needs_zero_memory(c)
+    let call = NestedCall { name: "", local_index: "" }
+    match c.owner {
+        .Function(id) => put_function_arguments(mut w, c, id)?
+        .Entry(i) => call = put_entry_arguments(mut w, c, i.to_u64(), called, zero_memory || nested)?
+    }
+    put(mut w, ")")
+    if c.owner is .Entry(i) && result is .Some(r) {
+        let e = c.m.entry_points[i.to_u64()]
+        w.early_depth_test = e.early_depth_test
+        put_semantic(mut w, c, r.binding, e.stage is .Fragment)?
+        w.early_depth_test = .None
+    }
+    put(mut w, "\n{\n")
+    if c.owner is .Entry(i) {
+        if zero_memory && !nested { put_zero_memory(mut w, c, i.to_u64(), call.local_index)? }
+        put_arguments(mut w, c, i.to_u64())?
+        put_immediate_loads(mut w, c)?
+    }
+    for i in 0..c.f.locals.len() { put_local(mut w, c, i)? }
+    if !c.f.locals.is_empty() { put(mut w, "\n") }
+    put_block(mut w, c, c.f.body.root, 1)?
+    put(mut w, "}\n")
+    if nested && c.owner is .Entry(i) { put_nested_entry(mut w, c, i.to_u64(), header, name, zero_memory, call)? }
+}
+
+priv fn put_local(mut w: Writer, c: Ctx, index: u64) fails { Error } {
+    let v = c.f.locals[index]
+    let name: view str = c.names.of(c.owner).locals[index]
+    indent(mut w, 1)
+    put_type(mut w, c, v.ty)?
+    put(mut w, " ")
+    put(mut w, name)
+    put_lengths(mut w, c, v.ty)?
+    if c.m.types.inner(v.ty) is .RayQuery { .. } { return fill(mut w, ";\n    uint #@ = 0;\n", [name, TRACKER]) }
+    put(mut w, " = ")
+    if v.init is .Some(e) { put_expr(mut w, c, e)? } else { put_default(mut w, c, v.ty)? }
+    put(mut w, ";\n")
+}
+
+// ---------------------------------------------------------------- zeroed memory
+
+/// Whether the function is an entry point that has to clear memory its workgroup shares.
+priv fn needs_zero_memory(c: Ctx) -> bool {
+    let .Entry(index) = c.owner else { return false }
+    if !c.o.zero_initialize_workgroup_memory || !c.m.entry_points[index.to_u64()].stage.compute_like() { return false }
+    for i in 0..c.m.globals.len() {
+        if c.info.global_uses[i] != 0 && c.m.globals[i].space is .WorkGroup | .TaskPayload { return true }
+    }
+    false
+}
+
+/// The arrays around a value being cleared.
+priv struct Dimension { index: str, count: u32 }
+
+/// Who clears it: each invocation of the workgroup takes its share.
+priv struct Zeroing { local_index: str, workgroup: u32, dimensions: Vec<Dimension> = [] }
+
+@cold priv fn too_many(what: str) -> Error { .Custom("Workgroup $what count overflow") }
+
+priv fn product(a: u32, b: u32, what: str) -> u32 fails { Error } {
+    let n = a.to_u64() * b.to_u64()
+    if n > 0xFFFF_FFFF { fail too_many(what) }
+    n.to_u32()
+}
+
+priv fn put_zero_memory(mut w: Writer, c: Ctx, index: u64, local_index: str) fails { Error } {
+    let e = c.m.entry_points[index]
+    let size = e.workgroup_size
+    let workgroup = product(product(size.x, size.y, "invocation")?, size.z, "invocation")?
+    let z = Zeroing { local_index: local_index.clone(), workgroup }
+    for i in 0..c.m.globals.len() {
+        let v = c.m.globals[i]
+        if c.info.global_uses[i] == 0 || !(v.space is .WorkGroup || v.space is .TaskPayload && e.stage is .Task) { continue }
+        put_zero(mut w, mut z, c, .Stored(v.ty), c.names.globals[i], false)?
+    }
+    put(mut w, "    GroupMemoryBarrierWithGroupSync();\n")
+}
+
+/// Clears `access`, of type `ty`. `in_member` is for elements of an array that is a member of a struct.
+priv fn put_zero(mut w: Writer, mut z: Zeroing, c: Ctx, ty: bnaga.Resolution, access: str, in_member: bool) fails { Error } {
+    let kind = c.m.types.resolve(ty)
+    if kind is .Array { base, size, .. } {
+        let .Some(count) = array_length(c, size)? else { fail unsupported("An array of any length outside of a buffer") }
+        let index = w.namer.call("zero_index")
+        let element = "$access[$index]"
+        z.dimensions.push(Dimension { index, count })
+        put_zero(mut w, mut z, c, .Stored(base), element, in_member)?
+        return z.dimensions.truncate(z.dimensions.len() - 1)
+    }
+    if kind is .Struct { members, .. } {
+        for i in 0..members.len {
+            let x = c.m.types.member(members, i)
+            let field = "$access.${c.names.member(members, i)}"
+            let member = c.m.types.inner(x.ty)
+            if splits(c, x) && member is .Matrix { columns, rows, scalar } {
+                for k in 0..columns.count() { put_zero(mut w, mut z, c, .Value(.Vector { size: rows, scalar }), "${field}_$k", false)? }
+            } else {
+                put_zero(mut w, mut z, c, .Stored(x.ty), field, member is .Array { .. })?
+            }
+        }
+        return
+    }
+    if z.dimensions.is_empty() {
+        fill(mut w, "    if (@ == 0) {\n", [z.local_index])
+    } else {
+        let count: u32 = 1
+        for d in z.dimensions { count = product(count, d.count, "array element")? }
+        let index = w.namer.call("zero_flat_index")
+        let total = "$count"
+        fill(mut w, "    [loop]\n    for (uint @ = #; @ < `u; @ += ", [index, z.local_index, total])
+        number(mut w, z.workgroup)
+        put(mut w, "u) {\n")
+        let stride = count
+        for i in 0..z.dimensions.len() {
+            let d = z.dimensions[i]
+            stride /= d.count
+            fill(mut w, "        uint @ = ", [d.index])
+            let step = "$stride"
+            let length = "${d.count}"
+            let text = if i == 0 { if stride == 1 { "@" } else { "@ / #u" } } else if stride == 1 { "@ % `u" } else { "(@ / #u) % `u" }
+            fill(mut w, text, [index, step, length])
+            put(mut w, ";\n")
+        }
+    }
+    fill(mut w, "        @ = (", [access])
+    if in_member && kind is .Matrix { rows: .Bi, .. } && ty is .Stored(id) { put_host_type(mut w, c, id)? } else { put_inner(mut w, c, kind)? }
+    put(mut w, ")0;\n    }\n")
+}

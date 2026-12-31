@@ -1,0 +1,208 @@
+/// Why a stage of a pipeline is wrong, in wgpu's words.
+///
+/// `text` is the message of the error itself and `source` that of the error underneath, which wgpu prints on a line of
+/// its own.
+namespace bgpu_core
+
+@derive(Copy, Eq, Show) pub enum BindingTypeName { Buffer, Texture, Sampler, AccelerationStructure, ExternalTexture }
+
+@derive(Copy, Eq) pub enum BindingError {
+    Missing,
+    Invisible,
+    WrongType { binding: BindingTypeName, shader: BindingTypeName },
+    WrongAddressSpace { binding: bnaga.AddressSpace, shader: bnaga.AddressSpace },
+    WrongBufferAddressSpace { space: bnaga.AddressSpace },
+    WrongBufferSize { buffer_size: u64, min_binding_size: u64 },
+    WrongTextureViewDimension { dim: bnaga.ImageDimension, is_array: bool, binding: bgpu_types.BindingType },
+    WrongTextureClass { binding: bnaga.ImageClass, shader: bnaga.ImageClass },
+    WrongSamplerComparison,
+    InconsistentlyDerivedType,
+    BadStorageFormat(bgpu_types.TextureFormat),
+}
+
+@cold
+pub fn BindingError.text(e: BindingError) -> str {
+    match e {
+        .Missing => "Binding is missing from the pipeline layout",
+        .Invisible => "Visibility flags don't include the shader stage",
+        .WrongType { binding, shader } => "Type on the shader side (${bnaga.rust_debug("$shader")}) does not match the pipeline binding (${bnaga.rust_debug("$binding")})",
+        .WrongAddressSpace { binding, shader } => "Storage class ${bnaga.rust_debug("$binding")} doesn't match the shader ${bnaga.rust_debug("$shader")}",
+        .WrongBufferAddressSpace { space } => "Address space ${bnaga.rust_debug("$space")} is not a valid Buffer address space",
+        .WrongBufferSize { buffer_size, min_binding_size } => {
+            "Buffer structure size $buffer_size, added to one element of an unbound array, if it's the last field, ended up greater than the given `min_binding_size`, which is $min_binding_size"
+        }
+        .WrongTextureViewDimension { dim, is_array, binding } => {
+            "View dimension ${bnaga.rust_debug("$dim")} (is array: $is_array) doesn't match the binding ${binding_type_debug(binding)}"
+        }
+        .WrongTextureClass { binding, shader } => "Texture class ${bnaga.rust_debug("$binding")} doesn't match the shader ${bnaga.rust_debug("$shader")}",
+        .WrongSamplerComparison => "Comparison flag doesn't match the shader",
+        .InconsistentlyDerivedType => "Derived bind group layout type is not consistent between stages",
+        .BadStorageFormat(f) => "Texture format ${format_debug(f)} is not supported for storage use",
+    }
+}
+
+@derive(Copy, Eq) pub enum FilteringError { Integer, Float }
+
+@cold
+pub fn FilteringError.text(e: FilteringError) -> str {
+    match e {
+        .Integer => "Integer textures can't be sampled with a filtering sampler",
+        .Float => "Non-filterable float textures can't be sampled with a filtering sampler",
+    }
+}
+
+@derive(Copy, Eq) pub enum InputError {
+    Missing,
+    WrongType(NumericType),
+    InterpolationMismatch(Option<bnaga.Interpolation>),
+    SamplingMismatch(Option<bnaga.Sampling>),
+    WrongPerPrimitive { pipeline_input: bool, shader: bool },
+}
+
+@cold
+pub fn InputError.text(e: InputError) -> str {
+    match e {
+        .Missing => "Input is not provided by the earlier stage in the pipeline",
+        .WrongType(t) => "Input type is not compatible with the provided ${t.text()}",
+        .InterpolationMismatch(i) => "Input interpolation doesn't match provided ${bnaga.rust_debug("$i")}",
+        .SamplingMismatch(s) => "Input sampling doesn't match provided ${bnaga.rust_debug("$s")}",
+        .WrongPerPrimitive { pipeline_input, shader } => "Pipeline input has per_primitive=$pipeline_input, but shader expects per_primitive=$shader",
+    }
+}
+
+/// A workgroup size against the limits of its stage, which the last two fields name.
+@derive(Copy, Eq) pub enum InvalidWorkgroupSizeError {
+    LimitExceeded { dimensions: [u32; 3], per_dimension_limits: [u32; 3], total: u32, total_limit: u32, check: WorkgroupLimits },
+    Zero { dimensions: [u32; 3] },
+}
+
+/// Which limits a workgroup size, or the size of a dispatch, was checked against.
+@derive(Copy, Eq) pub enum WorkgroupLimits { Compute, Task, Mesh, TaskDraw, MeshDraw }
+
+/// The names of the limit of each dimension and of the total.
+priv fn WorkgroupLimits.names(w: WorkgroupLimits) -> (str, str) {
+    match w {
+        .Compute => ("max_compute_workgroup_size_*", "max_compute_invocations_per_workgroup"),
+        .Task => ("max_task_invocations_per_dimension", "max_task_invocations_per_workgroup"),
+        .Mesh => ("max_mesh_invocations_per_dimension", "max_mesh_invocations_per_workgroup"),
+        // wgpu names no limit that exists.
+        .TaskDraw | .MeshDraw => ("max_task_mesh_workgroups_per_dimension", "max_task_mesh_workgroup_total_count"),
+    }
+}
+
+@cold
+pub fn InvalidWorkgroupSizeError.text(e: InvalidWorkgroupSizeError) -> str {
+    match e {
+        .LimitExceeded { dimensions, per_dimension_limits, total, total_limit, check } => {
+            let (each, all) = check.names()
+            "Workgroup size ${triple(dimensions)} ($total total invocations) must be less or equal to the per-dimension limit `Limits::$each` of ${triple(per_dimension_limits)} and the total invocation limit `Limits::$all` of $total_limit"
+        }
+        .Zero { dimensions } => "Workgroup sizes ${triple(dimensions)} must be positive",
+    }
+}
+
+@cold priv fn triple(v: [u32; 3]) -> str { "[${v[0]}, ${v[1]}, ${v[2]}]" }
+
+@derive(Eq) pub enum StageError {
+    NoEntryPointWithName(str),
+    NoEntryPointWithNameForStage { name: str, stage: bnaga.ShaderStage },
+    NoEntryPoints,
+    NoEntryPointForStage(bnaga.ShaderStage),
+    AmbiguousEntryPoint,
+    AmbiguousEntryPointForStage(bnaga.ShaderStage),
+    WorkgroupStorageSizeLimitExceeded { used: u64, limit: u32 },
+    InvalidWorkgroupSize(InvalidWorkgroupSizeError),
+    Binding { bind: bnaga.ResourceBinding, error: BindingError },
+    Filtering { texture: bnaga.ResourceBinding, sampler: bnaga.ResourceBinding, error: FilteringError },
+    Input { location: u32, var: InterfaceVar, error: InputError },
+    VertexOutputLocationTooLarge { location: u32, var: InterfaceVar, limit: u32, deductions: Vec<InterStageDeduction> },
+    TooManyUserDefinedVertexOutputs { num_found: u32, limit: u32, deductions: Vec<InterStageDeduction> },
+    FragmentInputLocationTooLarge { location: u32, var: InterfaceVar, limit: u32, deductions: Vec<InterStageDeduction> },
+    TooManyUserDefinedFragmentInputs { num_found: u32, limit: u32, deductions: Vec<InterStageDeduction> },
+    ColorAttachmentLocationTooLarge { location: u32, var: InterfaceVar, limit: u32 },
+    TooManyMeshVertices { limit: u32, value: u32 },
+    TooManyMeshPrimitives { limit: u32, value: u32 },
+    TaskPayloadTooLarge { limit: u32, value: u32 },
+    TaskPayloadMustMatch { input: Option<u32>, shader: Option<u32> },
+    InvalidPrimitiveIndex,
+    MissingPrimitiveIndex,
+    DrawIdError,
+    InvalidDualSourceBlending,
+    MissingFragDepthAttachment,
+    PerVertexNotTriangles,
+    MeshTopologyMismatch,
+    LayoutImmediateSize { layout: u32, required: u32 },
+    RayTracingPayloadMismatch,
+}
+
+@cold priv fn stage_debug(s: bnaga.ShaderStage) -> str { bnaga.rust_debug("$s") }
+
+@cold
+pub fn StageError.text(e: StageError) -> str {
+    match e {
+        .NoEntryPointWithName(name) => "Unable to find entry point ${string_debug(name)}",
+        .NoEntryPointWithNameForStage { name, stage } => "Unable to find entry point `$name` for stage `${stage_debug(stage)}`",
+        .NoEntryPoints => "Unable to select an entry point: no entry points found in the provided shader module",
+        .NoEntryPointForStage(stage) => "No entry point found for stage `${stage_debug(stage)}`",
+        .AmbiguousEntryPoint => "Unable to select an entry point: multiple entry points were found in the provided shader module, but no entry point was specified",
+        .AmbiguousEntryPointForStage(stage) => "More than one entry point present in module for stage `${stage_debug(stage)}`, entry point name must be provided",
+        .WorkgroupStorageSizeLimitExceeded { used, limit } => "Workgroup storage size $used must be less than or equal to `Limits::max_compute_workgroup_storage_size` ($limit)",
+        .InvalidWorkgroupSize(why) => why.text(),
+        .Binding { bind, .. } => "Shader global ${bnaga.rust_debug("$bind")} is not available in the pipeline layout",
+        .Filtering { texture, sampler, .. } => "Unable to filter the texture (${bnaga.rust_debug("$texture")}) by the sampler (${bnaga.rust_debug("$sampler")})",
+        .Input { location, var, .. } => "Location[$location] ${var.text()} is not provided by the previous stage outputs",
+        .VertexOutputLocationTooLarge { location, var, limit, deductions } => {
+            "vertex shader output location Location[$location] (${var.text()}) exceeds the `max_inter_stage_shader_variables` limit (${limit.saturating_sub(1)}, 0-based)${deductions_text(deductions, true)}"
+        }
+        .TooManyUserDefinedVertexOutputs { num_found, limit, deductions } => {
+            "found $num_found user-defined vertex shader output variables, which exceeds the `max_inter_stage_shader_variables` limit ($limit)${deductions_text(deductions, false)}"
+        }
+        .FragmentInputLocationTooLarge { location, var, limit, deductions } => {
+            "fragment shader input location Location[$location] (${var.text()}) exceeds the `max_inter_stage_shader_variables` limit (${limit.saturating_sub(1)}, 0-based)${deductions_text(deductions, false)}"
+        }
+        .TooManyUserDefinedFragmentInputs { num_found, limit, deductions } => {
+            "found $num_found user-defined fragment shader input variables, which exceeds the `max_inter_stage_shader_variables` limit ($limit)${deductions_text(deductions, false)}"
+        }
+        .ColorAttachmentLocationTooLarge { location, var, limit } => "Location[$location] ${var.text()}'s index exceeds the `max_color_attachments` limit ($limit)",
+        .TooManyMeshVertices { limit, value } => "Mesh shaders are limited to $limit output vertices by `Limits::max_mesh_output_vertices`, but the shader has a maximum number of $value",
+        .TooManyMeshPrimitives { limit, value } => "Mesh shaders are limited to $limit output primitives by `Limits::max_mesh_output_primitives`, but the shader has a maximum number of $value",
+        .TaskPayloadTooLarge { limit, value } => "Mesh or task shaders are limited to $limit bytes of task payload by `Limits::max_task_payload_size`, but the shader has a task payload of size $value",
+        .TaskPayloadMustMatch { input, shader } => {
+            "Mesh shader's task payload has size (${bnaga.rust_debug("$shader")}), which doesn't match the payload declared in the task stage (${bnaga.rust_debug("$input")})"
+        }
+        .InvalidPrimitiveIndex => "Primitive index can only be used in a fragment shader if the preceding shader was a vertex shader or a mesh shader that writes to primitive index.",
+        .MissingPrimitiveIndex => "If a mesh shader writes to primitive index, it must be read by the fragment shader.",
+        .DrawIdError => "DrawId cannot be used in a mesh shader in a pipeline with a task shader",
+        .InvalidDualSourceBlending => "Pipeline uses dual-source blending, but the shader does not support it",
+        .MissingFragDepthAttachment => "Fragment shader writes depth, but pipeline does not have a depth attachment",
+        .PerVertexNotTriangles => "Per vertex fragment inputs can only be used in triangle primitive pipelines",
+        .MeshTopologyMismatch => "Mesh shader pipelines must have primitive topology of TriangleList, LineList or PointList, and this must match with what the mesh shader declares.",
+        .LayoutImmediateSize { layout, required } => "Pipeline layout immediate size ($layout) must be >= the required immediate size ($required) of the shader entry point",
+        .RayTracingPayloadMismatch => "Ray tracing payloads do not match.",
+    }
+}
+
+@cold
+pub fn StageError.source(e: StageError) -> Option<str> {
+    match e {
+        .Binding { error, .. } => .Some(error.text()),
+        .Filtering { error, .. } => .Some(error.text()),
+        .Input { error, .. } => .Some(error.text()),
+        _ => .None,
+    }
+}
+
+pub fn StageError.webgpu_error_type(_: StageError) -> bgpu_types.ErrorType { .Validation }
+
+/// A string as Rust's `Debug` shows it, where all it holds is letters, digits and signs.
+@cold
+priv fn string_debug(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let c: view str = s[i..i + 1]
+        if c == "\"" || c == "\\" { out.push("\\") }
+        out.push(c)
+    }
+    out.push("\"")
+    out
+}

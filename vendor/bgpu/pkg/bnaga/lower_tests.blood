@@ -1,0 +1,90 @@
+/// Lowering. `tools/parity.sh` compares whole shaders with naga; these pin down one rule each.
+namespace bnaga
+
+priv fn lowered(src: str) -> Module fails { bnaga.wgsl.Error } { lower_all(bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?)? }
+
+/// The value of `const x = $e;`, after folding.
+priv fn folded(e: str) -> Expr fails { bnaga.wgsl.Error } {
+    let m = lowered("const x = $e;")?
+    m.global_exprs.get(m.constants[0].init)
+}
+
+/// Why `src` is refused.
+priv fn refusal_of(src: str) -> str {
+    try {
+        let _ = lowered(src)?
+        "accepted"
+    } catch { e => e.message }
+}
+
+test "constant expressions fold to a literal" {
+    assert folded("1 + 2 * 3")? == Expr.Literal(.AbstractInt(7))
+    assert folded("7 / 2.0")? == Expr.Literal(.AbstractFloat(3.5))
+    assert folded("vec3(1, 2, 3).y + 1u")? == Expr.Literal(.U32(3))
+    assert folded("select(1i, 2i, 3 < 4)")? == Expr.Literal(.I32(2))
+    assert folded("clamp(12f, 0, 4)")? == Expr.Literal(.F32(4.0))
+    assert folded("f32(-7i % 3)")? == Expr.Literal(.F32(-1.0))
+}
+
+test "concrete integers wrap, and abstract ones must not overflow" {
+    assert folded("2147483647i + 1i")? == Expr.Literal(.I32(-2147483648))
+    assert refusal_of("const x = 9223372036854775807 + 1;") == "addition operation overflowed"
+    assert refusal_of("const x = 1 / 0;") == "Division by zero"
+    assert refusal_of("const x = 1u << 32u;") == "RHS of shift operation is greater than or equal to 32"
+}
+
+test "an abstract value takes the type its context asks for" {
+    let m = lowered("override a: u32 = 1; var<private> b: vec2<f32> = vec2(1, 2);")?
+    assert m.types.inner(m.overrides[0].ty) == TypeInner.Scalar(U32)
+    let .Some(init) = m.overrides[0].init else { return assert false }
+    assert m.global_exprs.get(init) == Expr.Literal(.U32(1))
+    assert m.types.inner(m.globals[0].ty) == TypeInner.Vector { size: .Bi, scalar: F32 }
+    assert refusal_of("var<private> a: i32 = 1.5;") == "the type of `a` is expected to be `i32`, but got `{AbstractFloat}`"
+}
+
+test "struct members are laid out by alignment, unless told otherwise" {
+    let m = lowered("struct S { a: f32, b: vec3<f32>, @size(32) c: f32, @align(64) d: u32 }")?
+    for i in 0..m.types.items.len() {
+        let .Struct { members, span } = m.types.inner(TypeId { ix: i.to_u32() }) else { continue }
+        assert [m.types.member(members, k).offset for k in 0..members.len] == [0, 16, 28, 64]
+        assert span == 128
+    }
+    assert refusal_of("struct S { @align(3) a: f32 }") == "struct member alignment must be a power of 2"
+}
+
+test "module-scope names may be used before their declaration, but not in a cycle" {
+    let m = lowered("const a = b + 1; const b = c * 2; const c = 4;")?
+    assert m.constants.len() == 3
+    assert refusal_of("const a = b; const b = a;") == "declaration of `a` is cyclic"
+}
+
+test "a long chain of declarations takes no stack" {
+    let consts = ""
+    for i in 0..60000u64 { consts.push("const a$i = a${i + 1};\n") }
+    assert refusal_of("${consts}const a60000 = 1;") == "accepted"
+    assert refusal_of("${consts}const a60000 = a59999;").ends_with("is cyclic")
+}
+
+test "compaction drops what only constants needed" {
+    let m = lower(bnaga.wgsl.parse("const a = 2; var<private> x: array<f32, a * 3>; fn f() { let y = 1 + 2; }", bnaga.wgsl.Options {})?)?
+    assert m.constants.len() == 0
+    // `f32` and the array.
+    assert m.types.items.len() == 2
+    assert m.functions[0].exprs.items.len() == 1
+}
+
+test "every path through a function ends in a return" {
+    let m = lowered("fn f(a: bool) { if a { return; } }")?
+    let b = m.functions[0].body
+    // The `if`, whose empty branch gains a `return`.
+    assert b.root.len == 1
+    let .If { accept, reject, .. } = b.stmts[b.lists[b.root.start.to_u64()].to_u64()] else { return assert false }
+    assert accept.len == 1 && reject.len == 1
+}
+
+test "a builtin's error lists what it accepts" {
+    assert refusal_of("const x = dot(1, 2);") == "wrong type passed as argument #1 to `dot`"
+    assert refusal_of("const x = max(1i, 2u);") == "inconsistent type passed as argument #2 to `max`"
+    assert refusal_of("const x = sin();") == "wrong number of arguments: expected 1, found 0"
+    assert refusal_of("const x = nope(1);") == "no definition in scope for identifier: `nope`"
+}

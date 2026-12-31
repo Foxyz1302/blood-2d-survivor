@@ -1,0 +1,121 @@
+/// What the numbers in a handle say, and the blocks in C's heap that some handles are the address of.
+namespace bgpu_hal.gles
+
+// ---------------------------------------------------------------- textures and views
+
+const KIND_TEXTURE: u32 = 0
+const KIND_RENDERBUFFER: u32 = 1
+/// The framebuffer that comes with the context.
+const KIND_DEFAULT: u32 = 2
+/// A framebuffer of the caller's.
+const KIND_FRAMEBUFFER: u32 = 3
+
+/// A texture's `raw`. How many layers it has is in its `id`.
+@derive(Copy, Eq) struct TextureBits {
+    name: u32 = 0
+    /// Where it is bound, if it is a texture.
+    target: u32 = 0
+    kind: u32 = 0
+    is_borrowed: bool = false
+    mip_levels: u32 = 0
+}
+
+fn TextureBits.pack(t: TextureBits) -> u64 {
+    let borrowed = if t.is_borrowed { 1u64 << 50 } else { 0 }
+    t.name.to_u64() | (t.target.to_u64() << 32) | (t.kind.to_u64() << 48) | borrowed | (t.mip_levels.to_u64() << 56)
+}
+
+@inline fn TextureBits.of(raw: u64) -> TextureBits {
+    TextureBits { name: raw.to_u32(), target: ((raw >> 32) & 0xFFFF).to_u32(), kind: ((raw >> 48) & 3).to_u32(), is_borrowed: raw & (1 << 50) != 0, mip_levels: (raw >> 56).to_u32() }
+}
+
+/// The name and the target of what must be a texture.
+@inline fn native(t: bgpu_hal.Texture) -> TextureBits {
+    let b = TextureBits.of(t.raw)
+    // OpenGL copies to and from textures, and no other thing.
+    assert b.kind == KIND_TEXTURE
+    b
+}
+
+/// What a view is of: its texture's `raw`, and the parts it shows.
+@derive(Copy) struct ViewParts {
+    texture: TextureBits
+    /// `FormatAspects` bits.
+    aspects: u8
+    first_mip: u32
+    end_mip: u32
+    first_layer: u32
+    end_layer: u32
+}
+
+fn ViewParts.of(v: bgpu_hal.TextureView) -> ViewParts {
+    ViewParts {
+        texture: TextureBits.of(v.raw), aspects: v.raw_format.to_u8(), first_mip: v.base_mip_level, end_mip: (v.id >> 32).to_u32(),
+        first_layer: v.texture_id.to_u32(), end_layer: (v.texture_id >> 32).to_u32(),
+    }
+}
+
+fn Device.create_texture_view(_d: Device, texture: bgpu_hal.Texture, desc: bgpu_hal.TextureViewDescriptor) -> bgpu_hal.TextureView {
+    let levels = TextureBits.of(texture.raw).mip_levels
+    let layers = texture.id.to_u32()
+    let r = desc.range
+    let end_mip = if r.mip_level_count is .Some(n) { r.base_mip_level + n } else { levels }
+    let end_layer = if r.array_layer_count is .Some(n) { r.base_array_layer + n } else { layers }
+    bgpu_hal.TextureView {
+        raw: texture.raw, id: end_mip.to_u64() << 32, texture_id: r.base_array_layer.to_u64() | (end_layer.to_u64() << 32), format: texture.format,
+        raw_format: bgpu_hal.FormatAspects.new(texture.format, r.aspect).to_i32(), base_mip_level: r.base_mip_level, layers: end_layer - r.base_array_layer,
+        dimension: desc.dimension,
+    }
+}
+
+// ---------------------------------------------------------------- buffers
+
+/// A buffer's `raw` is its name with these beside it, or the address of its bytes if it has none and `BUFFER_EMULATED`.
+const BUFFER_EMULATED: u64 = 1 << 63
+/// It was made to be an index buffer, which some contexts want nothing else of.
+const BUFFER_IS_INDEX: u64 = 1 << 62
+/// The name is the caller's.
+const BUFFER_BORROWED: u64 = 1 << 61
+priv const ADDRESS_MASK: u64 = (1 << 61) - 1
+
+/// The flags of `glMapBufferRange` for it.
+@inline fn map_flags(b: bgpu_hal.Buffer) -> u32 { ((b.raw >> 32) & 0xFFFF).to_u32() }
+@inline fn is_emulated(raw: u64) -> bool { raw & BUFFER_EMULATED != 0 }
+/// The bytes of a buffer that is only in the CPU's memory.
+@inline fn emulated_bytes(raw: u64) -> bgpu_vk.Ptr { bgpu_vk.Ptr { addr: raw & ADDRESS_MASK } }
+/// Its name. A buffer in the CPU's memory cannot be bound.
+@inline fn buffer_name(b: bgpu_hal.Buffer) -> u32 {
+    assert !is_emulated(b.raw)
+    b.raw.to_u32()
+}
+/// Where the buffer is bound to be made or mapped.
+@inline fn buffer_target(raw: u64) -> u32 { if raw & BUFFER_IS_INDEX != 0 { bgpu_gl.ELEMENT_ARRAY_BUFFER } else { bgpu_gl.ARRAY_BUFFER } }
+
+// ---------------------------------------------------------------- blocks
+
+/// Words in C's heap, after how many there are.
+fn keep_words(words: Vec<u32>) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = bgpu_vk.Ptr.alloc_zeroed(words.len() * 4 + 4)
+    if p.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    p.upload_u32([words.len().to_u32()])
+    p.add(4).upload_u32(words)
+    p.addr
+}
+
+fn free_words(raw: u64) needs { bgpu_hal.Gpu } { if raw != 0 { bgpu_vk.Ptr { addr: raw }.free_heap() } }
+
+/// One of the words.
+@inline fn word_at(raw: u64, i: u64) -> u32 needs { bgpu_hal.Gpu } {
+    let x = 0u32
+    let _ = System.get_word(mut x, bgpu_vk.Ptr { addr: raw + 4 + i * 4 }, 4)
+    x
+}
+
+/// All of them, in room that is used again.
+@inline fn load_words(raw: u64, mut out: Vec<u32>) needs { bgpu_hal.Gpu } {
+    let n = 0u32
+    let _ = System.get_word(mut n, bgpu_vk.Ptr { addr: raw }, 4)
+    let count = n.to_u64()
+    if out.len() < count { out.append_copy(Vec.filled(count - out.len(), 0u32)) } else { out.truncate(count) }
+    bgpu_vk.Ptr { addr: raw + 4 }.download_u32(mut out)
+}

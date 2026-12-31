@@ -1,0 +1,59 @@
+/// The Metal back end, ported from wgpu-hal's, for macOS 11 and later.
+///
+/// Who owns what. A handle's `raw` is one reference to an object of Metal's, or the address of a record in C's heap that
+/// holds some (`records.blood`). The function of `Device` that makes it counts the reference, and the one that destroys it
+/// gives it up. What a call only lends is in an autorelease pool: whatever makes objects opens one and closes it before it
+/// returns, and retains what it keeps. So a thread needs no pool of its own.
+///
+/// - A device, its queue, its encoders and its surfaces each have a reference to the `MTLDevice`, so they close in any order.
+/// - An encoder has one to the command buffer it records and to the Metal encoder that is open. A command buffer that was
+///   given belongs to the encoder that made it, until `reset_all`.
+/// - Metal's command buffers retain all they use, as in wgpu-hal. Bind groups do not: the caller keeps what is in them.
+namespace bgpu_hal.metal
+
+/// The most command buffers that can exist and not have been submitted. Metal blocks for ever when there are more.
+const MAX_COMMAND_BUFFERS: u64 = 4096
+/// The slots for buffers of one stage.
+const MAX_BUFFERS: u32 = 31
+/// In place of the number of a slot: there is none.
+const NO_SLOT: u32 = 0xFFFF_FFFF
+/// `MTLCounterDontSample`.
+const DONT_SAMPLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What the device, its queue, its encoders and its surfaces all know. Each has a copy, so that recording takes no lock.
+struct Context {
+    objc: bgpu_metal.Objc
+    device: bgpu_metal.MTLDevice = bgpu_metal.MTLDevice {}
+    /// `InstanceFlags` bits.
+    flags: u32 = 0
+    features: bgpu_types.Features = bgpu_types.Features {}
+    caps: Capabilities = Capabilities {}
+    formats: FormatCaps = FormatCaps {}
+    clock: bgpu_metal.Clock
+}
+
+/// A copy with a reference of its own to the device, for `Context.release`.
+fn Context.share(c: Context) -> Context needs { bgpu_hal.Gpu } {
+    let _ = c.objc.retain(c.device.raw)
+    c.clone()
+}
+fn Context.release(c: Context) needs { bgpu_hal.Gpu } { c.objc.release(c.device.raw) }
+
+/// Gives an object the name debuggers show, with whatever message it takes one by.
+@inline fn Context.with_label(c: Context, label: Option<view str>, set: |bgpu_metal.NSString| -> ()) needs { bgpu_hal.Gpu } {
+    let .Some(text) = label else { return }
+    let s = bgpu_metal.NSString.of(c.objc, text)
+    set(s)
+    c.objc.release(s.raw)
+}
+
+/// Does `f` with a pool open for what it makes and does not keep.
+@inline fn Context.pooled<T>(c: Context, f: || -> T) -> T needs { bgpu_hal.Gpu } {
+    let pool = c.objc.open_pool()
+    let result = f()
+    c.objc.close_pool(move pool)
+    result
+}
+
+@inline fn has(f: bgpu_types.Features, wanted: bgpu_types.Features) -> bool { bgpu_hal.vulkan.has(f, wanted) }
+@inline fn vk_ptr(p: bgpu_metal.Ptr) -> bgpu_vk.Ptr { bgpu_vk.Ptr { addr: p.addr } }

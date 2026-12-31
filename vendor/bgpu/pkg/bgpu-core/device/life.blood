@@ -1,0 +1,115 @@
+/// What submissions keep alive until the GPU has finished them.
+namespace bgpu_core
+
+/// Resources of the hal that nothing but a submission uses any more.
+enum Temp {
+    Staging(bgpu_hal.Buffer),
+    /// A destroyed buffer. The bind groups go with it, since no one can use them.
+    Buffer { raw: bgpu_hal.Buffer, normalization: Option<bgpu_hal.BindGroup>, validation: Option<ValidationGroups>, groups: Vec<WeakRef> },
+    Texture { is_ours: bool, raw: bgpu_hal.Texture, clear_views: Vec<bgpu_hal.TextureView>, views: Vec<WeakRef>, groups: Vec<WeakRef> },
+    QuerySet(bgpu_hal.QuerySet),
+    /// It goes back to the device.
+    Draws(DrawBuffer),
+}
+
+/// An encoder whose command buffers were submitted, and what they use.
+struct Run {
+    encoder: u32
+    list: Vec<bgpu_hal.CommandBuffer>
+    temps: Vec<Temp> = []
+    held: Vec<Held>
+}
+
+struct Submission {
+    index: u64
+    runs: Vec<Run>
+    /// Buffers to map when it is done. They are held.
+    mapped: Vec<u32> = []
+    /// Bottom level structures whose compacted size to read then. They are held.
+    compacted: Vec<CompactRequest> = []
+}
+
+/// `number` is the one in [[Compaction]]`.Waiting`.
+@derive(Copy) struct CompactRequest { blas: u32, number: u64 }
+
+struct Life {
+    /// The submissions that may not have finished, by increasing number.
+    active: Vec<Submission> = []
+    /// Buffers to map at the next poll. They are held.
+    ready_to_map: Vec<u32> = []
+    ready_to_compact: Vec<CompactRequest> = []
+}
+
+/// Where submission `index` is, if it may not have finished.
+fn Life.find(l: Life, index: u64) -> Option<u64> {
+    let n = l.active.len()
+    while n > 0 {
+        n -= 1
+        if l.active[n].index == index { return .Some(n) }
+        if l.active[n].index < index { break }
+    }
+    .None
+}
+
+/// Lets go of what the submissions up to `done` used.
+fn retire_submissions(mut s: State, mut g: Gear, done: u64) needs { bgpu_hal.Gpu } {
+    if s.life.active.is_empty() || s.life.active[0].index > done { return }
+    let rest: Vec<Submission> = []
+    let all = std.mem.take(mut s.life.active)
+    for x in move all {
+        if x.index > done {
+            rest.push(move x)
+            continue
+        }
+        let Submission { runs, mapped, compacted, .. } = move x
+        s.life.ready_to_map.append_copy(mapped)
+        s.life.ready_to_compact.append_copy(compacted)
+        for r in move runs { r.retire(mut s, mut g) }
+    }
+    s.life.active = move rest
+}
+
+/// Takes the encoder back, and lets go of everything the commands needed.
+fn Run.retire(move r: Run, mut s: State, mut g: Gear) needs { bgpu_hal.Gpu } {
+    let Run { encoder, list, temps, held } = move r
+    g.encoders[encoder.to_u64()].reset_all(list)
+    s.idle_encoders.push(encoder)
+    release_held(mut s, mut g, move held)
+    for t in move temps { t.destroy(mut s, mut g) }
+}
+
+/// The same for commands that will never run.
+fn Run.abandon(move r: Run, mut s: State, mut g: Gear) needs { bgpu_hal.Gpu } { r.retire(mut s, mut g) }
+
+/// Destroys something once submission `last_use` is done, which may be now.
+fn State.destroy_after(mut s: State, mut g: Gear, last_use: u64, move t: Temp) needs { bgpu_hal.Gpu } {
+    let .Some(n) = s.life.find(last_use) else {
+        t.destroy(mut s, mut g)
+        return
+    }
+    let last = s.life.active[n].runs.len() - 1
+    s.life.active[n].runs[last].temps.push(move t)
+}
+
+fn Temp.destroy(move t: Temp, mut s: State, mut g: Gear) needs { bgpu_hal.Gpu } {
+    match move t {
+        .Staging(b) => g.hal.destroy_buffer(b),
+        .Buffer { raw, normalization, validation, groups } => {
+            for w in groups { destroy_raw_group(mut s, g, w) }
+            if normalization is .Some(b) { g.hal.destroy_bind_group(b) }
+            if validation is .Some(v) {
+                g.hal.destroy_bind_group(v.dispatch)
+                g.hal.destroy_bind_group(v.draw)
+            }
+            g.hal.destroy_buffer(raw)
+        }
+        .Texture { is_ours, raw, clear_views, views, groups } => {
+            for w in groups { destroy_raw_group(mut s, g, w) }
+            for w in views { destroy_raw_view(mut s, g, w) }
+            for v in clear_views { g.hal.destroy_texture_view(v) }
+            if is_ours { g.hal.destroy_texture(raw) }
+        }
+        .QuerySet(q) => g.hal.destroy_query_set(q),
+        .Draws(b) => s.keep_draw_buffer(b),
+    }
+}

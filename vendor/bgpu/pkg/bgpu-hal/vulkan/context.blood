@@ -1,0 +1,99 @@
+/// What the device, its queue, its encoders and its surfaces all use.
+namespace bgpu_hal.vulkan
+
+/// The device's functions and what is known about it. Each owner has a copy, so that recording a command takes no lock
+/// and follows no reference.
+struct Context {
+    raw: bgpu_vk.Device = bgpu_vk.Device {}
+    /// Tables of extensions. One that is not enabled has only zeros.
+    debug_utils: bgpu_vk.ExtDebugUtilsDevice = bgpu_vk.ExtDebugUtilsDevice {}
+    indirect_count: bgpu_vk.KhrDrawIndirectCountDevice = bgpu_vk.KhrDrawIndirectCountDevice {}
+    timeline_semaphore: bgpu_vk.KhrTimelineSemaphoreDevice = bgpu_vk.KhrTimelineSemaphoreDevice {}
+    acceleration_structure: bgpu_vk.KhrAccelerationStructureDevice = bgpu_vk.KhrAccelerationStructureDevice {}
+    buffer_device_address: bgpu_vk.KhrBufferDeviceAddressDevice = bgpu_vk.KhrBufferDeviceAddressDevice {}
+    ray_tracing_pipeline: bgpu_vk.KhrRayTracingPipelineDevice = bgpu_vk.KhrRayTracingPipelineDevice {}
+    mesh_shader: bgpu_vk.ExtMeshShaderDevice = bgpu_vk.ExtMeshShaderDevice {}
+    private_caps: PrivateCapabilities = PrivateCapabilities {}
+    workarounds: Workarounds = Workarounds {}
+    features: bgpu_types.Features = bgpu_types.Features {}
+    queue_flags: bgpu_vk.QueueFlags = bgpu_vk.QueueFlags {}
+    /// The stages of the queue that run shaders.
+    shaders: bgpu_vk.PipelineStageFlags = bgpu_vk.PipelineStageFlags {}
+    family_index: u32 = 0
+    queue_index: u32 = 0
+    /// Someone else made the device and will destroy it.
+    is_borrowed: bool = false
+    /// `InstanceFlags` bits.
+    flags: u32 = 0
+    vendor_id: u32 = 0
+    timestamp_period: f32 = 0.0
+    empty_descriptor_set_layout: bgpu_vk.DescriptorSetLayout = bgpu_vk.DescriptorSetLayout {}
+}
+
+@inline fn Context.has_debug_utils(c: Context) -> bool { c.debug_utils.set_debug_utils_object_name_fp != 0 }
+
+/// What the owners share. The last one to give its part back destroys the device, so they close in any order.
+struct Refs {
+    render_passes: std.sync.Shared<std.sync.Mutex<Map<RenderPassKey, bgpu_vk.RenderPass>>>
+    sync: std.sync.Shared<std.sync.Mutex<Sync>>
+}
+
+/// What submissions wait for and signal, and the Direct3D 12 that surfaces present through, once one does.
+struct Sync { pools: bgpu_hal.Slab<FencePool>, surfaces: bgpu_hal.Slab<SurfaceSync>, interop: Option<bgpu_hal.dxgi.Interop> = .None }
+
+fn Refs.new() -> Refs {
+    let render_passes: Map<RenderPassKey, bgpu_vk.RenderPass> = Map.new()
+    Refs {
+        render_passes: std.sync.Shared.new_mutex(move render_passes),
+        sync: std.sync.Shared.new_mutex(Sync { pools: bgpu_hal.Slab.new<FencePool>(), surfaces: bgpu_hal.Slab.new<SurfaceSync>() }),
+    }
+}
+
+fn Refs.share(r: Refs) -> Refs { Refs { render_passes: r.render_passes.share(), sync: r.sync.share() } }
+
+/// Gives back a part, and the device if it was the last.
+fn Refs.release(move r: Refs, c: Context) needs { bgpu_hal.Gpu } {
+    let Refs { render_passes, sync } = move r
+    std.sync.Shared.release_mutex_with(move sync, |move s: Sync| { if s.interop is .Some(i) { i.release() } })
+    std.sync.Shared.release_mutex_with(move render_passes, |move passes: Map<RenderPassKey, bgpu_vk.RenderPass>| {
+        let keys = passes.keys_view()
+        for i in 0..keys.len() { if passes.lookup(keys[i]) is .Some(pass) { c.raw.destroy_render_pass(pass) } }
+        c.raw.destroy_descriptor_set_layout(c.empty_descriptor_set_layout)
+        if !c.is_borrowed { c.raw.destroy_device() }
+    })
+}
+
+/// Gives an object the name that validation messages and debuggers show. Nothing happens without `VK_EXT_debug_utils`.
+fn Context.set_object_name(c: Context, ty: bgpu_vk.ObjectType, handle: u64, name: str) needs { bgpu_hal.Gpu } {
+    if !c.has_debug_utils() { return }
+    let s = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(s)
+    s.push(name)
+    let info = bgpu_vk.DebugUtilsObjectNameInfoEXT { object_type: ty, object_handle: handle, p_object_name: s.at(0) }
+    let _ = try c.debug_utils.set_debug_utils_object_name(info)
+}
+
+@inline fn Context.set_label(c: Context, ty: bgpu_vk.ObjectType, handle: u64, label: Option<view str>) needs { bgpu_hal.Gpu } {
+    if label is .Some(name) { c.set_object_name(ty, handle, name) }
+}
+
+fn Context.new_binary_semaphore(c: Context, name: str) -> bgpu_vk.Semaphore needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let s = try { c.raw.create_semaphore(bgpu_vk.SemaphoreCreateInfo {})? } catch { e => fail oom_error(e) }
+    if c.flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS == 0 { c.set_object_name(bgpu_vk.ObjectType.SEMAPHORE, s.raw, name) }
+    s
+}
+
+fn Context.new_timeline_semaphore(c: Context, name: str) -> bgpu_vk.Semaphore needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let ty = bgpu_vk.SemaphoreTypeCreateInfo { semaphore_type: bgpu_vk.SemaphoreType.TIMELINE }
+    let info = bgpu_vk.SemaphoreCreateInfo { p_next: bgpu_vk.At.semaphore_type_create_info(ty) }
+    let s = try { c.raw.create_semaphore(info)? } catch { e => fail oom_error(e) }
+    c.set_object_name(bgpu_vk.ObjectType.SEMAPHORE, s.raw, name)
+    s
+}
+
+/// The address of a buffer for shaders and builds. Needs `VK_KHR_buffer_device_address`.
+fn Context.address_of(c: Context, buffer: u64) -> u64 needs { bgpu_hal.Gpu } {
+    // Feature `EXPERIMENTAL_RAY_TRACING` not enabled.
+    assert c.buffer_device_address.get_buffer_device_address_fp != 0
+    c.buffer_device_address.get_buffer_device_address(bgpu_vk.BufferDeviceAddressInfo { buffer: bgpu_vk.Buffer { raw: buffer } })
+}

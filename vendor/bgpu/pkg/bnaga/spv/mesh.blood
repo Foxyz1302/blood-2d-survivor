@@ -1,0 +1,338 @@
+/// Mesh and task shaders. What a mesh shader writes to workgroup memory, a function around it copies
+/// to the outputs; a task shader's result, a function around it checks and emits.
+namespace bnaga.spv
+
+@derive(Copy)
+priv struct MeshMember { ty: u32, binding: bnaga.Binding }
+
+/// Vertices or primitives.
+priv struct MeshPart {
+    /// The most there can be, as a constant.
+    limit: u32
+    /// The type of the array in workgroup memory.
+    array: u32
+    members: Vec<MeshMember>
+    /// The output that holds the builtins, or 0.
+    block: u32 = 0
+    /// The outputs with a location, in order.
+    outputs: Vec<u32> = []
+}
+
+priv struct MeshReturn {
+    /// The variable the shader writes.
+    variable: u32
+    members: Vec<MeshMember>
+    index: u32
+    workgroup_size: u32
+    vertices: MeshPart
+    primitives: MeshPart
+    /// The output for indices, or 0.
+    indices: u32 = 0
+}
+
+priv fn is_index_builtin(b: bnaga.Binding) -> bool { b is .BuiltIn(.PointIndex | .LineIndices | .TriangleIndices) }
+
+priv fn mesh_members(w: Writer, m: bnaga.Module, ty: bnaga.TypeId) -> Vec<MeshMember> fails { Error } {
+    let .Struct { members, .. } = m.types.inner(ty) else { fail bad_module("mesh output that is not a struct") }
+    let out: Vec<MeshMember> = []
+    for k in 0..members.len {
+        let f = m.types.member(members, k)
+        let .Some(binding) = f.binding else { fail bad_module("mesh output without a binding") }
+        out.push(MeshMember { ty: stored_type(w, f.ty), binding })
+    }
+    out
+}
+
+priv fn decorate_output(mut w: Writer, id: u32, decoration: u32, operands: [u32]) { put2(mut w.mesh_annotations, OP_DECORATE, [id, decoration], operands) }
+
+/// Which of `members` is builtin `b`.
+priv fn mesh_member(members: Vec<MeshMember>, b: bnaga.BuiltIn) -> u32 fails { Error } {
+    for k in 0..members.len() { if members[k].binding == bnaga.Binding.BuiltIn(b) { return k.to_u32() } }
+    fail bad_module("mesh output struct without a required builtin")
+}
+
+/// Declares an output with one `ty` for each vertex or primitive.
+priv fn mesh_output(mut w: Writer, ty: u32, size: u32) -> u32 {
+    let array = new_id(mut w)
+    put(mut w.declarations, OP_TYPE_ARRAY, [array, ty, size])
+    let pointer = pointer_type(mut w, array, CLASS_OUTPUT)
+    let id = new_id(mut w)
+    declare_variable(mut w, pointer, id, CLASS_OUTPUT, 0)
+    id
+}
+
+/// Declares the block with the builtins of `part`, if it has any. Indices are not in it.
+priv fn mesh_block(mut w: Writer, m: bnaga.Module, mut part: MeshPart, mut face: Interface, name: str, per_primitive: bool) fails { Error } {
+    let any = false
+    for x in part.members { if x.binding is .BuiltIn(_) && !(per_primitive && is_index_builtin(x.binding)) { any = true } }
+    if !any { return }
+    let id = new_id(mut w)
+    let words: Vec<u32> = [id]
+    for x in part.members {
+        if !(x.binding is .BuiltIn(_)) || per_primitive && is_index_builtin(x.binding) { continue }
+        let d = decorations(mut w, m, face.stage, CLASS_OUTPUT, bnaga.TypeId { ix: 0 }, x.binding)?
+        decorate_member_varying(mut w.mesh_annotations, id, words.len().to_u32() - 1, d)
+        words.push(x.ty)
+    }
+    put(mut w.declarations, OP_TYPE_STRUCT, words)
+    decorate_output(mut w, id, DECO_BLOCK, [])
+    part.block = mesh_output(mut w, id, part.limit)
+    if per_primitive { decorate_output(mut w, part.block, DECO_PER_PRIMITIVE_EXT, []) }
+    face.varyings.push(part.block)
+    name_id(mut w, part.block, name)
+}
+
+/// Declares the outputs of a mesh shader. `index` is the variable with `local_invocation_index`.
+priv fn write_mesh_outputs(mut w: Writer, m: bnaga.Module, mut c: Code, mut face: Interface, index: u32) fails { Error } {
+    let .Some(mesh) = face.mesh else { return }
+    let members = mesh_members(w, m, m.globals[mesh.output_variable.ix.to_u64()].ty)?
+    let vertex_array = members[mesh_member(members, .Vertices)?.to_u64()].ty
+    let primitive_array = members[mesh_member(members, .Primitives)?.to_u64()].ty
+    let vertex_members = mesh_members(w, m, mesh.vertex_output_type)?
+    let primitive_members = mesh_members(w, m, mesh.primitive_output_type)?
+    let size = face.workgroup_size
+    let all = index_constant(mut w, size.x.wrapping_mul(size.y).wrapping_mul(size.z))
+    let most_vertices = index_constant(mut w, mesh.max_vertices)
+    let most_primitives = index_constant(mut w, mesh.max_primitives)
+    let vertices = MeshPart { limit: most_vertices, array: vertex_array, members: vertex_members }
+    let primitives = MeshPart { limit: most_primitives, array: primitive_array, members: primitive_members }
+    let indices: u32 = 0
+    mesh_block(mut w, m, mut vertices, mut face, "naga_vertex_builtin_outputs", false)?
+    mesh_block(mut w, m, mut primitives, mut face, "naga_primitive_builtin_outputs", true)?
+    for k in 0..vertices.members.len() {
+        let x = vertices.members[k]
+        let .Location { location, .. } = x.binding else { continue }
+        let v = mesh_output(mut w, x.ty, vertices.limit)
+        decorate_output(mut w, v, DECO_LOCATION, [location])
+        face.varyings.push(v)
+        vertices.outputs.push(v)
+    }
+    for k in 0..primitives.members.len() {
+        let x = primitives.members[k]
+        match x.binding {
+            .Location { location, .. } => {
+                let v = mesh_output(mut w, x.ty, primitives.limit)
+                decorate_output(mut w, v, DECO_LOCATION, [location])
+                decorate_output(mut w, v, DECO_PER_PRIMITIVE_EXT, [])
+                face.varyings.push(v)
+                primitives.outputs.push(v)
+            }
+            .BuiltIn(b) => {
+                let number: u32 = match b {
+                    .PointIndex => BUILTIN_PRIMITIVE_POINT_INDICES_EXT
+                    .LineIndices => BUILTIN_PRIMITIVE_LINE_INDICES_EXT
+                    .TriangleIndices => BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT
+                    _ => continue
+                }
+                let v = mesh_output(mut w, x.ty, primitives.limit)
+                decorate_output(mut w, v, DECO_BUILT_IN, [number])
+                face.varyings.push(v)
+                name_id(mut w, v, "naga_primitive_indices_outputs")
+                indices = v
+            }
+        }
+    }
+    let variable = w.globals[mesh.output_variable.ix.to_u64()].variable
+    c.mesh = .Some(MeshReturn { variable, members, index, workgroup_size: all, vertices, primitives, indices })
+}
+
+/// Begins a function without parameters or result, to go around an entry point.
+priv fn begin_wrapper(mut w: Writer, mut c: Code) -> u32 {
+    let id = new_id(mut w)
+    let none: [u32; 0] = []
+    let ty = function_type(mut w, w.void, none)
+    put(mut c.signature, OP_FUNCTION, [w.void, id, 0, ty])
+    id
+}
+
+/// Writes the entry point around mesh shader `inner`.
+priv fn write_mesh_wrapper(mut w: Writer, r: MeshReturn, inner: u32) -> u32 fails { Error } {
+    let c = Code {}
+    let out = begin_wrapper(mut w, mut c)
+    let u = u32_type(mut w)
+    let b = Block { label: new_id(mut w) }
+    let vertex = new_id(mut w)
+    let primitive = new_id(mut w)
+    let pointer = pointer_type(mut w, u, CLASS_FUNCTION)
+    put(mut c.variables, OP_VARIABLE, [pointer, vertex, CLASS_FUNCTION])
+    put(mut c.variables, OP_VARIABLE, [pointer, primitive, CLASS_FUNCTION])
+    let mine = new_id(mut w)
+    put(mut b.body, OP_LOAD, [u, mine, r.index])
+    let call = new_id(mut w)
+    put(mut b.body, OP_FUNCTION_CALL, [w.void, call, inner])
+    write_barrier(mut w, mut b, bnaga.BARRIER_WORK_GROUP, true)
+
+    let vertex_count = mesh_count(mut w, mut b, r, .VertexCount, r.vertices.limit)?
+    let primitive_count = mesh_count(mut w, mut b, r, .PrimitiveCount, r.primitives.limit)?
+    let vertex_array = mesh_array(mut w, mut b, r, .Vertices, r.vertices.array)?
+    let primitive_array = mesh_array(mut w, mut b, r, .Primitives, r.primitives.array)?
+    put(mut b.body, OP_SET_MESH_OUTPUTS_EXT, [vertex_count, primitive_count])
+    // Each invocation copies every so many vertices, then primitives.
+    let vertex_loop = new_id(mut w)
+    let primitive_loop = new_id(mut w)
+    let between = new_id(mut w)
+    let end = new_id(mut w)
+    put(mut b.body, OP_STORE, [vertex, mine])
+    end_block(mut c, mut b, vertex_loop, OP_BRANCH, [vertex_loop])
+    let copy = mesh_copy(mut w, r, r.vertices, vertex, vertex_array)
+    mesh_loop(mut w, mut c, mut b, copy, between, vertex_count, vertex, r.workgroup_size)
+    put(mut b.body, OP_STORE, [primitive, mine])
+    end_block(mut c, mut b, primitive_loop, OP_BRANCH, [primitive_loop])
+    let copy = mesh_copy(mut w, r, r.primitives, primitive, primitive_array)
+    mesh_loop(mut w, mut c, mut b, copy, end, primitive_count, primitive, r.workgroup_size)
+    end_block(mut c, mut b, 0, OP_RETURN, [])
+    put_function(mut w.definitions, c)
+    out
+}
+
+/// How many vertices or primitives the shader asked for, up to `limit`.
+priv fn mesh_count(mut w: Writer, mut b: Block, r: MeshReturn, which: bnaga.BuiltIn, limit: u32) -> u32 fails { Error } {
+    let u = u32_type(mut w)
+    let member = mesh_member(r.members, which)?
+    let at = new_id(mut w)
+    let pointer = pointer_type(mut w, u, CLASS_WORKGROUP)
+    let k = index_constant(mut w, member)
+    put(mut b.body, OP_ACCESS_CHAIN, [pointer, at, r.variable, k])
+    let asked = new_id(mut w)
+    put(mut b.body, OP_LOAD, [u, asked, at])
+    let id = new_id(mut w)
+    put(mut b.body, OP_EXT_INST, [u, id, w.gl, GL_U_MIN, asked, limit])
+    id
+}
+
+priv fn mesh_array(mut w: Writer, mut b: Block, r: MeshReturn, which: bnaga.BuiltIn, ty: u32) -> u32 fails { Error } {
+    let id = new_id(mut w)
+    let pointer = pointer_type(mut w, ty, CLASS_WORKGROUP)
+    let k = index_constant(mut w, mesh_member(r.members, which)?)
+    put(mut b.body, OP_ACCESS_CHAIN, [pointer, id, r.variable, k])
+    id
+}
+
+/// The instructions that copy the vertex or primitive that `counter` says from `array`.
+priv fn mesh_copy(mut w: Writer, r: MeshReturn, part: MeshPart, counter: u32, array: u32) -> Vec<u32> {
+    let u = u32_type(mut w)
+    let body: Vec<u32> = []
+    let i = new_id(mut w)
+    put(mut body, OP_LOAD, [u, i, counter])
+    let next_builtin: u32 = 0
+    let next_output: u64 = 0
+    for k in 0..part.members.len() {
+        let x = part.members[k]
+        let from = new_id(mut w)
+        let pointer = pointer_type(mut w, x.ty, CLASS_WORKGROUP)
+        let member = index_constant(mut w, k.to_u32())
+        put(mut body, OP_ACCESS_CHAIN, [pointer, from, array, i, member])
+        let value = new_id(mut w)
+        put(mut body, OP_LOAD, [x.ty, value, from])
+        let to = new_id(mut w)
+        let out = pointer_type(mut w, x.ty, CLASS_OUTPUT)
+        let flip = false
+        if is_index_builtin(x.binding) { put(mut body, OP_ACCESS_CHAIN, [out, to, r.indices, i]) } else if x.binding is .BuiltIn(b) {
+            let at = index_constant(mut w, next_builtin)
+            put(mut body, OP_ACCESS_CHAIN, [out, to, part.block, i, at])
+            flip = b is .Position { .. } && w.o.flags & ADJUST_COORDINATE_SPACE != 0
+            next_builtin += 1
+        } else {
+            put(mut body, OP_ACCESS_CHAIN, [out, to, part.outputs[next_output], i])
+            next_output += 1
+        }
+        put(mut body, OP_STORE, [to, value])
+        if !flip { continue }
+        let y = new_id(mut w)
+        let float = f32_type(mut w)
+        put(mut body, OP_COMPOSITE_EXTRACT, [float, y, value, 1])
+        let flipped = new_id(mut w)
+        put(mut body, OP_F_NEGATE, [float, flipped, y])
+        let to_y = new_id(mut w)
+        let float_pointer = pointer_type(mut w, float, CLASS_OUTPUT)
+        let one = index_constant(mut w, 1)
+        put(mut body, OP_ACCESS_CHAIN, [float_pointer, to_y, to, one])
+        put(mut body, OP_STORE, [to_y, flipped])
+    }
+    body
+}
+
+/// Runs `body` while `counter` is less than `count`, adding `step` each time. `b` is the block that
+/// starts it, and then the one after it, `merge`.
+priv fn mesh_loop(mut w: Writer, mut c: Code, mut b: Block, body: Vec<u32>, merge: u32, count: u32, counter: u32, step: u32) {
+    let u = u32_type(mut w)
+    let check = new_id(mut w)
+    let next = new_id(mut w)
+    let inside = new_id(mut w)
+    let start = b.label
+    put(mut b.body, OP_LOOP_MERGE, [merge, next, 0])
+    end_block(mut c, mut b, check, OP_BRANCH, [check])
+    let i = new_id(mut w)
+    put(mut b.body, OP_LOAD, [u, i, counter])
+    let more = new_id(mut w)
+    let boolean = bool_type(mut w)
+    put(mut b.body, OP_U_LESS_THAN, [boolean, more, i, count])
+    end_block(mut c, mut b, inside, OP_BRANCH_CONDITIONAL, [more, inside, merge])
+    b.body.append_copy(body)
+    end_block(mut c, mut b, next, OP_BRANCH, [next])
+    let old = new_id(mut w)
+    put(mut b.body, OP_LOAD, [u, old, counter])
+    let new = new_id(mut w)
+    put(mut b.body, OP_I_ADD, [u, new, old, step])
+    put(mut b.body, OP_STORE, [counter, new])
+    end_block(mut c, mut b, merge, OP_BRANCH, [start])
+}
+
+/// Writes the entry point around task shader `inner`.
+priv fn write_task_wrapper(mut w: Writer, payload: u32, inner: u32) -> u32 {
+    let c = Code {}
+    let out = begin_wrapper(mut w, mut c)
+    let b = Block { label: new_id(mut w) }
+    let size = new_id(mut w)
+    let vec3u = vec3u_type(mut w)
+    put(mut b.body, OP_FUNCTION_CALL, [vec3u, size, inner])
+    write_barrier(mut w, mut b, bnaga.BARRIER_WORK_GROUP, true)
+    if w.o.task_dispatch_limits is .Some(limits) { size = limit_dispatch(mut w, mut b, size, limits) }
+    let ids: [u32; 3] = [new_id(mut w), new_id(mut w), new_id(mut w)]
+    let u = u32_type(mut w)
+    for k in 0..3u32 { put(mut b.body, OP_COMPOSITE_EXTRACT, [u, ids[k.to_u64()], size, k]) }
+    end_block(mut c, mut b, 0, OP_EMIT_MESH_TASKS_EXT, [ids[0], ids[1], ids[2], payload])
+    put_function(mut w.definitions, c)
+    out
+}
+
+/// `size`, or nothing at all if it is more mesh workgroups than `limits` allow.
+priv fn limit_dispatch(mut w: Writer, mut b: Block, size: u32, limits: bnaga.back.TaskDispatchLimits) -> u32 {
+    let zero = index_constant(mut w, 0)
+    let each = index_constant(mut w, limits.max_mesh_workgroups_per_dim)
+    let total = index_constant(mut w, limits.max_mesh_workgroups_total)
+    let pair = u32_pair_type(mut w)
+    let n: [u32; 3] = [new_id(mut w), new_id(mut w), new_id(mut w)]
+    let u = u32_type(mut w)
+    let boolean = bool_type(mut w)
+    for k in 0..3u32 { put(mut b.body, OP_COMPOSITE_EXTRACT, [u, n[k.to_u64()], size, k]) }
+    let first = new_id(mut w)
+    let over: [u32; 2] = [new_id(mut w), new_id(mut w)]
+    let wide = new_id(mut w)
+    put(mut b.body, OP_U_MUL_EXTENDED, [pair, wide, n[0], n[1]])
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [u, first, wide, 0])
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [u, over[0], wide, 1])
+    let all = new_id(mut w)
+    wide = new_id(mut w)
+    put(mut b.body, OP_U_MUL_EXTENDED, [pair, wide, first, n[2]])
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [u, all, wide, 0])
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [u, over[1], wide, 1])
+    let bad = new_id(mut w)
+    put(mut b.body, OP_U_GREATER_THAN, [boolean, bad, all, total])
+    let reasons: [u32; 5] = [new_id(mut w), new_id(mut w), new_id(mut w), 0, 0]
+    for k in 0..3u64 { put(mut b.body, OP_U_GREATER_THAN, [boolean, reasons[k], n[k], each]) }
+    reasons[3] = new_id(mut w)
+    reasons[4] = new_id(mut w)
+    for k in 0..2u64 { put(mut b.body, OP_I_NOT_EQUAL, [boolean, reasons[3 + k], over[k], zero]) }
+    for r in reasons {
+        let either = new_id(mut w)
+        put(mut b.body, OP_LOGICAL_OR, [boolean, either, bad, r])
+        bad = either
+    }
+    let none = new_id(mut w)
+    let vec3u = vec3u_type(mut w)
+    put(mut b.body, OP_COMPOSITE_CONSTRUCT, [vec3u, none, zero, zero, zero])
+    let id = new_id(mut w)
+    put(mut b.body, OP_SELECT, [vec3u, id, bad, none, size])
+    id
+}

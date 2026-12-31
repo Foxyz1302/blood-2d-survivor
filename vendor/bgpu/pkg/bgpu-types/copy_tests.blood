@@ -1,0 +1,82 @@
+/// Ported from wgpu-types/src/transfers.rs.
+namespace bgpu_types
+
+priv fn copy_info(layout: TexelCopyBufferLayout, format: TextureFormat, size: Extent3d)
+    -> Result<BufferTextureCopyInfo, BufferTextureCopyInfoError>
+{
+    layout.get_buffer_texture_copy_info(format, .All, size)
+}
+
+/// The numbers that differ between two cases, in the order wgpu's tests vary them.
+priv fn info_is(
+    result: Result<BufferTextureCopyInfo, BufferTextureCopyInfoError>,
+    row_stride: u64,
+    image_stride_rows: u64,
+    image_stride: u64,
+    image_dense: u64,
+    total: u64,
+) -> bool {
+    match result {
+        .Ok(info) => info.row_stride_bytes == row_stride && info.image_stride_rows == image_stride_rows
+            && info.image_stride_bytes == image_stride && info.image_bytes_dense == image_dense
+            && info.bytes_in_copy == total,
+        .Err(_) => false,
+    }
+}
+
+priv fn fails_with(layout: TexelCopyBufferLayout, width: u32, height: u32, layers: u32, expected: BufferTextureCopyInfoError) -> bool {
+    let size = Extent3d { width, height, depth_or_array_layers: layers }
+    match copy_info(layout, .Rgba8Unorm, size) {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+test "a one dimensional copy" {
+    let size = Extent3d { width: 4, height: 1, depth_or_array_layers: 1 }
+    let layout = TexelCopyBufferLayout {}
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 16, 1, 16, 16, 16)
+    layout.bytes_per_row = .Some(32)
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 32, 1, 32, 16, 16)
+    layout.rows_per_image = .Some(4)
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 32, 4, 128, 16, 16)
+    layout.offset = 4
+    let .Ok(info) = copy_info(layout, .Rgba8Unorm, size) else { assert false; return }
+    assert info.offset == 4 && info.bytes_in_copy == 16 && info.block_size_bytes == 4
+    assert info.width_blocks == 4 && info.height_blocks == 1 && info.row_bytes_dense == 16
+}
+
+test "two and three dimensional copies" {
+    let size = Extent3d { width: 7, height: 12, depth_or_array_layers: 1 }
+    let layout = TexelCopyBufferLayout {}
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 28, 12, 336, 336, 336)
+    layout.bytes_per_row = .Some(48)
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 48, 12, 576, 556, 556)
+    size.depth_or_array_layers = 4
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 48, 12, 576, 556, 2284)
+    layout.rows_per_image = .Some(20)
+    assert info_is(copy_info(layout, .Rgba8Unorm, size), 48, 20, 960, 556, 3436)
+}
+
+test "impossible layouts are refused" {
+    let plain = TexelCopyBufferLayout {}
+    assert fails_with(TexelCopyBufferLayout { bytes_per_row: .Some(20) }, 7, 12, 1, .InvalidBytesPerRow)
+    assert fails_with(TexelCopyBufferLayout { rows_per_image: .Some(8) }, 7, 12, 1, .InvalidRowsPerImage)
+    assert fails_with(plain, u32.MAX, u32.MAX, 1, .ImageBytesOverflow(false))
+    assert fails_with(plain, 0x8000_0000, 0x8000_0000, 1, .ImageBytesOverflow(true))
+    assert fails_with(TexelCopyBufferLayout { rows_per_image: .Some(0x8000_0000) }, 0x8000_0000, 12, 1, .ImageStrideOverflow)
+    assert fails_with(plain, 0x1_0000, 0x1_0000, 0x8000_0000, .ArraySizeOverflow(false))
+    assert fails_with(plain, 0x1_0001, 0x1_0001, 0x3fff_8001, .ArraySizeOverflow(true))
+}
+
+test "compressed copies count blocks" {
+    let size = Extent3d { width: 7, height: 13, depth_or_array_layers: 1 }
+    let layout = TexelCopyBufferLayout {}
+    assert info_is(copy_info(layout, .Bc1RgbaUnorm, size), 16, 4, 64, 64, 64)
+    layout.bytes_per_row = .Some(48)
+    assert info_is(copy_info(layout, .Bc1RgbaUnorm, size), 48, 4, 192, 160, 160)
+    layout.rows_per_image = .Some(8)
+    assert info_is(copy_info(layout, .Bc1RgbaUnorm, size), 48, 8, 384, 160, 160)
+    size.depth_or_array_layers = 4
+    assert info_is(copy_info(layout, .Bc1RgbaUnorm, size), 48, 8, 384, 160, 1312)
+}

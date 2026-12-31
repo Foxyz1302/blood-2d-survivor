@@ -1,0 +1,452 @@
+/// Calls, overload resolution and function definitions: naga's `front/glsl/functions.rs`.
+namespace bnaga.glsl_in
+
+priv const STANDARD: u32 = 1
+priv const DOUBLE: u32 = 2
+priv const CUBE_TEXTURES_ARRAY: u32 = 4
+priv const D2_MULTI_TEXTURES_ARRAY: u32 = 8
+
+@derive(Copy)
+priv enum FunctionKind {
+    Call(bnaga.FnId)
+    Macro(MacroCall)
+}
+
+priv struct Overload {
+    parameters: Vec<bnaga.TypeId>
+    info: Vec<ParameterInfo>
+    kind: FunctionKind
+    defined: bool
+    /// Added for a built-in function rather than written by the shader.
+    internal: bool
+    void: bool
+}
+
+priv struct FunctionDecl {
+    overloads: Vec<Overload> = []
+    variations: u32 = 0
+}
+
+/// A value and where it is written.
+@derive(Copy)
+priv struct Arg {
+    value: bnaga.ExprId
+    meta: bnaga.Span
+}
+
+@derive(Copy)
+priv struct ProxyWrite {
+    target: bnaga.ExprId
+    value: bnaga.ExprId
+    convert: Option<bnaga.Scalar>
+}
+
+priv fn function_or_constructor_call(mut p: Front, target: CallTarget, raw: bnaga.Run, meta: bnaga.Span)
+    -> Option<bnaga.ExprId> fails { Error } {
+    let args: Vec<Arg> = []
+    for i in 0..raw.len {
+        let (value, at) = lower_value(mut p, hir_item(p, raw, i), .Rhs)?
+        args.push(Arg { value, meta: at })
+    }
+    match target {
+        .Constructor(ty) => {
+            if args.len() == 1 { return .Some(constructor_single(mut p, ty, args[0], meta)?) }
+            .Some(constructor_many(mut p, ty, args, meta)?)
+        }
+        .Function(name) => function_call(mut p, name_of(p, name), args, raw, meta)?
+    }
+}
+
+/// Whether two types are the same; structs compare their members.
+priv fn same_inner(p: Front, a: bnaga.TypeInner, b: bnaga.TypeInner) -> bool {
+    if a == b { return true }
+    if a is .Struct { members: x, span: s } && b is .Struct { members: y, span: t } {
+        if s != t || x.len != y.len { return false }
+        for i in 0..x.len {
+            let m = p.s.b.m.types.member(x, i)
+            let n = p.s.b.m.types.member(y, i)
+            if m.name != n.name || m.ty != n.ty || m.binding != n.binding || m.offset != n.offset { return false }
+        }
+        return true
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum Conversion { Exact, FloatToDouble, IntToFloat, IntToDouble, Other, None }
+
+priv fn power_rank(s: bnaga.Scalar) -> i32 {
+    if type_power(s) is .Some(v) { v.to_i32() } else { -1 }
+}
+
+/// How a value of type `source` converts to `target`, if it does.
+priv fn conversion_of(target: bnaga.TypeInner, source: bnaga.TypeInner) -> Option<Conversion> {
+    let to = bnaga.F32
+    let from = bnaga.F32
+    if target is .Scalar(t) && source is .Scalar(s) {
+        to = t
+        from = s
+    } else if target is .Vector { size: a, scalar: t } && source is .Vector { size: b, scalar: s } && a == b {
+        to = t
+        from = s
+    } else if target is .Matrix { columns: c1, rows: r1, scalar: t } && source is .Matrix { columns: c2, rows: r2, scalar: s }
+        && c1 == c2 && r1 == r2 {
+        to = t
+        from = s
+    } else {
+        return .None
+    }
+    if power_rank(to) < power_rank(from) { return .None }
+    let integer = from.kind is .Sint | .Uint
+    if to == bnaga.F64 && from == bnaga.F32 { return .Some(.FloatToDouble) }
+    if to == bnaga.F32 && integer { return .Some(.IntToFloat) }
+    if to == bnaga.F64 && integer { return .Some(.IntToDouble) }
+    .Some(.Other)
+}
+
+/// The extra built-in overloads that arguments of these types call for.
+priv fn required_variations(types: Vec<bnaga.TypeInner>) -> u32 {
+    let out = 0u32
+    for ty in types {
+        match ty {
+            .ValuePointer { scalar, .. } | .Scalar(scalar) if scalar == bnaga.F64 => out |= DOUBLE
+            .Vector { scalar, .. } if scalar == bnaga.F64 => out |= DOUBLE
+            .Matrix { scalar, .. } if scalar == bnaga.F64 => out |= DOUBLE
+            .Image { dim, arrayed, class } => {
+                if dim is .Cube && arrayed { out |= CUBE_TEXTURES_ARRAY }
+                let multi = match class { .Sampled { multi, .. } => multi, .Depth { multi } => multi, _ => false }
+                if dim is .D2 && arrayed && multi { out |= D2_MULTI_TEXTURES_ARRAY }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The declarations of `name`, with the built-in overloads the arguments call for added.
+priv fn declaration_of(mut p: Front, name: str, wanted: u32) -> u64 {
+    let variations = wanted
+    let index = 0u64
+    if p.function_ids.lookup(name) is .Some(i) {
+        index = i
+    } else {
+        index = p.functions.len()
+        p.functions.push(FunctionDecl {})
+        let _ = p.function_ids.insert(name.clone(), index)
+        variations |= STANDARD
+    }
+    inject_builtin(mut p, index, name, variations)
+    index
+}
+
+@derive(Copy)
+priv struct Match {
+    overload: Option<u64>
+    ambiguous: bool
+}
+
+/// Which overload the arguments call, as naga chooses it.
+priv fn choose_overload(mut p: Front, decl: u64, name: str, args: Vec<Arg>, meta: bnaga.Span) -> Match fails { Error } {
+    let best: Option<u64> = .None
+    let old: Vec<Conversion> = []
+    for _ in 0..args.len() { old.push(.None) }
+    let ambiguous = false
+    let count = p.functions[decl].overloads.len()
+    for index in 0..count {
+        if args.len() != p.functions[decl].overloads[index].parameters.len() { continue }
+        let exact = true
+        let superior: Option<bool> = .None
+        let new: Vec<Conversion> = []
+        for _ in 0..args.len() { new.push(.None) }
+        let fits = for i in 0..args.len() {
+            let parameter = p.functions[decl].overloads[index].parameters[i]
+            let info = p.functions[decl].overloads[index].info[i]
+            let internal = p.functions[decl].overloads[index].internal
+            if info.depth {
+                sampled_to_depth(mut p, args[i].value, args[i].meta)
+                invalidate(mut p, args[i].value, args[i].meta)?
+            }
+            let wanted = type_inner(p, parameter)
+            let given = resolve_type(mut p, args[i].value, args[i].meta)?
+            if wanted is .Image { dim, arrayed, class: .Storage { format, access } }
+                && given is .Image { dim: d2, arrayed: a2, class: .Storage { format: f2, access: c2 } } {
+                let good_size = d2 == dim && a2 == arrayed
+                let good_format = format == f2 || (internal && format_scalar_of(format) == format_scalar_of(f2))
+                if !(good_size && good_format) { break false }
+                if c2 & access != access {
+                    push_error(mut p, semantic(
+                        "'$name': image needs ${access_debug(access)} access but only ${access_debug(c2)} was provided", meta))
+                }
+                new[i] = .Exact
+                continue
+            } else if same_inner(p, wanted, given) {
+                new[i] = .Exact
+                continue
+            }
+            if info.qualifier is .InOut { break false }
+            let found = if is_lhs(info.qualifier) { conversion_of(given, wanted) } else { conversion_of(wanted, given) }
+            let .Some(converting) = found else { break false }
+            exact = false
+            let previous = old[i]
+            let better = false
+            if previous is .Exact {
+                better = false
+            } else if previous is .None || converting is .FloatToDouble {
+                better = true
+            } else if previous is .FloatToDouble {
+                better = false
+            } else if converting is .IntToFloat && previous is .IntToDouble {
+                better = true
+            } else if converting is .IntToDouble && previous is .IntToFloat {
+                better = false
+            } else {
+                continue
+            }
+            if better {
+                if superior == Option<bool>.Some(false) {
+                    ambiguous = true
+                } else {
+                    superior = .Some(true)
+                    new[i] = converting
+                }
+            } else {
+                if superior == Option<bool>.Some(true) { ambiguous = true } else { superior = .Some(false) }
+            }
+        } else {
+            true
+        }
+        if !fits { continue }
+        if exact {
+            best = .Some(index)
+            ambiguous = false
+            break
+        }
+        if superior is .Some(s) {
+            if s {
+                best = .Some(index)
+                old = new
+            }
+        } else {
+            ambiguous = true
+            best = .Some(index)
+        }
+    }
+    Match { overload: best, ambiguous }
+}
+
+priv fn function_call(mut p: Front, name: str, args: Vec<Arg>, raw: bnaga.Run, meta: bnaga.Span)
+    -> Option<bnaga.ExprId> fails { Error } {
+    let types: Vec<bnaga.TypeInner> = []
+    for a in args { types.push(resolve_type(mut p, a.value, a.meta)?) }
+    let decl = declaration_of(mut p, name, required_variations(types))
+    let chosen = choose_overload(mut p, decl, name, args, meta)?
+    if chosen.ambiguous { push_error(mut p, semantic("Ambiguous best function for '$name'", meta)) }
+    let .Some(index) = chosen.overload else { fail semantic("Unknown function '$name'", meta) }
+    let info = p.functions[decl].overloads[index].info.clone()
+    let parameters = p.functions[decl].overloads[index].parameters.clone()
+    let is_void = p.functions[decl].overloads[index].void
+    let kind = p.functions[decl].overloads[index].kind
+    let arguments: Vec<bnaga.ExprId> = []
+    let proxies: Vec<ProxyWrite> = []
+    for i in 0..args.len() {
+        if is_lhs(info[i].qualifier) {
+            let (handle, at) = lower_value(mut p, hir_item(p, raw, i.to_u32()), .Lhs)?
+            process_lhs_argument(mut p, at, parameters[i], info[i], handle, args[i], mut proxies, mut arguments)?
+            continue
+        }
+        let handle = args[i].value
+        if scalar_of(type_inner(p, parameters[i])) is .Some(scalar) {
+            handle = implicit_conversion(mut p, handle, args[i].meta, scalar)?
+        }
+        arguments.push(handle)
+    }
+    match kind {
+        .Call(function) => {
+            p.s.emit_end()
+            let result: Option<bnaga.ExprId> = .None
+            if !is_void { result = .Some(add_expression(mut p, .CallResult(function), meta)?) }
+            let start = p.s.b.f.body.lists.len()
+            for a in arguments { p.s.b.f.body.lists.push(a.ix) }
+            let run = bnaga.Run { start: start.to_u32(), len: arguments.len().to_u32() }
+            push_stmt(mut p, .Call { function, arguments: run, result }, meta)
+            p.s.emit_start()
+            for i in 0..proxies.len() {
+                let target = proxies[i].target
+                let convert = proxies[i].convert
+                let value = add_expression(mut p, .Load { pointer: proxies[i].value }, meta)?
+                if convert is .Some(scalar) { value = conversion(mut p, value, meta, scalar)? }
+                emit_restart(mut p)
+                push_stmt(mut p, .Store { pointer: target, value }, meta)
+            }
+            result
+        }
+        .Macro(builtin) => call_macro(mut p, builtin, mut arguments, meta)?
+    }
+}
+
+/// An `out` or `inout` argument: what is passed, and what to copy back after the call.
+priv fn process_lhs_argument(mut p: Front, meta: bnaga.Span, parameter: bnaga.TypeId, info: ParameterInfo,
+    original: bnaga.ExprId, call_argument: Arg, mut proxies: Vec<ProxyWrite>, mut arguments: Vec<bnaga.ExprId>)
+    fails { Error } {
+    let derived = local_expr(p, original) is .Some(.Access { .. }) | .Some(.AccessIndex { .. })
+    let original_ty = resolve_type(mut p, original, meta)?
+    let is_pointer = original_ty is .Pointer { .. } | .ValuePointer { .. }
+    let spill: Option<bnaga.TypeId> = .None
+    match original_ty {
+        .Vector { size, scalar } => spill = .Some(insert_type(mut p, .None, .Vector { size, scalar }, bnaga.Span {}))
+        .Pointer { base, space } => {
+            if !(space is .Function) || derived { spill = .Some(base) }
+        }
+        .ValuePointer { size, scalar, space } => {
+            if !(space is .Function) || derived {
+                let inner: bnaga.TypeInner = if size is .Some(n) { .Vector { size: n, scalar } } else { .Scalar(scalar) }
+                spill = .Some(insert_type(mut p, .None, inner, bnaga.Span {}))
+            }
+        }
+        _ => {}
+    }
+    let value = original
+    if is_pointer { value = add_expression(mut p, .Load { pointer: original }, bnaga.Span {})? }
+    let given = resolve_type(mut p, call_argument.value, call_argument.meta)?
+    let wanted = type_inner(p, parameter)
+    let needs_conversion = !same_inner(p, given, wanted)
+    let components = scalar_of(given)
+    if needs_conversion { spill = .Some(parameter) }
+    let .Some(ty) = spill else {
+        arguments.push(original)
+        return
+    }
+    p.s.b.f.locals.push(bnaga.LocalVariable { name: .None, ty, init: .None, span: bnaga.Span {} })
+    let local = bnaga.LocalId { ix: (p.s.b.f.locals.len() - 1).to_u32() }
+    let spill_expr = add_expression(mut p, .LocalVariable(local), bnaga.Span {})?
+    if info.qualifier is .InOut { push_stmt(mut p, .Store { pointer: spill_expr, value }, bnaga.Span {}) }
+    arguments.push(spill_expr)
+    let convert: Option<bnaga.Scalar> = if needs_conversion { components } else { .None }
+    if local_expr(p, original) is .Some(.Swizzle { size, vector, pattern }) {
+        let target = vector
+        if local_expr(p, vector) is .Some(.Load { pointer }) { target = pointer }
+        for i in 0..size.count() {
+            let component = pattern_at(pattern, i.to_u64()).index()
+            let into = access_index(mut p, target, component, bnaga.Span {})?
+            let from = access_index(mut p, spill_expr, i, bnaga.Span {})?
+            proxies.push(ProxyWrite { target: into, value: from, convert })
+        }
+    } else {
+        proxies.push(ProxyWrite { target: original, value: spill_expr, convert })
+    }
+}
+
+/// The scalar a shader reads or writes for a storage format.
+priv fn format_scalar_of(f: bnaga.StorageFormat) -> bnaga.Scalar {
+    let (kind, width): (bnaga.ScalarKind, u8) = match f {
+        .R64Uint => (.Uint, 8)
+        .R8Uint | .R16Uint | .Rg8Uint | .R32Uint | .Rg16Uint | .Rgba8Uint | .Rgb10a2Uint | .Rg32Uint | .Rgba16Uint
+            | .Rgba32Uint => (.Uint, 4)
+        .R8Sint | .R16Sint | .Rg8Sint | .R32Sint | .Rg16Sint | .Rgba8Sint | .Rg32Sint | .Rgba16Sint | .Rgba32Sint => (.Sint, 4)
+        _ => (.Float, 4)
+    }
+    bnaga.Scalar { kind, width }
+}
+
+// ---------------------------------------------------------------- definitions
+
+priv fn same_parameters(p: Front, a: Vec<bnaga.TypeId>, b: Vec<bnaga.TypeId>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_inner(p, type_inner(p, a[i]), type_inner(p, b[i])) { return false }
+    }
+    true
+}
+
+/// The index of the overload of `decl` with exactly these parameter types.
+priv fn same_signature(p: Front, decl: u64, parameters: Vec<bnaga.TypeId>) -> Option<u64> {
+    for k in 0..p.functions[decl].overloads.len() {
+        if same_parameters(p, parameters, p.functions[decl].overloads[k].parameters) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn push_function(mut p: Front, move f: bnaga.Function) -> bnaga.FnId {
+    p.s.b.m.functions.push(f)
+    bnaga.FnId { ix: (p.s.b.m.functions.len() - 1).to_u32() }
+}
+
+/// What follows a function's name and `(`.
+priv fn parse_function(mut p: Front, name: str, ty: Option<bnaga.TypeId>, start: bnaga.Span, external: bool)
+    -> bnaga.Span fails { Error } {
+    let meta = start
+    let outer = open_context(mut p, false)?
+    parse_function_args(mut p)?
+    let end = expect(mut p, .RightParen)?
+    meta = subsume(meta, end.meta)
+    let token = bump(mut p)?
+    if token.value is .Semicolon {
+        finish_function(mut p, move outer, name, ty, meta, false)
+        return meta
+    }
+    if token.value is .LeftBrace && external {
+        let terminator: Option<u64> = .None
+        let _ = parse_compound_statement(mut p, token.meta, mut terminator, false)?
+        finish_function(mut p, move outer, name, ty, meta, true)
+        return meta
+    }
+    if external {
+        let wanted: [Expected; 2] = [.Token(.LeftBrace), .Token(.Semicolon)]
+        fail mismatch(p, token, wanted)
+    }
+    let wanted: [Expected; 1] = [.Token(.Semicolon)]
+    fail mismatch(p, token, wanted)
+}
+
+/// naga's `add_function` when `defined`, else `add_prototype`.
+priv fn finish_function(mut p: Front, move outer: Outer, name: str, ty: Option<bnaga.TypeId>, meta: bnaga.Span,
+    defined: bool) {
+    let root = bnaga.Run {}
+    if defined {
+        let block = p.s.close(p.frame.body_base)
+        root = p.s.returns(block)
+    }
+    let parameters = p.frame.parameters.clone()
+    let info = p.frame.parameters_info.clone()
+    let types: Vec<bnaga.TypeInner> = []
+    for t in parameters { types.push(type_inner(p, t)) }
+    let function = close_context(mut p, move outer)
+    function.name = .Some(name.clone())
+    function.span = meta
+    let void = ty.is_none()
+    if ty is .Some(result) { function.result = .Some(bnaga.FunctionResult { ty: result, binding: .None }) }
+    if defined {
+        function.body.root = root
+    } else {
+        function.locals = []
+        function.exprs = bnaga.Exprs {}
+        function.body = bnaga.Body {}
+    }
+    let decl = declaration_of(mut p, name, required_variations(types))
+    if same_signature(p, decl, parameters) is .Some(k) {
+        if !defined {
+            push_error(mut p, semantic_str("Prototype already defined", meta))
+            return
+        }
+        if p.functions[decl].overloads[k].defined {
+            push_error(mut p, semantic_str("Function already defined", meta))
+            return
+        }
+        p.functions[decl].overloads[k].defined = true
+        p.functions[decl].overloads[k].info = info
+        match p.functions[decl].overloads[k].kind {
+            .Call(handle) => {
+                // As with naga's arenas, what takes a prototype's place keeps its span.
+                function.span = p.s.b.m.functions[handle.ix.to_u64()].span
+                p.s.b.m.functions[handle.ix.to_u64()] = function
+            }
+            .Macro(_) => {
+                let handle = push_function(mut p, move function)
+                p.functions[decl].overloads[k].kind = .Call(handle)
+            }
+        }
+        return
+    }
+    let handle = push_function(mut p, move function)
+    p.functions[decl].overloads.push(Overload { parameters, info, kind: .Call(handle), defined, internal: false, void })
+}

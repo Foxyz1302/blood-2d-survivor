@@ -1,0 +1,364 @@
+/// Surfaces: the windows, and other things of Windows', that show a swapchain, and the swapchain.
+namespace bgpu_hal.dx12
+
+/// What the swapchain is put on. The surface has a reference to each COM object.
+@derive(Copy) enum SurfaceTarget {
+    WndHandle(bgpu_d3d12.HWND),
+    /// A window, through DirectComposition, which can make it transparent.
+    VisualFromWndHandle(bgpu_d3d12.HWND),
+    Visual(bgpu_d3d12.IDCompositionVisual),
+    SurfaceHandle(bgpu_d3d12.HANDLE),
+    SwapChainPanel(bgpu_d3d12.ISwapChainPanelNative),
+}
+
+/// What DirectComposition needs to show a swapchain in a window.
+@derive(Copy) struct Composition { dll: bgpu_d3d12.DcompDll, device: bgpu_d3d12.IDCompositionDevice, target: bgpu_d3d12.IDCompositionTarget, visual: bgpu_d3d12.IDCompositionVisual }
+
+struct Swapchain {
+    raw: bgpu_d3d12.IDXGISwapChain3
+    buffers: Vec<bgpu_d3d12.ID3D12Resource> = []
+    /// Becomes ready when the queue of frames has room for one more. Null if it is not used.
+    waitable: bgpu_d3d12.HANDLE = bgpu_d3d12.HANDLE {}
+    acquired_count: u64 = 0
+    /// Frames presented, or counted as such, whose room was not waited for yet.
+    pending_present_count: u64
+    present_mode: bgpu_types.PresentMode
+    format: bgpu_types.TextureFormat
+    size: bgpu_types.Extent3d
+    /// The next frame throws away those that wait from before it was configured.
+    restart_pending: bool = true
+}
+
+struct SurfaceState { swapchain: Option<Swapchain> = .None, composition: Option<Composition> = .None, hdr_factory: bgpu_d3d12.IDXGIFactory1 = bgpu_d3d12.IDXGIFactory1 {} }
+
+/// Several threads may use it at once.
+linear struct Surface {
+    libraries: Libraries
+    user32: bgpu_d3d12.User32Dll
+    factory: bgpu_d3d12.IDXGIFactory4
+    factory_media: bgpu_d3d12.IDXGIFactoryMedia
+    target: SurfaceTarget
+    supports_allow_tearing: bool
+    options: Options
+    state: std.sync.Mutex<SurfaceState>
+}
+
+/// It takes over the references to the factories, and to what `target` has.
+fn Surface.new(l: Libraries, factory: bgpu_d3d12.IDXGIFactory4, factory_media: bgpu_d3d12.IDXGIFactoryMedia, target: SurfaceTarget, supports_allow_tearing: bool, options: Options) -> Surface needs { bgpu_hal.Gpu, std.Log } {
+    let user32 = try { bgpu_d3d12.User32Dll.load()? } catch {
+        bgpu_d3d12.LoadError { .. } => {
+            std.Log.warn("user32.dll cannot be loaded")
+            bgpu_d3d12.User32Dll {}
+        }
+    }
+    Surface { libraries: l, user32, factory, factory_media, target, supports_allow_tearing, options, state: std.sync.Mutex.new(SurfaceState {}) }
+}
+
+fn Surface.close(move s: Surface) needs { bgpu_hal.Gpu } {
+    let Surface { libraries: l, user32, factory, factory_media, target, state, .. } = move s
+    let SurfaceState { swapchain, composition, hdr_factory } = std.sync.Mutex.into_inner(move state)
+    if swapchain is .Some(c) {
+        c.release_resources(l)
+        release(c.raw.raw)
+    }
+    if composition is .Some(c) { c.destroy() }
+    release(hdr_factory.raw)
+    match target {
+        .Visual(v) => release(v.raw),
+        .SwapChainPanel(p) => release(p.raw),
+        .WndHandle(_) | .VisualFromWndHandle(_) | .SurfaceHandle(_) => (),
+    }
+    release(factory_media.raw)
+    release(factory.raw)
+    if user32.library != 0 { user32.close() }
+}
+
+/// Gives up the buffers, before the swapchain changes or goes.
+priv fn Swapchain.release_resources(c: Swapchain, l: Libraries) needs { bgpu_hal.Gpu } {
+    l.close_handle(c.waitable)
+    for b in c.buffers { release(b.raw) }
+}
+
+priv fn Composition.destroy(c: Composition) needs { bgpu_hal.Gpu } {
+    release(c.visual.raw)
+    release(c.target.raw)
+    release(c.device.raw)
+    c.dll.close()
+}
+
+/// Logs a failed call of a surface's.
+@cold priv fn Surface.failed(s: Surface, what: str, reason: str, e: bgpu_d3d12.Error) -> bgpu_hal.SurfaceError needs { bgpu_hal.Gpu, std.Log } {
+    let why = s.libraries.explain(e.result)
+    std.Log.error("$what: $why")
+    .Other(reason.clone())
+}
+
+priv fn Surface.compose(s: Surface, hwnd: bgpu_d3d12.HWND) -> Composition needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let dll = try { bgpu_d3d12.DcompDll.load()? } catch {
+        bgpu_d3d12.LoadError { .. } => {
+            std.Log.error("Error loading dcomp.dll")
+            fail bgpu_hal.SurfaceError.Other("Error loading dcomp.dll")
+        }
+    }
+    if dll.d_composition_create_device2_fp == 0 {
+        dll.close()
+        fail bgpu_hal.SurfaceError.Device(.Unexpected)
+    }
+    let c = Composition { dll, device: bgpu_d3d12.IDCompositionDevice {}, target: bgpu_d3d12.IDCompositionTarget {}, visual: bgpu_d3d12.IDCompositionVisual {} }
+    let step = "DirectComposition::DCompositionCreateDevice2"
+    try {
+        c.device = dll.d_composition_create_device2(bgpu_d3d12.Ptr {})?
+        step = "IDCompositionDevice::CreateTargetForHwnd"
+        c.target = c.device.create_target_for_hwnd(hwnd, false)?
+        step = "IDCompositionDevice::CreateVisual"
+        c.visual = c.device.create_visual()?
+        step = "IDCompositionTarget::SetRoot"
+        c.target.set_root(c.visual)?
+    } catch {
+        e => {
+            c.destroy()
+            fail s.failed("$step failed", step, e)
+        }
+    }
+    c
+}
+
+/// Makes a swapchain and puts it on the target.
+priv fn Surface.create_swapchain(s: Surface, mut state: SurfaceState, d: Device, desc: bgpu_d3d12.DXGI_SWAP_CHAIN_DESC1) -> bgpu_d3d12.IDXGISwapChain3 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let queue = d.queue.as_unknown()
+    let factory2 = s.factory.as_factory2()
+    let anywhere = bgpu_d3d12.IDXGIOutput {}
+    if s.target is .SurfaceHandle && s.factory_media.is_null() { fail bgpu_hal.SurfaceError.Other("IDXGIFactoryMedia not found") }
+    let made = try {
+        match s.target {
+            .Visual(_) | .VisualFromWndHandle(_) | .SwapChainPanel(_) => factory2.create_swap_chain_for_composition(queue, desc, anywhere)?,
+            .SurfaceHandle(h) => s.factory_media.create_swap_chain_for_composition_surface_handle(queue, h, desc, anywhere)?,
+            .WndHandle(hwnd) => factory2.create_swap_chain_for_hwnd(queue, hwnd, desc, bgpu_d3d12.Ptr {}, anywhere)?,
+        }
+    } catch { e => fail s.failed("SwapChain creation error", "swapchain creation", e) }
+    defer release(made.raw)
+    match s.target {
+        .WndHandle(_) | .SurfaceHandle(_) => (),
+        .VisualFromWndHandle(hwnd) => {
+            if state.composition is .None { state.composition = .Some(s.compose(hwnd)?) }
+            if state.composition is .Some(c) {
+                try { c.visual.set_content(made.as_unknown())? } catch { e => fail s.failed("IDCompositionVisual::SetContent failed", "IDCompositionVisual::SetContent", e) }
+                try { c.device.commit()? } catch { e => fail s.failed("IDCompositionDevice::Commit failed", "IDCompositionDevice::Commit", e) }
+            }
+        }
+        .Visual(v) => try { v.set_content(made.as_unknown())? } catch { e => fail s.failed("Unable to SetContent", "IDCompositionVisual::SetContent", e) },
+        .SwapChainPanel(p) => try { p.set_swap_chain(made)? } catch { e => fail s.failed("Unable to SetSwapChain", "ISwapChainPanelNative::SetSwapChain", e) },
+    }
+    try { made.cast()? } catch { e => fail s.failed("Unable to cast swapchain", "swapchain cast to version 3", e) }
+}
+
+priv fn map_surface_color_space(c: bgpu_types.SurfaceColorSpace) -> bgpu_d3d12.DXGI_COLOR_SPACE_TYPE {
+    match c {
+        .Srgb => bgpu_d3d12.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        .ExtendedSrgbLinear => bgpu_d3d12.DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        .Bt2100Pq => bgpu_d3d12.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        _ => {
+            // `surface_capabilities` names no other.
+            assert false
+            bgpu_d3d12.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        }
+    }
+}
+
+@cold priv fn device_failed(s: Surface, what: str, e: bgpu_d3d12.Error) -> bgpu_hal.SurfaceError needs { bgpu_hal.Gpu, std.Log } { .Device(s.libraries.failed(what, e)) }
+
+fn Surface.configure(s: Surface, d: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    try { d.wait_for_present_queue_idle()? } catch { e => fail bgpu_hal.SurfaceError.Device(e) }
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| { s.configure_locked(mut state, d, config)? })
+}
+
+priv fn Surface.configure_locked(s: Surface, mut state: SurfaceState, d: Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let flags = bgpu_d3d12.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    if s.supports_allow_tearing { flags = flags.or(bgpu_d3d12.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) }
+    // Views may have the format that this one is the plain twin of.
+    let format = map_texture_format_nosrgb(config.format)
+    // The range for `SetMaximumFrameLatency` is 1 to 16, so the maximum latency requested should be 15 because we add 1.
+    let count = std.num.min(config.maximum_frame_latency + 1, 16)
+    let nothing: Option<Swapchain> = .None
+    let raw = match std.mem.replace(mut state.swapchain, move nothing) {
+        .Some(old) => {
+            // The device waited for the frames in flight, and the caller has released its own textures.
+            old.release_resources(s.libraries)
+            try { old.raw.as_swap_chain().resize_buffers(count, config.extent.width, config.extent.height, format, flags.raw.to_u32())? } catch {
+                e => {
+                    release(old.raw.raw)
+                    fail s.failed("ResizeBuffers failed", "window is in use", e)
+                }
+            }
+            old.raw
+        }
+        .None => s.create_swapchain(mut state, d, bgpu_d3d12.DXGI_SWAP_CHAIN_DESC1 {
+            alpha_mode: map_composite_alpha_mode(config.composite_alpha_mode), width: config.extent.width, height: config.extent.height, format,
+            sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: 1 }, buffer_usage: bgpu_d3d12.DXGI_USAGE_RENDER_TARGET_OUTPUT, buffer_count: count,
+            scaling: bgpu_d3d12.DXGI_SCALING_STRETCH, swap_effect: bgpu_d3d12.DXGI_SWAP_EFFECT_FLIP_DISCARD, flags: flags.raw.to_u32(),
+        })?,
+    }
+    let c = Swapchain { raw, pending_present_count: config.maximum_frame_latency.to_u64(), present_mode: config.present_mode, format: config.format, size: config.extent }
+    try { s.finish_configuring(mut c, d, config, count)? } catch {
+        e => {
+            c.release_resources(s.libraries)
+            release(c.raw.raw)
+            fail e
+        }
+    }
+    state.swapchain = .Some(move c)
+}
+
+priv fn Surface.finish_configuring(s: Surface, mut c: Swapchain, d: Device, config: bgpu_hal.SurfaceConfiguration, count: u32) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    try { c.raw.set_color_space1(map_surface_color_space(config.color_space))? } catch { e => fail s.failed("SetColorSpace1 failed", "IDXGISwapChain3::SetColorSpace1", e) }
+    if s.target is .WndHandle(hwnd) {
+        // DXGI leaves the window and Alt+Enter alone.
+        let how = bgpu_d3d12.DXGI_MWA_FLAGS { raw: bgpu_d3d12.DXGI_MWA_NO_WINDOW_CHANGES.raw | bgpu_d3d12.DXGI_MWA_NO_ALT_ENTER.raw }
+        try { s.factory.as_factory().associate_window(hwnd, how)? } catch { e => fail device_failed(s, "MakeWindowAssociation", e) }
+    }
+    try { c.raw.as_swap_chain2().set_maximum_frame_latency(config.maximum_frame_latency)? } catch { e => fail device_failed(s, "SetMaximumFrameLatency", e) }
+    if !(d.latency_waitable_object is .None) { c.waitable = c.raw.as_swap_chain2().get_frame_latency_waitable_object() }
+    for i in 0..count {
+        let b: bgpu_d3d12.ID3D12Resource = try { c.raw.as_swap_chain().get_buffer(i)? } catch { e => fail device_failed(s, "Failed to get swapchain buffer", e) }
+        c.buffers.push(b)
+    }
+}
+
+fn Surface.unconfigure(s: Surface, d: Device) needs { bgpu_hal.Gpu } {
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| {
+        let nothing: Option<Swapchain> = .None
+        if std.mem.replace(mut state.swapchain, move nothing) is .Some(c) {
+            // If the device is lost there is nothing to wait for, and nobody to tell.
+            provide { std.Log.Null } { d.wait_for_present_queue_idle() ?? () }
+            c.release_resources(s.libraries)
+            release(c.raw.raw)
+        }
+    })
+}
+
+/// Waits until the queue of frames has room, or for `timeout`.
+priv fn Swapchain.wait(c: Swapchain, l: Libraries, timeout: Option<std.time.Duration>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    if c.waitable.is_null() { return }
+    let ms = match timeout {
+        .Some(t) => (std.num.max(t.ns, 0).to_u64() / 1_000_000).to_u32(),
+        .None => bgpu_d3d12.INFINITE,
+    }
+    let status = l.kernel.wait_for_single_object(c.waitable, ms)
+    if status == bgpu_d3d12.WAIT_OBJECT_0 || status == bgpu_d3d12.WAIT_TIMEOUT { return }
+    if status != bgpu_d3d12.WAIT_ABANDONED && status != bgpu_d3d12.WAIT_FAILED { std.Log.error("Unexpected wait status: ${status.raw}") }
+    fail bgpu_hal.SurfaceError.Lost
+}
+
+fn Surface.acquire_texture(s: Surface, timeout: Option<std.time.Duration>) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> bgpu_hal.AcquiredSurfaceTexture {
+        let nothing: Option<Swapchain> = .None
+        let .Some(taken) = std.mem.replace(mut state.swapchain, move nothing) else {
+            // The surface must be configured.
+            assert false
+            fail bgpu_hal.SurfaceError.Lost
+        }
+        let c = move taken
+        let got = try c.acquire(s, timeout)
+        state.swapchain = .Some(move c)
+        (move got)?
+    })
+}
+
+priv fn Swapchain.acquire(mut c: Swapchain, s: Surface, timeout: Option<std.time.Duration>) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    if s.options.latency_waitable_object is .Wait && c.pending_present_count > 0 {
+        c.wait(s.libraries, timeout)?
+        c.pending_present_count -= 1
+    }
+    let index = (c.raw.get_current_back_buffer_index().to_u64() + c.acquired_count) % c.buffers.len()
+    c.acquired_count += 1
+    let texture = bgpu_hal.Texture { raw: c.buffers[index].raw, format: c.format, copy_size: bgpu_hal.CopyExtent.of_texture(c.size, .D2) }
+    bgpu_hal.AcquiredSurfaceTexture { texture: bgpu_hal.SurfaceTexture { texture, index: index.to_u32() }, suboptimal: false }
+}
+
+fn Surface.discard_texture(s: Surface) {
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| {
+        let nothing: Option<Swapchain> = .None
+        if std.mem.replace(mut state.swapchain, move nothing) is .Some(taken) {
+            let c = move taken
+            c.acquired_count -= 1
+            state.swapchain = .Some(move c)
+        }
+    })
+}
+
+/// How many refreshes to wait for, and how to present.
+priv fn present_flags(m: bgpu_types.PresentMode) -> (u32, bgpu_d3d12.DXGI_PRESENT) {
+    match m {
+        // `ALLOW_TEARING` must be there for this mode to tear, but not all systems have it.
+        .Immediate => (0, bgpu_d3d12.DXGI_PRESENT_ALLOW_TEARING),
+        .Mailbox => (0, bgpu_d3d12.DXGI_PRESENT {}),
+        .Fifo => (1, bgpu_d3d12.DXGI_PRESENT {}),
+        _ => {
+            // `surface_capabilities` names no other.
+            assert false
+            (1, bgpu_d3d12.DXGI_PRESENT {})
+        }
+    }
+}
+
+fn Surface.present(s: Surface) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    std.sync.Mutex.with(s.state, |mut state: SurfaceState| {
+        let nothing: Option<Swapchain> = .None
+        let .Some(taken) = std.mem.replace(mut state.swapchain, move nothing) else {
+            // The surface must be configured.
+            assert false
+            fail bgpu_hal.SurfaceError.Lost
+        }
+        let c = move taken
+        c.acquired_count -= 1
+        let (interval, flags) = present_flags(c.present_mode)
+        let what = "Present"
+        if c.restart_pending {
+            // Frames from before the swapchain changed may still wait. This one takes their place, or the window would
+            // show them, stretched, first.
+            c.restart_pending = false
+            interval = 1
+            flags = bgpu_d3d12.DXGI_PRESENT_RESTART
+            what = "Present(RESTART)"
+        }
+        let answer = c.raw.as_swap_chain().present(interval, flags)
+        if answer.is_ok() { c.pending_present_count += 1 }
+        state.swapchain = .Some(move c)
+        if !answer.is_ok() { fail device_failed(s, what, bgpu_d3d12.Error { result: answer }) }
+    })
+}
+
+/// The size of the window, if there is one.
+priv fn Surface.extent(s: Surface) -> Option<bgpu_types.Extent3d> needs { bgpu_hal.Gpu, std.Log } {
+    let hwnd = match s.target {
+        .WndHandle(h) | .VisualFromWndHandle(h) => h,
+        _ => return .None,
+    }
+    let r = bgpu_d3d12.RECT {}
+    if s.user32.library == 0 || !s.user32.get_client_rect(hwnd, mut r) {
+        std.Log.warn("Unable to get the window client rect")
+        return .None
+    }
+    .Some(bgpu_types.Extent3d { width: (r.right - r.left).to_u32(), height: (r.bottom - r.top).to_u32(), depth_or_array_layers: 1 })
+}
+
+fn Surface.capabilities(s: Surface) -> bgpu_hal.SurfaceCapabilities needs { bgpu_hal.Gpu, std.Log } {
+    let present_modes: Vec<bgpu_types.PresentMode> = [.Mailbox, .Fifo]
+    if s.supports_allow_tearing { present_modes.push(.Immediate) }
+    let srgb = bgpu_types.SurfaceColorSpaces.SRGB
+    let formats: Vec<bgpu_types.SurfaceFormatCapabilities> = [
+        bgpu_types.SurfaceFormatCapabilities { format: .Bgra8UnormSrgb, color_spaces: srgb },
+        bgpu_types.SurfaceFormatCapabilities { format: .Bgra8Unorm, color_spaces: srgb },
+        bgpu_types.SurfaceFormatCapabilities { format: .Rgba8UnormSrgb, color_spaces: srgb },
+        bgpu_types.SurfaceFormatCapabilities { format: .Rgba8Unorm, color_spaces: srgb },
+        bgpu_types.SurfaceFormatCapabilities { format: .Rgb10a2Unorm, color_spaces: srgb | bgpu_types.SurfaceColorSpaces.BT2100_PQ },
+        bgpu_types.SurfaceFormatCapabilities { format: .Rgba16Float, color_spaces: bgpu_types.SurfaceColorSpaces.EXTENDED_SRGB_LINEAR },
+    ]
+    // The swapchain of a window has no alpha.
+    let composite_alpha_modes: Vec<bgpu_types.CompositeAlphaMode> = if s.target is .WndHandle { [.Opaque] } else { [.Auto, .Inherit, .Opaque, .PostMultiplied, .PreMultiplied] }
+    bgpu_hal.SurfaceCapabilities {
+        formats: move formats, min_frame_latency: 1, max_frame_latency: 16, current_extent: s.extent(),
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC | bgpu_types.TextureUses.COPY_DST,
+        present_modes: move present_modes, composite_alpha_modes: move composite_alpha_modes,
+    }
+}

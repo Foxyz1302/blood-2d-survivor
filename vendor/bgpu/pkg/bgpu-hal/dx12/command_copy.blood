@@ -1,0 +1,145 @@
+/// Copies to and from textures. Where a buffer's offset is not aligned as Direct3D wants, the texels go through another
+/// buffer.
+namespace bgpu_hal.dx12
+
+priv fn box_of(origin: bgpu_types.Origin3d, size: bgpu_hal.CopyExtent) -> bgpu_d3d12.D3D12_BOX {
+    bgpu_d3d12.D3D12_BOX { left: origin.x, top: origin.y, right: origin.x + size.width, bottom: origin.y + size.height, front: origin.z, back: origin.z + size.depth }
+}
+
+/// The subresource that a copy starts at.
+priv fn subresource_of(t: bgpu_hal.Texture, shape: Shape, b: bgpu_hal.TextureCopyBase) -> u32 {
+    shape.subresource(b.mip_level, b.array_layer, plane_slice_override(t) ?? aspects_to_plane(b.aspect))
+}
+
+priv fn texture_location(t: bgpu_hal.Texture, shape: Shape, b: bgpu_hal.TextureCopyBase) -> bgpu_d3d12.D3D12_TEXTURE_COPY_LOCATION {
+    bgpu_d3d12.D3D12_TEXTURE_COPY_LOCATION {
+        p_resource: resource(t.raw), r#type: bgpu_d3d12.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        anonymous: bgpu_d3d12.D3D12_TEXTURE_COPY_LOCATION_0 { subresource_index: subresource_of(t, shape, b) },
+    }
+}
+
+/// How the texels of `r` lie in a buffer.
+priv fn buffer_location_of(raw: u64, r: bgpu_hal.BufferTextureCopy, format: bgpu_types.TextureFormat, pitch_alignment: u32) -> bgpu_d3d12.D3D12_TEXTURE_COPY_LOCATION {
+    let copied = map_texture_format_for_copy(format, r.texture_base.aspect)
+    // Not every aspect of every format can be copied.
+    assert copied is .Some
+    let dense = r.size.width / format.block_dimensions().0 * (format.block_copy_size(.Some(bgpu_hal.FormatAspects.map(r.texture_base.aspect))) ?? 0)
+    let footprint = bgpu_d3d12.D3D12_SUBRESOURCE_FOOTPRINT {
+        format: copied ?? bgpu_d3d12.DXGI_FORMAT_UNKNOWN, width: r.size.width, height: r.size.height, depth: r.size.depth,
+        row_pitch: bgpu_types.align_to_u32(r.buffer_layout.bytes_per_row ?? dense, pitch_alignment),
+    }
+    bgpu_d3d12.D3D12_TEXTURE_COPY_LOCATION {
+        p_resource: resource(raw), r#type: bgpu_d3d12.D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        anonymous: bgpu_d3d12.D3D12_TEXTURE_COPY_LOCATION_0 { placed_footprint: bgpu_d3d12.D3D12_PLACED_SUBRESOURCE_FOOTPRINT { offset: r.buffer_layout.offset, footprint } },
+    }
+}
+
+fn CommandEncoder.copy_texture_to_texture(e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) needs { bgpu_hal.Gpu } {
+    let (src_shape, dst_shape) = (shape_of(src.raw), shape_of(dst.raw))
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let from_ = box_of(r.src_base.origin, r.size)
+        let to = r.dst_base.origin
+        e.list.copy_texture_region(texture_location(dst, dst_shape, r.dst_base), to.x, to.y, to.z, texture_location(src, src_shape, r.src_base), bgpu_d3d12.At.d3d12_box(from_))
+    }
+}
+
+/// A buffer for the texels of `r`, in `COPY_DST`, and how many bytes they take. It goes with the next reset.
+priv fn CommandEncoder.intermediate(mut e: CommandEncoder, r: bgpu_hal.BufferTextureCopy, format: bgpu_types.TextureFormat) -> (bgpu_hal.Buffer, u64) needs { bgpu_hal.Gpu } {
+    let info = copy_info(r, format)
+    let usage = bgpu_types.BufferUses.COPY_SRC | bgpu_types.BufferUses.COPY_DST
+    let made: Option<Placed> = match e.refs {
+        .Some(shared) => {
+            let made = try e.c.create_raw_buffer(shared, info.bytes_in_copy, usage, "Unlabeled buffer")
+            if made is .Ok(p) { .Some(p) } else { .None }
+        },
+        .None => .None,
+    }
+    // Nothing here can say that there is no memory.
+    let .Some(p) = made else {
+        assert false
+        return (bgpu_hal.Buffer {}, 0)
+    }
+    let b = bgpu_hal.Buffer { raw: p.resource.raw, memory: p.memory }
+    e.intermediates.push(b)
+    e.transition_buffers([bgpu_hal.BufferBarrier { buffer: b, usage: bgpu_hal.StateTransition { from: 0u16, to: bgpu_types.BufferUses.COPY_DST } }])
+    (b, info.bytes_in_copy)
+}
+
+priv fn CommandEncoder.finish_intermediate(mut e: CommandEncoder, b: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    e.transition_buffers([bgpu_hal.BufferBarrier { buffer: b, usage: bgpu_hal.StateTransition { from: bgpu_types.BufferUses.COPY_DST, to: bgpu_types.BufferUses.COPY_SRC } }])
+}
+
+priv fn copy_info(r: bgpu_hal.BufferTextureCopy, format: bgpu_types.TextureFormat) -> bgpu_types.BufferTextureCopyInfo {
+    let info = r.buffer_layout.get_buffer_texture_copy_info(format, bgpu_hal.FormatAspects.map(r.texture_base.aspect), r.size.to_extent())
+    if info is .Ok(x) { x } else { no_copy() }
+}
+
+/// The caller has checked that the copy fits, so this is never used.
+@cold priv fn no_copy() -> bgpu_types.BufferTextureCopyInfo {
+    assert false
+    no_copy()
+}
+
+@inline priv fn at_offset(r: bgpu_hal.BufferTextureCopy, offset: u64) -> bgpu_hal.BufferTextureCopy {
+    let x = r
+    x.buffer_layout.offset = offset
+    x
+}
+
+fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) needs { bgpu_hal.Gpu } {
+    let shape = shape_of(dst.raw)
+    let alignment = e.c.private_caps.texture_data_placement_alignment()
+    let pitch_alignment = e.c.private_caps.texture_data_pitch_alignment()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let from_ = src.raw
+        if r.buffer_layout.offset % alignment != 0 {
+            let (b, size) = e.intermediate(r, dst.format)
+            e.copy_buffer_to_buffer(src, b, [bgpu_hal.BufferCopy { src_offset: r.buffer_layout.offset, size }])
+            e.finish_intermediate(b)
+            r = at_offset(r, 0)
+            from_ = b.raw
+        }
+        let all = box_of(bgpu_types.Origin3d {}, r.size)
+        let to = r.texture_base.origin
+        e.list.copy_texture_region(texture_location(dst, shape, r.texture_base), to.x, to.y, to.z, buffer_location_of(from_, r, dst.format, pitch_alignment), bgpu_d3d12.At.d3d12_box(all))
+    }
+}
+
+/// Zeroes what is between the rows and the images of `r` in a buffer, which the copy leaves as it was.
+priv fn CommandEncoder.clear_padding(e: CommandEncoder, b: bgpu_hal.Buffer, r: bgpu_hal.BufferTextureCopy, format: bgpu_types.TextureFormat) needs { bgpu_hal.Gpu } {
+    let info = copy_info(r, format)
+    for image in 0..info.depth_or_array_layers {
+        let start = info.offset + image * info.image_stride_bytes
+        if info.row_stride_bytes > info.row_bytes_dense {
+            for row in 0..info.image_rows_dense - 1 {
+                let at = start + row * info.row_stride_bytes
+                e.clear_buffer(b, bgpu_hal.MemoryRange { start: at + info.row_bytes_dense, end: at + info.row_stride_bytes })
+            }
+        }
+        // From the end of the last row to the next image.
+        if image + 1 < info.depth_or_array_layers { e.clear_buffer(b, bgpu_hal.MemoryRange { start: start + info.image_bytes_dense, end: start + info.image_stride_bytes }) }
+    }
+}
+
+fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferTextureCopy]) needs { bgpu_hal.Gpu } {
+    let shape = shape_of(src.raw)
+    let alignment = e.c.private_caps.texture_data_placement_alignment()
+    let pitch_alignment = e.c.private_caps.texture_data_pitch_alignment()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let from_ = box_of(r.texture_base.origin, r.size)
+        let texels = texture_location(src, shape, r.texture_base)
+        if r.buffer_layout.offset % alignment == 0 {
+            e.list.copy_texture_region(buffer_location_of(dst.raw, r, src.format, pitch_alignment), 0, 0, 0, texels, bgpu_d3d12.At.d3d12_box(from_))
+            continue
+        }
+        let (b, size) = e.intermediate(r, src.format)
+        let whole = at_offset(r, 0)
+        e.clear_padding(b, whole, src.format)
+        e.list.copy_texture_region(buffer_location_of(b.raw, whole, src.format, pitch_alignment), 0, 0, 0, texels, bgpu_d3d12.At.d3d12_box(from_))
+        e.finish_intermediate(b)
+        e.copy_buffer_to_buffer(b, dst, [bgpu_hal.BufferCopy { dst_offset: r.buffer_layout.offset, size }])
+    }
+}

@@ -1,0 +1,257 @@
+/// Pipelines. They are described with a stream of tagged pieces where the system knows how, for only that can describe mesh
+/// shaders and multiview, and otherwise with the struct that came before.
+namespace bgpu_hal.dx12
+
+/// The semantic naga gives the inputs of vertex shaders.
+const NAGA_LOCATION_SEMANTIC: std.ffi.CStr = c"LOC"
+
+/// All that describes a graphics pipeline. The shaders are kept by whoever fills it in.
+struct PipelineDesc { fixed: bgpu_d3d12.D3D12_GRAPHICS_PIPELINE_STATE_DESC, views: bgpu_d3d12.D3D12_VIEW_INSTANCING_DESC, task: bgpu_d3d12.D3D12_SHADER_BYTECODE, mesh: bgpu_d3d12.D3D12_SHADER_BYTECODE }
+
+/// A stream, in words so that it is aligned. Each piece starts at a multiple of 8 with its tag, and its contents follow
+/// where their own alignment lets them: after 4 bytes, or after 8 if they hold an address.
+struct Stream { words: Vec<u64> = [] }
+
+/// Room for a piece of `bytes`, and where its contents go.
+priv fn Stream.piece(mut s: Stream, tag: bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, bytes: u64, has_address: bool) -> u64 {
+    let start = s.words.len()
+    let first: u64 = if has_address { 8 } else { 4 }
+    for _ in 0..(first + bytes + 7) / 8 { s.words.push(0) }
+    s.words[start] = tag.raw.to_u32().to_u64()
+    start * 8 + first
+}
+
+priv fn Stream.put(mut s: Stream, tag: bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, from_: bgpu_d3d12.Ptr, bytes: u64, has_address: bool) needs { bgpu_hal.Gpu } {
+    let at = s.piece(tag, bytes, has_address)
+    bgpu_d3d12.At.u64_slice_mut(mut s.words).add(at).copy_from(from_, bytes)
+}
+
+priv fn Stream.shader(mut s: Stream, tag: bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, code: bgpu_d3d12.D3D12_SHADER_BYTECODE) needs { bgpu_hal.Gpu } {
+    if !code.p_shader_bytecode.is_null() { s.put(tag, bgpu_d3d12.At.d3d12_shader_bytecode(code), 16, true) }
+}
+
+priv fn PipelineDesc.to_stream(p: PipelineDesc) -> Stream needs { bgpu_hal.Gpu } {
+    let s = Stream {}
+    let f = p.fixed
+    // The signature's address itself, not where it is.
+    let root: [u64; 1] = [f.p_root_signature.raw]
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, bgpu_d3d12.At.u64_slice(root), 8, true)
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, bgpu_d3d12.At.d3d12_blend_desc(f.blend_state), std.mem.size_of<bgpu_d3d12.D3D12_BLEND_DESC>(), false)
+    let mask: [u32; 1] = [f.sample_mask]
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, bgpu_d3d12.At.u32_slice(mask), 4, false)
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, bgpu_d3d12.At.d3d12_rasterizer_desc(f.rasterizer_state), std.mem.size_of<bgpu_d3d12.D3D12_RASTERIZER_DESC>(), false)
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, bgpu_d3d12.At.d3d12_depth_stencil_desc(f.depth_stencil_state), std.mem.size_of<bgpu_d3d12.D3D12_DEPTH_STENCIL_DESC>(), false)
+    let topology: [u32; 1] = [f.primitive_topology_type.raw.to_u32()]
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, bgpu_d3d12.At.u32_slice(topology), 4, false)
+    if f.num_render_targets != 0 {
+        let targets = bgpu_d3d12.D3D12_RT_FORMAT_ARRAY { rt_formats: f.rtv_formats, num_render_targets: f.num_render_targets }
+        s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, bgpu_d3d12.At.d3d12_rt_format_array(targets), std.mem.size_of<bgpu_d3d12.D3D12_RT_FORMAT_ARRAY>(), false)
+    }
+    if f.dsv_format != bgpu_d3d12.DXGI_FORMAT_UNKNOWN {
+        let depth: [u32; 1] = [f.dsv_format.raw.to_u32()]
+        s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, bgpu_d3d12.At.u32_slice(depth), 4, false)
+    }
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, bgpu_d3d12.At.dxgi_sample_desc(f.sample_desc), 8, false)
+    let flags: [u32; 1] = [f.flags.raw.to_u32()]
+    s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, bgpu_d3d12.At.u32_slice(flags), 4, false)
+    if p.views.view_instance_count != 0 {
+        s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, bgpu_d3d12.At.d3d12_view_instancing_desc(p.views), std.mem.size_of<bgpu_d3d12.D3D12_VIEW_INSTANCING_DESC>(), true)
+    }
+    s.shader(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, f.ps)
+    if !f.vs.p_shader_bytecode.is_null() {
+        s.shader(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, f.vs)
+        s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, bgpu_d3d12.At.d3d12_input_layout_desc(f.input_layout), std.mem.size_of<bgpu_d3d12.D3D12_INPUT_LAYOUT_DESC>(), true)
+        let cut: [u32; 1] = [f.ib_strip_cut_value.raw.to_u32()]
+        s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, bgpu_d3d12.At.u32_slice(cut), 4, false)
+        s.put(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, bgpu_d3d12.At.d3d12_stream_output_desc(f.stream_output), std.mem.size_of<bgpu_d3d12.D3D12_STREAM_OUTPUT_DESC>(), true)
+    }
+    s.shader(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, p.task)
+    s.shader(bgpu_d3d12.D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, p.mesh)
+    s
+}
+
+@inline priv fn bytecode(code: Vec<u8>) -> bgpu_d3d12.D3D12_SHADER_BYTECODE needs { bgpu_hal.Gpu } {
+    if code.is_empty() { bgpu_d3d12.D3D12_SHADER_BYTECODE {} } else { bgpu_d3d12.D3D12_SHADER_BYTECODE { p_shader_bytecode: bgpu_d3d12.At.u8_slice(code), bytecode_length: code.len() } }
+}
+
+priv fn PipelineDesc.create(p: PipelineDesc, d: Device) -> bgpu_d3d12.ID3D12PipelineState needs { bgpu_hal.Gpu } fails { bgpu_d3d12.Error } {
+    let device2: bgpu_d3d12.ID3D12Device2 = d.c.raw.cast() ?? bgpu_d3d12.ID3D12Device2 {}
+    if device2.is_null() { return d.c.raw.create_graphics_pipeline_state(p.fixed)? }
+    defer release(device2.raw)
+    let s = p.to_stream()
+    defer bgpu_d3d12.keep(s)
+    device2.create_pipeline_state(bgpu_d3d12.D3D12_PIPELINE_STATE_STREAM_DESC { size_in_bytes: s.words.len() * 8, p_pipeline_state_subobject_stream: bgpu_d3d12.At.u64_slice(s.words) })?
+}
+
+/// How the pipeline layout `layout` wants its shaders written.
+priv fn Device.layout_options(d: Device, layout: bgpu_hal.PipelineLayout) -> std.sync.Shared<bnaga.hlsl.Options> {
+    std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: SharedTable<bnaga.hlsl.Options>| -> std.sync.Shared<bnaga.hlsl.Options> { t.get(layout.entry) })
+}
+
+priv fn fixed_state(desc: bgpu_hal.RenderPipelineDescriptor, layout: LayoutShared) -> bgpu_d3d12.D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    let p = desc.primitive
+    let bias = match desc.depth_stencil {
+        .Some(ds) => ds.bias,
+        .None => bgpu_types.DepthBiasState {},
+    }
+    let (topology, _) = map_topology(p.topology)
+    let f = bgpu_d3d12.D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        p_root_signature: bgpu_d3d12.ID3D12RootSignature { raw: layout.signature },
+        blend_state: bgpu_d3d12.D3D12_BLEND_DESC { alpha_to_coverage_enable: bool32(desc.multisample.alpha_to_coverage_enabled), independent_blend_enable: 1, render_target: map_render_targets(desc.color_targets) },
+        sample_mask: desc.multisample.mask.to_u32(),
+        rasterizer_state: bgpu_d3d12.D3D12_RASTERIZER_DESC {
+            fill_mode: map_polygon_mode(p.polygon_mode),
+            cull_mode: match p.cull_mode {
+                .None => bgpu_d3d12.D3D12_CULL_MODE_NONE,
+                .Some(.Front) => bgpu_d3d12.D3D12_CULL_MODE_FRONT,
+                .Some(.Back) => bgpu_d3d12.D3D12_CULL_MODE_BACK,
+            },
+            front_counter_clockwise: bool32(p.front_face is .Ccw),
+            depth_bias: bias.constant, depth_bias_clamp: bias.clamp, slope_scaled_depth_bias: bias.slope_scale,
+            depth_clip_enable: bool32(!p.unclipped_depth), multisample_enable: bool32(desc.multisample.count > 1),
+            conservative_raster: if p.conservative { bgpu_d3d12.D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON } else { bgpu_d3d12.D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF },
+        },
+        primitive_topology_type: topology,
+        num_render_targets: desc.color_targets.len().to_u32(),
+        sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: desc.multisample.count },
+    }
+    for i in 0..std.num.min(desc.color_targets.len(), 8) { if desc.color_targets[i] is .Some(t) { f.rtv_formats[i] = map_texture_format(t.format) } }
+    if desc.depth_stencil is .Some(ds) {
+        f.depth_stencil_state = map_depth_stencil(ds)
+        f.dsv_format = map_texture_format(ds.format)
+    }
+    f.ib_strip_cut_value = match p.strip_index_format {
+        .Some(.Uint16) => bgpu_d3d12.D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF,
+        .Some(.Uint32) => bgpu_d3d12.D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF,
+        .None => bgpu_d3d12.D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+    }
+    f
+}
+
+/// What each vertex buffer holds. `strides` gets how far apart its vertices are.
+priv fn input_elements(buffers: [Option<bgpu_hal.VertexBufferLayout>], mut strides: [u32; 16]) -> Vec<bgpu_d3d12.D3D12_INPUT_ELEMENT_DESC> fails { bgpu_hal.PipelineError } {
+    let out: Vec<bgpu_d3d12.D3D12_INPUT_ELEMENT_DESC> = []
+    for i in 0..std.num.min(buffers.len(), 16) {
+        let .Some(b) = buffers[i] else { continue }
+        strides[i] = b.array_stride.to_u32()
+        let by_instance = b.step_mode is .Instance
+        for k in 0..b.attributes.len() {
+            let a = b.attributes[k]
+            // HLSL would need help to read it: https://github.com/gfx-rs/wgpu/issues/10216
+            if a.format is .Snorm10_10_10_2 { fail bgpu_hal.PipelineError.Linkage { stages: bgpu_types.ShaderStages.VERTEX, why: "HLSL: snorm-10-10-10-2 vertex format is not supported" } }
+            out.push(bgpu_d3d12.D3D12_INPUT_ELEMENT_DESC {
+                semantic_name: bgpu_d3d12.CStrPtr.of(NAGA_LOCATION_SEMANTIC), semantic_index: a.shader_location, format: map_vertex_format(a.format), input_slot: i.to_u32(),
+                aligned_byte_offset: a.offset.to_u32(),
+                input_slot_class: if by_instance { bgpu_d3d12.D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA } else { bgpu_d3d12.D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA },
+                instance_data_step_rate: if by_instance { 1 } else { 0 },
+            })
+        }
+    }
+    out
+}
+
+/// The array layers a multiview pipeline may draw to. A pass says which of them it does, so all up to the last are here,
+/// and the index a shader sees is the layer, as in Vulkan.
+priv fn view_locations(mask: Option<u32>) -> Vec<bgpu_d3d12.D3D12_VIEW_INSTANCE_LOCATION> {
+    let .Some(m) = mask else { return [] }
+    [bgpu_d3d12.D3D12_VIEW_INSTANCE_LOCATION { render_target_array_index: i } for i in 0..32 - m.leading_zeros()]
+}
+
+fn Device.create_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescriptor) -> bgpu_hal.RenderPipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let shared = d.layout_options(desc.layout)
+    let result = std.sync.Shared.with(shared, |o: bnaga.hlsl.Options| -> Result<bgpu_hal.RenderPipeline, bgpu_hal.PipelineError> { try d.make_render_pipeline(desc, o) })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+priv fn Device.make_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescriptor, o: bnaga.hlsl.Options) -> bgpu_hal.RenderPipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let layout = LayoutRecord {}
+    layout.load(desc.layout.raw)
+    let record = PipelineRecord { layout: layout.shared }
+    record.topology = map_topology(desc.primitive.topology).1.raw
+    let multisampled = desc.multisample.count > 1
+    let stages: u64 = 0
+    // Each stays until the pipeline is made.
+    let (code_fs, code_vs, code_ts, code_ms): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [])
+    let elements: Vec<bgpu_d3d12.D3D12_INPUT_ELEMENT_DESC> = []
+    if desc.fragment_stage is .Some(s) {
+        stages |= bgpu_types.ShaderStages.FRAGMENT
+        code_fs = d.load_shader(o, StageJob { stage: s, kind: .Fragment, fragment: .None, multisampled })?
+    }
+    match desc.vertex_processor {
+        .Standard { vertex_buffers, vertex_stage } => {
+            stages |= bgpu_types.ShaderStages.VERTEX
+            code_vs = d.load_shader(o, StageJob { stage: vertex_stage, kind: .Vertex, fragment: desc.fragment_stage, multisampled })?
+            elements = input_elements(vertex_buffers, mut record.strides)?
+        }
+        .Mesh { task_stage, mesh_stage } => {
+            if task_stage is .Some(s) {
+                stages |= bgpu_types.ShaderStages.TASK
+                code_ts = d.load_shader(o, StageJob { stage: s, kind: .Task, fragment: desc.fragment_stage, multisampled })?
+            }
+            stages |= bgpu_types.ShaderStages.MESH
+            code_ms = d.load_shader(o, StageJob { stage: mesh_stage, kind: .Mesh, fragment: desc.fragment_stage, multisampled })?
+        }
+    }
+    let locations = view_locations(desc.multiview_mask)
+    let views = bgpu_d3d12.D3D12_VIEW_INSTANCING_DESC {}
+    if !locations.is_empty() {
+        views = bgpu_d3d12.D3D12_VIEW_INSTANCING_DESC {
+            view_instance_count: locations.len().to_u32(), p_view_instance_locations: bgpu_d3d12.At.d3d12_view_instance_location_slice(locations),
+            flags: bgpu_d3d12.D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING,
+        }
+    }
+    let p = PipelineDesc { fixed: fixed_state(desc, layout.shared), views, task: bytecode(code_ts), mesh: bytecode(code_ms) }
+    p.fixed.ps = bytecode(code_fs)
+    p.fixed.vs = bytecode(code_vs)
+    if !elements.is_empty() { p.fixed.input_layout = bgpu_d3d12.D3D12_INPUT_LAYOUT_DESC { p_input_element_descs: bgpu_d3d12.At.d3d12_input_element_desc_slice(elements), num_elements: elements.len().to_u32() } }
+    let made = try { p.create(d)? } catch { e => fail bgpu_hal.PipelineError.Linkage { stages, why: d.c.libraries.explain(e.result) } }
+    bgpu_d3d12.keep(code_fs)
+    bgpu_d3d12.keep(code_vs)
+    bgpu_d3d12.keep(code_ts)
+    bgpu_d3d12.keep(code_ms)
+    bgpu_d3d12.keep(elements)
+    bgpu_d3d12.keep(locations)
+    record.raw = made.raw
+    let raw = d.keep_pipeline(record, desc.label)?
+    bgpu_hal.RenderPipeline { raw, is_multiview: desc.multiview_mask is .Some }
+}
+
+/// Names a pipeline and puts it where recording finds it. It counts references to what its layout has.
+priv fn Device.keep_pipeline(d: Device, p: PipelineRecord, label: Option<view str>) -> u64 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let raw = try {
+        d.c.set_name(p.raw, label)?
+        p.keep()?
+    } catch {
+        e => {
+            release(p.raw)
+            fail bgpu_hal.PipelineError.Device(e)
+        }
+    }
+    p.layout.add_refs()
+    raw
+}
+
+/// Destroys a pipeline of either kind.
+fn Device.destroy_pipeline(_d: Device, raw: u64) needs { bgpu_hal.Gpu } {
+    if raw == 0 { return }
+    let p = PipelineRecord.at(raw)
+    release(p.raw)
+    p.layout.release()
+    forget(raw)
+}
+
+fn Device.create_compute_pipeline(d: Device, desc: bgpu_hal.ComputePipelineDescriptor) -> bgpu_hal.ComputePipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let shared = d.layout_options(desc.layout)
+    let result = std.sync.Shared.with(shared, |o: bnaga.hlsl.Options| -> Result<Vec<u8>, bgpu_hal.PipelineError> { try d.load_shader(o, StageJob { stage: desc.stage, kind: .Compute, fragment: .None, multisampled: false }) })
+    std.sync.Shared.release(move shared)
+    let code = (move result)?
+    let layout = LayoutRecord {}
+    layout.load(desc.layout.raw)
+    let state = bgpu_d3d12.D3D12_COMPUTE_PIPELINE_STATE_DESC { p_root_signature: bgpu_d3d12.ID3D12RootSignature { raw: layout.shared.signature }, cs: bytecode(code) }
+    let made: bgpu_d3d12.ID3D12PipelineState = try { d.c.raw.create_compute_pipeline_state(state)? } catch {
+        e => fail bgpu_hal.PipelineError.Linkage { stages: bgpu_types.ShaderStages.COMPUTE, why: d.c.libraries.explain(e.result) }
+    }
+    bgpu_d3d12.keep(code)
+    bgpu_hal.ComputePipeline { raw: d.keep_pipeline(PipelineRecord { raw: made.raw, layout: layout.shared }, desc.label)? }
+}

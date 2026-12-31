@@ -1,0 +1,184 @@
+/// naga's own lexer tests (`naga/src/front/wgsl/parse/lexer.rs`), with each token written as text.
+namespace bnaga.wgsl
+
+priv fn show_token(src: str, t: Tokens, k: Token) -> str {
+    let text: view str = src[k.start.to_u64()..k.end.to_u64()]
+    match k.kind {
+        .Word => "$text"
+        .String => "string($text)"
+        .Number => show_number(t.numbers[k.aux.to_u64()])
+        .TemplateStart => "<<<"
+        .TemplateEnd => ">>>"
+        .UnterminatedComment => "unclosed($text)"
+        .Unknown => "unknown($text)"
+        .Shift => "shift$text"
+        _ => "$text"
+    }
+}
+
+priv fn show_number(n: Number) -> str {
+    match n.kind {
+        .AbstractInt => "int:${n.bits}"
+        .AbstractFloat => "float:${n.bits}"
+        .I32 => "i32:${n.bits}"
+        .U32 => "u32:${n.bits}"
+        .I64 => "i64:${n.bits}"
+        .U64 => "u64:${n.bits}"
+        .F16 => "f16:${n.bits}"
+        .F32 => "f32:${n.bits}"
+        .F64 => "f64:${n.bits}"
+        .Invalid => "invalid"
+        .NotRepresentable => "too_big"
+    }
+}
+
+/// The tokens of `src` joined by `|`, without the `End`.
+priv fn tokens(src: str, docs: bool) -> str {
+    let t = lex(src, docs)
+    let parts: Vec<str> = []
+    for i in 0..t.toks.len() {
+        for d in t.docs {
+            let text: view str = src[d.span.start.to_u64()..d.span.end.to_u64()]
+            if d.before == i { parts.push(if d.module { "moddoc($text)" } else { "doc($text)" }) }
+        }
+        if !(t.toks[i].kind is .End) { parts.push(show_token(src, t, t.toks[i])) }
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn plain(src: str) -> str { tokens(src, false) }
+
+priv fn f32s(x: f32) -> str { "f32:${x.to_bits()}" }
+priv fn f64s(x: f64) -> str { "f64:${x.to_bits()}" }
+priv fn afs(x: f64) -> str { "float:${x.to_bits()}" }
+
+test "integers" {
+    assert plain("0x123 0X123u 1u 123 0 0i 0x3f") == "int:291|u32:291|u32:1|int:123|int:0|i32:0|int:63"
+    assert plain("0i 2147483647i 2147483648i") == "i32:0|i32:2147483647|too_big"
+    assert plain("0u 4294967295u 4294967296u") == "u32:0|u32:4294967295|too_big"
+    assert plain("0x0i 0x7FFFFFFFi 0x80000000i") == "i32:0|i32:2147483647|too_big"
+    assert plain("0x0u 0xFFFFFFFFu 0x100000000u") == "u32:0|u32:4294967295|too_big"
+    assert plain("0 9223372036854775807 9223372036854775808") == "int:0|int:9223372036854775807|too_big"
+    assert plain("0 0x7fffffffffffffff 0x8000000000000000") == "int:0|int:9223372036854775807|too_big"
+    assert plain("012 0x 18446744073709551615lu 7li") == "invalid|invalid|u64:18446744073709551615|i64:7"
+}
+
+test "floats from the WGSL spec" {
+    let want: Vec<str> = [
+        f32s(0.0), afs(1.0), afs(0.01), afs(12.34), f32s(0.0), "f16:0", afs(0.001), afs(43.75), f32s(16.0),
+        afs(0.1875), "too_big", afs(0.12109375), "too_big",
+    ]
+    assert plain("0.e+4f 01. .01 12.34 .0f 0h 1e-3 0xa.fp+2 0x1P+4f 0X.3 0x3p+2h 0X1.fp-4 0x3.2p+2h") == std.text.join(want, "|")
+}
+
+test "f32 limits" {
+    // Smallest and largest subnormal, smallest normal, the neighbours of one, and the maximum.
+    let want = "f32:1|f32:8388607|f32:8388608|f32:1065353215|f32:1065353217|f32:2139095039"
+    assert plain("1e-45f 1.1754942e-38f 1.17549435e-38f 0.99999994f 1.0000001f 3.40282347e+38f") == want
+    assert plain("0x1p-149f 0x7FFFFFp-149f 0x1p-126f 0xFFFFFFp-24f 0x800001p-23f 0xFFFFFFp+104f") == want
+    assert plain("3.40282367e+38f") == "too_big"
+    assert plain("0x1p128f 0x1.000001p0f") == "too_big|too_big"
+}
+
+test "f64 suffix" {
+    let want: Vec<str> = [f64s(18.0), f64s(256.0), f64s(0.0625), f64s(0.0625), f64s(10.0), "int:10", "l"]
+    assert plain("0x1.2p4lf 0x1p8lf 0.0625lf 625e-4lf 10lf 10l") == std.text.join(want, "|")
+}
+
+test "a hex float suffix needs an exponent" {
+    let f: str = afs(1.0 + 47.0 / 256.0)
+    let e: str = afs(1.125)
+    assert plain("0x1.2f 0x1.2f 0x1.2h 0x1.2H 0x1.2lf") == "$f|$f|$e|h|$e|H|$e|lf"
+}
+
+test "a hex float never drops high digits" {
+    // naga shifts these out of its accumulator without noticing.
+    assert plain("0x1000000000000000000000000000000001p0") == "too_big"
+    let big: str = afs(1.0)
+    assert plain("0x100000000000000000000000000000000p-128") == big
+}
+
+test "words and numbers split without blanks" {
+    assert plain("id123_OK") == "id123_OK"
+    assert plain("92No") == "int:92|No"
+    assert plain("2u3o") == "u32:2|int:3|o"
+    assert plain("2.4f44po") == "${f32s(2.4)}|int:44|po"
+    assert plain("_No") == "_No"
+}
+
+test "unicode words" {
+    let words = "Δέλτα réflexion Кызыл 𐰓𐰏𐰇 朝焼け سلام 검정 שָׁלוֹם गुलाबी փիրուզ"
+    assert plain(words) == words.replace(" ", "|")
+    assert plain("æNoø") == "æNoø"
+    assert plain("No¾") == "No|unknown(¾)"
+    assert plain("No好") == "No好"
+}
+
+test "strings" {
+    assert plain(r#""debug \"value\": %d", next"#) == r#"string(debug \"value\": %d)|,|next"#
+    assert plain(r#""debug\\", next"#) == r#"string(debug\\)|,|next"#
+}
+
+test "operators around comments" {
+    assert plain("*/*/***/*//=/*****//") == "*|/=|/"
+    assert tokens("*/*/***/*//=/*****//", true) == "*|/=|doc(/*****/)|/"
+}
+
+test "declarations open template lists" {
+    let src = "@group(0 ) var< uniform> texture:   texture_multisampled_2d <f32 >;"
+    assert plain(src) == "@|group|(|int:0|)|var|<<<|uniform|>>>|texture|:|texture_multisampled_2d|<<<|f32|>>>|;"
+    assert plain("var<storage,read_write> buffer: array<u32>;") == "var|<<<|storage|,|read_write|>>>|buffer|:|array|<<<|u32|>>>|;"
+}
+
+test "template list discovery" {
+    assert plain("A<B||C>D") == "A|<|B||||C|>|D"
+    assert plain("A(B<C,D>(E))") == "A|(|B|<<<|C|,|D|>>>|(|E|)|)"
+    assert plain("array<i32,select(2,3,A>B)>") == "array|<<<|i32|,|select|(|int:2|,|int:3|,|A|>|B|)|>>>"
+    assert plain("A[B<C]>D") == "A|[|B|<|C|]|>|D"
+    assert plain("A<B<<C>") == "A|<<<|B|shift<<|C|>>>"
+    assert plain("A<(B>=C)>") == "A|<<<|(|B|>=|C|)|>>>"
+    assert plain("A<B>=C>") == "A|<<<|B|>>>|=|C|>"
+}
+
+test "comments" {
+    assert plain("// Single comment") == ""
+    assert plain("/* multi\n    line\n    comment */") == ""
+    assert plain("/* multi\n    line\n    comment */\n    // and another") == ""
+}
+
+test "doc comments" {
+    assert tokens("/// Single comment", true) == "doc(/// Single comment)"
+    assert tokens("/** multi\n line */\n /// and another", true) == "doc(/** multi\n line */)|doc(/// and another)"
+    let nested = "/**\n outer /**\n  inner\n */\n */"
+    assert tokens("$nested\nconst a : i32 = 2;", true) == "doc($nested)|const|a|:|i32|=|int:2|;"
+    assert plain("$nested\nconst a : i32 = 2;") == "const|a|:|i32|=|int:2|;"
+    assert tokens("/// π/2\n/// D(𝐡) = ───\nconst", true) == "doc(/// π/2)|doc(/// D(𝐡) = ───)|const"
+}
+
+test "module doc comments" {
+    let src = "//! One\n/*! Two */\n/// Three\n// Four\n//! Five\nconst\n//! Six"
+    assert tokens(src, true) == "moddoc(//! One)|moddoc(/*! Two */)|doc(/// Three)|moddoc(//! Five)|const|moddoc(//! Six)"
+    assert plain(src) == "const"
+}
+
+test "an unclosed block comment is one token" {
+    assert plain("/** Unclosed Doc Comment") == "unclosed(/** Unclosed Doc Comment)"
+}
+
+test "a word has one symbol wherever it appears" {
+    let t = lex("foo fn Δ foo bar fn Δ return", false)
+    let syms: Vec<u32> = [k.aux for k in t.toks]
+    assert syms[0] == syms[3] && syms[2] == syms[6] && syms[1] == syms[5]
+    assert syms[1] == KW_FN && syms[7] == KW_RETURN
+    assert syms[0] != syms[4] && syms[0] != syms[2] && !is_reserved(syms[0])
+}
+
+test "symbols survive growing the table" {
+    let src = ""
+    for round in 0..2 {
+        for i in 0..2000 { src.push("w$i ") }
+    }
+    let t = lex(src, false)
+    for i in 0..2000 { assert t.toks[i].aux == t.toks[i + 2000].aux }
+    assert t.symbols.len() == RESERVED.len() + 2000
+}

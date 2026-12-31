@@ -1,0 +1,218 @@
+/// Functions, and which expressions get a variable.
+namespace bnaga.glsl_out
+
+priv fn bake(mut w: Writer, e: Option<bnaga.ExprId>) { if e is .Some(x) { w.bakes[x.ix.to_u64()] = true } }
+
+/// Finds the expressions that get a variable because they are used more than once, or because the
+/// GLSL of what uses them has them more than once.
+priv fn choose_bakes(mut w: Writer, c: Ctx) fails { Error } {
+    let n = c.f.exprs.items.len()
+    w.held = Vec.filled(n, Held.No)
+    w.held_names.clear()
+    w.bakes = Vec.filled(n, false)
+    w.source_names = Vec.filled(n, 0)
+    for i in 0..c.f.named.len() { w.source_names[c.f.named[i].expr.ix.to_u64()] = i.to_u32() + 1 }
+    let v = c.o.version
+    for i in 0..n {
+        let x = c.f.exprs.items[i]
+        if bnaga.back.bake_count(x) <= c.i.exprs[i].refs { w.bakes[i] = true }
+        match x {
+            .Math { fun, arg, arg1, arg2, .. } => {
+                let kind = type_at(c, bnaga.ExprId { ix: i.to_u32() }).scalar()
+                let of_arg = match fun {
+                    .Dot => {
+                        if kind is .Some(s) && s.kind is .Sint | .Uint {
+                            bake(mut w, arg1)
+                            true
+                        } else { false }
+                    }
+                    .Dot4I8Packed | .Dot4U8Packed => {
+                        bake(mut w, arg1)
+                        true
+                    }
+                    .Pack4xI8 | .Pack4xU8 | .Pack4xI8Clamp | .Pack4xU8Clamp | .Unpack4xI8 | .Unpack4xU8 | .QuantizeToF16 => true
+                    .Unpack4x8snorm | .Unpack4x8unorm => !v.has_gpu_shader5()
+                    .Unpack2x16snorm => !v.has_packed_2x16()
+                    .Unpack2x16unorm => !v.at_least(400, 300)
+                    .ExtractBits => {
+                        bake(mut w, arg1)
+                        false
+                    }
+                    .InsertBits => {
+                        bake(mut w, arg2)
+                        false
+                    }
+                    .CountLeadingZeros => kind is .Some(s) && s.kind is .Sint
+                    _ => false
+                }
+                if of_arg { bake(mut w, .Some(arg)) }
+            }
+            .Binary { op, left, right } if op is .Modulo || (op is .Divide && c.pipeline.int_div_checks) => {
+                let ty = type_at(c, left)
+                if ty.scalar() is .Some(s) && s.kind is .Sint | .Uint {
+                    if c.pipeline.int_div_checks {
+                        put_division_helper(mut w, c, op, ty, s)?
+                    } else {
+                        // Only the inline remainder formula repeats its operands.
+                        bake(mut w, .Some(left))
+                        bake(mut w, .Some(right))
+                    }
+                }
+            }
+            .Select { condition, accept, reject } => {
+                if v.has_integer_mix() { continue }
+                let float = type_at(c, bnaga.ExprId { ix: i.to_u32() }).scalar() is .Some(s) && s.kind is .Float
+                if !float && type_at(c, condition) is .Vector { .. } {
+                    bake(mut w, .Some(condition))
+                    bake(mut w, .Some(accept))
+                    bake(mut w, .Some(reject))
+                }
+            }
+            _ => {}
+        }
+    }
+    // As naga does, only the outermost statements are looked at.
+    let root = c.f.body.root
+    for k in root.start.to_u64()..(root.start + root.len).to_u64() {
+        if c.f.body.stmts[c.f.body.lists[k].to_u64()] is .Atomic { fun: .Exchange { compare }, .. } { bake(mut w, compare) }
+    }
+    bnaga.back.cut_chains(c.m, c.f, c.i, mut w.bakes)
+}
+
+@derive(Copy, Eq)
+priv struct DivisionHelper { op: bnaga.BinaryOp, kind: bnaga.ScalarKind, lanes: u32 }
+
+/// Pass each operand once. Older GLSL cannot select between integer vectors, so replace
+/// zero and signed overflow divisors with one separately in each lane.
+priv fn put_division_helper(mut w: Writer, c: Ctx, op: bnaga.BinaryOp, ty: bnaga.TypeInner, s: bnaga.Scalar) fails { Error } {
+    // The checked path implements WGSL i32 and u32 arithmetic only.
+    if s.width != 4 { fail .UnsupportedScalar(s) }
+    let lanes = if ty is .Vector { size, .. } { size.count() } else { 1u32 }
+    let key = DivisionHelper { op, kind: s.kind, lanes }
+    if w.division_helpers.contains(key) { return }
+    w.division_helpers.push(key)
+    let divide = op is .Divide
+    if divide && w.div_name.is_empty() { w.div_name = w.namer.call("naga_div") }
+    if !divide && w.mod_name.is_empty() { w.mod_name = w.namer.call("naga_mod") }
+    let name = if divide { w.div_name } else { w.mod_name }
+    let t = ""
+    put_inner(mut t, c, ty)?
+    let scalar = scalar_text(s)?
+    w.out.push("$t $name($t lhs, $t rhs) {\n")
+    let parts: [str; 4] = [".x", ".y", ".z", ".w"]
+    for k in 0..lanes {
+        let part = if lanes == 1 { "" } else { parts[k.to_u64()] }
+        w.out.push("    if (rhs$part == $scalar(0)")
+        if s.kind is .Sint { w.out.push(" || (lhs$part == (-2147483647 - 1) && rhs$part == int(-1))") }
+        w.out.push(") { rhs$part = $scalar(1); }\n")
+    }
+    w.out.push(if divide { "    return lhs / rhs;\n" } else { "    return lhs - (lhs / rhs) * rhs;\n" })
+    w.out.push("}\n\n")
+}
+
+priv fn put_function(mut w: Writer, c: Ctx) fails { Error } {
+    choose_bakes(mut w, c)?
+    let is_entry = c.owner is .Entry(_)
+    if is_entry || c.f.result.is_none() { w.out.push("void") } else if c.f.result is .Some(r) {
+        put_type(mut w, c, r.ty)?
+        put_lengths_of(mut w.out, c, r.ty)?
+    }
+    w.out.push(" ")
+    if is_entry { w.out.push("main") } else { w.out.push(w.names.of(c.owner).name) }
+    w.out.push("(")
+    if !is_entry { put_parameters(mut w, c)? }
+    w.out.push(") {\n")
+    if is_entry {
+        if c.o.zero_initialize_workgroup_memory && c.entry.stage.compute_like() { put_workgroup_zeros(mut w, c)? }
+        put_inputs(mut w, c)?
+    }
+    for i in 0..c.f.locals.len() {
+        let l = c.f.locals[i]
+        w.out.push("    ")
+        put_type(mut w, c, l.ty)?
+        w.out.push(" ")
+        w.out.push(w.names.of(c.owner).locals[i])
+        put_lengths_of(mut w.out, c, l.ty)?
+        if l.init is .Some(e) {
+            w.out.push(" = ")
+            put_expr(mut w, c, e)?
+        } else if has_zero(c.m.types, l.ty) {
+            w.out.push(" = ")
+            put_zero(mut w, c, l.ty)?
+        }
+        w.out.push(";\n")
+    }
+    put_statements(mut w, c, c.f.body.root, 1)?
+    w.out.push("}\n")
+}
+
+priv fn put_parameters(mut w: Writer, c: Ctx) fails { Error } {
+    let first = true
+    for i in 0..c.f.arguments.len() {
+        let ty = c.f.arguments[i].ty
+        // Textures bring their sampler with them.
+        if c.m.types.inner(ty) is .Sampler { .. } { continue }
+        if !first { w.out.push(", ") }
+        first = false
+        let sized = ty
+        match c.m.types.inner(ty) {
+            .Image { dim, arrayed, class } => {
+                if class is .Storage { format, .. } {
+                    w.out.push("layout(")
+                    w.out.push(format_text(format)?)
+                    w.out.push(") ")
+                }
+                put_image_type(mut w.out, c, dim, arrayed, class)?
+            }
+            .Pointer { base, .. } => {
+                w.out.push("inout ")
+                put_type(mut w, c, base)?
+                sized = base
+            }
+            _ => put_type(mut w, c, ty)?
+        }
+        w.out.push(" ")
+        w.out.push(w.names.of(c.owner).arguments[i])
+        put_lengths_of(mut w.out, c, sized)?
+    }
+}
+
+priv fn put_workgroup_zeros(mut w: Writer, c: Ctx) fails { Error } {
+    let any = false
+    for i in 0..c.m.globals.len() {
+        let v = c.m.globals[i]
+        if uses(c).global_uses[i] == 0 || !(v.space is .WorkGroup) { continue }
+        if !any { w.out.push("    if (gl_LocalInvocationID == uvec3(0u)) {\n") }
+        any = true
+        w.out.push("        ")
+        w.out.push(w.names.globals[i])
+        w.out.push(" = ")
+        put_zero(mut w, c, v.ty)?
+        w.out.push(";\n")
+    }
+    if !any { return }
+    w.out.push("    }\n")
+    put_control_barrier(mut w.out, bnaga.BARRIER_WORK_GROUP, 1)
+}
+
+/// The arguments of an entry point are variables it fills in from its inputs.
+priv fn put_inputs(mut w: Writer, c: Ctx) fails { Error } {
+    for i in 0..c.f.arguments.len() {
+        let a = c.f.arguments[i]
+        w.out.push("    ")
+        put_type(mut w, c, a.ty)?
+        w.out.push(" ")
+        w.out.push(w.names.of(c.owner).arguments[i])
+        w.out.push(" = ")
+        if c.m.types.inner(a.ty) is .Struct { members, .. } {
+            put_type(mut w, c, a.ty)?
+            w.out.push("(")
+            for k in 0..members.len {
+                if k > 0 { w.out.push(", ") }
+                put_varying_name(mut w.out, c, c.m.types.member(members, k).binding, false)?
+            }
+            w.out.push(")")
+        } else { put_varying_name(mut w.out, c, a.binding, false)? }
+        w.out.push(";\n")
+    }
+}

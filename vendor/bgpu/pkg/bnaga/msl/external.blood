@@ -1,0 +1,96 @@
+/// Functions that read external textures: one plane of colors, or two or three of brightness and
+/// color difference, with matrices to convert and crop them. And one that keeps samples away from the
+/// edges of any texture.
+namespace bnaga.msl
+
+/// From `y` and `uv` to a color, which is returned.
+priv fn put_yuv_conversion(mut w: Writer) {
+    w.out.push("        float3 srcGammaRgb = (tex.params.yuv_conversion_matrix * float4(y, uv, 1.0)).rgb;\n")
+    w.out.push("        float3 srcLinearRgb = metal::select(\n")
+    w.out.push("            metal::pow((srcGammaRgb + tex.params.src_tf.a - 1.0) / tex.params.src_tf.a, tex.params.src_tf.g),\n")
+    w.out.push("            srcGammaRgb / tex.params.src_tf.k,\n")
+    w.out.push("            srcGammaRgb < tex.params.src_tf.k * tex.params.src_tf.b);\n")
+    w.out.push("        float3 dstLinearRgb = tex.params.gamut_conversion_matrix * srcLinearRgb;\n")
+    w.out.push("        float3 dstGammaRgb = metal::select(\n")
+    w.out.push("            tex.params.dst_tf.a * metal::pow(dstLinearRgb, 1.0 / tex.params.dst_tf.g) - (tex.params.dst_tf.a - 1),\n")
+    w.out.push("            tex.params.dst_tf.k * dstLinearRgb,\n")
+    w.out.push("            dstLinearRgb < tex.params.dst_tf.b);\n")
+    w.out.push("        return float4(dstGammaRgb, 1.0);\n")
+}
+
+priv fn put_external_load(mut w: Writer) {
+    if !new_helper(mut w, .ExternalLoad) { return }
+    w.out.push("float4 nagaTextureLoadExternal(NagaExternalTextureWrapper tex, uint2 coords) {\n")
+    w.out.push("    uint2 plane0_size = uint2(tex.plane0.get_width(), tex.plane0.get_height());\n")
+    w.out.push("    uint2 cropped_size = metal::any(tex.params.size != 0) ? tex.params.size : plane0_size;\n")
+    w.out.push("    coords = metal::min(coords, cropped_size - 1);\n")
+    w.out.push("    uint2 plane0_coords = uint2(metal::round(tex.params.load_transform * float3(float2(coords), 1.0)));\n")
+    w.out.push("    if (tex.params.num_planes == 1u) {\n")
+    w.out.push("        return tex.plane0.read(plane0_coords);\n")
+    w.out.push("    } else {\n")
+    w.out.push("        uint2 plane1_size = uint2(tex.plane1.get_width(), tex.plane1.get_height());\n")
+    w.out.push("        uint2 plane1_coords = uint2(metal::floor(float2(plane0_coords) * float2(plane1_size) / float2(plane0_size)));\n")
+    w.out.push("        float y = tex.plane0.read(plane0_coords).x;\n")
+    w.out.push("        float2 uv;\n")
+    w.out.push("        if (tex.params.num_planes == 2u) {\n")
+    w.out.push("            uv = tex.plane1.read(plane1_coords).xy;\n")
+    w.out.push("        } else {\n")
+    w.out.push("        uint2 plane2_size = uint2(tex.plane2.get_width(), tex.plane2.get_height());\n")
+    w.out.push("        uint2 plane2_coords = uint2(metal::floor(float2(plane0_coords) * float2(plane2_size) / float2(plane0_size)));\n")
+    w.out.push("            uv = float2(tex.plane1.read(plane1_coords).x, tex.plane2.read(plane2_coords).x);\n")
+    w.out.push("        }\n")
+    put_yuv_conversion(mut w)
+    w.out.push("    }\n}\n\n")
+}
+
+priv fn put_clamping_sample(mut w: Writer, c: Ctx, image: bnaga.ExprId) {
+    let .Image { class, .. } = type_at(c, image) else { return }
+    if class is .External { return put_external_sample(mut w) }
+    if !new_helper(mut w, .Sample(class)) { return }
+    w.out.push("metal::float4 nagaTextureSampleBaseClampToEdge(metal::texture2d<float, metal::access::sample> tex, metal::sampler samp, metal::float2 coords) {\n")
+    w.out.push("    metal::float2 half_texel = 0.5 / metal::float2(tex.get_width(0u), tex.get_height(0u));\n")
+    w.out.push("    return tex.sample(samp, metal::clamp(coords, half_texel, 1.0 - half_texel), metal::level(0.0));\n")
+    w.out.push("}\n\n")
+}
+
+priv fn put_external_sample(mut w: Writer) {
+    if !new_helper(mut w, .ExternalSample) { return }
+    w.out.push("float4 nagaTextureSampleBaseClampToEdge(NagaExternalTextureWrapper tex, metal::sampler samp, float2 coords) {\n")
+    w.out.push("    uint2 plane0_size = uint2(tex.plane0.get_width(), tex.plane0.get_height());\n")
+    w.out.push("    coords = tex.params.sample_transform * float3(coords, 1.0);\n")
+    w.out.push("    float2 bounds_min = tex.params.sample_transform * float3(0.0, 0.0, 1.0);\n")
+    w.out.push("    float2 bounds_max = tex.params.sample_transform * float3(1.0, 1.0, 1.0);\n")
+    w.out.push("    float4 bounds = float4(metal::min(bounds_min, bounds_max), metal::max(bounds_min, bounds_max));\n")
+    w.out.push("    float2 plane0_half_texel = float2(0.5, 0.5) / float2(plane0_size);\n")
+    w.out.push("    float2 plane0_coords = metal::clamp(coords, bounds.xy + plane0_half_texel, bounds.zw - plane0_half_texel);\n")
+    w.out.push("    if (tex.params.num_planes == 1u) {\n")
+    w.out.push("        return tex.plane0.sample(samp, plane0_coords, metal::level(0.0f));\n")
+    w.out.push("    } else {\n")
+    w.out.push("        uint2 plane1_size = uint2(tex.plane1.get_width(), tex.plane1.get_height());\n")
+    w.out.push("        float2 plane1_half_texel = float2(0.5, 0.5) / float2(plane1_size);\n")
+    w.out.push("        float2 plane1_coords = metal::clamp(coords, bounds.xy + plane1_half_texel, bounds.zw - plane1_half_texel);\n")
+    w.out.push("        float y = tex.plane0.sample(samp, plane0_coords, metal::level(0.0f)).r;\n")
+    w.out.push("        float2 uv = float2(0.0, 0.0);\n")
+    w.out.push("        if (tex.params.num_planes == 2u) {\n")
+    w.out.push("            uv = tex.plane1.sample(samp, plane1_coords, metal::level(0.0f)).xy;\n")
+    w.out.push("        } else {\n")
+    w.out.push("            uint2 plane2_size = uint2(tex.plane2.get_width(), tex.plane2.get_height());\n")
+    w.out.push("            float2 plane2_half_texel = float2(0.5, 0.5) / float2(plane2_size);\n")
+    w.out.push("            float2 plane2_coords = metal::clamp(coords, bounds.xy + plane2_half_texel, bounds.zw - plane1_half_texel);\n")
+    w.out.push("            uv.x = tex.plane1.sample(samp, plane1_coords, metal::level(0.0f)).x;\n")
+    w.out.push("            uv.y = tex.plane2.sample(samp, plane2_coords, metal::level(0.0f)).x;\n")
+    w.out.push("        }\n")
+    put_yuv_conversion(mut w)
+    w.out.push("    }\n}\n\n")
+}
+
+priv fn put_external_size(mut w: Writer) {
+    if !new_helper(mut w, .ExternalSize) { return }
+    w.out.push("uint2 nagaTextureDimensionsExternal(NagaExternalTextureWrapper tex) {\n")
+    w.out.push("    if (metal::any(tex.params.size != uint2(0u))) {\n")
+    w.out.push("        return tex.params.size;\n")
+    w.out.push("    } else {\n")
+    w.out.push("        return uint2(tex.plane0.get_width(), tex.plane0.get_height());\n")
+    w.out.push("    }\n")
+    w.out.push("}\n\n")
+}

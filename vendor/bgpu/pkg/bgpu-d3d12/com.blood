@@ -1,0 +1,79 @@
+/// How COM objects are called, counted and handed on.
+///
+/// Each interface is a type of its own that holds the object's address and nothing else. It copies, and copying it does not
+/// count a reference. These are the rules:
+///
+/// - A function that hands back an interface, as its result or through a `mut` argument, hands back one reference. Whoever
+///   gets it calls `release` once.
+/// - An interface that is an argument, or a field of a struct that is one, is only lent: the callee counts its own
+///   references if it keeps it.
+/// - `as_*` is the same reference under another type: release one of the two. `cast` asks the object for another interface
+///   and gives a new reference, to be released too.
+/// - Nothing may be called on an object after its last reference is gone, nor on a null one.
+///
+/// Objects of Direct3D may be used from several threads at once except where Microsoft says otherwise: command lists and
+/// allocators may not.
+namespace bgpu_d3d12
+
+/// An interface the system can be asked for.
+pub trait Interface {
+    fn iid() -> GUID
+    fn from_raw(raw: u64) -> Self
+}
+
+/// `IUnknown`: what every COM object is.
+@derive(Copy, Eq) @repr(transparent) pub struct IUnknown { pub raw: u64 = 0 }
+pub const IUnknown.IID: GUID = GUID { data1: 0, data2: 0, data3: 0, data4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] }
+impl Interface for IUnknown { fn iid() -> GUID { IUnknown.IID } fn from_raw(raw: u64) -> IUnknown { IUnknown { raw } } }
+@inline pub fn IUnknown.is_null(x: IUnknown) -> bool { x.raw == 0 }
+/// Gives up one reference, and answers how many are left.
+@inline pub fn IUnknown.release(x: IUnknown) -> u32 needs { Unknown, Table } { release_object(x.raw) }
+/// Counts one more reference, to be released like the first.
+@inline pub fn IUnknown.add_ref(x: IUnknown) -> u32 needs { Unknown, Table } { add_object_ref(x.raw) }
+/// `QueryInterface`: the same object as another interface, with a reference of its own.
+@inline pub fn IUnknown.cast<T: Interface>(x: IUnknown) -> T needs { Unknown, Table } fails { Error } { query_interface(x.raw)? }
+
+/// Any object by its address, for those kept as numbers.
+@inline pub fn release_object(object: u64) -> u32 needs { Unknown, Table } { Unknown.release(Table.slot(object, 2), object) }
+@inline pub fn add_object_ref(object: u64) -> u32 needs { Unknown, Table } { Unknown.add_ref(Table.slot(object, 1), object) }
+pub fn query_interface<T: Interface>(object: u64) -> T needs { Unknown, Table } fails { Error } {
+    let out: u64 = 0
+    Error.check(Unknown.query_interface(Table.slot(object, 0), object, T.iid(), mut out))?
+    T.from_raw(out)
+}
+
+/// `ISwapChainPanelNative`, which the `windows` crate does not have and wgpu-hal declares: what XAML shows a swapchain in.
+@derive(Copy, Eq) @repr(transparent) pub struct ISwapChainPanelNative { pub raw: u64 = 0 }
+pub const ISwapChainPanelNative.IID: GUID = GUID { data1: 0x63aad0b8, data2: 0x7c24, data3: 0x40ff, data4: [0x85, 0xa8, 0x64, 0x0d, 0x94, 0x4c, 0xc3, 0x25] }
+impl Interface for ISwapChainPanelNative { fn iid() -> GUID { ISwapChainPanelNative.IID } fn from_raw(raw: u64) -> ISwapChainPanelNative { ISwapChainPanelNative { raw } } }
+/// `ISwapChainPanelNative::SetSwapChain`.
+pub fn ISwapChainPanelNative.set_swap_chain(self_: ISwapChainPanelNative, swap_chain: IDXGISwapChain1) needs { Unknown, Table } fails { Error } {
+    Error.check(Unknown.set_swap_chain(Table.slot(self_.raw, 3), self_.raw, swap_chain))?
+}
+
+/// Reads the tables of COM objects.
+pub shareable extern service Table {
+    /// The function at `index` of the object's table.
+    fn slot(object: u64, index: u64) -> u64 = "bgpu_d3d12_slot"
+    @c_symbol("bgpu_d3d12_slot") priv fn slot_symbol() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("bgpu_d3d12_at") priv fn at_symbol() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>>>
+}
+
+/// What `Table.slot` calls: a C function so that reading an object's memory needs no more than calling one does.
+@c_fn("bgpu_d3d12_slot")
+pub fn slot_of(object: u64, index: u64) -> u64 {
+    provide { std.Unsafe } {
+        std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(object).read()).read_at(index)
+    }
+}
+
+/// What the ops of `At` call.
+@c_fn("bgpu_d3d12_at")
+pub fn address_of(address: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> { address }
+
+/// Links the two functions above into the program, by taking their addresses. Loading any library calls it, so only a
+/// program that loads none needs to.
+pub fn link() needs { Table } {
+    let _ = Table.slot_symbol()
+    let _ = Table.at_symbol()
+}

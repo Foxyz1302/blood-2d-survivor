@@ -1,0 +1,367 @@
+/// Recording: command buffers, copies and queries.
+namespace bgpu_hal.metal
+
+/// How large the binding of a storage buffer is: the binding in the high half and the element in the low, and the size.
+@derive(Copy) struct SizeItem { key: u64, size: u64 }
+
+/// A timestamp to write when the next encoder begins, for a device that can do it at no other time.
+@derive(Copy) struct TimerQuery { set: bgpu_hal.QuerySet, index: u32 }
+
+/// What the pass has been told that Metal does not remember for us.
+struct PassState {
+    pipeline: PipelineRecord = PipelineRecord {}
+    /// The lists of the pipeline.
+    lists: Vec<u64> = []
+    /// Of the storage buffers of each group.
+    sizes: Vec<Vec<SizeItem>> = [[], [], [], [], [], [], [], []]
+    vertex_sizes: [u64; 31] = [0; 31]
+    immediates: Vec<u32> = []
+    index_buffer: u64 = 0
+    index_offset: u64 = 0
+    index_stride: u64 = 2
+    index_type: bgpu_metal.MTLIndexType = bgpu_metal.MTLIndexType {}
+    /// The memory of workgroups that the encoder was told of last.
+    memory: Vec<u64> = []
+}
+
+/// One thread records with it. It has its own copy of the context, so that no draw takes a lock.
+linear struct CommandEncoder {
+    c: Context
+    queue: bgpu_metal.MTLCommandQueue
+    line: std.sync.Shared<std.sync.Mutex<Line>>
+    icb: Icb
+    /// The command buffer being recorded, or null, and the encoder of it that is open. At most one of these is.
+    raw: bgpu_metal.MTLCommandBuffer = bgpu_metal.MTLCommandBuffer {}
+    blit: bgpu_metal.MTLBlitCommandEncoder = bgpu_metal.MTLBlitCommandEncoder {}
+    structures: bgpu_metal.MTLAccelerationStructureCommandEncoder = bgpu_metal.MTLAccelerationStructureCommandEncoder {}
+    render: bgpu_metal.MTLRenderCommandEncoder = bgpu_metal.MTLRenderCommandEncoder {}
+    compute: bgpu_metal.MTLComputeCommandEncoder = bgpu_metal.MTLComputeCommandEncoder {}
+    /// Those it gave and did not take back.
+    made: Vec<u64> = []
+    pending_queries: Vec<TimerQuery> = []
+    /// Private to this command buffer, since buffers can be submitted in a different order than they were recorded.
+    resolve_event: bgpu_metal.MTLEvent = bgpu_metal.MTLEvent {}
+    resolve_value: u64 = 0
+    /// Multi-draws whose commands are not written yet, the buffers that this command buffer writes, and those that each of `made`
+    /// wrote.
+    deferred: Vec<IcbRequest> = []
+    written: Vec<IcbAllocation> = []
+    held: Vec<(u64, IcbAllocation)> = []
+    pass: PassState = PassState {}
+    /// The last group read, for the same one is often set over and over.
+    group_raw: u64 = 0
+    group: GroupRecord = GroupRecord {}
+    group_words: Vec<u64> = []
+    /// Room that is used again and again.
+    temporary: Vec<u32> = []
+}
+
+fn Device.create_command_encoder(d: Device) -> CommandEncoder needs { bgpu_hal.Gpu } {
+    CommandEncoder { c: d.c.share(), queue: bgpu_metal.MTLCommandQueue { raw: d.c.objc.retain(d.queue.raw) }, line: d.line.share(), icb: d.icb }
+}
+
+fn CommandEncoder.close(move e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    e.discard_encoding()
+    e.drop_deferred()
+    e.give_back_all()
+    let CommandEncoder { c, queue, line, .. } = move e
+    release_line(move line, c.objc)
+    c.objc.release(queue.raw)
+    c.release()
+}
+
+/// Releases a command buffer, which may never have been submitted.
+priv fn CommandEncoder.give_back(e: CommandEncoder, raw: u64) needs { bgpu_hal.Gpu } {
+    let status = bgpu_metal.MTLCommandBuffer { raw }.status(e.c.objc)
+    // `NotEnqueued` or `Enqueued`.
+    if status.raw < bgpu_metal.MTLCommandBufferStatus.Committed.raw {
+        std.sync.Shared.with_mutex(e.line, |mut l: Line| { if l.waiting != 0 { l.waiting -= 1 } })
+    }
+    e.c.objc.release(raw)
+}
+priv fn CommandEncoder.give_back_all(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    while e.made.try_pop() is .Some(raw) {
+        e.give_back_icbs(raw)
+        e.give_back(raw)
+    }
+}
+
+fn CommandEncoder.begin_encoding(mut e: CommandEncoder, label: Option<view str>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let (waiting, relay, relay_value) = std.sync.Shared.with_mutex(e.line, |mut l: Line| -> (u64, u64, u64) {
+        if l.waiting < MAX_COMMAND_BUFFERS { l.waiting += 1 }
+        (l.waiting, l.relay, l.relay_value)
+    })
+    if waiting == MAX_COMMAND_BUFFERS {
+        std.Log.warn("metal: refusing to create new command buffer; $MAX_COMMAND_BUFFERS outstanding command buffers is the limit. Treating this as device lost. Ensure command encoders are submitted or dropped rather than kept alive.")
+        fail bgpu_hal.DeviceError.Lost
+    }
+    let o = e.c.objc.clone()
+    let pool = o.open_pool()
+    let raw = e.queue.command_buffer(o)
+    if !raw.is_null() {
+        let _ = o.retain(raw.raw)
+        e.c.with_label(label, |s: bgpu_metal.NSString| { raw.set_label(o, s) })
+        if relay != 0 { raw.encode_wait_for_event_value(o, bgpu_metal.MTLEvent { raw: relay }, relay_value) }
+    }
+    o.close_pool(move pool)
+    if raw.is_null() { fail bgpu_hal.DeviceError.Lost }
+    e.raw = raw
+    e.group_raw = 0
+}
+
+fn CommandEncoder.discard_encoding(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.raw.is_null() { return }
+    e.leave_blit()
+    e.leave_structures()
+    e.end_render_pass()
+    e.end_compute_pass()
+    e.pending_queries.clear()
+    e.release_resolve_event()
+    e.drop_deferred()
+    e.give_back(e.raw.raw)
+    e.raw = bgpu_metal.MTLCommandBuffer {}
+}
+
+fn CommandEncoder.end_encoding(mut e: CommandEncoder) -> bgpu_hal.CommandBuffer needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    if e.resolve_value != 0 && e.resolve_event.is_null() {
+        e.discard_encoding()
+        fail bgpu_hal.DeviceError.OutOfMemory
+    }
+    e.release_resolve_event()
+    if !e.pending_queries.is_empty() {
+        e.leave_blit()
+        let _ = e.enter_blit()
+    }
+    e.leave_blit()
+    e.leave_structures()
+    let raw = e.raw.raw
+    assert raw != 0
+    e.raw = bgpu_metal.MTLCommandBuffer {}
+    e.made.push(raw)
+    for a in e.written { e.held.push((raw, a)) }
+    e.written.clear()
+    bgpu_hal.CommandBuffer { raw }
+}
+
+fn CommandEncoder.reset_all(mut e: CommandEncoder, command_buffers: [bgpu_hal.CommandBuffer]) needs { bgpu_hal.Gpu } {
+    for i in 0..command_buffers.len() {
+        let at: u64 = 0
+        while at < e.made.len() && e.made[at] != command_buffers[i].raw { at += 1 }
+        if at == e.made.len() { continue }
+        e.give_back_icbs(e.made[at])
+        e.give_back(e.made[at])
+        bgpu_hal.take_at(mut e.made, at)
+    }
+}
+
+/// The encoder of copies, opened if it was not.
+fn CommandEncoder.enter_blit(mut e: CommandEncoder) -> bgpu_metal.MTLBlitCommandEncoder needs { bgpu_hal.Gpu } {
+    if !e.blit.is_null() { return e.blit }
+    e.leave_structures()
+    let o = e.c.objc.clone()
+    let pool = o.open_pool()
+    if !e.pending_queries.is_empty() && !e.c.caps.timestamps.in_blit { e.write_pending_queries() }
+    e.blit = e.raw.blit_command_encoder(o)
+    let _ = o.retain(e.blit.raw)
+    for q in e.pending_queries { e.blit.sample_counters_in_buffer_at_sample_index_with_barrier(o, bgpu_metal.MTLCounterSampleBuffer { raw: QueryRecord.at(q.set.raw).samples }, q.index.to_u64(), true) }
+    e.pending_queries.clear()
+    o.close_pool(move pool)
+    e.blit
+}
+
+/// Writes the timestamps that wait with an encoder that does next to nothing: Metal drops one that does nothing at all.
+priv fn CommandEncoder.write_pending_queries(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    let o = e.c.objc.clone()
+    let how = bgpu_metal.MTLBlitPassDescriptor.new(o)
+    for i in 0..e.pending_queries.len() {
+        let q = e.pending_queries[i]
+        let at = how.sample_buffer_attachments(o).object_at_indexed_subscript(o, i)
+        at.set_sample_buffer(o, bgpu_metal.MTLCounterSampleBuffer { raw: QueryRecord.at(q.set.raw).samples })
+        // The start is only written if the encoder has work of its own.
+        at.set_start_of_encoder_sample_index(o, DONT_SAMPLE)
+        at.set_end_of_encoder_sample_index(o, q.index.to_u64())
+    }
+    let last = e.pending_queries[e.pending_queries.len() - 1]
+    let encoder = e.raw.blit_command_encoder_with_descriptor(o, how)
+    encoder.fill_buffer_range_value(o, bgpu_metal.MTLBuffer { raw: QueryRecord.at(last.set.raw).buffer }, bgpu_metal.NSRange { location: last.index.to_u64() * bgpu_hal.QUERY_SIZE, length: 1 }, 255)
+    encoder.end_encoding(o)
+    o.release(how.raw)
+    e.pending_queries.clear()
+}
+
+fn CommandEncoder.leave_blit(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.blit.is_null() { return }
+    e.blit.end_encoding(e.c.objc)
+    e.c.objc.release(e.blit.raw)
+    e.blit = bgpu_metal.MTLBlitCommandEncoder {}
+}
+
+fn CommandEncoder.enter_structures(mut e: CommandEncoder) -> bgpu_metal.MTLAccelerationStructureCommandEncoder needs { bgpu_hal.Gpu } {
+    if !e.structures.is_null() { return e.structures }
+    e.leave_blit()
+    let o = e.c.objc.clone()
+    let pool = o.open_pool()
+    e.structures = e.raw.acceleration_structure_command_encoder(o)
+    let _ = o.retain(e.structures.raw)
+    o.close_pool(move pool)
+    e.structures
+}
+
+fn CommandEncoder.leave_structures(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.structures.is_null() { return }
+    e.structures.end_encoding(e.c.objc)
+    e.c.objc.release(e.structures.raw)
+    e.structures = bgpu_metal.MTLAccelerationStructureCommandEncoder {}
+}
+
+fn CommandEncoder.clear_buffer(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) needs { bgpu_hal.Gpu } {
+    let _ = e.enter_blit()
+    e.blit.fill_buffer_range_value(e.c.objc, bgpu_metal.MTLBuffer { raw: buffer.raw }, bgpu_metal.NSRange { location: range.start, length: range.end - range.start }, 0)
+}
+
+fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferCopy]) needs { bgpu_hal.Gpu } {
+    let _ = e.enter_blit()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        e.blit.copy_buffer_to_buffer(e.c.objc, bgpu_metal.MTLBuffer { raw: src.raw }, r.src_offset, bgpu_metal.MTLBuffer { raw: dst.raw }, r.dst_offset, r.size)
+    }
+}
+
+fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) needs { bgpu_hal.Gpu } {
+    let o = e.c.objc.clone()
+    let _ = e.enter_blit()
+    // Metal copies between textures of one format only, and the interface between those that differ in sRGB too.
+    let same = bgpu_metal.MTLTexture {}
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let from_ = plane_of(src, r.src_base.aspect)
+        let to = plane_of(dst, r.dst_base.aspect)
+        let format = from_.pixel_format(o)
+        if format != to.pixel_format(o) {
+            if same.is_null() { same = to.new_texture_view_with_pixel_format(o, format) }
+            to = same
+        }
+        e.blit.copy_texture_to_texture(
+            o, from_, r.src_base.array_layer.to_u64(), r.src_base.mip_level.to_u64(), map_origin(r.src_base.origin), map_copy_extent(r.clamped(src.copy_size, dst.copy_size)),
+            to, r.dst_base.array_layer.to_u64(), r.dst_base.mip_level.to_u64(), map_origin(r.dst_base.origin),
+        )
+    }
+    // The command buffer keeps it.
+    o.release(same.raw)
+}
+
+fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) needs { bgpu_hal.Gpu } {
+    let _ = e.enter_blit()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let base = r.texture_base
+        let size = r.clamped(dst.copy_size)
+        let row = (r.buffer_layout.bytes_per_row ?? 0).to_u64()
+        // Metal refuses the size of an image where there is only one.
+        let image = if size.depth > 1 { (r.buffer_layout.rows_per_image ?? 0).to_u64() * row } else { 0 }
+        e.blit.copy_buffer_to_texture(
+            e.c.objc, bgpu_metal.MTLBuffer { raw: src.raw }, r.buffer_layout.offset, row, image, map_copy_extent(size),
+            plane_of(dst, base.aspect), base.array_layer.to_u64(), base.mip_level.to_u64(), map_origin(base.origin), blit_option(dst.format, base.aspect),
+        )
+    }
+}
+
+fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferTextureCopy]) needs { bgpu_hal.Gpu } {
+    let _ = e.enter_blit()
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let base = r.texture_base
+        let row = (r.buffer_layout.bytes_per_row ?? 0).to_u64()
+        e.blit.copy_texture_to_buffer(
+            e.c.objc, plane_of(src, base.aspect), base.array_layer.to_u64(), base.mip_level.to_u64(), map_origin(base.origin), map_copy_extent(r.clamped(src.copy_size)),
+            bgpu_metal.MTLBuffer { raw: dst.raw }, r.buffer_layout.offset, row, (r.buffer_layout.rows_per_image ?? 0).to_u64() * row, blit_option(src.format, base.aspect),
+        )
+    }
+}
+
+/// Only an occlusion query has a beginning and an end: the pass writes it in its buffer.
+priv fn CommandEncoder.set_visibility(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32, mode: bgpu_metal.MTLVisibilityResultMode) needs { bgpu_hal.Gpu } {
+    if QueryRecord.at(set.raw).samples == 0 { e.render.set_visibility_result_mode_offset(e.c.objc, mode, index.to_u64() * bgpu_hal.QUERY_SIZE) }
+}
+fn CommandEncoder.begin_query(mut e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } { e.set_visibility(set, index, bgpu_metal.MTLVisibilityResultMode.Boolean) }
+fn CommandEncoder.end_query(mut e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } { e.set_visibility(set, index, bgpu_metal.MTLVisibilityResultMode.Disabled) }
+
+fn CommandEncoder.write_timestamp(mut e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } {
+    let t = e.c.caps.timestamps
+    let samples = bgpu_metal.MTLCounterSampleBuffer { raw: QueryRecord.at(set.raw).samples }
+    let at = index.to_u64()
+    if t.in_blit && !e.blit.is_null() {
+        e.blit.sample_counters_in_buffer_at_sample_index_with_barrier(e.c.objc, samples, at, true)
+    } else if t.in_render && !e.render.is_null() {
+        e.render.sample_counters_in_buffer_at_sample_index_with_barrier(e.c.objc, samples, at, true)
+    } else if t.in_compute && !e.compute.is_null() {
+        e.compute.sample_counters_in_buffer_at_sample_index_with_barrier(e.c.objc, samples, at, true)
+    } else {
+        // The next encoder writes it when it starts.
+        e.pending_queries.push(TimerQuery { set, index })
+        e.leave_blit()
+    }
+}
+
+/// A signal follows all earlier work on the queue, even in another command buffer. The wait keeps later passes
+/// from running ahead of it. Both commands must be outside an encoder.
+priv fn CommandEncoder.resolve_barrier(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    e.leave_blit()
+    e.leave_structures()
+    e.resolve_value += 1
+    e.raw.encode_signal_event_value(e.c.objc, e.resolve_event, e.resolve_value)
+    e.raw.encode_wait_for_event_value(e.c.objc, e.resolve_event, e.resolve_value)
+}
+
+priv fn CommandEncoder.release_resolve_event(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    // The command buffer retains the event until it finishes.
+    if e.resolve_value == 0 { return }
+    e.c.objc.release(e.resolve_event.raw)
+    e.resolve_event = bgpu_metal.MTLEvent {}
+    e.resolve_value = 0
+}
+
+fn CommandEncoder.copy_query_results(mut e: CommandEncoder, set: bgpu_hal.QuerySet, range: bgpu_hal.IndexRange, buffer: bgpu_hal.Buffer, offset: u64) needs { bgpu_hal.Gpu } {
+    let x = QueryRecord.at(set.raw)
+    let (start, count) = (range.start.to_u64(), (range.end - range.start).to_u64())
+    let to = bgpu_metal.MTLBuffer { raw: buffer.raw }
+    if x.samples == 0 {
+        let _ = e.enter_blit()
+        e.blit.copy_buffer_to_buffer(e.c.objc, bgpu_metal.MTLBuffer { raw: x.buffer }, start * bgpu_hal.QUERY_SIZE, to, offset, count * bgpu_hal.QUERY_SIZE)
+    } else {
+        if e.resolve_value == 0 { e.resolve_event.raw = e.c.device.new_shared_event(e.c.objc).raw }
+        if e.resolve_event.is_null() {
+            // Only end_encoding can report the allocation failure.
+            e.resolve_value = 1
+            return
+        }
+        // Metal can resolve a counter sample buffer before the pass has written it. Include deferred samples
+        // in the work before the resolve, and keep the next use of the same slots behind the resolve.
+        if !e.pending_queries.is_empty() { let _ = e.enter_blit() }
+        e.resolve_barrier()
+        let _ = e.enter_blit()
+        e.blit.resolve_counters_in_range_destination_buffer_destination_offset(e.c.objc, bgpu_metal.MTLCounterSampleBuffer { raw: x.samples }, bgpu_metal.NSRange { location: start, length: count }, to, offset)
+        e.resolve_barrier()
+    }
+}
+
+/// The encoder of the pass that is open, or null. Groups of labels must end in the encoder they began in, so outside passes
+/// they go to the command buffer, and the encoder of copies ends.
+priv fn CommandEncoder.pass_encoder(mut e: CommandEncoder) -> bgpu_metal.MTLCommandEncoder needs { bgpu_hal.Gpu } {
+    e.leave_blit()
+    e.leave_structures()
+    bgpu_metal.MTLCommandEncoder { raw: if e.render.is_null() { e.compute.raw } else { e.render.raw } }
+}
+
+fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) needs { bgpu_hal.Gpu } {
+    let encoder = e.pass_encoder()
+    if !encoder.is_null() { e.c.with_label(.Some(label), |s: bgpu_metal.NSString| { encoder.insert_debug_signpost(e.c.objc, s) }) }
+}
+fn CommandEncoder.begin_debug_marker(mut e: CommandEncoder, label: str) needs { bgpu_hal.Gpu } {
+    let encoder = e.pass_encoder()
+    e.c.with_label(.Some(label), |s: bgpu_metal.NSString| { if encoder.is_null() { e.raw.push_debug_group(e.c.objc, s) } else { encoder.push_debug_group(e.c.objc, s) } })
+}
+fn CommandEncoder.end_debug_marker(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    let encoder = e.pass_encoder()
+    if encoder.is_null() { e.raw.pop_debug_group(e.c.objc) } else { encoder.pop_debug_group(e.c.objc) }
+}

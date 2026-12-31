@@ -1,0 +1,494 @@
+/// The functions a function calls that HLSL does not have, written ahead of it. Each is written once.
+namespace bnaga.hlsl
+
+/// Writes `modf`, `frexp` and the conversion of ray descriptors, for modules that use them.
+priv fn put_special_functions(mut w: Writer, c: Ctx) fails { Error } {
+    for p in c.m.special.predeclared {
+        let (size, scalar) = match p.kind {
+            .ModfResult { size: s, scalar: k } => (s, k)
+            .FrexpResult { size: s, scalar: k } => (s, k)
+            .AtomicCompareExchangeWeakResult(_) => continue
+        }
+        let base = if scalar.width == 8 { "double" } else { "float" }
+        let argument = if size is .Some(n) { "$base${n.count()}" } else { base }
+        let struct_name: view str = c.names.ty(p.ty)
+        fill(mut w, if p.kind is .ModfResult { .. } { MODF } else { FREXP }, [argument, struct_name])
+    }
+    if c.m.special.ray_desc is .Some(ty) {
+        put(mut w, "RayDesc RayDescFromRayDesc_(")
+        put_type(mut w, c, ty)?
+        put(mut w, RAY_DESC)
+    }
+}
+
+priv const MODF: str = """
+    # naga_modf(@ arg) {
+        @ other;
+        # result;
+        result.fract = modf(arg, other);
+        result.whole = other;
+        return result;
+    }
+
+
+    """
+
+priv const FREXP: str = """
+    # naga_frexp(@ arg) {
+        @ other;
+        # result;
+        result.fract = sign(arg) * frexp(arg, other);
+        result.exp_ = other;
+        return result;
+    }
+
+
+    """
+
+/// Writes what the function `c` is about calls.
+priv fn put_helpers(mut w: Writer, c: Ctx) fails { Error } {
+    // Most functions need few kinds, so this first finds out which.
+    let math = false
+    let unary = false
+    let binary = false
+    let casts = false
+    let bitcasts = false
+    let values = false
+    let zeros = false
+    let memory = false
+    for x in c.f.exprs.items {
+        match x {
+            .Math { .. } => math = true
+            .Unary { .. } => unary = true
+            .Binary { op: .Divide | .Modulo, .. } => binary = true
+            .As { .. } => casts = true
+            .Bitcast { .. } => bitcasts = true
+            .Compose { .. } | .RayQueryGetIntersection { .. } | .RayQueryGetCurrentTMax { .. } => values = true
+            .ZeroValue(_) => zeros = true
+            .ImageLoad { .. } => {
+                values = true
+                memory = true
+            }
+            .ArrayLength(_) | .ImageSample { .. } | .ImageQuery { .. } | .Load { .. } => memory = true
+            .AccessIndex { .. } => if c.has_split { memory = true }
+            _ => {}
+        }
+    }
+    let count = c.f.exprs.items.len()
+    if math { for i in 0..count { put_math_helper(mut w, c, c.f.exprs.items[i])? } }
+    if unary { for i in 0..count { put_unary_helper(mut w, c, c.f.exprs.items[i])? } }
+    if binary { for i in 0..count { put_binary_helper(mut w, c, i)? } }
+    if values { for i in 0..count { put_expression_helper(mut w, c, c.f.exprs.items[i])? } }
+    if zeros { put_zero_helpers(mut w, c, c.f.exprs)? }
+    if casts { for i in 0..count { put_cast_helper(mut w, c, c.f.exprs.items[i])? } }
+    if bitcasts { for i in 0..count { put_bitcast_helper(mut w, c, c.f.exprs.items[i])? } }
+    if memory { for i in 0..count { put_memory_helper(mut w, c, i)? } }
+}
+
+// ---------------------------------------------------------------- arithmetic
+
+/// What a type is called, for helpers that name it several times.
+priv fn type_text(mut w: Writer, c: Ctx, i: bnaga.TypeInner) -> str fails { Error } {
+    let outer = std.mem.take(mut w.out)
+    put_inner(mut w, c, i)?
+    std.mem.replace(mut w.out, outer)
+}
+
+priv fn put_math_helper(mut w: Writer, c: Ctx, x: bnaga.Expr) fails { Error } {
+    let .Math { fun, arg, .. } = x else { return }
+    if !(fun is .ExtractBits | .InsertBits | .Abs) { return }
+    let kind = inner(c, arg)
+    let .Some(s) = shape(kind) else { return }
+    let bits = "${s.scalar.width.to_u32() * 8}"
+    match fun {
+        .ExtractBits => if is_new(mut w, HELP_EXTRACT_BITS, shape_code(s), 0) {
+            let ty = type_text(mut w, c, kind)?
+            fill(mut w, EXTRACT_BITS, [ty, bits])
+        }
+        .InsertBits => if is_new(mut w, HELP_INSERT_BITS, shape_code(s), 0) {
+            let ty = type_text(mut w, c, kind)?
+            let max = match s.scalar.width { 1 => "255", 2 => "65535", 4 => "4294967295", _ => "18446744073709551615" }
+            fill(mut w, INSERT_BITS, [ty, bits, max])
+        }
+        _ => if s.scalar == bnaga.I32 && is_new(mut w, HELP_ABS, shape_code(s), 0) {
+            let ty = type_text(mut w, c, kind)?
+            fill(mut w, "@ naga_abs(@ val) {\n    return val >= 0 ? val : asint(-asuint(val));\n}\n\n", [ty])
+        }
+    }
+}
+
+priv const EXTRACT_BITS: str = """
+    @ naga_extractBits(
+        @ e,
+        uint offset,
+        uint count
+    ) {
+        uint w = #;
+        uint o = min(offset, w);
+        uint c = min(count, w - o);
+        return (c == 0 ? 0 : (e << (w - c - o)) >> (w - c));
+    }
+
+    """
+
+priv const INSERT_BITS: str = """
+    @ naga_insertBits(
+        @ e,
+        @ newbits,
+        uint offset,
+        uint count
+    ) {
+        uint w = #u;
+        uint o = min(offset, w);
+        uint c = min(count, w - o);
+        uint mask = ((`u >> (#u - c)) << o);
+        return (c == 0 ? e : ((e & ~mask) | ((newbits << o) & mask)));
+    }
+
+    """
+
+priv fn put_unary_helper(mut w: Writer, c: Ctx, x: bnaga.Expr) fails { Error } {
+    let .Unary { op: .Negate, expr } = x else { return }
+    let .Some(s) = shape(inner(c, expr)) else { return }
+    if s.scalar != bnaga.I32 || !is_new(mut w, HELP_NEGATE, shape_code(s), 0) { return }
+    let ty = type_text(mut w, c, shape_type(s))?
+    fill(mut w, "@ naga_neg(@ val) {\n    return asint(-asuint(val));\n}\n\n", [ty])
+}
+
+/// The least value of a signed integer.
+priv fn least(s: bnaga.Scalar) -> bnaga.Literal fails { Error } {
+    match s.width {
+        2 => .I16(-32768)
+        4 => .I32(-2147483648)
+        8 => .I64(-9223372036854775808)
+        _ => fail .UnsupportedScalar(s)
+    }
+}
+
+priv fn put_binary_helper(mut w: Writer, c: Ctx, i: u64) fails { Error } {
+    let .Binary { op, left, right } = c.f.exprs.items[i] else { return }
+    if !(op is .Divide | .Modulo) { return }
+    let result = c.m.types.resolve(c.info.types[i])
+    let .Some(s) = result.scalar() else { return }
+    let divide = op is .Divide
+    if !is_int(s) && (divide || !(s.kind is .Float)) { return }
+    let .Some(a) = shape(inner(c, left)) else { return }
+    let .Some(b) = shape(inner(c, right)) else { return }
+    if !is_new(mut w, if divide { HELP_DIVIDE } else { HELP_MODULO }, shape_code(a), shape_code(b)) { return }
+    put_inner(mut w, c, result)?
+    put(mut w, if divide { " naga_div(" } else { " naga_mod(" })
+    put_shape(mut w, a)?
+    put(mut w, " lhs, ")
+    put_shape(mut w, b)?
+    put(mut w, " rhs) {\n    ")
+    if s.kind is .Float { put(mut w, "return lhs - rhs * trunc(lhs / rhs);") } else if s.kind is .Uint {
+        put(mut w, if divide { "return lhs / (rhs == 0u ? 1u : rhs);" } else { "return lhs % (rhs == 0u ? 1u : rhs);" })
+    } else {
+        // The least value divided by -1 does not fit, and neither that nor a division by zero may trap.
+        let least_value = least(s)?
+        if divide { put(mut w, "return lhs / (((lhs == ") } else {
+            put_shape(mut w, b)?
+            put(mut w, " divisor = ((lhs == ")
+        }
+        put_literal(mut w, least_value)?
+        put(mut w, " & rhs == -1) | (rhs == 0)) ? 1 : rhs")
+        put(mut w, if divide { ");" } else { ";\n    return lhs - (lhs / divisor) * divisor;" })
+    }
+    put(mut w, "\n}\n\n")
+}
+
+// ---------------------------------------------------------------- conversions
+
+priv fn put_cast_helper(mut w: Writer, c: Ctx, x: bnaga.Expr) fails { Error } {
+    let .As { expr, target } = x else { return }
+    let .Some(from) = shape(inner(c, expr)) else { return }
+    if !(from.scalar.kind is .Float) || !is_int(target) || !is_new(mut w, HELP_CAST, shape_code(from), scalar_code(target)) { return }
+    let to = Shape { size: from.size, scalar: target }
+    let name = cast_name(target)?
+    put_shape(mut w, to)?
+    fill(mut w, " @(", [name])
+    put_shape(mut w, from)?
+    put(mut w, " value) {\n    return ")
+    put_shape(mut w, to)?
+    put(mut w, "(clamp(value, ")
+    let range = bnaga.float_range_of(from.scalar, target)
+    put_literal(mut w, range[0])?
+    put(mut w, ", ")
+    put_literal(mut w, range[1])?
+    put(mut w, "));\n}\n\n")
+}
+
+/// Bitcasts between one or two words and twice as many halves.
+priv fn put_bitcast_helper(mut w: Writer, c: Ctx, x: bnaga.Expr) fails { Error } {
+    let .Bitcast { expr, ty } = x else { return }
+    let from = inner(c, expr)
+    let to = c.m.types.inner(ty)
+    let .Some(a) = shape(from) else { return }
+    let .Some(b) = shape(to) else { return }
+    if !reshapes(a, b) || !is_new(mut w, HELP_BITCAST, shape_code(a), shape_code(b)) { return }
+    put_shape(mut w, b)?
+    put(mut w, " ")
+    put_bitcast_name(mut w, a, b)?
+    put(mut w, "(")
+    put_shape(mut w, a)?
+    put(mut w, " value) {\n")
+    if a.size is .Some(n) && a.scalar == bnaga.F16 && b.scalar.width == 4 {
+        let size = "${n.count()}"
+        fill(mut w, "    uint16_t@ bits = asuint16(value);\n    return ", [size])
+        let cast = if b.scalar.kind is .Uint { "" } else { cast_text(b.scalar.kind)? }
+        if cast != "" { fill(mut w, "@(", [cast]) }
+        put(mut w, if b.size.is_none() { "(uint(bits.x) | (uint(bits.y) << 16))" } else {
+            "uint2((uint(bits.x) | (uint(bits.y) << 16)), (uint(bits.z) | (uint(bits.w) << 16)))"
+        })
+        put(mut w, if cast != "" { ");\n" } else { ";\n" })
+    } else if b.size is .Some(n) && b.scalar == bnaga.F16 && a.scalar.width == 4 {
+        let words = if a.size.is_none() { "uint" } else { "uint2" }
+        fill(mut w, if a.scalar.kind is .Uint { "    @ bits = value;\n" } else { "    @ bits = asuint(value);\n" }, [words])
+        let size = "${n.count()}"
+        fill(mut w, "    return asfloat16(uint16_t@(", [size])
+        put(mut w, if a.size.is_none() { "uint16_t(bits & 0xFFFFu), uint16_t(bits >> 16)" } else {
+            "uint16_t(bits.x & 0xFFFFu), uint16_t(bits.x >> 16), uint16_t(bits.y & 0xFFFFu), uint16_t(bits.y >> 16)"
+        })
+        put(mut w, "));\n")
+    } else { fail bad_bitcast(c, from, to) }
+    put(mut w, "}\n\n")
+}
+
+// ---------------------------------------------------------------- building values
+
+priv fn put_expression_helper(mut w: Writer, c: Ctx, x: bnaga.Expr) fails { Error } {
+    match x {
+        .Compose { ty, .. } => if c.m.types.inner(ty) is .Struct { .. } | .Array { .. } && is_new(mut w, HELP_CONSTRUCTOR, ty.ix, 0) {
+            put_constructor_helper(mut w, c, ty)?
+        }
+        .ImageLoad { image, .. } => {
+            let .Image { class: .Storage { format, .. }, .. } = inner(c, image) else { return }
+            let s = format.scalar()
+            if !single_component(format) || !is_new(mut w, HELP_IMAGE_LOAD_SCALAR, scalar_code(s), 0) { return }
+            let (zero, one) = match s.kind {
+                .Sint => ("0", "1")
+                .Uint => if s.width == 8 { ("0uL", "1uL") } else { ("0u", "1u") }
+                _ => ("0.0", "1.0")
+            }
+            let scalar = scalar_text(s)?
+            fill(mut w, "@4 LoadedStorageValueFrom@(@ arg) {@4 ret = @4(arg, #, #, `);return ret;}\n", [scalar, zero, one])
+        }
+        .RayQueryGetIntersection { committed, .. } => {
+            if is_new(mut w, if committed { HELP_COMMITTED } else { HELP_CANDIDATE }, 0, 0) { put_intersection_helper(mut w, c, committed)? }
+        }
+        .RayQueryGetCurrentTMax { .. } => if is_new(mut w, HELP_CURRENT_T_MAX, 0, 0) { put_t_max_helper(mut w, c) }
+        _ => {}
+    }
+}
+
+/// Writes the constructors of a struct or array and of everything in it.
+priv fn put_constructors(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    match c.m.types.inner(ty) {
+        .Struct { members, .. } => for i in 0..members.len { put_constructors(mut w, c, c.m.types.member(members, i).ty)? }
+        .Array { base, .. } => put_constructors(mut w, c, base)?
+        _ => return
+    }
+    if is_new(mut w, HELP_CONSTRUCTOR, ty.ix, 0) { put_constructor_helper(mut w, c, ty)? }
+}
+
+/// Writes the type a function returns, and for an array a name for it first, as `kind` plus its id.
+priv fn put_returned_type(mut w: Writer, c: Ctx, kind: str, ty: bnaga.TypeId) fails { Error } {
+    if !(c.m.types.inner(ty) is .Array { .. }) { return put_type(mut w, c, ty)? }
+    put(mut w, "typedef ")
+    put_type(mut w, c, ty)?
+    fill(mut w, " ret_@", [kind])
+    put_type_id(mut w, c, ty)?
+    put_lengths(mut w, c, ty)?
+    fill(mut w, ";\nret_@", [kind])
+    put_type_id(mut w, c, ty)?
+}
+
+priv fn put_constructor_argument(mut w: Writer, c: Ctx, ty: bnaga.TypeId, i: u32) fails { Error } {
+    if i > 0 { put(mut w, ", ") }
+    put_type(mut w, c, ty)?
+    put(mut w, " arg")
+    number(mut w, i)
+    put_lengths(mut w, c, ty)?
+}
+
+priv fn put_constructor_helper(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    put_returned_type(mut w, c, "Construct", ty)?
+    put(mut w, " Construct")
+    put_type_id(mut w, c, ty)?
+    put(mut w, "(")
+    match c.m.types.inner(ty) {
+        .Struct { members, .. } => {
+            for i in 0..members.len { put_constructor_argument(mut w, c, c.m.types.member(members, i).ty, i)? }
+            fill(mut w, ") {\n    @ ret = (@)0;\n", [c.names.ty(ty)])
+            for i in 0..members.len {
+                let x = c.m.types.member(members, i)
+                let n = "$i"
+                let name: view str = c.names.member(members, i)
+                if splits(c, x) && matrix_in(c, x.ty) is .Some(k) {
+                    for j in 0..k.columns.count() {
+                        let m = "$j"
+                        fill(mut w, "    ret.@_` = arg#[`];\n", [name, n, m])
+                    }
+                    continue
+                }
+                fill(mut w, "    ret.@ = ", [name])
+                if only_split(matrix_in(c, x.ty)) is .Some(k) {
+                    put(mut w, "(")
+                    put_split_matrix(mut w, k)
+                    put_lengths(mut w, c, x.ty)?
+                    put(mut w, ")")
+                }
+                fill(mut w, "arg@;\n", [n])
+            }
+        }
+        .Array { base, size: .Constant(n), .. } => {
+            for i in 0..n { put_constructor_argument(mut w, c, base, i)? }
+            put(mut w, ") {\n    ")
+            put_type(mut w, c, base)?
+            put(mut w, " ret")
+            put_array_size(mut w, c, base, .Constant(n))?
+            put(mut w, " = { ")
+            for i in 0..n {
+                put(mut w, if i == 0 { "arg" } else { ", arg" })
+                number(mut w, i)
+            }
+            put(mut w, " };\n")
+        }
+        _ => fail unsupported("Building this type")
+    }
+    put(mut w, "    return ret;\n}\n\n")
+}
+
+/// Writes the functions that make the zero values of `e`.
+priv fn put_zero_helpers(mut w: Writer, c: Ctx, e: bnaga.Exprs) fails { Error } {
+    for x in e.items {
+        let .ZeroValue(ty) = x else { continue }
+        if !is_new(mut w, HELP_ZERO, ty.ix, 0) { continue }
+        put_returned_type(mut w, c, "ZeroValue", ty)?
+        put(mut w, " ZeroValue")
+        put_type_id(mut w, c, ty)?
+        put(mut w, "() {\n    return ")
+        put_default(mut w, c, ty)?
+        put(mut w, ";\n}\n\n")
+    }
+}
+
+// ---------------------------------------------------------------- memory and textures
+
+priv fn put_memory_helper(mut w: Writer, c: Ctx, i: u64) fails { Error } {
+    match c.f.exprs.items[i] {
+        .ArrayLength(array) => {
+            let writable = is_writable(c.m.globals[array_owner(c, array)?.ix.to_u64()])
+            if !is_new(mut w, HELP_ARRAY_LENGTH, if writable { 1 } else { 0 }, 0) { return }
+            fill(mut w, "uint NagaBufferLength@(@ByteAddressBuffer buffer)\n{\n    uint ret;\n    buffer.GetDimensions(ret);\n    return ret;\n}\n\n", [if writable { "RW" } else { "" }])
+        }
+        .ImageLoad { image, .. } => {
+            if !(inner(c, image) is .Image { class: .External, .. }) || !is_new(mut w, HELP_IMAGE_LOAD, 0, 0) { return }
+            put_external_helper(mut w, c, LOAD_EXTERNAL)?
+        }
+        .ImageSample { image, clamp_to_edge: true, .. } => {
+            let .Image { class, .. } = inner(c, image) else { return }
+            if class is .External {
+                if is_new(mut w, HELP_IMAGE_SAMPLE, 1, 0) { put_external_helper(mut w, c, SAMPLE_EXTERNAL)? }
+            } else if class is .Sampled { kind: .Float, multi: false } && is_new(mut w, HELP_IMAGE_SAMPLE, 0, 0) { put(mut w, SAMPLE_CLAMPED) }
+        }
+        .ImageQuery { image, query } => {
+            let .Image { dim, arrayed, class } = inner(c, image) else { return }
+            if !is_new(mut w, HELP_IMAGE_QUERY, query_code(dim, arrayed, class, query), 0) { return }
+            put_query_helper(mut w, c, dim, arrayed, class, query, c.m.types.resolve(c.info.types[i]))?
+        }
+        .Load { pointer } => if in_storage(c, pointer) && c.info.types[i] is .Stored(ty) { put_constructors(mut w, c, ty)? }
+        .AccessIndex { base, index } => {
+            if !c.has_split { return }
+            let .Struct { members, .. } = target_type(c, base) else { return }
+            let x = c.m.types.member(members, index)
+            if !splits(c, x) { return }
+            let id: Option<bnaga.TypeId> = if inner(c, base) is .Pointer { base: b, .. } { .Some(b) } else { stored(c, base) }
+            let .Some(ty) = id else { fail unsupported("This struct") }
+            if !is_new(mut w, HELP_STRUCT_MATRIX, ty.ix, index) { return }
+            let .Matrix { columns, rows, scalar } = c.m.types.inner(x.ty) else { return }
+            put_struct_matrix_helpers(mut w, c.names.member(members, index), c.names.ty(ty), columns, rows, scalar)?
+        }
+        _ => {}
+    }
+}
+
+priv fn put_external_helper(mut w: Writer, c: Ctx, text: str) fails { Error } {
+    let .Some(params) = c.m.special.external_texture_params else { fail unsupported("An external texture without parameters") }
+    fill(mut w, text, [c.names.ty(params)])
+    put(mut w, YUV_TO_RGB)
+}
+
+/// Writes the functions that get and set a split matrix that is a member of a struct.
+priv fn put_struct_matrix_helpers(
+    mut w: Writer, field: str, struct_name: str, columns: bnaga.VectorSize, rows: bnaga.VectorSize, s: bnaga.Scalar,
+) fails { Error } {
+    let count = columns.count()
+    let scalar = scalar_text(s)?
+    let vector = "$scalar${rows.count()}"
+    let matrix = "$scalar${count}x${rows.count()}"
+    fill(mut w, "@ GetMat#On`(` obj) {\n    return @(", [matrix, field, struct_name])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, if i == 0 { "obj.@_#" } else { ", obj.@_#" }, [field, n])
+    }
+    fill(mut w, ");\n}\n\nvoid SetMat#On`(` obj, @ mat) {\n", [matrix, field, struct_name])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "    obj.@_# = mat[#];\n", [field, n])
+    }
+    fill(mut w, "}\n\nvoid SetMatVec#On`(` obj, @ vec, uint mat_idx) {\n    switch(mat_idx) {\n", [vector, field, struct_name])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "    case #: { obj.@_# = vec; break; }\n", [field, n])
+    }
+    fill(mut w, "    }\n}\n\nvoid SetMatScalar#On`(` obj, @ scalar, uint mat_idx, uint vec_idx) {\n    switch(mat_idx) {\n", [scalar, field, struct_name])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "    case #: { obj.@_#[vec_idx] = scalar; break; }\n", [field, n])
+    }
+    put(mut w, "    }\n}\n\n")
+}
+
+/// Writes the structs that stand for split matrices, and the functions that index them.
+priv fn put_split_matrices(mut w: Writer, c: Ctx) fails { Error } {
+    for v in c.m.globals {
+        if v.space is .Uniform && only_split(matrix_in(c, v.ty)) is .Some(k) { put_split_helpers(mut w, k)? }
+    }
+    for t in c.m.types.items {
+        let .Struct { members, .. } = t.inner else { continue }
+        for i in 0..members.len {
+            let ty = c.m.types.member(members, i).ty
+            if c.m.types.inner(ty) is .Array { .. } && only_split(matrix_in(c, ty)) is .Some(k) { put_split_helpers(mut w, k)? }
+        }
+    }
+}
+
+priv fn put_split_helpers(mut w: Writer, k: MatrixType) fails { Error } {
+    let count = k.columns.count()
+    if !is_new(mut w, HELP_MATRIX, count, k.width.to_u32()) { return }
+    let scalar = scalar_text(bnaga.Scalar { kind: .Float, width: k.width })?
+    let suffix = "${count}x2_f${k.width.to_u32() * 8}"
+    put(mut w, "typedef struct { ")
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "@2 _#; ", [scalar, n])
+    }
+    fill(mut w, "} __mat#;\n@2 __get_col_of_mat#(__mat# mat, uint idx) {\n    switch(idx) {\n", [scalar, suffix])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "    case @: { return mat._@; }\n", [n])
+    }
+    fill(mut w, "    default: { return (@2)0; }\n    }\n}\n", [scalar, suffix])
+    fill(mut w, "void __set_col_of_mat#(__mat# mat, uint idx, @2 value) {\n    switch(idx) {\n", [scalar, suffix])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "    case @: { mat._@ = value; break; }\n", [n])
+    }
+    fill(mut w, "    }\n}\nvoid __set_el_of_mat#(__mat# mat, uint idx, uint vec_idx, @ value) {\n    switch(idx) {\n", [scalar, suffix])
+    for i in 0..count {
+        let n = "$i"
+        fill(mut w, "    case @: { mat._@[vec_idx] = value; break; }\n", [n])
+    }
+    put(mut w, "    }\n}\n\n")
+}

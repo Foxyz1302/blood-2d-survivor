@@ -1,0 +1,234 @@
+/// For programs that use OpenGL themselves beside this back end: what is behind its objects, and ways to bring in what they
+/// made.
+///
+/// For objects of another back end these functions give `.None`, fail or do nothing, as each says.
+namespace bgpu_hal.gles
+
+/// Like `Instance.init`, through EGL also on Windows, where that is ANGLE. libEGL.dll and libGLESv2.dll must be beside the
+/// program.
+pub fn init_egl(desc: bgpu_hal.InstanceDescriptor) -> bgpu_hal.Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } { .Gles(Instance.init_egl(desc)?) }
+
+/// An adapter for a context of the caller's, whose functions `find` gives by name. `.None` if it cannot do what WebGPU needs.
+/// Give it back with `close_external`.
+///
+/// - The context must be current on this thread, on every thread that uses anything made from the adapter while it does, and
+///   when that is closed or destroyed. The back end never makes it current itself.
+pub fn new_external(find: |std.ffi.CStr| -> u64 from { find }, options: bgpu_types.GlBackendOptions) -> Option<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    let gl = bgpu_gl.Context.load(find)?
+    let context = AdapterContext {}
+    if std.os.target() is std.os.Os.Windows { context.windows = bgpu_gl.Windows.load()? }
+    context.init_lock()
+    let made = expose(context, gl, options)
+    if made is .None { context.release_external() }
+    made
+}
+
+priv fn AdapterContext.release_external(c: AdapterContext) needs { bgpu_hal.Gpu } {
+    c.free_lock()
+    if std.os.target() is std.os.Os.Windows { c.windows.close() }
+}
+
+/// Gives back what `new_external` made, after everything made from it is closed. The context stays as it is.
+pub fn close_external(move a: bgpu_hal.Adapter) needs { bgpu_hal.Gpu } { if a is .Gles(g) { if !g.common.context.is_owned() { g.common.context.release_external() } } }
+
+/// The version of GLSL that shaders are written in for the adapter. That of OpenGL ES is another language than that of desktops.
+pub fn glsl_version(a: bgpu_hal.Adapter) -> Option<bnaga.glsl_out.Version> { if a is .Gles(g) { .Some(g.common.glsl) } else { .None } }
+
+/// Runs `f` with the functions of the device's context, which is current on this thread and no other until it returns. `.None`
+/// for a device of another back end.
+///
+/// `f` must not call the device or its queue, and must leave the state of the context as it was.
+pub fn with_context<R>(d: bgpu_hal.Device, f: |bgpu_gl.Gl| -> R from { f }) -> Option<R> needs { bgpu_hal.Gpu } {
+    if d.gles.len() == 0 { return .None }
+    let c = d.gles[0].base()
+    c.context.lock()
+    defer c.context.unlock()
+    .Some(f(c.gl))
+}
+
+/// `HGLRC` or `EGLContext`. Zero for the caller's own context, and `.None` for a device of another back end.
+pub fn raw_context(d: bgpu_hal.Device) -> Option<u64> { if d.gles.len() == 0 { .None } else { .Some(d.gles[0].common.context.raw_context()) } }
+
+/// The display of the device's context, if that is of EGL.
+pub fn raw_display(d: bgpu_hal.Device) -> Option<bgpu_gl.EglDisplay> {
+    if d.gles.len() == 0 { return .None }
+    let c = d.gles[0].common.context
+    if c.kind == ContextKind.Egl { .Some(c.egl.display) } else { .None }
+}
+
+/// The name of a buffer. `.None` if it is only in the CPU's memory.
+pub fn raw_buffer(b: bgpu_hal.Buffer) -> Option<u32> { if is_emulated(b.raw) { .None } else { .Some(buffer_name(b)) } }
+
+/// Uses a buffer the caller made as `desc` says, at least as large.
+///
+/// - If `desc.usage` has `MAP_READ` or `MAP_WRITE`, it must have been made with `glBufferStorage` to be mapped so, and to stay
+///   mapped while it is used.
+/// - `take` it for `Device.destroy_buffer` to delete it. Otherwise the caller does, afterwards.
+pub fn buffer_from_raw(d: bgpu_hal.Device, name: u32, desc: bgpu_hal.BufferDescriptor, take: bool) -> Option<bgpu_hal.Buffer> { if d.gles.len() == 0 { .None } else { .Some(d.gles[0].adopt_buffer(name, desc, take)) } }
+
+/// Uses a texture the caller made as `desc` says. `take` it for `Device.destroy_texture` to delete it.
+pub fn texture_from_raw(d: bgpu_hal.Device, name: u32, desc: bgpu_hal.TextureDescriptor, take: bool) -> Option<bgpu_hal.Texture> {
+    if d.gles.len() == 0 { return .None }
+    d.gles[0].adopt_texture(TextureBits { name, target: target_from_desc(desc), kind: KIND_TEXTURE, is_borrowed: !take, mip_levels: desc.mip_level_count }, desc)
+}
+
+/// The same for a renderbuffer.
+pub fn texture_from_raw_renderbuffer(d: bgpu_hal.Device, name: u32, desc: bgpu_hal.TextureDescriptor, take: bool) -> Option<bgpu_hal.Texture> {
+    if d.gles.len() == 0 { return .None }
+    d.gles[0].adopt_texture(TextureBits { name, kind: KIND_RENDERBUFFER, is_borrowed: !take, mip_levels: desc.mip_level_count }, desc)
+}
+
+/// The framebuffer of the context, as a texture to draw on and for nothing else.
+pub fn default_framebuffer(format: bgpu_types.TextureFormat) -> bgpu_hal.Texture { bgpu_hal.Texture { raw: TextureBits { kind: KIND_DEFAULT, mip_levels: 1 }.pack(), id: 1, format } }
+
+/// A framebuffer of the caller's, the same. A pass that draws on it can have no other attachment.
+pub fn texture_from_raw_framebuffer(name: u32, format: bgpu_types.TextureFormat, size: bgpu_hal.CopyExtent) -> bgpu_hal.Texture {
+    bgpu_hal.Texture { raw: TextureBits { name, kind: KIND_FRAMEBUFFER, is_borrowed: true, mip_levels: 1 }.pack(), id: 1, format, copy_size: size }
+}
+
+/// The name behind a texture, and the target it is bound to if it is not a renderbuffer.
+pub fn raw_texture(t: bgpu_hal.Texture) -> (u32, Option<u32>) {
+    let b = TextureBits.of(t.raw)
+    (b.name, if b.kind == KIND_TEXTURE { .Some(b.target) } else { .None })
+}
+
+priv fn Device.adopt_texture(d: Device, t: TextureBits, desc: bgpu_hal.TextureDescriptor) -> Option<bgpu_hal.Texture> {
+    d.count_one_more(true)
+    .Some(texture_of(t, desc))
+}
+
+fn Device.adopt_buffer(d: Device, name: u32, desc: bgpu_hal.BufferDescriptor, take: bool) -> bgpu_hal.Buffer {
+    d.count_one_more(false)
+    let flags = flags_to_map(desc)
+    if desc.memory_flags & bgpu_hal.MemoryFlags.PREFER_COHERENT == 0 && desc.usage & bgpu_types.BufferUses.MAP_WRITE != 0 { flags |= bgpu_gl.MAP_FLUSH_EXPLICIT_BIT }
+    let raw = name.to_u64() | index_bit(desc.usage) | (flags.to_u64() << 32) | if take { 0 } else { BUFFER_BORROWED }
+    bgpu_hal.Buffer { raw, memory: if desc.usage & MAPPABLE != 0 { d.remember(MapState { size: desc.size }) } else { 0 } }
+}
+
+// ---------------------------------------------------------------- DMA-BUF
+
+/// Why a texture of another API could not be brought in.
+@derive(Eq) pub enum ImportTextureError {
+    Device(bgpu_hal.DeviceError),
+    UnsupportedTextureDescriptor,
+    /// The named parameter is too large for EGL.
+    ParameterOutOfRange(str),
+    /// The device is of another back end, or its context is not of EGL.
+    MissingEglContext,
+    MissingImageDmaBufImportExtension,
+    MissingImageDmaBufImportModifiersExtension,
+    MissingEntryPoint(str),
+    /// With the name of EGL's error, as the next one.
+    EglImageCreation(str),
+    EglImageDestruction(str),
+    GlTextureCreation,
+    /// With OpenGL's error.
+    BindAndConfigure(u32),
+}
+
+pub fn ImportTextureError.text(e: ImportTextureError) -> str {
+    match e {
+        .Device(d) => d.text(),
+        .UnsupportedTextureDescriptor => "DMA-BUF GLES import supports only a single-layer, single-sampled 2D texture with one mip level",
+        .ParameterOutOfRange(name) => "Import parameter $name does not fit EGLint",
+        .MissingEglContext => "GLES device was not created from an EGL context",
+        .MissingImageDmaBufImportExtension => "EXT_IMAGE_DMA_BUF_IMPORT is not supported",
+        .MissingImageDmaBufImportModifiersExtension => "EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS is not supported",
+        .MissingEntryPoint(name) => "GL or EGL entry point $name is unavailable",
+        .EglImageCreation(why) => "eglCreateImageKHR failed: $why",
+        .EglImageDestruction(why) => "eglDestroyImageKHR failed: $why",
+        .GlTextureCreation => "Failed to create GL texture",
+        .BindAndConfigure(code) => "Failed to bind or configure the imported texture with error 0x${hex(code)}",
+    }
+}
+
+/// How the pixels of a DMA-BUF of one plane lie.
+@derive(Copy) pub struct DmabufLayout {
+    /// DRM's number for the format.
+    pub drm_format: u32
+    /// `.None` if the producer has not said it.
+    pub drm_modifier: Option<u64> = .None
+    pub stride: u64
+    pub offset: u64 = 0
+}
+
+priv const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270
+priv const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271
+priv const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272
+priv const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273
+priv const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274
+priv const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443
+priv const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444
+
+priv fn fitting(n: u64, name: str) -> i32 fails { ImportTextureError } { if n > 0x7FFF_FFFF { fail ImportTextureError.ParameterOutOfRange(name.clone()) } else { n.to_i32() } }
+
+priv fn close_fd(fd: i32) needs { bgpu_hal.Gpu } { if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs { let _ = bgpu_hal.vulkan.System.close(fd) } }
+
+/// Uses the memory of a DMA-BUF as a texture, without a copy. It closes `fd`, also if it fails.
+///
+/// - `desc` and `layout` must say what the memory has.
+/// - The caller orders what others do to that memory and what the device does.
+pub fn texture_from_dmabuf_fd(d: bgpu_hal.Device, fd: i32, desc: bgpu_hal.TextureDescriptor, layout: DmabufLayout) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { ImportTextureError } {
+    defer close_fd(fd)
+    if d.gles.len() == 0 { fail ImportTextureError.MissingEglContext }
+    let c = d.gles[0].base()
+    c.context.lock()
+    defer c.context.unlock()
+    let name = c.import_dmabuf(fd, desc, layout)?
+    d.gles[0].count_one_more(true)
+    texture_of(TextureBits { name, target: target_from_desc(desc), kind: KIND_TEXTURE, mip_levels: 1 }, desc)
+}
+
+priv fn Common.import_dmabuf(c: Common, fd: i32, desc: bgpu_hal.TextureDescriptor, layout: DmabufLayout) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { ImportTextureError } {
+    let g = c.calls()
+    let error = g.get_error()
+    if error != bgpu_gl.NO_ERROR {
+        std.Log.warn("Pre-existing GL error blocks DMA-BUF texture import: 0x${hex(error)}")
+        fail ImportTextureError.Device(.Unexpected)
+    }
+    if !(desc.dimension is .D2) || desc.size.depth_or_array_layers != 1 || desc.mip_level_count != 1 || desc.sample_count != 1 || desc.format.is_multi_planar_format() {
+        fail ImportTextureError.UnsupportedTextureDescriptor
+    }
+    let attributes: Vec<i32> = [
+        bgpu_gl.EGL_WIDTH, fitting(desc.size.width.to_u64(), "width")?, bgpu_gl.EGL_HEIGHT, fitting(desc.size.height.to_u64(), "height")?,
+        EGL_LINUX_DRM_FOURCC_EXT, fitting(layout.drm_format.to_u64(), "drm_format")?, EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, fitting(layout.offset, "offset")?, EGL_DMA_BUF_PLANE0_PITCH_EXT, fitting(layout.stride, "stride")?,
+    ]
+    if c.context.kind != ContextKind.Egl { fail ImportTextureError.MissingEglContext }
+    if !c.can(PrivateCapabilities.EGL_IMAGE_DMA_BUF_IMPORT) { fail ImportTextureError.MissingImageDmaBufImportExtension }
+    if layout.drm_modifier is .Some(modifier) {
+        if !c.can(PrivateCapabilities.EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS) { fail ImportTextureError.MissingImageDmaBufImportModifiersExtension }
+        attributes.append_copy([EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, modifier.to_u32().to_i32(), EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (modifier >> 32).to_u32().to_i32()])
+    }
+    attributes.push(bgpu_gl.EGL_NONE)
+
+    let egl = c.context.egl
+    let create = egl.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglCreateImageKHR")).addr
+    if create == 0 { fail ImportTextureError.MissingEntryPoint("eglCreateImageKHR") }
+    let destroy = egl.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglDestroyImageKHR")).addr
+    if destroy == 0 { fail ImportTextureError.MissingEntryPoint("eglDestroyImageKHR") }
+    let target_texture = egl.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"glEGLImageTargetTexture2DOES")).addr
+    if target_texture == 0 { fail ImportTextureError.MissingEntryPoint("glEGLImageTargetTexture2DOES") }
+
+    let image = System.egl_create_image(create, egl.display, bgpu_gl.EglContext {}, EGL_LINUX_DMA_BUF_EXT, bgpu_gl.Ptr {}, attributes)
+    if image.raw == 0 { fail ImportTextureError.EglImageCreation(egl_error_name(egl.calls.get_error())) }
+    let name = g.new_texture()
+    if name == 0 {
+        let _ = System.egl_destroy_image(destroy, egl.display, image)
+        fail ImportTextureError.GlTextureCreation
+    }
+    g.bind_texture(bgpu_gl.TEXTURE_2D, name)
+    System.egl_image_target_texture(target_texture, bgpu_gl.TEXTURE_2D, image)
+    g.tex_parameteri(bgpu_gl.TEXTURE_2D, bgpu_gl.TEXTURE_BASE_LEVEL, 0)
+    g.tex_parameteri(bgpu_gl.TEXTURE_2D, bgpu_gl.TEXTURE_MAX_LEVEL, 0)
+    g.bind_texture(bgpu_gl.TEXTURE_2D, 0)
+    // OpenGL keeps the first error of them all.
+    let failed = g.get_error()
+    // The texture keeps the memory without the image.
+    let is_gone = System.egl_destroy_image(destroy, egl.display, image) != 0
+    if failed == bgpu_gl.NO_ERROR && is_gone { return name }
+    let why = egl_error_name(egl.calls.get_error())
+    g.delete_texture(name)
+    if failed != bgpu_gl.NO_ERROR { fail ImportTextureError.BindAndConfigure(failed) }
+    fail ImportTextureError.EglImageDestruction(why)
+}

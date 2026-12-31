@@ -1,0 +1,550 @@
+/// That every id in a module points at something, checked before anything else looks: ported from
+/// naga's `valid/handles.rs`, in its order and with its texts. Only the expressions of functions are
+/// left until analysis reads each one, which saves going through them twice; when anything fails, all
+/// is checked here first, so a bad id is still what gets reported.
+///
+/// A module a program builds by hand may have any id anywhere, and the rest of validation trusts
+/// them. Blocks, operand lists and struct members are runs of a shared list here, which naga has no
+/// counterpart for: those are checked too, as are calls and module-scope expressions.
+namespace bnaga
+
+/// What an id is one of.
+@derive(Copy)
+priv enum HandleKind { Type, Constant, Override, Expression, Function, Global, Local, Statement, Member, Filter, EntryPoint }
+
+priv fn HandleKind.path(k: HandleKind) -> str {
+    match k {
+        .Type => "naga::ir::Type"
+        .Constant => "naga::ir::Constant"
+        .Override => "naga::ir::Override"
+        .Expression => "naga::ir::Expression"
+        .Function => "naga::ir::Function"
+        .Global => "naga::ir::GlobalVariable"
+        .Local => "naga::ir::LocalVariable"
+        .Statement => "naga::ir::Statement"
+        .Member => "naga::ir::StructMember"
+        .Filter => "naga::diagnostic_filter::DiagnosticFilterNode"
+        .EntryPoint => "EntryPoint"
+    }
+}
+
+/// What is wrong with an id. The text is made only when it is reported, which keeps the walk over a good
+/// module light.
+@derive(Copy)
+priv enum BadId {
+    Missing { index: u32, kind: HandleKind }
+    Range { start: u64, end: u64, kind: HandleKind }
+    Forward { subject: u32, dependency: u32, kind: HandleKind }
+    /// Statement `index` lies in too many others.
+    TooDeep { index: u32 }
+    /// A doc comment on a member that type `ty` does not have.
+    NoMember { ty: u32 }
+}
+
+@cold
+priv fn handle_error(m: Module, b: BadId) -> ValidationError {
+    match b {
+        .NoMember { ty } => {
+            let t = m.types.items[ty.to_u64()]
+            let name = t.name ?? if t.inner is .Struct { .. } { "members length incorrect" } else { "Unknown" }
+            because(invalid("Type [$ty] '$name' is invalid"), invalid("Expected data type, found [$ty]"))
+        }
+        .Missing { index, kind } => invalid("Handle $index of ${kind.path()} is either not present, or inaccessible yet")
+        .TooDeep { index } => invalid("Statement [$index] lies in more than $MAX_BLOCK_LEVELS blocks")
+        .Range { start, end, kind } => invalid("Handle range [$start..$end] of ${kind.path()} is either not present, or inaccessible yet")
+        .Forward { subject, dependency, kind } => {
+            let path = kind.path()
+            invalid("[$subject] of kind \"$path\" depends on [$dependency] of kind $path, which has not been processed yet")
+        }
+    }
+}
+
+/// How deep blocks may nest. All that comes after goes down them by recursion, so this decides how much stack they take.
+/// The highest tree that WGSL may have stays below it.
+priv const MAX_BLOCK_LEVELS: u32 = 1200
+
+/// `index` is below `len`.
+@inline
+priv fn handle_within(index: u32, len: u64, kind: HandleKind) fails { BadId } {
+    if index.to_u64() >= len { fail .Missing { index, kind } }
+}
+
+/// Item `subject` of an arena uses only the ones before it.
+@inline
+priv fn handle_after(subject: u32, dependency: u32, kind: HandleKind) fails { BadId } {
+    if dependency >= subject { fail .Forward { subject, dependency, kind } }
+}
+
+@inline
+priv fn handle_dep(subject: u32, x: ExprId) fails { BadId } { handle_after(subject, x.ix, .Expression)? }
+
+@inline
+priv fn handle_optional_dep(subject: u32, x: Option<ExprId>) fails { BadId } {
+    if x is .Some(e) { handle_after(subject, e.ix, .Expression)? }
+}
+
+@inline
+priv fn run_within(r: Run, len: u64, kind: HandleKind) fails { BadId } {
+    let end = r.start.to_u64() + r.len.to_u64()
+    if end > len { fail .Range { start: r.start.to_u64(), end, kind } }
+}
+
+/// Every parallel list of spans is as long as the list it describes.
+@inline
+priv fn spans_cover(spans: u64, items: u64, kind: HandleKind) fails { BadId } {
+    if spans < items { fail .Range { start: spans, end: items, kind } }
+}
+
+/// What ids of a module can point at, by number.
+@derive(Copy)
+priv struct Counts {
+    types: u64
+    constants: u64
+    overrides: u64
+    globals: u64
+    functions: u64
+    filters: u64
+}
+
+/// Fails at the first id in `m` that points at nothing, or at something it must not use. Without
+/// `expressions`, those of functions are left for whoever reads each one to check with [[expr_sound]].
+priv fn check_handles(m: Module, expressions: bool) fails { ValidationError } {
+    try { walk_handles(m, expressions)? } catch { e => fail handle_error(m, e) }
+}
+
+priv fn counts_of(m: Module) -> Counts {
+    Counts {
+        types: m.types.items.len()
+        constants: m.constants.len()
+        overrides: m.overrides.len()
+        globals: m.globals.len()
+        functions: m.functions.len()
+        filters: m.filters.len()
+    }
+}
+
+priv fn walk_handles(m: Module, expressions: bool) fails { BadId } {
+    let n = counts_of(m)
+    let globals = m.global_exprs
+    spans_cover(m.types.spans.len(), n.types, .Type)?
+    spans_cover(globals.spans.len(), globals.items.len(), .Expression)?
+    check_types(m, n)?
+    for k in m.constants {
+        handle_within(k.ty.ix, n.types, .Type)?
+        handle_within(k.init.ix, globals.items.len(), .Expression)?
+    }
+    for o in m.overrides {
+        handle_within(o.ty.ix, n.types, .Type)?
+        if o.init is .Some(e) { handle_within(e.ix, globals.items.len(), .Expression)? }
+    }
+    for g in m.globals {
+        handle_within(g.ty.ix, n.types, .Type)?
+        if g.init is .Some(e) { handle_within(e.ix, globals.items.len(), .Expression)? }
+    }
+    for e in m.entry_points {
+        check_function_handles(m, n, e.function, .None, expressions)?
+        if e.workgroup_overrides is .Some(sizes) {
+            for size in [sizes.x, sizes.y, sizes.z] { if size is .Some(x) { handle_within(x.ix, globals.items.len(), .Expression)? } }
+        }
+        if e.task_payload is .Some(g) { handle_within(g.ix, n.globals, .Global)? }
+        if e.mesh_info is .Some(mesh) {
+            handle_within(mesh.output_variable.ix, n.globals, .Global)?
+            handle_within(mesh.vertex_output_type.ix, n.types, .Type)?
+            handle_within(mesh.primitive_output_type.ix, n.types, .Type)?
+            if mesh.max_vertices_override is .Some(x) { handle_within(x.ix, globals.items.len(), .Expression)? }
+            if mesh.max_primitives_override is .Some(x) { handle_within(x.ix, globals.items.len(), .Expression)? }
+        }
+        if e.incoming_ray_payload is .Some(g) { handle_within(g.ix, n.globals, .Global)? }
+    }
+    for i in 0..m.functions.len() { check_function_handles(m, n, m.functions[i], .Some(i.to_u32()), expressions)? }
+    let s = m.special
+    for ty in [s.ray_desc, s.ray_intersection, s.ray_vertex_return, s.external_texture_params, s.external_texture_transfer_function] {
+        if ty is .Some(t) { handle_within(t.ix, n.types, .Type)? }
+    }
+    for p in s.predeclared { handle_within(p.ty.ix, n.types, .Type)? }
+    for i in 0..m.filters.len() {
+        if m.filters[i].parent is .Some(p) { handle_after(i.to_u32(), p, .Filter)? }
+    }
+    if m.filter is .Some(f) { handle_within(f, n.filters, .Filter)? }
+    if m.doc_comments is .Some(docs) { check_doc_handles(m, n, docs)? }
+    // All module-scope expressions, those that are no const-expressions too.
+    let no_function = Function {}
+    for i in 0..globals.items.len() { check_expr_handles(n, globals, i.to_u32(), no_function, .None)? }
+}
+
+/// In naga's order: the last four lists are looked at for each member that has a comment.
+priv fn check_doc_handles(m: Module, n: Counts, docs: DocComments) fails { BadId } {
+    for d in docs.types { handle_within(d.ty.ix, n.types, .Type)? }
+    for d in docs.struct_members {
+        handle_within(d.ty.ix, n.types, .Type)?
+        if !(m.types.inner(d.ty) is .Struct { members, .. } && d.index < members.len.to_u64()) { fail .NoMember { ty: d.ty.ix } }
+        for x in docs.functions { handle_within(x.function.ix, n.functions, .Function)? }
+        for x in docs.entry_points {
+            if x.index >= m.entry_points.len() { fail .Missing { index: x.index.to_u32(), kind: .EntryPoint } }
+        }
+        for x in docs.constants { handle_within(x.constant.ix, n.constants, .Constant)? }
+        for x in docs.global_variables { handle_within(x.global.ix, n.globals, .Global)? }
+    }
+}
+
+/// Types and module-scope expressions use each other, so both are walked at once: each type needs
+/// the expressions up to the last it names to use only the types before it.
+priv fn check_types(m: Module, n: Counts) fails { BadId } {
+    let e = m.global_exprs
+    let next: u64 = 0
+    for th in 0..m.types.items.len() {
+        let subject = th.to_u32()
+        let last: Option<ExprId> = .None
+        match m.types.items[th].inner {
+            .Pointer { base, .. } => handle_after(subject, base.ix, .Type)?
+            .Array { base, size, .. } | .BindingArray { base, size } => {
+                handle_after(subject, base.ix, .Type)?
+                if size is .Pending(o) {
+                    handle_within(o.ix, n.overrides, .Override)?
+                    handle_after(subject, m.overrides[o.ix.to_u64()].ty.ix, .Type)?
+                    last = m.overrides[o.ix.to_u64()].init
+                }
+            }
+            .Struct { members, .. } => {
+                run_within(members, m.types.members.len(), .Member)?
+                for i in 0..members.len { handle_after(subject, m.types.member(members, i).ty.ix, .Type)? }
+            }
+            _ => {}
+        }
+        if last is .Some(max) {
+            handle_within(max.ix, e.items.len(), .Expression)?
+            while next <= max.ix.to_u64() {
+                if check_const_expr_handles(m, n, next.to_u32())? is .Some(t) { handle_after(subject, t.ix, .Type)? }
+                next += 1
+            }
+        }
+    }
+    for i in next..e.items.len() { let _ = check_const_expr_handles(m, n, i.to_u32())? }
+}
+
+/// Checks module-scope expression `at`, and answers the type it names.
+priv fn check_const_expr_handles(m: Module, n: Counts, at: u32) -> Option<TypeId> fails { BadId } {
+    let e = m.global_exprs
+    match e.items[at.to_u64()] {
+        .Constant(k) => {
+            handle_within(k.ix, n.constants, .Constant)?
+            handle_dep(at, m.constants[k.ix.to_u64()].init)?
+        }
+        .Override(o) => {
+            handle_within(o.ix, n.overrides, .Override)?
+            handle_optional_dep(at, m.overrides[o.ix.to_u64()].init)?
+        }
+        .ZeroValue(ty) => return .Some(ty)
+        .Compose { ty, components } => {
+            run_within(components, e.lists.len(), .Expression)?
+            for i in 0..components.len { handle_dep(at, e.item(components, i))? }
+            return .Some(ty)
+        }
+        .Bitcast { expr, ty } => {
+            handle_dep(at, expr)?
+            return .Some(ty)
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn check_function_handles(m: Module, n: Counts, f: Function, current: Option<u32>, expressions: bool) fails { BadId } {
+    let exprs = f.exprs
+    let len = exprs.items.len()
+    spans_cover(exprs.spans.len(), len, .Expression)?
+    spans_cover(f.body.spans.len(), f.body.stmts.len(), .Statement)?
+    for a in f.arguments { handle_within(a.ty.ix, n.types, .Type)? }
+    if f.result is .Some(r) { handle_within(r.ty.ix, n.types, .Type)? }
+    for v in f.locals {
+        handle_within(v.ty.ix, n.types, .Type)?
+        if v.init is .Some(e) { handle_within(e.ix, len, .Expression)? }
+    }
+    for named in f.named { handle_within(named.expr.ix, len, .Expression)? }
+    if expressions {
+        for i in 0..len { check_expr_handles(n, exprs, i.to_u32(), f, current)? }
+    }
+    // A block that holds itself is met more often than there are statements.
+    let left = f.body.stmts.len()
+    check_block_handles(n, f, f.body.root, current, 1, mut left)?
+    if f.filter is .Some(x) { handle_within(x, n.filters, .Filter)? }
+}
+
+/// Whether [[check_expr_handles]] would pass: the same rules as one comparison for most expressions,
+/// since every good module goes through this.
+@inline
+priv fn expr_sound(n: Counts, e: Exprs, at: u32, f: Function, current: Option<u32>) -> bool {
+    // The expressions it uses must all be below `top`.
+    let top: u32 = match e.items[at.to_u64()] {
+        .Literal(_) | .FunctionArgument(_) | .RayQueryProceedResult | .SubgroupBallotResult => return true
+        .Constant(k) => return k.ix.to_u64() < n.constants
+        .Override(o) => return o.ix.to_u64() < n.overrides
+        .ZeroValue(ty) => return ty.ix.to_u64() < n.types
+        .GlobalVariable(g) => return g.ix.to_u64() < n.globals
+        .LocalVariable(v) => return v.ix.to_u64() < f.locals.len()
+        .AtomicResult { ty, .. } | .WorkGroupUniformLoadResult { ty } | .SubgroupOperationResult { ty } => return ty.ix.to_u64() < n.types
+        .CallResult(callee) => return callee.ix.to_u64() < n.functions && (current is .None || (current is .Some(me) && callee.ix < me))
+        .Load { pointer } => pointer.ix
+        .AccessIndex { base, .. } => base.ix
+        .Splat { value, .. } => value.ix
+        .Swizzle { vector, .. } => vector.ix
+        .Unary { expr, .. } | .As { expr, .. } | .Derivative { expr, .. } => expr.ix
+        .Relational { argument, .. } => argument.ix
+        .Access { base, index } => std.num.max(base.ix, index.ix)
+        .Binary { left, right, .. } => std.num.max(left.ix, right.ix)
+        _ => {
+            try { check_expr_handles(n, e, at, f, current)? } catch { BadId.Missing { .. } | BadId.Range { .. } | BadId.Forward { .. } | BadId.TooDeep { .. } | BadId.NoMember { .. } => return false }
+            return true
+        }
+    }
+    top < at
+}
+
+/// Checks expression `at` of `e`, which belongs to `f`.
+priv fn check_expr_handles(n: Counts, e: Exprs, at: u32, f: Function, current: Option<u32>) fails { BadId } {
+    match e.items[at.to_u64()] {
+        .Access { base, index } => {
+            handle_dep(at, base)?
+            handle_dep(at, index)?
+        }
+        .AccessIndex { base, .. } => handle_dep(at, base)?
+        .Splat { value, .. } => handle_dep(at, value)?
+        .Swizzle { vector, .. } => handle_dep(at, vector)?
+        .Constant(k) => handle_within(k.ix, n.constants, .Constant)?
+        .Override(o) => handle_within(o.ix, n.overrides, .Override)?
+        .ZeroValue(ty) => handle_within(ty.ix, n.types, .Type)?
+        .Compose { ty, components } => {
+            handle_within(ty.ix, n.types, .Type)?
+            run_within(components, e.lists.len(), .Expression)?
+            for i in 0..components.len { handle_dep(at, e.item(components, i))? }
+        }
+        .GlobalVariable(g) => handle_within(g.ix, n.globals, .Global)?
+        .LocalVariable(v) => handle_within(v.ix, f.locals.len(), .Local)?
+        .Load { pointer } => handle_dep(at, pointer)?
+        .ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            handle_dep(at, image)?
+            handle_dep(at, sampler)?
+            handle_dep(at, coordinate)?
+            handle_optional_dep(at, array_index)?
+            handle_optional_dep(at, offset)?
+            match level {
+                .Exact(x) | .Bias(x) => handle_dep(at, x)?
+                .Gradient { x, y } => {
+                    handle_dep(at, x)?
+                    handle_dep(at, y)?
+                }
+                .Auto | .Zero => {}
+            }
+            handle_optional_dep(at, depth_ref)?
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            handle_dep(at, image)?
+            handle_dep(at, coordinate)?
+            handle_optional_dep(at, array_index)?
+            handle_optional_dep(at, sample)?
+            handle_optional_dep(at, level)?
+        }
+        .ImageQuery { image, query } => {
+            handle_dep(at, image)?
+            if query is .Size { level } { handle_optional_dep(at, level)? }
+        }
+        .Unary { expr, .. } => handle_dep(at, expr)?
+        .Binary { left, right, .. } => {
+            handle_dep(at, left)?
+            handle_dep(at, right)?
+        }
+        .Select { condition, accept, reject } => {
+            handle_dep(at, condition)?
+            handle_dep(at, accept)?
+            handle_dep(at, reject)?
+        }
+        .Derivative { expr, .. } => handle_dep(at, expr)?
+        .Relational { argument, .. } => handle_dep(at, argument)?
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            handle_dep(at, arg)?
+            handle_optional_dep(at, arg1)?
+            handle_optional_dep(at, arg2)?
+            handle_optional_dep(at, arg3)?
+        }
+        .As { expr, .. } => handle_dep(at, expr)?
+        .Bitcast { expr, ty } => {
+            handle_within(ty.ix, n.types, .Type)?
+            handle_dep(at, expr)?
+        }
+        .CallResult(callee) => {
+            handle_within(callee.ix, n.functions, .Function)?
+            if current is .Some(me) { handle_after(me, callee.ix, .Function)? }
+        }
+        .AtomicResult { ty, .. } => handle_within(ty.ix, n.types, .Type)?
+        .WorkGroupUniformLoadResult { ty } => handle_within(ty.ix, n.types, .Type)?
+        .SubgroupOperationResult { ty } => handle_within(ty.ix, n.types, .Type)?
+        .ArrayLength(array) => handle_dep(at, array)?
+        .RayQueryGetIntersection { query, .. } => handle_dep(at, query)?
+        .RayQueryVertexPositions { query, .. } => handle_dep(at, query)?
+        .RayQueryGetCurrentTMax { query } => handle_dep(at, query)?
+        .HitObjectQuery { hit_object, .. } => handle_dep(at, hit_object)?
+        .CooperativeLoad { data, .. } => {
+            handle_dep(at, data.pointer)?
+            handle_dep(at, data.stride)?
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            handle_dep(at, a)?
+            handle_dep(at, b)?
+            handle_dep(at, c)?
+        }
+        .Literal(_) | .FunctionArgument(_) | .RayQueryProceedResult | .SubgroupBallotResult => {}
+    }
+}
+
+/// An expression a statement of a function with `len` of them names.
+@inline
+priv fn handle_used(x: ExprId, len: u64) fails { BadId } { handle_within(x.ix, len, .Expression)? }
+
+@inline
+priv fn handle_optionally_used(x: Option<ExprId>, len: u64) fails { BadId } {
+    if x is .Some(e) { handle_within(e.ix, len, .Expression)? }
+}
+
+priv fn check_block_handles(n: Counts, f: Function, block: Run, current: Option<u32>, level: u32, mut left: u64) fails { BadId } {
+    let body = f.body
+    let len = f.exprs.items.len()
+    run_within(block, body.lists.len(), .Statement)?
+    for k in block.start..block.start + block.len {
+        let at = body.lists[k.to_u64()]
+        handle_within(at, body.stmts.len(), .Statement)?
+        if left == 0 { fail .Missing { index: at, kind: .Statement } }
+        left -= 1
+        if level > MAX_BLOCK_LEVELS { fail .TooDeep { index: at } }
+        match body.stmts[at.to_u64()] {
+            .Emit { start, end } => {
+                if start > end || (start < end && end.to_u64() > len) { fail .Range { start: start.to_u64(), end: end.to_u64(), kind: .Expression } }
+            }
+            .Block(inner) => check_block_handles(n, f, inner, current, level + 1, mut left)?
+            .If { condition, accept, reject } => {
+                handle_used(condition, len)?
+                check_block_handles(n, f, accept, current, level + 1, mut left)?
+                check_block_handles(n, f, reject, current, level + 1, mut left)?
+            }
+            .Switch { selector, cases } => {
+                handle_used(selector, len)?
+                run_within(cases, body.cases.len(), .Statement)?
+                for c in cases.start..cases.start + cases.len { check_block_handles(n, f, body.cases[c.to_u64()].body, current, level + 1, mut left)? }
+            }
+            .Loop { body: inner, continuing, break_if } => {
+                check_block_handles(n, f, inner, current, level + 1, mut left)?
+                check_block_handles(n, f, continuing, current, level + 1, mut left)?
+                handle_optionally_used(break_if, len)?
+            }
+            .Return { value } => handle_optionally_used(value, len)?
+            .Store { pointer, value } => {
+                handle_used(pointer, len)?
+                handle_used(value, len)?
+            }
+            .ImageStore { image, coordinate, array_index, value } => {
+                handle_used(image, len)?
+                handle_used(coordinate, len)?
+                handle_optionally_used(array_index, len)?
+                handle_used(value, len)?
+            }
+            .Atomic { pointer, fun, value, result } => {
+                handle_used(pointer, len)?
+                if fun is .Exchange { compare } { handle_optionally_used(compare, len)? }
+                handle_used(value, len)?
+                handle_optionally_used(result, len)?
+            }
+            .ImageAtomic { image, coordinate, array_index, fun, value } => {
+                handle_used(image, len)?
+                handle_used(coordinate, len)?
+                handle_optionally_used(array_index, len)?
+                handle_used(value, len)?
+                if fun is .Exchange { compare } { handle_optionally_used(compare, len)? }
+            }
+            .WorkGroupUniformLoad { pointer, result } => {
+                handle_used(pointer, len)?
+                handle_used(result, len)?
+            }
+            .Call { function, arguments, result } => {
+                handle_within(function.ix, n.functions, .Function)?
+                run_within(arguments, body.lists.len(), .Expression)?
+                for a in arguments.start..arguments.start + arguments.len { handle_within(body.lists[a.to_u64()], len, .Expression)? }
+                handle_optionally_used(result, len)?
+                // A function may only call those before it.
+                if current is .Some(me) { handle_after(me, function.ix, .Function)? }
+            }
+            .RayQuery { query, fun } => {
+                handle_used(query, len)?
+                match fun {
+                    .Initialize { acceleration_structure, descriptor } => {
+                        handle_used(acceleration_structure, len)?
+                        handle_used(descriptor, len)?
+                    }
+                    .Proceed { result } => handle_used(result, len)?
+                    .GenerateIntersection { hit_t } => handle_used(hit_t, len)?
+                    .ConfirmIntersection | .Terminate | .Begin => {}
+                }
+            }
+            .SubgroupBallot { result, predicate } => {
+                handle_used(predicate, len)?
+                handle_used(result, len)?
+            }
+            .SubgroupCollective { argument, result, .. } => {
+                handle_used(argument, len)?
+                handle_used(result, len)?
+            }
+            .SubgroupGather { mode, argument, result } => {
+                handle_used(argument, len)?
+                match mode {
+                    .Broadcast(x) | .Shuffle(x) | .ShuffleDown(x) | .ShuffleUp(x) | .ShuffleXor(x) | .QuadBroadcast(x) => handle_used(x, len)?
+                    .BroadcastFirst | .QuadSwap(_) => {}
+                }
+                handle_used(result, len)?
+            }
+            .SubgroupBallotFindBit { argument, result, .. } => {
+                handle_used(argument, len)?
+                handle_used(result, len)?
+            }
+            .CooperativeStore { target, data } => {
+                handle_used(target, len)?
+                handle_used(data.pointer, len)?
+                handle_used(data.stride, len)?
+            }
+            .RayPipeline(fun) => match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => {
+                    handle_used(acceleration_structure, len)?
+                    handle_used(descriptor, len)?
+                    handle_used(payload, len)?
+                }
+                .ReorderThread { hint, bits } => {
+                    handle_used(hint, len)?
+                    handle_used(bits, len)?
+                }
+            }
+            .HitObject { hit_object, fun } => {
+                handle_used(hit_object, len)?
+                match fun {
+                    .TraceRay { acceleration_structure, descriptor, payload } => {
+                        handle_used(acceleration_structure, len)?
+                        handle_used(descriptor, len)?
+                        handle_used(payload, len)?
+                    }
+                    .RecordMiss { descriptor } => handle_used(descriptor, len)?
+                    .RecordFromQuery { query } => handle_used(query, len)?
+                    .ExecuteShader { payload } => handle_used(payload, len)?
+                    .Reorder { hint } => {
+                        if hint is .Some(h) {
+                            handle_used(h.hint, len)?
+                            handle_used(h.bits, len)?
+                        }
+                    }
+                    .RecordEmpty => {}
+                }
+            }
+            .DebugPrintf { format, arguments } => {
+                handle_within(format, body.formats.len(), .Statement)?
+                run_within(arguments, body.lists.len(), .Expression)?
+                for a in arguments.start..arguments.start + arguments.len { handle_within(body.lists[a.to_u64()], len, .Expression)? }
+            }
+            .Break | .Continue | .Kill | .ControlBarrier(_) | .MemoryBarrier(_) => {}
+        }
+    }
+}

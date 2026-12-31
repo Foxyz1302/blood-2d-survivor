@@ -1,0 +1,429 @@
+/// Recording passes. The functions that record a draw are one call each, for the caller matches on the back end around them.
+namespace bgpu_hal.metal
+
+priv fn CommandEncoder.begin_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    e.leave_blit()
+    e.leave_structures()
+    e.pass.pipeline.stages = 0
+    e.pass.pipeline.lists = [StageLists {}; 5]
+    for g in 0..8 { e.pass.sizes[g].clear() }
+    e.pass.vertex_sizes = [0; 31]
+    e.pass.immediates.clear()
+    e.pass.memory.clear()
+}
+
+/// The attachment descriptors of color, depth and stencil are three classes that take the same messages.
+priv fn CommandEncoder.describe_color(e: CommandEncoder, p: bgpu_metal.MTLRenderPassDescriptor, i: u64, a: bgpu_hal.ColorAttachment) needs { bgpu_hal.Gpu } {
+    let o = e.c.objc.clone()
+    let x = p.color_attachments(o).object_at_indexed_subscript(o, i)
+    let (texture, level, slice) = attachment(a.target.view)
+    x.set_texture(o, texture)
+    x.set_level(o, level)
+    x.set_slice(o, slice)
+    if a.depth_slice is .Some(z) { x.set_depth_plane(o, z.to_u64()) }
+    if a.resolve_target is .Some(r) {
+        let (to, to_level, to_slice) = attachment(r.view)
+        x.set_resolve_texture(o, to)
+        x.set_resolve_level(o, to_level)
+        x.set_resolve_slice(o, to_slice)
+    }
+    let v = a.clear_value
+    x.set_clear_color(o, bgpu_metal.MTLClearColor { red: v.r, green: v.g, blue: v.b, alpha: v.a })
+    x.set_load_action(o, map_load_action(a.ops))
+    x.set_store_action(o, map_store_action(a.ops, a.resolve_target is .Some))
+}
+
+priv fn CommandEncoder.describe_depth(e: CommandEncoder, p: bgpu_metal.MTLRenderPassDescriptor, a: bgpu_hal.DepthStencilAttachment) needs { bgpu_hal.Gpu } {
+    let o = e.c.objc.clone()
+    let (texture, level, slice) = attachment(a.target.view)
+    let aspects = aspects_of(a.target.view)
+    if aspects & bgpu_hal.FormatAspects.DEPTH != 0 {
+        let x = p.depth_attachment(o)
+        x.set_texture(o, texture)
+        x.set_level(o, level)
+        x.set_slice(o, slice)
+        x.set_clear_depth(o, a.clear_depth.to_f64())
+        x.set_load_action(o, map_load_action(a.depth_ops))
+        x.set_store_action(o, map_store_action(a.depth_ops, false))
+    }
+    if aspects & bgpu_hal.FormatAspects.STENCIL != 0 {
+        let x = p.stencil_attachment(o)
+        x.set_texture(o, texture)
+        x.set_level(o, level)
+        x.set_slice(o, slice)
+        x.set_clear_stencil(o, a.clear_stencil)
+        x.set_load_action(o, map_load_action(a.stencil_ops))
+        x.set_store_action(o, map_store_action(a.stencil_ops, false))
+    }
+}
+
+/// Where a pass writes the time when it starts and when it ends: what waits, and what the pass itself asks for.
+priv fn CommandEncoder.pass_times(mut e: CommandEncoder, writes: Option<bgpu_hal.PassTimestampWrites>) -> Vec<(u64, u64, u64)> needs { bgpu_hal.Gpu } {
+    let out: Vec<(u64, u64, u64)> = []
+    for q in e.pending_queries { out.push((QueryRecord.at(q.set.raw).samples, q.index.to_u64(), DONT_SAMPLE)) }
+    e.pending_queries.clear()
+    if writes is .Some(w) {
+        let start = match w.beginning_of_pass_write_index { .Some(i) => i.to_u64(), .None => DONT_SAMPLE }
+        let end = match w.end_of_pass_write_index { .Some(i) => i.to_u64(), .None => DONT_SAMPLE }
+        out.push((QueryRecord.at(w.query_set.raw).samples, start, end))
+    }
+    out
+}
+
+fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: bgpu_hal.RenderPassDescriptor) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    e.begin_pass()
+    let o = e.c.objc.clone()
+    let pool = o.open_pool()
+    let p = bgpu_metal.MTLRenderPassDescriptor.new(o)
+    for i in 0..desc.color_attachments.len() { if desc.color_attachments[i] is .Some(a) { e.describe_color(p, i, a) } }
+    if desc.depth_stencil_attachment is .Some(a) { e.describe_depth(p, a) }
+    let times = e.pass_times(desc.timestamp_writes)
+    for i in 0..times.len() {
+        let (samples, start, end) = times[i]
+        let x = p.sample_buffer_attachments(o).object_at_indexed_subscript(o, i)
+        x.set_sample_buffer(o, bgpu_metal.MTLCounterSampleBuffer { raw: samples })
+        x.set_start_of_vertex_sample_index(o, start)
+        x.set_end_of_vertex_sample_index(o, DONT_SAMPLE)
+        x.set_start_of_fragment_sample_index(o, DONT_SAMPLE)
+        x.set_end_of_fragment_sample_index(o, end)
+    }
+    if desc.occlusion_query_set is .Some(set) { p.set_visibility_result_buffer(o, bgpu_metal.MTLBuffer { raw: QueryRecord.at(set.raw).buffer }) }
+    if desc.multiview_mask is .Some(mask) { p.set_render_target_array_length(o, (32 - mask.leading_zeros()).to_u64()) }
+    e.render = e.raw.render_command_encoder_with_descriptor(o, p)
+    let _ = o.retain(e.render.raw)
+    o.release(p.raw)
+    if desc.multiview_mask is .Some(mask) {
+        let maps: Vec<bgpu_metal.MTLVertexAmplificationViewMapping> = []
+        for i in 0..32u32 { if mask & (1u32 << i) != 0 { maps.push(bgpu_metal.MTLVertexAmplificationViewMapping { viewport_array_index_offset: i, render_target_array_index_offset: i }) } }
+        e.render.set_vertex_amplification_count_view_mappings(o, maps.len(), maps)
+    }
+    e.c.with_label(desc.label, |s: bgpu_metal.NSString| { e.render.set_label(o, s) })
+    o.close_pool(move pool)
+    if e.render.is_null() { fail bgpu_hal.DeviceError.Unexpected }
+}
+
+fn CommandEncoder.end_render_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.render.is_null() { return }
+    e.render.end_encoding(e.c.objc)
+    e.c.objc.release(e.render.raw)
+    e.render = bgpu_metal.MTLRenderCommandEncoder {}
+}
+
+fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: bgpu_hal.ComputePassDescriptor) needs { bgpu_hal.Gpu } {
+    e.begin_pass()
+    let o = e.c.objc.clone()
+    let pool = o.open_pool()
+    let times = e.pass_times(desc.timestamp_writes)
+    if times.is_empty() {
+        e.compute = e.raw.compute_command_encoder(o)
+    } else {
+        let p = bgpu_metal.MTLComputePassDescriptor.new(o)
+        for i in 0..times.len() {
+            let (samples, start, end) = times[i]
+            let x = p.sample_buffer_attachments(o).object_at_indexed_subscript(o, i)
+            x.set_sample_buffer(o, bgpu_metal.MTLCounterSampleBuffer { raw: samples })
+            x.set_start_of_encoder_sample_index(o, start)
+            x.set_end_of_encoder_sample_index(o, end)
+        }
+        e.compute = e.raw.compute_command_encoder_with_descriptor(o, p)
+        o.release(p.raw)
+    }
+    let _ = o.retain(e.compute.raw)
+    e.c.with_label(desc.label, |s: bgpu_metal.NSString| { e.compute.set_label(o, s) })
+    o.close_pool(move pool)
+}
+
+fn CommandEncoder.end_compute_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.compute.is_null() { return }
+    e.compute.end_encoding(e.c.objc)
+    e.c.objc.release(e.compute.raw)
+    e.compute = bgpu_metal.MTLComputeCommandEncoder {}
+}
+
+/// Gives bytes to a stage.
+@inline priv fn CommandEncoder.set_bytes(e: CommandEncoder, stage: u64, words: [u32], slot: u32) needs { bgpu_hal.Gpu } {
+    let (n, at) = (words.len() * 4, slot.to_u64())
+    match stage {
+        0 => e.render.set_vertex_bytes_length_at_index(e.c.objc, words, n, at),
+        1 => e.render.set_object_bytes_length_at_index(e.c.objc, words, n, at),
+        2 => e.render.set_mesh_bytes_length_at_index(e.c.objc, words, n, at),
+        3 => e.render.set_fragment_bytes_length_at_index(e.c.objc, words, n, at),
+        _ => e.compute.set_bytes_length_at_index(e.c.objc, words, n, at),
+    }
+}
+
+@inline priv fn clamp32(x: u64) -> u32 { if x > 0xFFFF_FFFF { 0xFFFF_FFFF } else { x.to_u32() } }
+
+/// Writes the sizes in the order the shader expects.
+@inline fn PassState.append_sizes(p: PassState, l: StageLists, mut words: Vec<u32>) {
+    let hint: u64 = 0
+    for i in 0..l.sized.to_u64() {
+        let at = l.sized_start.to_u64() + i * 2
+        let (group, key) = (p.lists[at], p.lists[at + 1])
+        // Bindings often come in order, but the next group may be shorter.
+        let n = p.sizes[group].len()
+        if hint >= n { hint = 0 }
+        let found: u64 = 0
+        for k in 0..n {
+            let j = if hint + k < n { hint + k } else { hint + k - n }
+            if p.sizes[group][j].key == key {
+                found = p.sizes[group][j].size
+                hint = if j + 1 < n { j + 1 } else { 0 }
+                break ()
+            }
+        }
+        words.push(clamp32(found))
+    }
+    for i in 0..l.vertex.to_u64() { words.push(clamp32(p.vertex_sizes[p.lists[l.vertex_start.to_u64() + i]])) }
+}
+
+/// Tells a stage how large its buffers are, if its shader wants to know.
+priv fn CommandEncoder.update_sizes(mut e: CommandEncoder, stage: u64) needs { bgpu_hal.Gpu } {
+    let l = e.pass.pipeline.lists[stage]
+    if l.sizes_slot == NO_SLOT || l.sized + l.vertex == 0 { return }
+    e.temporary.clear()
+    e.pass.append_sizes(l, mut e.temporary)
+    e.set_bytes(stage, e.temporary, l.sizes_slot)
+}
+
+/// Binds what one stage sees of the group that was read last. `at` is where its part of the lists begins.
+priv fn CommandEncoder.bind_stage(mut e: CommandEncoder, stage: u64, base: Slots, at: Slots, dynamic_offsets: [u32]) needs { bgpu_hal.Gpu } {
+    let n = e.group.stages[stage]
+    let all = Slots {}
+    for s in 0..STAGES {
+        all.buffers += e.group.stages[s].buffers
+        all.textures += e.group.stages[s].textures
+    }
+    for i in 0..n.buffers {
+        let k = (at.buffers + i).to_u64() * BUFFER_WORDS
+        let (object, offset, dynamic) = (e.group_words[k], e.group_words[k + 1], e.group_words[k + 2])
+        let slot = (base.buffers + i).to_u64()
+        if dynamic == IS_STRUCTURE {
+            let x = bgpu_metal.MTLAccelerationStructure { raw: object }
+            match stage {
+                0 => e.render.set_vertex_acceleration_structure_at_buffer_index(e.c.objc, x, slot),
+                3 => e.render.set_fragment_acceleration_structure_at_buffer_index(e.c.objc, x, slot),
+                4 => e.compute.set_acceleration_structure_at_buffer_index(e.c.objc, x, slot),
+                // Metal has none in task and mesh shaders.
+                _ => assert false,
+            }
+            continue
+        }
+        let b = bgpu_metal.MTLBuffer { raw: object }
+        let from_ = if dynamic == NO_DYNAMIC_OFFSET { offset } else { offset + dynamic_offsets[dynamic].to_u64() }
+        match stage {
+            0 => e.render.set_vertex_buffer_offset_at_index(e.c.objc, b, from_, slot),
+            1 => e.render.set_object_buffer_offset_at_index(e.c.objc, b, from_, slot),
+            2 => e.render.set_mesh_buffer_offset_at_index(e.c.objc, b, from_, slot),
+            3 => e.render.set_fragment_buffer_offset_at_index(e.c.objc, b, from_, slot),
+            _ => e.compute.set_buffer_offset_at_index(e.c.objc, b, from_, slot),
+        }
+    }
+    let first_texture = all.buffers.to_u64() * BUFFER_WORDS
+    for i in 0..n.textures {
+        let t = bgpu_metal.MTLTexture { raw: e.group_words[first_texture + (at.textures + i).to_u64()] }
+        let slot = (base.textures + i).to_u64()
+        match stage {
+            0 => e.render.set_vertex_texture_at_index(e.c.objc, t, slot),
+            1 => e.render.set_object_texture_at_index(e.c.objc, t, slot),
+            2 => e.render.set_mesh_texture_at_index(e.c.objc, t, slot),
+            3 => e.render.set_fragment_texture_at_index(e.c.objc, t, slot),
+            _ => e.compute.set_texture_at_index(e.c.objc, t, slot),
+        }
+    }
+    let first_sampler = first_texture + all.textures.to_u64()
+    for i in 0..n.samplers {
+        let s = bgpu_metal.MTLSamplerState { raw: e.group_words[first_sampler + (at.samplers + i).to_u64()] }
+        let slot = (base.samplers + i).to_u64()
+        match stage {
+            0 => e.render.set_vertex_sampler_state_at_index(e.c.objc, s, slot),
+            1 => e.render.set_object_sampler_state_at_index(e.c.objc, s, slot),
+            2 => e.render.set_mesh_sampler_state_at_index(e.c.objc, s, slot),
+            3 => e.render.set_fragment_sampler_state_at_index(e.c.objc, s, slot),
+            _ => e.compute.set_sampler_state_at_index(e.c.objc, s, slot),
+        }
+    }
+}
+
+@inline(never) fn CommandEncoder.set_bind_group(mut e: CommandEncoder, layout: bgpu_hal.PipelineLayout, index: u32, group: bgpu_hal.BindGroup, dynamic_offsets: [u32]) needs { bgpu_hal.Gpu } {
+    if group.raw != e.group_raw {
+        e.group.load(group.raw, mut e.group_words)
+        e.group_raw = group.raw
+    }
+    let base = GroupBase {}
+    base.load(layout.raw, index)
+    let g = e.group
+    let at = Slots {}
+    let is_render = !e.render.is_null()
+    for s in 0..STAGES {
+        let n = g.stages[s]
+        if n.buffers + n.textures + n.samplers != 0 && is_render == (s != COMPUTE) { e.bind_stage(s, base.stages[s], at, dynamic_offsets) }
+        at.buffers += n.buffers
+        at.textures += n.textures
+        at.samplers += n.samplers
+    }
+    // `at` is now the end of the three lists, and the others follow.
+    let next = at.buffers.to_u64() * BUFFER_WORDS + at.textures.to_u64() + at.samplers.to_u64()
+    if g.sizes != 0 {
+        let place = index.to_u64()
+        e.pass.sizes[place].clear()
+        for i in 0..g.sizes.to_u64() { e.pass.sizes[place].push(SizeItem { key: e.group_words[next + i * 2], size: e.group_words[next + i * 2 + 1] }) }
+        if is_render { for s in 0..COMPUTE { if g.stages[s].buffers != 0 { e.update_sizes(s) } } } else { e.update_sizes(COMPUTE) }
+    }
+    let first_use = next + g.sizes.to_u64() * 2
+    for i in 0..g.uses.to_u64() {
+        let resource = bgpu_metal.MTLResource { raw: e.group_words[first_use + i * 2] }
+        let how = e.group_words[first_use + i * 2 + 1]
+        let usage = bgpu_metal.MTLResourceUsage { raw: how & 0xFFFF }
+        let stages = (how >> 16) & 0xFFFF
+        if is_render {
+            if stages != 0 { e.render.use_resource_usage_stages(e.c.objc, resource, usage, bgpu_metal.MTLRenderStages { raw: stages }) }
+        } else if (how >> 32) & 1 != 0 {
+            e.compute.use_resource_usage(e.c.objc, resource, usage)
+        }
+    }
+}
+
+@inline(never) fn CommandEncoder.set_immediates(mut e: CommandEncoder, layout: bgpu_hal.PipelineLayout, offset_bytes: u32, data: [u32]) needs { bgpu_hal.Gpu } {
+    let l = LayoutRecord.at(layout.raw)
+    while e.pass.immediates.len() < l.immediates.to_u64() { e.pass.immediates.push(0) }
+    let start = (offset_bytes / 4).to_u64()
+    for i in 0..data.len() { e.pass.immediates[start + i] = data[i] }
+    let words = e.pass.immediates[0..l.immediates.to_u64()]
+    if e.render.is_null() {
+        e.set_bytes(COMPUTE, words, l.immediates_slot)
+        return
+    }
+    e.set_bytes(VERTEX, words, l.immediates_slot)
+    e.set_bytes(FRAGMENT, words, l.immediates_slot)
+    if e.c.caps.mesh_shaders {
+        e.set_bytes(TASK, words, l.immediates_slot)
+        e.set_bytes(MESH, words, l.immediates_slot)
+    }
+}
+
+/// Tells the encoder how much memory the workgroups of a pipeline share, where it changed.
+priv fn CommandEncoder.update_memory(mut e: CommandEncoder, stage: u64) needs { bgpu_hal.Gpu } {
+    let l = e.pass.pipeline.lists[stage]
+    for i in 0..l.memory.to_u64() {
+        let size = e.pass.lists[l.memory_start.to_u64() + i]
+        if i < e.pass.memory.len() {
+            if e.pass.memory[i] == size { continue }
+            e.pass.memory[i] = size
+        } else {
+            e.pass.memory.push(size)
+        }
+        if stage == COMPUTE { e.compute.set_threadgroup_memory_length_at_index(e.c.objc, size, i) } else { e.render.set_object_threadgroup_memory_length_at_index(e.c.objc, size, i) }
+    }
+}
+
+@inline(never) fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, pipeline: bgpu_hal.RenderPipeline) needs { bgpu_hal.Gpu } {
+    e.pass.pipeline.load(pipeline.raw, mut e.pass.lists)
+    let p = e.pass.pipeline
+    e.render.set_render_pipeline_state(e.c.objc, bgpu_metal.MTLRenderPipelineState { raw: p.raw })
+    e.render.set_front_facing_winding(e.c.objc, bgpu_metal.MTLWinding { raw: p.winding })
+    e.render.set_cull_mode(e.c.objc, bgpu_metal.MTLCullMode { raw: p.cull_mode })
+    e.render.set_triangle_fill_mode(e.c.objc, bgpu_metal.MTLTriangleFillMode { raw: p.fill_mode })
+    if p.depth_clip_mode != NO_SLOT.to_u64() { e.render.set_depth_clip_mode(e.c.objc, bgpu_metal.MTLDepthClipMode { raw: p.depth_clip_mode }) }
+    if p.depth_stencil != 0 {
+        e.render.set_depth_stencil_state(e.c.objc, bgpu_metal.MTLDepthStencilState { raw: p.depth_stencil })
+        e.render.set_depth_bias_slope_scale_clamp(e.c.objc, p.bias, p.bias_slope, p.bias_clamp)
+    }
+    for s in 0..COMPUTE { if p.stages & (1u32 << s.to_u32()) != 0 { e.update_sizes(s) } }
+    if p.stages & (1u32 << TASK.to_u32()) != 0 { e.update_memory(TASK) }
+}
+
+@inline(never) fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, pipeline: bgpu_hal.ComputePipeline) needs { bgpu_hal.Gpu } {
+    e.pass.pipeline.load(pipeline.raw, mut e.pass.lists)
+    e.compute.set_compute_pipeline_state(e.c.objc, bgpu_metal.MTLComputePipelineState { raw: e.pass.pipeline.raw })
+    e.update_sizes(COMPUTE)
+    e.update_memory(COMPUTE)
+}
+
+@inline(never) fn CommandEncoder.set_index_buffer(mut e: CommandEncoder, binding: bgpu_hal.BufferBinding, format: bgpu_types.IndexFormat) {
+    let (stride, ty) = map_index_format(format)
+    e.pass.index_buffer = binding.buffer.raw
+    e.pass.index_offset = binding.offset
+    e.pass.index_stride = stride
+    e.pass.index_type = ty
+}
+
+@inline(never) fn CommandEncoder.set_vertex_buffer(mut e: CommandEncoder, index: u32, binding: bgpu_hal.BufferBinding) needs { bgpu_hal.Gpu } {
+    let slot = (MAX_BUFFERS - 1 - index).to_u64()
+    e.render.set_vertex_buffer_offset_at_index(e.c.objc, bgpu_metal.MTLBuffer { raw: binding.buffer.raw }, binding.offset, slot)
+    e.pass.vertex_sizes[slot] = binding.size
+    e.update_sizes(VERTEX)
+}
+
+fn CommandEncoder.set_viewport(mut e: CommandEncoder, rect: bgpu_hal.Rect<f32>, min_depth: f32, max_depth: f32) needs { bgpu_hal.Gpu } {
+    let far = if e.c.caps.broken_viewport_near_depth { max_depth - min_depth } else { max_depth }
+    e.render.set_viewport(e.c.objc, bgpu_metal.MTLViewport { origin_x: rect.x.to_f64(), origin_y: rect.y.to_f64(), width: rect.w.to_f64(), height: rect.h.to_f64(), znear: min_depth.to_f64(), zfar: far.to_f64() })
+}
+
+fn CommandEncoder.set_scissor_rect(mut e: CommandEncoder, rect: bgpu_hal.Rect<u32>) needs { bgpu_hal.Gpu } {
+    e.render.set_scissor_rect(e.c.objc, bgpu_metal.MTLScissorRect { x: rect.x.to_u64(), y: rect.y.to_u64(), width: rect.w.to_u64(), height: rect.h.to_u64() })
+}
+fn CommandEncoder.set_stencil_reference(mut e: CommandEncoder, value: u32) needs { bgpu_hal.Gpu } { e.render.set_stencil_front_reference_value_back_reference_value(e.c.objc, value, value) }
+fn CommandEncoder.set_blend_constants(mut e: CommandEncoder, color: [f32; 4]) needs { bgpu_hal.Gpu } { e.render.set_blend_color_red_green_blue_alpha(e.c.objc, color[0], color[1], color[2], color[3]) }
+
+@inline priv fn CommandEncoder.primitive(e: CommandEncoder) -> bgpu_metal.MTLPrimitiveType { bgpu_metal.MTLPrimitiveType { raw: e.pass.pipeline.primitive } }
+
+/// Older GPUs only have the simpler calls, so each draw uses the simplest that will do.
+@inline(never) fn CommandEncoder.draw(mut e: CommandEncoder, first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32) needs { bgpu_hal.Gpu } {
+    let (first, count) = (first_vertex.to_u64(), vertex_count.to_u64())
+    if first_instance != 0 {
+        e.render.draw_instances_from(e.c.objc, e.primitive(), first, count, instance_count.to_u64(), first_instance.to_u64())
+    } else if instance_count != 1 {
+        e.render.draw_instances(e.c.objc, e.primitive(), first, count, instance_count.to_u64())
+    } else {
+        e.render.draw(e.c.objc, e.primitive(), first, count)
+    }
+}
+
+@inline(never) fn CommandEncoder.draw_indexed(mut e: CommandEncoder, first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32) needs { bgpu_hal.Gpu } {
+    let buffer = bgpu_metal.MTLBuffer { raw: e.pass.index_buffer }
+    let offset = e.pass.index_offset + e.pass.index_stride * first_index.to_u64()
+    let count = index_count.to_u64()
+    if base_vertex != 0 || first_instance != 0 {
+        e.render.draw_indexed_instances_from(e.c.objc, e.primitive(), count, e.pass.index_type, buffer, offset, instance_count.to_u64(), base_vertex.to_i64(), first_instance.to_u64())
+    } else if instance_count != 1 {
+        e.render.draw_indexed_instances(e.c.objc, e.primitive(), count, e.pass.index_type, buffer, offset, instance_count.to_u64())
+    } else {
+        e.render.draw_indexed(e.c.objc, e.primitive(), count, e.pass.index_type, buffer, offset)
+    }
+}
+
+/// `DrawIndirectArgs`, `DrawIndexedIndirectArgs` and `DispatchIndirectArgs`, in bytes.
+priv const DRAW_ARGS: u64 = 16
+priv const DRAW_INDEXED_ARGS: u64 = 20
+priv const DISPATCH_ARGS: u64 = 12
+
+fn CommandEncoder.draw_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) needs { bgpu_hal.Gpu } {
+    if e.defer_multi_draw(ICB_DRAW, buffer, offset, draw_count) { return }
+    for i in 0..draw_count.to_u64() { e.render.draw_indirect(e.c.objc, e.primitive(), bgpu_metal.MTLBuffer { raw: buffer.raw }, offset + i * DRAW_ARGS) }
+}
+
+fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) needs { bgpu_hal.Gpu } {
+    if e.defer_multi_draw(if e.pass.index_stride == 2 { ICB_INDEXED_16 } else { ICB_INDEXED_32 }, buffer, offset, draw_count) { return }
+    let indices = bgpu_metal.MTLBuffer { raw: e.pass.index_buffer }
+    for i in 0..draw_count.to_u64() { e.render.draw_indexed_indirect(e.c.objc, e.primitive(), e.pass.index_type, indices, e.pass.index_offset, bgpu_metal.MTLBuffer { raw: buffer.raw }, offset + i * DRAW_INDEXED_ARGS) }
+}
+
+fn CommandEncoder.draw_mesh_tasks(mut e: CommandEncoder, x: u32, y: u32, z: u32) needs { bgpu_hal.Gpu } {
+    e.render.draw_mesh(e.c.objc, bgpu_metal.MTLSize { width: x.to_u64(), height: y.to_u64(), depth: z.to_u64() }, e.pass.pipeline.group_size, e.pass.pipeline.mesh_group_size)
+}
+
+fn CommandEncoder.draw_mesh_tasks_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) needs { bgpu_hal.Gpu } {
+    if e.defer_multi_draw(ICB_MESH, buffer, offset, draw_count) { return }
+    for i in 0..draw_count.to_u64() { e.render.draw_mesh_indirect(e.c.objc, bgpu_metal.MTLBuffer { raw: buffer.raw }, offset + i * DISPATCH_ARGS, e.pass.pipeline.group_size, e.pass.pipeline.mesh_group_size) }
+}
+
+@inline(never) fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) needs { bgpu_hal.Gpu } {
+    // Metal refuses to do nothing.
+    if x == 0 || y == 0 || z == 0 { return }
+    e.compute.dispatch(e.c.objc, bgpu_metal.MTLSize { width: x.to_u64(), height: y.to_u64(), depth: z.to_u64() }, e.pass.pipeline.group_size)
+}
+
+fn CommandEncoder.dispatch_workgroups_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64) needs { bgpu_hal.Gpu } {
+    e.compute.dispatch_indirect(e.c.objc, bgpu_metal.MTLBuffer { raw: buffer.raw }, offset, e.pass.pipeline.group_size)
+}

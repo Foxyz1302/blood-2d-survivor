@@ -1,0 +1,30 @@
+/// A place where threads wait while they make a pipeline, for tests of what others can do meanwhile.
+namespace bgpu_hal.noop
+
+/// It is open until [[Gate.shut]].
+pub struct Gate { is_shut: std.sync.Atomic<bool>, arrived: std.sync.Semaphore, leave: std.sync.Semaphore }
+
+fn Gate.new() -> Gate { Gate { is_shut: std.sync.Atomic.new(false), arrived: std.sync.Semaphore.new(0), leave: std.sync.Semaphore.new(0) } }
+
+/// The gate of a device, which must be of this back end.
+pub fn gate(d: bgpu_hal.Device) -> std.sync.Shared<Gate> { d.noop[0].gate.share() }
+
+/// From now on, whoever makes a pipeline waits here.
+pub fn Gate.shut(g: Gate) { g.is_shut.store(true, .Release) }
+
+/// Waits until one more thread is here.
+pub fn Gate.meet(g: Gate) { g.arrived.acquire(1) }
+
+/// Lets those who come from now on pass, and `waiting` that are here.
+pub fn Gate.open(g: Gate, waiting: u64) {
+    g.is_shut.store(false, .Release)
+    g.leave.release(waiting)
+}
+
+fn Gate.pass(g: Gate) {
+    if !g.is_shut.load(.Acquire) { return }
+    g.arrived.release(1)
+    g.leave.acquire(1)
+}
+
+fn Device.pass_gate(d: Device) { std.sync.Shared.with(d.gate, |g: Gate| { g.pass() }) }

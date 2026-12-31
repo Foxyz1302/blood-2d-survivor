@@ -1,0 +1,174 @@
+/// What render passes and bundle encoders write down.
+namespace bgpu_core
+
+@derive(Copy) enum RenderCommand {
+    Clock(u64),
+    SetPipeline(Name),
+    /// `offsets` is how many of [[RenderTape.offsets]] are its.
+    SetGroup { index: u32, offsets: u32, group: Name },
+    ClearGroup { index: u32, offsets: u32 },
+    /// All of the buffer from `offset` on. Most commands are like that, and it keeps them small.
+    SetVertexBuffer { slot: u32, buffer: Name, offset: u64 },
+    SetVertexBufferPart { slot: u32, buffer: Name, offset: u64, size: u64 },
+    ClearVertexBuffer { slot: u32, offset: u64, size: Option<u64> },
+    SetIndexBuffer { is_wide: bool, buffer: Name, offset: u64 },
+    SetIndexBufferPart { is_wide: bool, buffer: Name, offset: u64, size: u64 },
+    /// `words` is how many of [[RenderTape.words]] are its.
+    SetImmediates { offset: u32, words: u32 },
+    SetBlendConstant([f32; 4]),
+    SetStencilReference(u32),
+    SetViewport { x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32 },
+    SetScissor(bgpu_hal.Rect<u32>),
+    Draw { first_vertex: u32, vertices: u32, first_instance: u32, instances: u32 },
+    DrawIndexed { first_index: u32, indices: u32, base_vertex: i32, first_instance: u32, instances: u32 },
+    DrawMeshTasks { x: u32, y: u32, z: u32 },
+    DrawIndirect { buffer: Name, offset: u64, count: u32, family: DrawCommandFamily, is_multi: bool },
+    /// A place in [[RenderTape.counted]].
+    DrawIndirectCount(u32),
+    PushGroup(u32),
+    PopGroup,
+    Marker(u32),
+    WriteTimestamp { set: Name, index: u32 },
+    BeginOcclusion(u32),
+    EndOcclusion,
+    BeginStatistics { set: Name, index: u32 },
+    EndStatistics,
+    ExecuteBundle(Name),
+}
+
+/// Indirect draws whose number is in a buffer too.
+@derive(Copy) struct CountedDraws { buffer: Name, offset: u64, count_buffer: Name, count_offset: u64, max_count: u32, family: DrawCommandFamily }
+
+/// The commands of a render pass or a bundle.
+@derive(std.Default) struct RenderTape {
+    commands: Vec<RenderCommand> = []
+    more: Tape = Tape {}
+    offsets: Vec<u32> = []
+    words: Vec<u32> = []
+    counted: Vec<CountedDraws> = []
+    colors: Vec<Option<NamedColor>> = []
+    /// Whether shaders may have to look at the arguments of draws.
+    has_indirect: bool = false
+}
+
+fn RenderTape.clear(mut t: RenderTape) {
+    t.commands.clear()
+    t.more.clear()
+    t.offsets.clear()
+    t.words.clear()
+    t.counted.clear()
+    t.colors.clear()
+    t.has_indirect = false
+}
+
+@derive(Copy) struct NamedColor { view: Name, resolve: Option<Name>, depth_slice: Option<u32>, load: bgpu_types.LoadOp<bgpu_types.Color>, store: bgpu_types.StoreOp }
+@derive(Copy) struct NamedDepthStencil { view: Name, depth: PassChannel<f32>, stencil: PassChannel<u32> }
+
+/// A render pass that has ended.
+struct RenderRun {
+    label: str
+    /// The time when it began.
+    clock: u64
+    tape: RenderTape
+    depth_stencil: Option<NamedDepthStencil>
+    timestamps: Option<NamedTimestamps>
+    occlusion: Option<Name>
+    /// 0 for none.
+    multiview_mask: u32
+    /// What was wrong with a command that is not on the tape. It and those after it do not count.
+    error: Option<RenderPassError>
+}
+
+/// Takes commands down, for a pass or for a bundle.
+struct RenderRecorder {
+    tape: RenderTape = RenderTape {}
+    /// The time of the last command.
+    seen: u64 = 0
+    /// What was set last, to leave out what changes nothing.
+    pipeline: LastSet = LastSet {}
+    groups: [LastSet; 8] = [LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}, LastSet {}]
+}
+
+@inline(always)
+fn RenderRecorder.push(mut r: RenderRecorder, l: DeviceLink, c: RenderCommand) {
+    if l.new_time(mut r.seen) { r.tape.commands.push(.Clock(r.seen)) }
+    r.tape.commands.push(c)
+}
+
+/// Notes the pipeline, and says whether it is already set.
+@inline(always)
+fn RenderRecorder.is_pipeline_set(mut r: RenderRecorder, id: RenderPipelineId) -> bool { r.pipeline.is_set(true, id.at, false) }
+
+@inline(always)
+fn RenderRecorder.set_pipeline(mut r: RenderRecorder, l: DeviceLink, id: RenderPipelineId) {
+    let name = r.tape.more.name(id.at, l.tag)
+    r.push(l, .SetPipeline(name))
+}
+
+@inline(always)
+fn RenderRecorder.set_bind_group(mut r: RenderRecorder, l: DeviceLink, index: u32, group: Option<BindGroupId>, dynamic_offsets: [u32]) {
+    if index < 8 && r.groups[index.to_u64()].is_group_set(group, !dynamic_offsets.is_empty()) { return }
+    for o in dynamic_offsets { r.tape.offsets.push(o) }
+    let offsets = dynamic_offsets.len().to_u32()
+    if group is .Some(g) {
+        let name = r.tape.more.name(g.at, l.tag)
+        r.push(l, .SetGroup { index, offsets, group: name })
+    } else {
+        r.push(l, .ClearGroup { index, offsets })
+    }
+}
+
+/// After a bundle nothing is set.
+fn RenderRecorder.forget(mut r: RenderRecorder) {
+    r.pipeline = LastSet {}
+    for i in 0..8 { r.groups[i] = LastSet {} }
+}
+
+@inline(always)
+fn RenderRecorder.set_vertex_buffer(mut r: RenderRecorder, l: DeviceLink, slot: u32, buffer: Option<BufferId>, offset: u64, size: Option<u64>) {
+    let .Some(b) = buffer else {
+        r.push(l, .ClearVertexBuffer { slot, offset, size })
+        return
+    }
+    let name = r.tape.more.name(b.at, l.tag)
+    if size is .Some(n) { r.push(l, .SetVertexBufferPart { slot, buffer: name, offset, size: n }) } else { r.push(l, .SetVertexBuffer { slot, buffer: name, offset }) }
+}
+
+fn RenderRecorder.set_index_buffer(mut r: RenderRecorder, l: DeviceLink, buffer: BufferId, format: bgpu_types.IndexFormat, offset: u64, size: Option<u64>) {
+    let name = r.tape.more.name(buffer.at, l.tag)
+    let is_wide = format is .Uint32
+    if size is .Some(n) { r.push(l, .SetIndexBufferPart { is_wide, buffer: name, offset, size: n }) } else { r.push(l, .SetIndexBuffer { is_wide, buffer: name, offset }) }
+}
+
+/// Why immediate data cannot be taken down.
+fn check_immediates_alignment(offset: u32, size: u64) fails { ImmediateUploadError } {
+    let align = bgpu_types.IMMEDIATE_DATA_ALIGNMENT
+    if offset % align != 0 { fail ImmediateUploadError.StartOffsetUnaligned(offset) }
+    if size % align.to_u64() != 0 { fail ImmediateUploadError.SizeUnaligned(size) }
+}
+
+/// The length of `data` must be a multiple of 4.
+fn RenderRecorder.set_immediates(mut r: RenderRecorder, l: DeviceLink, offset: u32, data: [u8]) {
+    let words = data.len() / 4
+    for w in 0..words {
+        let k = w * 4
+        r.tape.words.push(data[k].to_u32() | data[k + 1].to_u32() << 8 | data[k + 2].to_u32() << 16 | data[k + 3].to_u32() << 24)
+    }
+    r.push(l, .SetImmediates { offset, words: words.to_u32() })
+}
+
+fn RenderRecorder.draw_indirect(mut r: RenderRecorder, l: DeviceLink, buffer: BufferId, offset: u64, count: u32, family: DrawCommandFamily, is_multi: bool) {
+    let name = r.tape.more.name(buffer.at, l.tag)
+    r.tape.has_indirect = true
+    r.push(l, .DrawIndirect { buffer: name, offset, count, family, is_multi })
+}
+
+fn RenderRecorder.push_group(mut r: RenderRecorder, l: DeviceLink, label: str) {
+    let n = r.tape.more.add_text(label)
+    r.push(l, .PushGroup(n))
+}
+
+fn RenderRecorder.add_marker(mut r: RenderRecorder, l: DeviceLink, label: str) {
+    let n = r.tape.more.add_text(label)
+    r.push(l, .Marker(n))
+}

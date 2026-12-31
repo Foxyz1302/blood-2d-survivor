@@ -1,0 +1,276 @@
+/// Commands in a browser.
+///
+/// An encoder only writes words down: a number for each command, and what it takes. JavaScript reads them all at once when the
+/// command buffer ends, so there is one call for each command buffer and not one for each command. An offset or a size is two
+/// words, the low one first, and so is a number of 64 bits. The numbers of the commands are those of `bgpu.js`.
+namespace bgpu_hal.web
+
+struct CommandEncoder { device: u32 = 0, words: Vec<u32> = [] }
+
+/// What an encoder of another back end holds.
+fn CommandEncoder.empty() -> CommandEncoder { CommandEncoder {} }
+
+@inline priv fn CommandEncoder.long(mut e: CommandEncoder, x: u64) {
+    e.words.push((x & 0xFFFF_FFFF).to_u32())
+    e.words.push((x >> 32).to_u32())
+}
+@inline priv fn CommandEncoder.float(mut e: CommandEncoder, x: f32) { e.words.push(std.f32.to_bits(x)) }
+@inline priv fn CommandEncoder.thing(mut e: CommandEncoder, raw: u64) { e.words.push(raw.to_u32()) }
+
+/// Its length in bytes, and then those in words.
+priv fn CommandEncoder.text(mut e: CommandEncoder, s: view str) {
+    e.words.push(s.len().to_u32())
+    let word: u32 = 0
+    for i in 0..s.len() {
+        word = word | (s.byte(i).to_u32() << ((i.to_u32() & 3) * 8))
+        if i & 3 == 3 || i + 1 == s.len() {
+            e.words.push(word)
+            word = 0
+        }
+    }
+}
+
+fn CommandEncoder.begin_encoding(mut e: CommandEncoder, _label: Option<view str>) { e.words.clear() }
+fn CommandEncoder.discard_encoding(mut e: CommandEncoder) { e.words.clear() }
+fn CommandEncoder.end_encoding(mut e: CommandEncoder) -> bgpu_hal.CommandBuffer needs { bgpu_hal.Gpu } {
+    let raw = Js.record(e.device, e.words)
+    e.words.clear()
+    bgpu_hal.CommandBuffer { raw: raw.to_u64() }
+}
+
+fn CommandEncoder.clear_buffer(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) {
+    e.words.push(1)
+    e.thing(buffer.raw)
+    e.long(range.start)
+    e.long(range.end - range.start)
+}
+
+fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferCopy]) {
+    for r in regions {
+        e.words.push(2)
+        e.thing(src.raw)
+        e.long(r.src_offset)
+        e.thing(dst.raw)
+        e.long(r.dst_offset)
+        e.long(r.size)
+    }
+}
+
+/// A texture, where in it, and which part of its texels.
+priv fn CommandEncoder.place(mut e: CommandEncoder, t: bgpu_hal.Texture, at: bgpu_hal.TextureCopyBase) {
+    e.thing(t.raw)
+    e.words.push(at.mip_level)
+    e.words.push(at.origin.x)
+    e.words.push(at.origin.y)
+    // Only one of the two is not 0.
+    e.words.push(at.origin.z + at.array_layer)
+    e.words.push(if at.aspect == bgpu_hal.FormatAspects.DEPTH { 1 } else if at.aspect == bgpu_hal.FormatAspects.STENCIL { 2 } else { 0 })
+}
+priv fn CommandEncoder.extent(mut e: CommandEncoder, size: bgpu_hal.CopyExtent) {
+    e.words.push(size.width)
+    e.words.push(size.height)
+    e.words.push(size.depth)
+}
+priv fn CommandEncoder.rows(mut e: CommandEncoder, b: bgpu_hal.Buffer, l: bgpu_types.TexelCopyBufferLayout) {
+    e.thing(b.raw)
+    e.long(l.offset)
+    e.words.push(l.bytes_per_row ?? 0)
+    e.words.push(l.rows_per_image ?? 0)
+}
+
+fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_hal.Texture, _src_usage: u32, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) {
+    for r in regions {
+        e.words.push(3)
+        e.place(src, r.src_base)
+        e.place(dst, r.dst_base)
+        e.extent(r.size)
+    }
+}
+fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) {
+    for r in regions {
+        e.words.push(4)
+        e.rows(src, r.buffer_layout)
+        e.place(dst, r.texture_base)
+        e.extent(r.size)
+    }
+}
+fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Texture, _src_usage: u32, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferTextureCopy]) {
+    for r in regions {
+        e.words.push(5)
+        e.place(src, r.texture_base)
+        e.rows(dst, r.buffer_layout)
+        e.extent(r.size)
+    }
+}
+
+fn CommandEncoder.copy_query_results(mut e: CommandEncoder, set: bgpu_hal.QuerySet, range: bgpu_hal.IndexRange, buffer: bgpu_hal.Buffer, offset: u64, _stride: u64) {
+    e.words.push(6)
+    e.thing(set.raw)
+    e.words.push(range.start)
+    e.words.push(range.end - range.start)
+    e.thing(buffer.raw)
+    e.long(offset)
+}
+
+fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) {
+    e.words.push(7)
+    e.text(label)
+}
+fn CommandEncoder.begin_debug_marker(mut e: CommandEncoder, label: str) {
+    e.words.push(8)
+    e.text(label)
+}
+fn CommandEncoder.end_debug_marker(mut e: CommandEncoder) { e.words.push(9) }
+
+/// Three words, the first of them 0 if there are none.
+priv fn CommandEncoder.timestamps(mut e: CommandEncoder, t: Option<bgpu_hal.PassTimestampWrites>) {
+    let none: u32 = 0xFFFF_FFFF
+    if t is .Some(x) {
+        e.thing(x.query_set.raw)
+        e.words.push(x.beginning_of_pass_write_index ?? none)
+        e.words.push(x.end_of_pass_write_index ?? none)
+    } else {
+        e.words.push(0)
+        e.words.push(none)
+        e.words.push(none)
+    }
+}
+
+fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: bgpu_hal.RenderPassDescriptor) {
+    e.words.push(10)
+    e.timestamps(desc.timestamp_writes)
+    e.thing(if desc.occlusion_query_set is .Some(q) { q.raw } else { 0 })
+    e.words.push(desc.color_attachments.len().to_u32())
+    for c in desc.color_attachments {
+        let .Some(a) = c else {
+            e.words.push(0)
+            continue
+        }
+        e.thing(a.target.view.raw)
+        e.thing(if a.resolve_target is .Some(r) { r.view.raw } else { 0 })
+        e.words.push(a.depth_slice ?? 0xFFFF_FFFF)
+        e.words.push(a.ops.to_u32())
+        e.long(std.f64.to_bits(a.clear_value.r))
+        e.long(std.f64.to_bits(a.clear_value.g))
+        e.long(std.f64.to_bits(a.clear_value.b))
+        e.long(std.f64.to_bits(a.clear_value.a))
+    }
+    let .Some(z) = desc.depth_stencil_attachment else {
+        e.words.push(0)
+        return
+    }
+    e.thing(z.target.view.raw)
+    let has: u32 = (if z.target.view.format.has_depth_aspect() { 1 } else { 0 }) | (if z.target.view.format.has_stencil_aspect() { 2 } else { 0 })
+    e.words.push(has | (if z.depth_read_only { 4 } else { 0 }) | (if z.stencil_read_only { 8 } else { 0 }))
+    e.words.push(z.depth_ops.to_u32())
+    e.words.push(z.stencil_ops.to_u32())
+    e.float(z.clear_depth)
+    e.words.push(z.clear_stencil)
+}
+fn CommandEncoder.end_render_pass(mut e: CommandEncoder) { e.words.push(11) }
+
+fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: bgpu_hal.ComputePassDescriptor) {
+    e.words.push(12)
+    e.timestamps(desc.timestamp_writes)
+}
+fn CommandEncoder.end_compute_pass(mut e: CommandEncoder) { e.words.push(11) }
+
+fn CommandEncoder.set_immediates(mut e: CommandEncoder, offset: u32, data: [u32]) {
+    e.words.push(29)
+    e.words.push(offset)
+    e.words.push(data.len().to_u32())
+    for word in data { e.words.push(word) }
+}
+
+@inline fn CommandEncoder.set_bind_group(mut e: CommandEncoder, _layout: bgpu_hal.PipelineLayout, index: u32, group: bgpu_hal.BindGroup, dynamic_offsets: [u32]) {
+    e.words.push(13)
+    e.words.push(index)
+    e.thing(group.raw)
+    e.words.push(dynamic_offsets.len().to_u32())
+    for o in dynamic_offsets { e.words.push(o) }
+}
+@inline fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, pipeline: bgpu_hal.RenderPipeline) {
+    e.words.push(14)
+    e.thing(pipeline.raw)
+}
+@inline fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, pipeline: bgpu_hal.ComputePipeline) {
+    e.words.push(14)
+    e.thing(pipeline.raw)
+}
+@inline fn CommandEncoder.set_index_buffer(mut e: CommandEncoder, binding: bgpu_hal.BufferBinding, format: bgpu_types.IndexFormat) {
+    e.words.push(15)
+    e.thing(binding.buffer.raw)
+    e.words.push(if format is .Uint16 { 0 } else { 1 })
+    e.long(binding.offset)
+    e.long(binding.size)
+}
+@inline fn CommandEncoder.set_vertex_buffer(mut e: CommandEncoder, index: u32, binding: bgpu_hal.BufferBinding) {
+    e.words.push(16)
+    e.words.push(index)
+    e.thing(binding.buffer.raw)
+    e.long(binding.offset)
+    e.long(binding.size)
+}
+fn CommandEncoder.set_viewport(mut e: CommandEncoder, rect: bgpu_hal.Rect<f32>, min_depth: f32, max_depth: f32) {
+    e.words.push(17)
+    e.float(rect.x)
+    e.float(rect.y)
+    e.float(rect.w)
+    e.float(rect.h)
+    e.float(min_depth)
+    e.float(max_depth)
+}
+fn CommandEncoder.set_scissor_rect(mut e: CommandEncoder, rect: bgpu_hal.Rect<u32>) {
+    e.words.push(18)
+    e.words.push(rect.x)
+    e.words.push(rect.y)
+    e.words.push(rect.w)
+    e.words.push(rect.h)
+}
+fn CommandEncoder.set_stencil_reference(mut e: CommandEncoder, value: u32) {
+    e.words.push(19)
+    e.words.push(value)
+}
+fn CommandEncoder.set_blend_constants(mut e: CommandEncoder, color: [f32; 4]) {
+    e.words.push(20)
+    for i in 0..4u64 { e.float(color[i]) }
+}
+@inline fn CommandEncoder.draw(mut e: CommandEncoder, first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32) {
+    e.words.push(21)
+    e.words.push(vertex_count)
+    e.words.push(instance_count)
+    e.words.push(first_vertex)
+    e.words.push(first_instance)
+}
+@inline fn CommandEncoder.draw_indexed(mut e: CommandEncoder, first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32) {
+    e.words.push(22)
+    e.words.push(index_count)
+    e.words.push(instance_count)
+    e.words.push(first_index)
+    e.words.push(base_vertex.to_u32())
+    e.words.push(first_instance)
+}
+priv fn CommandEncoder.indirect(mut e: CommandEncoder, command: u32, buffer: bgpu_hal.Buffer, offset: u64) {
+    e.words.push(command)
+    e.thing(buffer.raw)
+    e.long(offset)
+}
+/// WebGPU draws one at a time.
+fn CommandEncoder.draw_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) {
+    for i in 0..draw_count.to_u64() { e.indirect(23, buffer, offset + i * 16) }
+}
+fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, draw_count: u32) {
+    for i in 0..draw_count.to_u64() { e.indirect(24, buffer, offset + i * 20) }
+}
+fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) {
+    e.words.push(25)
+    e.words.push(x)
+    e.words.push(y)
+    e.words.push(z)
+}
+fn CommandEncoder.dispatch_workgroups_indirect(mut e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64) { e.indirect(26, buffer, offset) }
+fn CommandEncoder.begin_query(mut e: CommandEncoder, _set: bgpu_hal.QuerySet, index: u32) {
+    e.words.push(27)
+    e.words.push(index)
+}
+fn CommandEncoder.end_query(mut e: CommandEncoder, _set: bgpu_hal.QuerySet, _index: u32) { e.words.push(28) }

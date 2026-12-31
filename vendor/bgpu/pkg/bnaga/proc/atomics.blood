@@ -1,0 +1,105 @@
+/// Atomic types for source languages that only mark the operations as atomic, not the memory.
+namespace bnaga
+
+/// The memory that atomic operations use.
+pub struct AtomicUses {
+    /// Global variables, by index.
+    pub globals: Vec<bool> = []
+    /// Pairs of a struct type and the index of one of its members.
+    pub fields: Vec<(TypeId, u32)> = []
+}
+
+@derive(Copy)
+pub enum AtomicUpgradeError {
+    Unsupported
+    UnexpectedEndOfIndices
+    GlobalInitUnsupported
+    GlobalVariableMissing
+    CompareExchangeNonScalarBaseType
+    /// A type naga does not expect here, for which it panics.
+    Malformed
+}
+
+pub fn AtomicUpgradeError.text(e: AtomicUpgradeError) -> str {
+    match e {
+        .Unsupported => "encountered an unsupported expression"
+        .UnexpectedEndOfIndices => "unexpected end of struct field access indices"
+        .GlobalInitUnsupported => "encountered unsupported global initializer in an atomic variable"
+        .GlobalVariableMissing => "expected to find a global variable"
+        .CompareExchangeNonScalarBaseType => "atomic compare exchange requires a scalar base type"
+        .Malformed => "a struct without atomic members is used as an atomic"
+    }
+}
+
+pub fn AtomicUses.add_global(mut a: AtomicUses, g: GlobalId) {
+    for _ in a.globals.len()..g.ix.to_u64() + 1 { a.globals.push(false) }
+    a.globals[g.ix.to_u64()] = true
+}
+
+pub fn AtomicUses.add_field(mut a: AtomicUses, ty: TypeId, field: u32) {
+    for (t, f) in a.fields { if t == ty && f == field { return } }
+    a.fields.push((ty, field))
+}
+
+/// How deep types may nest here. Each level takes a stack frame.
+priv const MAX_TYPE_DEPTH: u32 = 1000
+
+/// Gives the variables in `a` types whose scalars are atomic, but only where `a` says so in structs.
+pub fn Module.upgrade_atomics(mut m: Module, a: AtomicUses) fails { AtomicUpgradeError } {
+    let upgraded: Map<u32, TypeId> = Map.new()
+    for i in 0..a.globals.len() {
+        if !a.globals[i] { continue }
+        if m.globals[i].init.is_some() { fail .GlobalInitUnsupported }
+        let ty = m.globals[i].ty
+        m.globals[i].ty = upgrade_type(mut m, mut upgraded, a, ty, 0)?
+    }
+}
+
+priv fn upgrade_type(mut m: Module, mut upgraded: Map<u32, TypeId>, a: AtomicUses, ty: TypeId, depth: u32) -> TypeId fails { AtomicUpgradeError } {
+    if depth > MAX_TYPE_DEPTH { fail .Malformed }
+    if upgraded.lookup(ty.ix) is .Some(new) { return new }
+    let inner: TypeInner = match m.types.inner(ty) {
+        .Scalar(s) => .Atomic(s)
+        .Pointer { base, space } => .Pointer { base: upgrade_type(mut m, mut upgraded, a, base, depth + 1)?, space }
+        .Array { base, size, stride } => .Array { base: upgrade_type(mut m, mut upgraded, a, base, depth + 1)?, size, stride }
+        .BindingArray { base, size } => .BindingArray { base: upgrade_type(mut m, mut upgraded, a, base, depth + 1)?, size }
+        .Struct { members, span } => {
+            let fields: Vec<u32> = [f for (t, f) in a.fields if t == ty]
+            if fields.is_empty() { fail .Malformed }
+            fields.sort()
+            let types: Vec<TypeId> = [m.types.member(members, i).ty for i in 0..members.len]
+            for f in fields { types[f.to_u64()] = upgrade_type(mut m, mut upgraded, a, types[f.to_u64()], depth + 1)? }
+            let start = m.types.members.len().to_u32()
+            for i in 0..members.len {
+                let old = m.types.member(members, i)
+                let new = StructMember { name: old.name.clone(), ty: types[i.to_u64()], binding: old.binding, offset: old.offset }
+                m.types.members.push(new)
+            }
+            .Struct { members: Run { start, len: members.len }, span }
+        }
+        _ => return ty
+    }
+    let name = m.types.items[ty.ix.to_u64()].name.clone()
+    let span = m.types.spans[ty.ix.to_u64()]
+    let new = m.types.insert(move name, inner, span)
+    let _ = upgraded.insert(ty.ix, new)
+    new
+}
+
+test "only the members in use become atomic" {
+    let m = Module {}
+    let u = m.types.insert(.None, .Scalar(U32), Span {})
+    m.types.members.push(StructMember { name: .Some("plain"), ty: u, binding: .None, offset: 0 })
+    m.types.members.push(StructMember { name: .Some("count"), ty: u, binding: .None, offset: 4 })
+    let s = m.types.insert(.Some("S"), .Struct { members: Run { start: 0, len: 2 }, span: 8 }, Span {})
+    m.globals.push(GlobalVariable { name: .None, space: .Storage { access: 3 }, binding: .None, ty: s, init: .None, memory: 0 })
+    let a = AtomicUses {}
+    a.add_global(GlobalId { ix: 0 })
+    a.add_field(s, 1)
+    a.add_field(s, 1)
+    try { m.upgrade_atomics(a)? } catch { e => return assert e.text() == "" }
+    let .Struct { members, .. } = m.types.inner(m.globals[0].ty) else { return assert false }
+    assert m.globals[0].ty != s && m.types.member(members, 0).ty == u
+    assert m.types.inner(m.types.member(members, 1).ty) == TypeInner.Atomic(U32)
+    assert m.types.items[m.globals[0].ty.ix.to_u64()].name == Option<str>.Some("S")
+}

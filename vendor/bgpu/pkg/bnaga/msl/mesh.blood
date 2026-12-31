@@ -1,0 +1,172 @@
+/// Mesh and task shaders.
+///
+/// What the shader calls its entry point becomes a function of its own, and the one Metal calls wraps
+/// it: once every invocation is done, it hands Metal the meshes, or the number of mesh workgroups.
+namespace bnaga.msl
+
+/// The structs Metal takes vertices and primitives in, and what each member of the shader's own is
+/// called there. `None` is not a member: indices are set apart.
+priv struct MeshNames {
+    vertex: str
+    primitive: str
+    vertex_members: Vec<Option<str>> = []
+    primitive_members: Vec<Option<str>> = []
+}
+
+priv fn put_mesh_types(mut w: Writer, c: Ctx, i: bnaga.MeshStageInfo, name: str) -> MeshNames fails { Error } {
+    let vertex = w.namer.call("${name}VertexOutput")
+    let out = MeshNames { vertex, primitive: w.namer.call("${name}PrimitiveOutput") }
+    let used: Vec<str> = []
+    out.vertex_members = put_mesh_type(mut w, mut used, c, out.vertex, i.vertex_output_type, false)?
+    out.primitive_members = put_mesh_type(mut w, mut used, c, out.primitive, i.primitive_output_type, true)?
+    out
+}
+
+/// `used` has the names of members so far: Metal wants vertices and primitives to share none.
+priv fn put_mesh_type(mut w: Writer, mut used: Vec<str>, c: Ctx, name: str, ty: bnaga.TypeId, primitive: bool) -> Vec<Option<str>> fails { Error } {
+    let .Struct { members, .. } = c.m.types.inner(ty) else { fail unreachable("mesh outputs are structs") }
+    let out: Vec<Option<str>> = []
+    let point_size = false
+    w.out.push("struct $name {\n")
+    for k in 0..members.len {
+        let f = c.m.types.member(members, k)
+        let .Some(b) = f.binding else { fail not_valid("Expected binding, got None") }
+        if b is .BuiltIn(.PointSize) { point_size = true }
+        if b is .BuiltIn(.PointSize) && !c.p.allow_and_force_point_size || b is .BuiltIn(.PointIndex | .LineIndices | .TriangleIndices) {
+            out.push(.None)
+            continue
+        }
+        let label = w.names.member(members, k).to_owned()
+        let fresh = w.namer.call(label)
+        if used.contains(label) { label = fresh }
+        put_member(mut w, c, label, f.ty, local_attribute(c.o, b, .MeshOutput)?)?
+        used.push(label.clone())
+        out.push(.Some(label))
+    }
+    if c.p.allow_and_force_point_size && !point_size && !primitive { w.out.push("    float _point_size [[point_size]];\n") }
+    w.out.push("};\n")
+    out
+}
+
+/// Workgroup variables, which the wrapper of a mesh shader passes on.
+priv fn put_group_parameters(mut w: Writer, c: Ctx, first: bool) fails { Error } {
+    for i in 0..c.m.globals.len() {
+        if !(c.m.globals[i].space is .WorkGroup) || c.i.global_uses[i] == 0 { continue }
+        // naga never takes note that one was written, but the index of the invocation always comes first.
+        w.out.push(if first { "  threadgroup " } else { ", threadgroup " })
+        put_type(mut w.out, w.names, c.m, c.m.globals[i].ty)?
+        w.out.push("& ${w.names.globals[i]}\n")
+    }
+}
+
+priv fn put_wrapper(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, a: Assembly, mesh: Option<MeshNames>, inner: str, name: str) fails { Error } {
+    w.out.push("${if e.stage is .Mesh { "[[mesh]]" } else { "[[object]]" }} void $name(\n")
+    let output = ""
+    if e.mesh_info is .Some(i) && mesh is .Some(names) {
+        output = w.namer.call("meshOutput")
+        let shape = match i.topology { .Points => "point", .Lines => "line", .Triangles => "triangle" }
+        w.out.push("  metal::mesh<${names.vertex}, ${names.primitive}, ${i.max_vertices}, ${i.max_primitives}, metal::topology::$shape> $output\n")
+    } else {
+        output = w.namer.call("nagaMeshGrid")
+        w.out.push("  metal::mesh_grid_properties $output\n")
+    }
+    let index = a.local_index ?? "__local_invocation_index"
+    for p in a.parameters {
+        w.out.push(", ${p.ty} ${p.name}")
+        put_parameter_end(mut w, c, p)?
+        w.out.push("\n")
+    }
+    w.out.push(") {\n")
+    if e.stage is .Mesh {
+        for i in 0..c.m.globals.len() {
+            if !(c.m.globals[i].space is .WorkGroup) || c.i.global_uses[i] == 0 { continue }
+            w.out.push("    ")
+            put_variable_type(mut w.out, w.names, c.m, i, bnaga.USE_READ | bnaga.USE_WRITE, false)?
+            w.out.push(" ${w.names.globals[i]};\n")
+        }
+    }
+    let size = ""
+    if e.stage is .Task {
+        size = w.namer.call("nagaGridSize")
+        w.out.push("    uint3 $size = $inner(")
+    } else { w.out.push("    $inner(") }
+    let first = true
+    for p in a.parameters {
+        w.out.push("${if first { "" } else { ", " }}${p.name}")
+        first = false
+    }
+    if e.stage is .Mesh {
+        for i in 0..c.m.globals.len() {
+            if !(c.m.globals[i].space is .WorkGroup) || c.i.global_uses[i] == 0 { continue }
+            w.out.push("${if first { "" } else { ", " }}${w.names.globals[i]}")
+        }
+    }
+    w.out.push(");\n")
+    put_barrier(mut w, bnaga.BARRIER_WORK_GROUP, 1)
+    if e.mesh_info is .Some(i) && mesh is .Some(names) { put_mesh_outputs(mut w, c, e, i, names, output, index)? } else {
+        w.out.push("    if ($index == 0u) {\n")
+        if c.o.task_dispatch_limits is .Some(l) { put_grid_check(mut w, size, l) }
+        w.out.push("        $output.set_threadgroups_per_grid($size);\n    }\n    return;\n")
+    }
+    w.out.push("}\n")
+}
+
+/// Starts no mesh workgroups if there would be too many, or if counting them overflows.
+priv fn put_grid_check(mut w: Writer, size: str, l: bnaga.back.TaskDispatchLimits) {
+    w.out.push("        if (\n")
+    for axis in ["x", "y", "z"] { w.out.push("            $size.$axis > ${l.max_mesh_workgroups_per_dim}u ||\n") }
+    w.out.push("            metal::mulhi($size.x, $size.y) != 0u ||\n            metal::mulhi($size.x * $size.y, $size.z) != 0u ||\n")
+    w.out.push("            ($size.x * $size.y * $size.z) > ${l.max_mesh_workgroups_total}u\n        ) {\n            $size = metal::uint3(0u);\n        }\n")
+}
+
+/// The member of the output variable that is `b`.
+priv fn output_part(w: Writer, c: Ctx, i: bnaga.MeshStageInfo, b: bnaga.BuiltIn) -> str fails { Error } {
+    let g = i.output_variable
+    if c.m.types.inner(c.m.globals[g.ix.to_u64()].ty) is .Struct { members, .. } {
+        for k in 0..members.len {
+            if c.m.types.member(members, k).binding == Option<bnaga.Binding>.Some(.BuiltIn(b)) { return "${w.names.global(g)}.${w.names.member(members, k)}" }
+        }
+    }
+    fail unreachable("a mesh shader without one of its outputs")
+}
+
+/// Copies vertices and primitives to Metal, the invocations taking turns.
+priv fn put_mesh_outputs(mut w: Writer, c: Ctx, e: bnaga.EntryPoint, i: bnaga.MeshStageInfo, names: MeshNames, output: str, index: str) fails { Error } {
+    let vertices = "metal::min(${output_part(w, c, i, .VertexCount)?}, ${i.max_vertices}u)"
+    let primitives = "metal::min(${output_part(w, c, i, .PrimitiveCount)?}, ${i.max_primitives}u)"
+    let turn = e.workgroup_size.x * e.workgroup_size.y * e.workgroup_size.z
+    let .Struct { members, .. } = c.m.types.inner(i.vertex_output_type) else { fail unreachable("mesh outputs are structs") }
+    let at = w.namer.call("vertexIndex")
+    let list = output_part(w, c, i, .Vertices)?
+    w.out.push("    for(uint $at = $index; $at < $vertices; $at += $turn) {\n")
+    let one = w.namer.call("vertex")
+    w.out.push("        ${names.vertex} $one;\n")
+    for k in 0..members.len {
+        let .Some(label) = names.vertex_members[k.to_u64()] else { fail unreachable("the size of points is not allowed") }
+        let from = "$list.inner[$at].${w.names.member(members, k)}"
+        if c.m.types.inner(c.m.types.member(members, k).ty) is .Array { size: .Constant(n), .. } {
+            for j in 0..n { w.out.push("        $one.$label[$j] = $from.inner[$j];\n") }
+        } else { w.out.push("        $one.$label = $from;\n") }
+    }
+    w.out.push("        $output.set_vertex($at, $one);\n    }\n")
+    let .Struct { members: parts, .. } = c.m.types.inner(i.primitive_output_type) else { fail unreachable("mesh outputs are structs") }
+    let nth = w.namer.call("primitiveIndex")
+    let all = output_part(w, c, i, .Primitives)?
+    w.out.push("    for(uint $nth = $index; $nth < $primitives; $nth += $turn) {\n")
+    let face = w.namer.call("primitive")
+    w.out.push("        ${names.primitive} $face;\n")
+    let corners: u32 = match i.topology { .Points => 1, .Lines => 2, .Triangles => 3 }
+    for k in 0..parts.len {
+        let from = "$all.inner[$nth].${w.names.member(parts, k)}"
+        if names.primitive_members[k.to_u64()] is .Some(label) {
+            w.out.push("        $face.$label = $from;\n")
+            continue
+        }
+        for j in 0..corners {
+            let part = if corners == 1 { "" } else { match j { 0 => ".x", 1 => ".y", _ => ".z" } }
+            w.out.push("        $output.set_index($nth * $corners + $j, $from$part);\n")
+        }
+    }
+    w.out.push("        $output.set_primitive($nth, $face);\n    }\n")
+    w.out.push("    if ($index == 0u) {\n        $output.set_primitive_count($primitives);\n    }\n")
+}

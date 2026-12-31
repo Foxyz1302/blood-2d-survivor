@@ -1,0 +1,85 @@
+/// What can be proved about the bindings without Direct3D: an object of our own stands in for the driver's.
+namespace bgpu_d3d12
+
+/// The object is three words: its table, its count of references, and what the last call was given.
+@c_fn("bgpu_d3d12_test_query") pub fn test_query(object: Option<std.ffi.MutPtr<u64>>, iid: Option<std.ffi.Ptr<GUID>>, out: Option<std.ffi.MutPtr<u64>>) -> i32 {
+    let (.Some(o), .Some(i), .Some(to)) = (object, iid, out) else { return -1 }
+    provide { std.Unsafe } {
+        if i.read() != ID3D12Fence.IID { return -2147467262 }
+        o.write_at(1, o.read_at(1) + 1)
+        to.write(o.raw())
+    }
+    0
+}
+@c_fn("bgpu_d3d12_test_add_ref") pub fn test_add_ref(object: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    let .Some(o) = object else { return 0 }
+    provide { std.Unsafe } { o.write_at(1, o.read_at(1) + 1); o.read_at(1).to_u32() }
+}
+@c_fn("bgpu_d3d12_test_release") pub fn test_release(object: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    let .Some(o) = object else { return 0 }
+    provide { std.Unsafe } { o.write_at(1, o.read_at(1) - 1); o.read_at(1).to_u32() }
+}
+@c_fn("bgpu_d3d12_test_signal") pub fn test_signal(object: Option<std.ffi.MutPtr<u64>>, value: u64) -> i32 {
+    let .Some(o) = object else { return -1 }
+    provide { std.Unsafe } { o.write_at(2, value) }
+    if value == 0 { -2005270523 } else { 0 }
+}
+
+priv extern service TestFunctions {
+    @c_symbol("bgpu_d3d12_test_query") fn query() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u64>>, Option<std.ffi.Ptr<GUID>>, Option<std.ffi.MutPtr<u64>>) -> i32>
+    @c_symbol("bgpu_d3d12_test_add_ref") fn add_ref() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u64>>) -> u32>
+    @c_symbol("bgpu_d3d12_test_release") fn release() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u64>>) -> u32>
+    @c_symbol("bgpu_d3d12_test_signal") fn signal() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u64>>, u64) -> i32>
+}
+
+test "references are counted as COM counts them, and calls bring their arguments and their errors" {
+    provide { std.Unsafe } { provide { Driver, TestFunctions } {
+        link()
+        let functions: [u64; 11] = [0; 11]
+        functions[0] = TestFunctions.query().raw()
+        functions[1] = TestFunctions.add_ref().raw()
+        functions[2] = TestFunctions.release().raw()
+        functions[10] = TestFunctions.signal().raw()
+        let object: [u64; 3] = [At.u64_slice(functions).addr, 1, 0]
+        let unknown = IUnknown { raw: At.u64_slice(object).addr }
+        let fence: ID3D12Fence = unknown.cast()?
+        assert fence.raw == unknown.raw
+        assert fence.add_ref() == 3 && fence.release() == 2 && unknown.release() == 1
+        let refused = try { let _: ID3D12Device = unknown.cast()?; S_OK } catch { Error { result } => result }
+        assert refused == E_NOINTERFACE && refused.text() == "0x80004002 E_NOINTERFACE"
+        let before = std.perf.heap_allocs()
+        for i in 1..=100 { fence.signal(i)? }
+        assert std.perf.heap_allocs() == before
+        let seen = [0u64]
+        Ptr { addr: unknown.raw + 16 }.download_u64(mut seen)
+        assert seen[0] == 100
+        let lost = try { fence.signal(0)?; S_OK } catch { Error { result } => result }
+        assert lost == DXGI_ERROR_DEVICE_REMOVED
+    } }
+}
+
+test "a library that is not there is an error" {
+    provide { std.Unsafe } { provide { Driver } {
+        let missing = try { let _ = D3d12Dll.load_from("no-such-library.dll")?; "" } catch { LoadError { library } => library }
+        assert missing == "no-such-library.dll"
+    } }
+}
+
+test "strings go to UTF-16 and back" {
+    provide { std.Unsafe } { provide { Driver } {
+        link()
+        let w = WideStr.new("RTX €😀")
+        assert w.units.len() == 8 && w.units[4] == 0x20ac && w.units[5] == 0xd83d && w.units[6] == 0xde00 && w.units[7] == 0
+        assert std.ffi.Ptr.from_raw<u16>(w.ptr().addr).read_at(0) == 0x52
+        assert wide_text(w.units) == "RTX €😀"
+        w.set("ok")
+        assert wide_text(w.units) == "ok" && wide_text([]) == ""
+        assert CStrPtr.of(c"main").to_str() == "main" && CStrPtr {}.to_str() == ""
+    } }
+}
+
+test "a LUID crosses as one number, and flags combine" {
+    assert LUID { low_part: 5, high_part: -1 }.bits() == 0xffff_ffff_0000_0005
+    let both = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.or(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    assert both.raw == 5 && both.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && !both.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+}

@@ -1,0 +1,284 @@
+/// Barriers, subgroups and atomics.
+namespace bnaga.spv_in
+
+/// Checks that the constant `id` is the subgroup scope.
+priv fn expect_subgroup(p: Parser, id: u32) fails { Error } {
+    if known_u32(p, constant_of(p, id)?) != Option<u32>.Some(SCOPE_SUBGROUP) { fail .InvalidBarrierScope(id) }
+}
+
+priv fn parse_barrier(mut p: Parser, i: Inst) fails { Error } {
+    let control = i.op == OP_CONTROL_BARRIER
+    expect(i, if control { 4 } else { 3 })?
+    // A control barrier goes by its execution scope, and a memory barrier by that of the memory.
+    let scope_id = next(mut p)?
+    if control { skip(mut p, 1)? }
+    let semantics_id = next(mut p)?
+    let scope_constant = constant_of(p, scope_id)?
+    let semantics_constant = constant_of(p, semantics_id)?
+    let .Some(scope) = known_u32(p, scope_constant) else { fail .InvalidBarrierScope(scope_id) }
+    let .Some(semantics) = known_u32(p, semantics_constant) else { fail .InvalidBarrierMemorySemantics(semantics_id) }
+    if control && scope != SCOPE_WORKGROUP && scope != SCOPE_SUBGROUP { return }
+    let flags: u32 = 0
+    if semantics & SEMANTICS_UNIFORM != 0 { flags |= bnaga.BARRIER_STORAGE }
+    if semantics & SEMANTICS_WORKGROUP != 0 { flags |= bnaga.BARRIER_WORK_GROUP }
+    if semantics & SEMANTICS_SUBGROUP != 0 { flags |= bnaga.BARRIER_SUB_GROUP }
+    if semantics & SEMANTICS_IMAGE != 0 { flags |= bnaga.BARRIER_TEXTURE }
+    effect(mut p, if control { .ControlBarrier(flags) } else { .MemoryBarrier(flags) })
+}
+
+/// Makes `id` a new expression that the statement to come gives its value.
+priv fn result(mut p: Parser, id: u32, type_id: u32, x: bnaga.Expr) -> bnaga.ExprId {
+    let e = add(mut p, x)
+    define(mut p, id, e, type_id)
+    e
+}
+
+/// [[result]] of a subgroup operation. Its type is only looked for now.
+priv fn subgroup_result(mut p: Parser, id: u32, type_id: u32) -> bnaga.ExprId fails { Error } {
+    result(mut p, id, type_id, .SubgroupOperationResult { ty: type_of(p, type_id)? })
+}
+
+/// Adds the statement that evaluates a [[result]].
+priv fn finish_result(mut p: Parser, s: bnaga.Stmt) {
+    push_stmt(mut p, s, p.span)
+    resume(mut p)
+}
+
+priv fn parse_ballot(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 5)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let scope = next(mut p)?
+    let predicate_id = next(mut p)?
+    expect_subgroup(p, scope)?
+    let predicate = operand(mut p, predicate_id)?
+    flush(mut p)
+    let r = result(mut p, id, type_id, .SubgroupBallotResult)
+    finish_result(mut p, .SubgroupBallot { result: r, predicate })
+}
+
+priv fn parse_collective(mut p: Parser, i: Inst) fails { Error } {
+    let vote = i.op == OP_GROUP_NON_UNIFORM_ALL || i.op == OP_GROUP_NON_UNIFORM_ANY
+    expect(i, if vote { 5 } else { 6 })?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let scope = next(mut p)?
+    let collective_op: bnaga.CollectiveOperation = .Reduce
+    if !vote {
+        let n = next(mut p)?
+        collective_op = match n {
+            GROUP_REDUCE => .Reduce
+            GROUP_INCLUSIVE_SCAN => .InclusiveScan
+            GROUP_EXCLUSIVE_SCAN => .ExclusiveScan
+            _ => fail .UnsupportedGroupOperation(n)
+        }
+    }
+    let argument = next_operand(mut p)?
+    flush(mut p)
+    expect_subgroup(p, scope)?
+    let op: bnaga.SubgroupOperation = match i.op {
+        OP_GROUP_NON_UNIFORM_ALL => .All
+        OP_GROUP_NON_UNIFORM_ANY => .Any
+        OP_GROUP_NON_UNIFORM_I_ADD | OP_GROUP_NON_UNIFORM_F_ADD => .Add
+        OP_GROUP_NON_UNIFORM_I_MUL | OP_GROUP_NON_UNIFORM_F_MUL => .Mul
+        OP_GROUP_NON_UNIFORM_S_MAX | OP_GROUP_NON_UNIFORM_U_MAX | OP_GROUP_NON_UNIFORM_F_MAX => .Max
+        OP_GROUP_NON_UNIFORM_S_MIN | OP_GROUP_NON_UNIFORM_U_MIN | OP_GROUP_NON_UNIFORM_F_MIN => .Min
+        OP_GROUP_NON_UNIFORM_BITWISE_AND | OP_GROUP_NON_UNIFORM_LOGICAL_AND => .And
+        OP_GROUP_NON_UNIFORM_BITWISE_OR | OP_GROUP_NON_UNIFORM_LOGICAL_OR => .Or
+        _ => .Xor
+    }
+    let r = subgroup_result(mut p, id, type_id)?
+    finish_result(mut p, .SubgroupCollective { op, collective_op, argument, result: r })
+}
+
+priv fn parse_gather(mut p: Parser, i: Inst) fails { Error } {
+    let first = i.op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+    expect(i, if first { 5 } else { 6 })?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let scope = next(mut p)?
+    let argument = next_operand(mut p)?
+    expect_subgroup(p, scope)?
+    let mode: bnaga.GatherMode = .BroadcastFirst
+    if !first {
+        let index = next_operand(mut p)?
+        mode = match i.op {
+            OP_GROUP_NON_UNIFORM_BROADCAST => .Broadcast(index)
+            OP_GROUP_NON_UNIFORM_SHUFFLE => .Shuffle(index)
+            OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN => .ShuffleDown(index)
+            OP_GROUP_NON_UNIFORM_SHUFFLE_UP => .ShuffleUp(index)
+            OP_GROUP_NON_UNIFORM_SHUFFLE_XOR => .ShuffleXor(index)
+            _ => .QuadBroadcast(index)
+        }
+    }
+    flush(mut p)
+    let r = subgroup_result(mut p, id, type_id)?
+    finish_result(mut p, .SubgroupGather { mode, argument, result: r })
+}
+
+priv fn parse_quad_swap(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 6)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let scope = next(mut p)?
+    let argument_id = next(mut p)?
+    let direction_id = next(mut p)?
+    let argument = operand(mut p, argument_id)?
+    flush(mut p)
+    expect_subgroup(p, scope)?
+    let .Some(n) = known_u32(p, constant_of(p, direction_id)?) else { fail .InvalidOperand }
+    let direction: bnaga.Direction = match n {
+        0 => .X
+        1 => .Y
+        2 => .Diagonal
+        _ => fail malformed("a quad is swapped in no direction")
+    }
+    let r = subgroup_result(mut p, id, type_id)?
+    finish_result(mut p, .SubgroupGather { mode: .QuadSwap(direction), argument, result: r })
+}
+
+priv fn parse_find_bit(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 5)?
+    flush(mut p)
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let scope = next(mut p)?
+    let argument = next_operand(mut p)?
+    expect_subgroup(p, scope)?
+    let r = subgroup_result(mut p, id, type_id)?
+    let order: bnaga.BallotFindBitOrder = if i.op == OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB { .Lsb } else { .Msb }
+    finish_result(mut p, .SubgroupBallotFindBit { order, argument, result: r })
+}
+
+// ---------------------------------------------------------------- atomics
+
+/// A pointer and the type it points at.
+@derive(Copy)
+priv struct Target { pointer: bnaga.ExprId, ty: bnaga.TypeId }
+
+priv fn atomic_target(mut p: Parser, id: u32) -> Target fails { Error } {
+    let v = value_of(p, id)?
+    let pointer = reach(mut p, id, v)?
+    let _ = type_of(p, v.type_id)?
+    Target { pointer, ty: type_of(p, base_of(p, v.type_id)?)? }
+}
+
+priv fn parse_atomic(mut p: Parser, i: Inst) fails { Error } {
+    match i.op {
+        OP_ATOMIC_LOAD => {
+            expect(i, 6)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let pointer_id = next(mut p)?
+            skip(mut p, 2)?
+            let pointer = operand(mut p, pointer_id)?
+            let x = add(mut p, .Load { pointer })
+            define(mut p, id, x, type_id)
+            use_atomic(mut p, pointer)?
+        }
+        OP_ATOMIC_STORE => {
+            expect(i, 5)?
+            let pointer_id = next(mut p)?
+            skip(mut p, 2)?
+            let value_id = next(mut p)?
+            let pointer = operand(mut p, pointer_id)?
+            let value = operand(mut p, value_id)?
+            effect(mut p, .Store { pointer, value })
+            use_atomic(mut p, pointer)?
+        }
+        OP_ATOMIC_I_INCREMENT | OP_ATOMIC_I_DECREMENT => {
+            expect(i, 6)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let pointer_id = next(mut p)?
+            skip(mut p, 2)?
+            let t = atomic_target(mut p, pointer_id)?
+            flush(mut p)
+            let r = result(mut p, id, type_id, .AtomicResult { ty: t.ty, comparison: false })
+            resume(mut p)
+            let one = index_literal(mut p, 1, t.ty, type_id)?
+            let fun: bnaga.AtomicFunction = if i.op == OP_ATOMIC_I_INCREMENT { .Add } else { .Subtract }
+            push_stmt(mut p, .Atomic { pointer: t.pointer, fun, value: one, result: .Some(r) }, p.span)
+            use_atomic(mut p, t.pointer)?
+        }
+        OP_ATOMIC_COMPARE_EXCHANGE => parse_compare_exchange(mut p, i)?
+        _ => {
+            expect(i, 7)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let pointer_id = next(mut p)?
+            skip(mut p, 2)?
+            let value_id = next(mut p)?
+            let t = atomic_target(mut p, pointer_id)?
+            let value = value_of(p, value_id)?.expr
+            flush(mut p)
+            let r = result(mut p, id, type_id, .AtomicResult { ty: t.ty, comparison: false })
+            let fun: bnaga.AtomicFunction = match i.op {
+                OP_ATOMIC_EXCHANGE => .Exchange { compare: .None }
+                OP_ATOMIC_I_ADD | OP_ATOMIC_F_ADD_EXT => .Add
+                OP_ATOMIC_I_SUB => .Subtract
+                OP_ATOMIC_S_MIN | OP_ATOMIC_U_MIN => .Min
+                OP_ATOMIC_S_MAX | OP_ATOMIC_U_MAX => .Max
+                OP_ATOMIC_AND => .And
+                OP_ATOMIC_OR => .InclusiveOr
+                _ => .ExclusiveOr
+            }
+            finish_result(mut p, .Atomic { pointer: t.pointer, fun, value, result: .Some(r) })
+            use_atomic(mut p, t.pointer)?
+        }
+    }
+}
+
+priv fn parse_compare_exchange(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 9)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let pointer_id = next(mut p)?
+    skip(mut p, 3)?
+    let value_id = next(mut p)?
+    let comparator_id = next(mut p)?
+    let t = atomic_target(mut p, pointer_id)?
+    let value = operand(mut p, value_id)?
+    let compare = operand(mut p, comparator_id)?
+    let .Scalar(scalar) = p.m.types.inner(t.ty) else { fail .AtomicUpgrade(.CompareExchangeNonScalarBaseType) }
+    let ty = p.m.exchange_result(scalar)
+    flush(mut p)
+    let r = add(mut p, .AtomicResult { ty, comparison: true })
+    resume(mut p)
+    let old = add(mut p, .AccessIndex { base: r, index: 0 })
+    define(mut p, id, old, type_id)
+    push_stmt(mut p, .Atomic { pointer: t.pointer, fun: .Exchange { compare: .Some(compare) }, value, result: .Some(r) }, p.span)
+    use_atomic(mut p, t.pointer)?
+}
+
+/// Remembers that what `pointer` points at must have an atomic type.
+priv fn use_atomic(mut p: Parser, pointer: bnaga.ExprId) fails { Error } {
+    // The accesses from the variable to the pointer, the last one first.
+    let steps: Vec<bnaga.Expr> = []
+    let x = pointer
+    let ty = loop {
+        let e = p.f.exprs.get(x)
+        match e {
+            .Access { base, .. } => x = base
+            .AccessIndex { base, .. } => x = base
+            .GlobalVariable(g) => {
+                p.atomics.add_global(g)
+                break p.m.globals[g.ix.to_u64()].ty
+            }
+            _ => fail .AtomicUpgrade(.GlobalVariableMissing)
+        }
+        steps.push(e)
+    }
+    for back in 1..=steps.len() {
+        match p.m.types.inner(ty) {
+            .Array { base, .. } => ty = base
+            .Struct { members, .. } => {
+                let .AccessIndex { index, .. } = steps[steps.len() - back] else { fail malformed("an atomic is found by an index into a struct") }
+                if index >= members.len { fail malformed("an atomic is in a member that is not there") }
+                p.atomics.add_field(ty, index)
+                ty = p.m.types.member(members, index).ty
+            }
+            _ => fail malformed("an atomic is part of something other than a struct or array")
+        }
+    }
+}

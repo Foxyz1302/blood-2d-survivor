@@ -1,0 +1,171 @@
+/// Filling buffers and textures with zeros.
+namespace bgpu_core
+
+fn fill_buffer(s: State, mut g: Gear, mut w: Work, m: Tape, name: Name, offset: u64, asked: Option<u64>) needs { bgpu_hal.Gpu } fails { ClearError } {
+    let i = try { s.here(g, m, .Buffer, name)? } catch { e => fail ClearError.Device(move e) }
+    if s.buffers.is_destroyed(i) { fail ClearError.DestroyedResource(DestroyedResource { res: s.buffer_ident(i) }) }
+    try { s.check_buffer_usage(i, bgpu_types.BufferUsages.COPY_DST)? } catch { e => fail ClearError.MissingBufferUsage(move e) }
+    let align = bgpu_types.COPY_BUFFER_ALIGNMENT
+    if offset % align != 0 { fail ClearError.UnalignedBufferOffset(offset) }
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    let size = asked ?? buffer_size.saturating_sub(offset)
+    if size % align != 0 { fail ClearError.UnalignedFillSize(size) }
+    if size > u64.MAX - offset { fail ClearError.OffsetPlusSizeExceeds64BitBounds { start_offset: offset, requested_size: size } }
+    let end = offset + size
+    if end > buffer_size { fail ClearError.BufferOverrun { start_offset: offset, end_offset: end, buffer_size } }
+    let barrier = w.buffers.set_single(i, bgpu_types.BufferUses.COPY_DST)
+    if size == 0 { return }
+    w.note_init(s, i, offset, end, .ImplicitlyInitialized)
+    let e = w.encoder.to_u64()
+    if barrier is .Some(b) { g.encoders[e].transition_buffers([s.hal_buffer_barrier(b)]) }
+    g.encoders[e].clear_buffer(s.buffers.items[i.to_u64()].raw, bgpu_hal.MemoryRange { start: offset, end })
+}
+
+fn fill_texture(mut s: State, mut g: Gear, mut w: Work, m: Tape, name: Name, r: bgpu_types.ImageSubresourceRange) needs { bgpu_hal.Gpu, std.Log } fails { ClearError } {
+    let i = try { s.here(g, m, .Texture, name)? } catch { e => fail ClearError.Device(move e) }
+    if s.lacks(bgpu_types.Features.CLEAR_TEXTURE) is .Some(x) { fail ClearError.MissingFeatures(x) }
+    let format = s.textures.items[i.to_u64()].desc.format
+    let extent = s.textures.items[i.to_u64()].extent()
+    let aspects = bgpu_hal.FormatAspects.new(format, r.aspect)
+    if aspects == 0 { fail ClearError.MissingTextureAspect { texture_format: format, subresource_range_aspects: r.aspect } }
+    if aspects != bgpu_hal.FormatAspects.of(format) { fail ClearError.InvalidClearAspect { format, aspect: r.aspect } }
+    let mips = r.mip_range(extent.mips)
+    // Without a count the range goes on to the end of the texture, so it may start after it.
+    if mips.end > extent.mips || mips.start > mips.end {
+        fail ClearError.InvalidTextureLevelRange { texture_level_range: bgpu_hal.IndexRange { start: 0, end: extent.mips }, subresource_base_mip_level: r.base_mip_level, subresource_mip_level_count: r.mip_level_count }
+    }
+    let layers = r.layer_range(extent.layers)
+    if layers.end > extent.layers || layers.start > layers.end {
+        fail ClearError.InvalidTextureLayerRange { texture_layer_range: bgpu_hal.IndexRange { start: 0, end: extent.layers }, subresource_base_array_layer: r.base_array_layer, subresource_array_layer_count: r.array_layer_count }
+    }
+    let range = TextureInitRange { mips: bgpu_hal.IndexRange { start: mips.start, end: mips.end }, layers: bgpu_hal.IndexRange { start: layers.start, end: layers.end } }
+    clear_in_work(mut s, mut g, mut w, i, range, .None)?
+}
+
+/// Clears what earlier passes threw away, now that it is needed.
+fn clear_discarded(mut s: State, mut g: Gear, mut w: Work, clears: Vec<SurfaceDiscard>) needs { bgpu_hal.Gpu, std.Log } fails { ClearError } {
+    for d in clears {
+        let is_3d = s.textures.items[d.index.to_u64()].desc.dimension is .D3
+        let at = d.layer_or_depth_slice
+        let layers = if is_3d { bgpu_hal.IndexRange { start: 0, end: 1 } } else { bgpu_hal.IndexRange { start: at, end: at + 1 } }
+        let range = TextureInitRange { mips: bgpu_hal.IndexRange { start: d.mip, end: d.mip + 1 }, layers }
+        clear_in_work(mut s, mut g, mut w, d.index, range, if is_3d { .Some(at) } else { .None })?
+    }
+}
+
+priv fn clear_in_work(mut s: State, mut g: Gear, mut w: Work, i: u32, range: TextureInitRange, slice: Option<u32>) needs { bgpu_hal.Gpu, std.Log } fails { ClearError } {
+    let part = s.use_for_clear(i, range)?
+    if part.selector.mips.start >= part.selector.mips.end || part.selector.layers.start >= part.selector.layers.end { return }
+    w.textures.set_single(part)
+    w.flush_barriers(s, mut g)
+    wipe_texture(mut s, mut g, w.encoder.to_u64(), i, range, slice)?
+}
+
+/// The same with the state that textures have on the device, for what the queue records.
+fn clear_on_device(mut s: State, mut g: Gear, e: u64, i: u32, range: TextureInitRange, slice: Option<u32>) needs { bgpu_hal.Gpu, std.Log } fails { ClearError } {
+    let part = s.use_for_clear(i, range)?
+    s.texture_uses.set_single(part)
+    flush_device_barriers(mut s, mut g, e)
+    wipe_texture(mut s, mut g, e, i, range, slice)?
+}
+
+/// Records what the device's trackers found necessary.
+fn flush_device_barriers(mut s: State, mut g: Gear, e: u64) needs { bgpu_hal.Gpu } {
+    let buffers = std.mem.take(mut s.buffer_uses.barriers)
+    let textures = std.mem.take(mut s.texture_uses.barriers)
+    let hal_buffers = std.mem.take(mut s.hal_buffer_barriers)
+    let hal_textures = std.mem.take(mut s.hal_texture_barriers)
+    record_barriers(s, mut g, e, mut buffers, mut textures, mut hal_buffers, mut hal_textures)
+    s.buffer_uses.barriers = move buffers
+    s.texture_uses.barriers = move textures
+    s.hal_buffer_barriers = move hal_buffers
+    s.hal_texture_barriers = move hal_textures
+}
+
+/// The state that a part of a texture is cleared in.
+priv fn State.use_for_clear(s: State, i: u32, range: TextureInitRange) -> TextureUse fails { ClearError } {
+    if s.textures.is_destroyed(i) { fail ClearError.DestroyedResource(DestroyedResource { res: s.texture_ident(i) }) }
+    let state = match s.textures.items[i.to_u64()].clear {
+        .BufferCopy => bgpu_types.TextureUses.COPY_DST,
+        .RenderPass { is_color, .. } => if is_color { bgpu_types.TextureUses.COLOR_TARGET } else { bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE },
+        .None => fail ClearError.NoValidTextureClearMode(s.texture_ident(i)),
+    }
+    let selector = bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: range.mips.start, end: range.mips.end }, layers: bgpu_types.MipRange { start: range.layers.start, end: range.layers.end } }
+    TextureUse { index: i, extent: s.textures.items[i.to_u64()].extent(), selector, state }
+}
+
+/// Records the clear itself. `slice` is for 3D textures, of which it clears only that.
+priv fn wipe_texture(mut s: State, mut g: Gear, e: u64, i: u32, range: TextureInitRange, slice: Option<u32>) needs { bgpu_hal.Gpu, std.Log } fails { ClearError } {
+    if s.textures.items[i.to_u64()].clear is .RenderPass { .. } {
+        try { wipe_with_passes(s, mut g, e, i, range)? } catch { x => fail ClearError.Device(s.hal_error(x)) }
+        return
+    }
+    let regions = zero_regions(s.textures.items[i.to_u64()].desc, s.facts.alignments, range, slice)
+    g.encoders[e].copy_buffer_to_texture(s.internals.zero_buffer, s.textures.items[i.to_u64()].raw, regions)
+}
+
+/// The copies from the buffer of zeros that cover the range.
+priv fn zero_regions(desc: bgpu_types.TextureDescriptor, alignments: bgpu_hal.Alignments, range: TextureInitRange, slice: Option<u32>) -> Vec<bgpu_hal.BufferTextureCopy> {
+    let out: Vec<bgpu_hal.BufferTextureCopy> = []
+    for aspect in clear_aspects(desc.format) {
+        let format = desc.format.aspect_specific_format(aspect) ?? desc.format
+        let (block_width, block_height) = format.block_dimensions()
+        let block_size = format.block_copy_size(.None) ?? 1
+        let row_alignment = least_common_multiple(alignments.buffer_copy_pitch.to_u32(), block_size)
+        let (x_factor, y_factor) = desc.format.subsampling_factors(aspect.to_plane())
+        for mip in range.mips.start..range.mips.end {
+            let size = desc.mip_level_size(mip) ?? bgpu_types.Extent3d {}
+            let width = bgpu_types.align_to((size.width / x_factor).to_u64(), block_width.to_u64()).to_u32()
+            let height = bgpu_types.align_to((size.height / y_factor).to_u64(), block_height.to_u64()).to_u32()
+            let bytes_per_row = bgpu_types.align_to((width / block_width * block_size).to_u64(), row_alignment.to_u64()).to_u32()
+            // The largest texture has rows that fit.
+            let most_rows = ZERO_BUFFER_SIZE.to_u32() / bytes_per_row / block_height * block_height
+            assert most_rows > 0
+            let (z_start, z_end): (u32, u32) = if slice is .Some(z) { (z, z + 1) } else if desc.dimension is .D3 { (0, size.depth_or_array_layers) } else { (0, 1) }
+            for layer in range.layers.start..range.layers.end {
+                for z in z_start..z_end {
+                    let y: u32 = 0
+                    while y < height {
+                        let rows = std.num.min(height - y, most_rows)
+                        let texture_base = bgpu_hal.TextureCopyBase { mip_level: mip, array_layer: layer, origin: bgpu_types.Origin3d { x: 0, y, z }, aspect: bgpu_hal.FormatAspects.new(desc.format, aspect) }
+                        out.push(bgpu_hal.BufferTextureCopy {
+                            buffer_layout: bgpu_types.TexelCopyBufferLayout { bytes_per_row: .Some(bytes_per_row) }, texture_base, size: bgpu_hal.CopyExtent { width, height: rows, depth: 1 },
+                        })
+                        y += rows
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A render pass that only clears, for each layer and plane of each mip level.
+priv fn wipe_with_passes(s: State, mut g: Gear, e: u64, i: u32, range: TextureInitRange) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let t = s.textures.items[i.to_u64()]
+    let .RenderPass { views, is_color } = t.clear else { return }
+    let aspects = clear_aspects(t.desc.format)
+    let layers = t.desc.size.depth_or_array_layers
+    for mip in range.mips.start..range.mips.end {
+        for layer in range.layers.start..range.layers.end {
+            for a in 0..aspects.len() {
+                let view_ = views[(mip * layers + layer).to_u64() * aspects.len() + a]
+                let extent = t.desc.compute_render_extent(mip, aspects[a].to_plane())
+                let ops = bgpu_hal.AttachmentOps.STORE | bgpu_hal.AttachmentOps.LOAD_CLEAR
+                let color: Vec<Option<bgpu_hal.ColorAttachment>> = []
+                let depth_stencil: Option<bgpu_hal.DepthStencilAttachment> = .None
+                if is_color {
+                    let clear_value = bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+                    color.push(.Some(bgpu_hal.ColorAttachment { target: bgpu_hal.Attachment { view: view_, usage: bgpu_types.TextureUses.COLOR_TARGET }, ops, clear_value }))
+                } else {
+                    let usage = bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE
+                    depth_stencil = .Some(bgpu_hal.DepthStencilAttachment { target: bgpu_hal.Attachment { view: view_, usage }, depth_ops: ops, stencil_ops: ops })
+                }
+                g.encoders[e].begin_render_pass(bgpu_hal.RenderPassDescriptor {
+                    label: s.label("(wgpu internal) clear_texture clear pass"), extent, sample_count: t.desc.sample_count, color_attachments: color, depth_stencil_attachment: depth_stencil,
+                })?
+                g.encoders[e].end_render_pass()
+            }
+        }
+    }
+}

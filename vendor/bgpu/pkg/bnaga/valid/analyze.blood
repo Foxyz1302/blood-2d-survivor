@@ -1,0 +1,417 @@
+/// Uses and uniformity: https://www.w3.org/TR/WGSL/#uniformity
+///
+/// Walks a function once, counting what uses each expression, collecting how it uses global variables,
+/// and looking for operations that need uniform control flow where control flow is not uniform.
+namespace bnaga
+
+/// What can make control flow depend on the invocation.
+@derive(Copy)
+priv enum Disruptor {
+    Expression(ExprId)
+    Return
+    Discard
+}
+
+/// What a run of statements does to the uniformity of the ones after it.
+@derive(Copy)
+priv struct Flow {
+    non_uniform: Option<ExprId> = .None
+    requirements: u8 = 0
+    may_return: bool = false
+    may_kill: bool = false
+}
+
+priv fn both(a: Flow, b: Flow) -> Flow {
+    Flow {
+        non_uniform: either(a.non_uniform, b.non_uniform), requirements: a.requirements | b.requirements,
+        may_return: a.may_return || b.may_return, may_kill: a.may_kill || b.may_kill,
+    }
+}
+
+priv fn exit_disruptor(f: Flow) -> Option<Disruptor> {
+    if f.may_return { .Some(.Return) } else if f.may_kill { .Some(.Discard) } else { .None }
+}
+
+priv fn either(a: Option<ExprId>, b: Option<ExprId>) -> Option<ExprId> { if a.is_some() { a } else { b } }
+priv fn first_disruptor(a: Option<Disruptor>, b: Option<Disruptor>) -> Option<Disruptor> { if a.is_some() { a } else { b } }
+priv fn from_expression(e: Option<ExprId>) -> Option<Disruptor> { if e is .Some(x) { .Some(.Expression(x)) } else { .None } }
+
+@cold
+priv fn disruptor_text(d: Disruptor) -> str {
+    match d {
+        .Expression(e) => "Expression [${e.ix}] produced non-uniform result, and control flow depends on it"
+        .Return => "There is a Return earlier in the control flow of the function"
+        .Discard => "There is a Discard earlier in the entry point across all called functions"
+    }
+}
+
+/// Counts a use of `e`, which does `how` to the global variable behind it.
+@inline
+priv fn use_as(mut i: FunctionInfo, e: ExprId, how: u8) -> Option<ExprId> {
+    i.exprs[e.ix.to_u64()].refs += 1
+    let x = i.exprs[e.ix.to_u64()]
+    if x.global is .Some(g) { i.global_uses[g.ix.to_u64()] |= how }
+    x.non_uniform
+}
+
+@inline
+priv fn read(mut i: FunctionInfo, e: ExprId) -> Option<ExprId> { use_as(mut i, e, USE_READ) }
+priv fn read_opt(mut i: FunctionInfo, e: Option<ExprId>) -> Option<ExprId> { if e is .Some(x) { read(mut i, x) } else { .None } }
+
+/// The variable or parameter a texture or sampler comes from.
+priv fn resource_of(e: Exprs, id: ExprId) -> GlobalOrArgument fails { ValidationError } {
+    let at: Expr = match e.get(id) {
+        .FunctionArgument(i) => return .Argument(i)
+        .Access { base, .. } => e.get(base)
+        .AccessIndex { base, .. } => e.get(base)
+        x => x
+    }
+    let .GlobalVariable(g) = at else { fail invalid("Not a global variable or a function argument") }
+    .Global(g)
+}
+
+/// Adds expression `id` of `f`, whose operands have been added.
+priv fn analyze_expr(mut i: FunctionInfo, c: Checker, m: Module, f: Function, id: ExprId) fails { ValidationError } {
+    let x = f.exprs.get(id)
+    let out = ExprInfo {}
+    match x {
+        .Literal(_) | .Constant(_) | .Override(_) | .ZeroValue(_) | .WorkGroupUniformLoadResult { .. } => {}
+        .Access { base, index } => {
+            if i.exprs[index.ix.to_u64()].non_uniform.is_some() { check_index_uniformity(i, c, m, f, base)? }
+            i.exprs[base.ix.to_u64()].refs += 1
+            out.global = i.exprs[base.ix.to_u64()].global
+            let n = i.exprs[base.ix.to_u64()].non_uniform
+            out.non_uniform = either(n, read(mut i, index))
+        }
+        .AccessIndex { base, .. } => {
+            i.exprs[base.ix.to_u64()].refs += 1
+            out.global = i.exprs[base.ix.to_u64()].global
+            out.non_uniform = i.exprs[base.ix.to_u64()].non_uniform
+        }
+        .Splat { value, .. } => out.non_uniform = read(mut i, value)
+        .Swizzle { vector, .. } => out.non_uniform = read(mut i, vector)
+        .Compose { components, .. } => {
+            for k in 0..components.len { out.non_uniform = either(out.non_uniform, read(mut i, f.exprs.item(components, k))) }
+        }
+        .FunctionArgument(k) => {
+            let uniform = f.arguments[k.to_u64()].binding is .Some(.BuiltIn(b)) && b is .WorkGroupId | .WorkGroupSize | .NumWorkGroups
+            if !uniform { out.non_uniform = .Some(id) }
+        }
+        .GlobalVariable(g) => {
+            out.global = .Some(g)
+            let uniform = match m.globals[g.ix.to_u64()].space {
+                .WorkGroup | .TaskPayload | .Uniform | .Immediate => true
+                .Storage { access } => access & ACCESS_STORE == 0
+                _ => false
+            }
+            if !uniform { out.non_uniform = .Some(id) }
+        }
+        .LocalVariable(_) | .AtomicResult { .. } | .RayQueryProceedResult | .SubgroupBallotResult | .SubgroupOperationResult { .. } => {
+            out.non_uniform = .Some(id)
+        }
+        .Load { pointer } => out.non_uniform = read(mut i, pointer)
+        .ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            add_sampling(mut i, resource_of(f.exprs, image)?, resource_of(f.exprs, sampler)?)
+            let a = either(read(mut i, image), read(mut i, sampler))
+            let b = either(read(mut i, coordinate), read_opt(mut i, array_index))
+            let l: Option<ExprId> = match level {
+                .Auto | .Zero => .None
+                .Exact(e) => read(mut i, e)
+                .Bias(e) => read(mut i, e)
+                .Gradient { x: dx, y: dy } => either(read(mut i, dx), read(mut i, dy))
+            }
+            let d = either(read_opt(mut i, depth_ref), read_opt(mut i, offset))
+            out.non_uniform = either(either(a, b), either(l, d))
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let a = either(read(mut i, image), read(mut i, coordinate))
+            let b = either(read_opt(mut i, array_index), read_opt(mut i, sample))
+            out.non_uniform = either(either(a, b), read_opt(mut i, level))
+        }
+        .ImageQuery { image, query } => {
+            let q: Option<ExprId> = if query is .Size { level } { read_opt(mut i, level) } else { .None }
+            out.non_uniform = either(use_as(mut i, image, USE_QUERY), q)
+        }
+        .Unary { expr, .. } => out.non_uniform = read(mut i, expr)
+        .Binary { left, right, .. } => out.non_uniform = either(read(mut i, left), read(mut i, right))
+        .Select { condition, accept, reject } => {
+            let a = either(read(mut i, condition), read(mut i, accept))
+            out.non_uniform = either(a, read(mut i, reject))
+        }
+        .Derivative { expr, .. } => out.non_uniform = read(mut i, expr)
+        .Relational { argument, .. } => out.non_uniform = read(mut i, argument)
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            let a = either(read(mut i, arg), read_opt(mut i, arg1))
+            out.non_uniform = either(a, either(read_opt(mut i, arg2), read_opt(mut i, arg3)))
+        }
+        .As { expr, .. } => out.non_uniform = read(mut i, expr)
+        .Bitcast { expr, .. } => out.non_uniform = read(mut i, expr)
+        .CallResult(callee) => {
+            out.non_uniform = c.info.functions[callee.ix.to_u64()].non_uniform
+            out.requirements = c.info.functions[callee.ix.to_u64()].requirements
+        }
+        .ArrayLength(e) => out.non_uniform = use_as(mut i, e, USE_QUERY)
+        .RayQueryGetIntersection { query, .. } => out.non_uniform = read(mut i, query)
+        .RayQueryGetCurrentTMax { query } => out.non_uniform = read(mut i, query)
+        .RayQueryVertexPositions { query, .. } => out.non_uniform = read(mut i, query)
+        .HitObjectQuery { hit_object, .. } => out.non_uniform = read(mut i, hit_object)
+        .CooperativeLoad { data, .. } => {
+            out.non_uniform = either(read(mut i, data.pointer), read(mut i, data.stride))
+            out.requirements = UNIFORM_COOPERATIVE
+        }
+        .CooperativeMultiplyAdd { a, b, c: d } => {
+            out.non_uniform = either(read(mut i, a), either(read(mut i, b), read(mut i, d)))
+            out.requirements = UNIFORM_COOPERATIVE
+        }
+    }
+    try {
+        let ty = resolve_expr(m, f, i.types, x)?
+        i.types.push(ty)
+    } catch { e => fail because(invalid("Type resolution failed"), invalid(e.text)) }
+    i.exprs.push(out)
+}
+
+/// Checks that a binding array may be indexed with a value that differs between invocations.
+priv fn check_index_uniformity(i: FunctionInfo, c: Checker, m: Module, f: Function, base: ExprId) fails { ValidationError } {
+    let .BindingArray { base: element, .. } = m.types.resolve(i.types[base.ix.to_u64()]) else { return }
+    let needs = match m.types.inner(element) {
+        .Image { class: .Storage { .. }, .. } => CAP_STORAGE_TEXTURE_BINDING_ARRAY_NON_UNIFORM_INDEXING
+        .Image { .. } | .Sampler { .. } => CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING
+        _ => {
+            let buffer = f.exprs.get(base) is .GlobalVariable(g) && m.globals[g.ix.to_u64()].space is .Storage { .. }
+            if buffer { CAP_STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING } else { CAP_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING }
+        }
+    }
+    if c.o.capabilities & needs == 0 { fail invalid("Shader requires capability ${caps_debug(needs)}") }
+}
+
+/// How bad non-uniform derivatives are here, by the filters in force.
+priv fn derivative_severity(m: Module, leaf: Option<u32>) -> Severity {
+    let at = leaf
+    while at is .Some(k) {
+        let f = m.filters[k.to_u64()]
+        if f.rule is .Standard(.DerivativeUniformity) { return f.severity }
+        at = f.parent
+    }
+    .Error
+}
+
+priv fn analyze_block(mut i: FunctionInfo, c: Checker, m: Module, f: Function, block: Run, before: Option<Disruptor>) -> Flow fails { ValidationError } {
+    let disruptor = before
+    let all = Flow {}
+    for k in block.start.to_u64()..(block.start + block.len).to_u64() {
+        i.inlined_size = i.inlined_size.saturating_add(1)
+        let one = analyze_stmt(mut i, c, m, f, f.body.stmts[f.body.lists[k].to_u64()], disruptor)?
+        disruptor = first_disruptor(disruptor, exit_disruptor(one))
+        all = both(all, one)
+    }
+    all
+}
+
+priv fn analyze_stmt(mut i: FunctionInfo, c: Checker, m: Module, f: Function, s: Stmt, disruptor: Option<Disruptor>) -> Flow fails { ValidationError } {
+    match s {
+        .Emit { start, end } => {
+            let all: u8 = 0
+            for e in start..end {
+                let needs = i.exprs[e.to_u64()].requirements
+                if needs == 0 { continue }
+                all |= needs
+                if disruptor is .Some(d) && i.flags & CHECK_CONTROL_FLOW_UNIFORMITY != 0 && derivative_severity(m, i.filter) is .Error {
+                    // naga prints which disruptor, not its text.
+                    let why = match d {
+                        .Expression(x) => "Expression([${x.ix}])"
+                        .Return => "Return"
+                        .Discard => "Discard"
+                    }
+                    let id = ExprId { ix: e }
+                    fail invalid_expr(f.exprs, id, "Required uniformity of control flow for ${requirements_debug(needs)} in [$e] is not fulfilled because of $why")
+                }
+            }
+            return Flow { requirements: all }
+        }
+        .Kill => return Flow { may_kill: disruptor.is_some() }
+        .ControlBarrier(_) | .MemoryBarrier(_) => return Flow { requirements: UNIFORM_BARRIER }
+        .WorkGroupUniformLoad { pointer, .. } => {
+            let _ = read(mut i, pointer)
+            return Flow { requirements: UNIFORM_BARRIER }
+        }
+        .Block(b) => return analyze_block(mut i, c, m, f, b, disruptor)?
+        .If { condition, accept, reject } => {
+            let inner_ = first_disruptor(disruptor, from_expression(read(mut i, condition)))
+            let a = analyze_block(mut i, c, m, f, accept, inner_)?
+            return both(a, analyze_block(mut i, c, m, f, reject, inner_)?)
+        }
+        .Switch { selector, cases } => {
+            let inner_ = first_disruptor(disruptor, from_expression(read(mut i, selector)))
+            let all = Flow {}
+            let now = inner_
+            for k in cases.start.to_u64()..(cases.start + cases.len).to_u64() {
+                let one = analyze_block(mut i, c, m, f, f.body.cases[k].body, now)?
+                now = if f.body.cases[k].fall_through { first_disruptor(now, exit_disruptor(one)) } else { inner_ }
+                all = both(all, one)
+            }
+            return all
+        }
+        .Loop { body, continuing, break_if } => {
+            let a = analyze_block(mut i, c, m, f, body, disruptor)?
+            let b = analyze_block(mut i, c, m, f, continuing, first_disruptor(disruptor, exit_disruptor(a)))?
+            let _ = read_opt(mut i, break_if)
+            return both(a, b)
+        }
+        .Return { value } => return Flow { non_uniform: read_opt(mut i, value), may_return: disruptor.is_some() }
+        .CooperativeStore { target, data } => {
+            let a = either(read(mut i, target), use_as(mut i, data.pointer, USE_WRITE))
+            return Flow { non_uniform: either(a, read(mut i, data.stride)), requirements: UNIFORM_COOPERATIVE }
+        }
+        .Call { function, arguments, .. } => return analyze_call(mut i, c, f, function, arguments)?
+        .DebugPrintf { arguments, .. } => {
+            let all: u8 = 0
+            for k in 0..arguments.len {
+                let e = body_arg(f.body, arguments, k)
+                let _ = read(mut i, e)
+                all |= i.exprs[e.ix.to_u64()].requirements
+            }
+            return Flow { requirements: all }
+        }
+        .Break | .Continue => {}
+        .Store { pointer, value } => {
+            let _ = use_as(mut i, pointer, USE_WRITE)
+            let _ = read(mut i, value)
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            let _ = use_as(mut i, image, USE_WRITE)
+            let _ = read_opt(mut i, array_index)
+            let _ = read(mut i, coordinate)
+            let _ = read(mut i, value)
+        }
+        .Atomic { pointer, fun, value, .. } => {
+            let _ = use_as(mut i, pointer, USE_READ | USE_WRITE)
+            let _ = read(mut i, value)
+            if fun is .Exchange { compare } { let _ = read_opt(mut i, compare) }
+        }
+        .ImageAtomic { image, coordinate, array_index, value, .. } => {
+            let _ = use_as(mut i, image, USE_ATOMIC)
+            let _ = read(mut i, coordinate)
+            let _ = read_opt(mut i, array_index)
+            let _ = read(mut i, value)
+        }
+        .RayQuery { query, fun } => {
+            let _ = read(mut i, query)
+            match fun {
+                .Initialize { acceleration_structure, descriptor } => {
+                    let _ = read(mut i, acceleration_structure)
+                    let _ = read(mut i, descriptor)
+                }
+                .GenerateIntersection { hit_t } => { let _ = read(mut i, hit_t) }
+                _ => {}
+            }
+        }
+        .RayPipeline(.TraceRay { acceleration_structure, descriptor, payload }) => {
+            let _ = read(mut i, acceleration_structure)
+            let _ = read(mut i, descriptor)
+            let _ = read(mut i, payload)
+        }
+        .RayPipeline(.ReorderThread { hint, bits }) => {
+            let _ = read(mut i, hint)
+            let _ = read(mut i, bits)
+        }
+        .HitObject { hit_object, fun } => {
+            let _ = read(mut i, hit_object)
+            match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => {
+                    let _ = read(mut i, acceleration_structure)
+                    let _ = read(mut i, descriptor)
+                    let _ = read(mut i, payload)
+                }
+                .RecordMiss { descriptor } => { let _ = read(mut i, descriptor) }
+                .RecordFromQuery { query } => { let _ = read(mut i, query) }
+                .ExecuteShader { payload } => { let _ = read(mut i, payload) }
+                .Reorder { hint: .Some(h) } => {
+                    let _ = read(mut i, h.hint)
+                    let _ = read(mut i, h.bits)
+                }
+                _ => {}
+            }
+        }
+        .SubgroupBallot { predicate, .. } => { let _ = read(mut i, predicate) }
+        .SubgroupCollective { argument, .. } => { let _ = read(mut i, argument) }
+        .SubgroupBallotFindBit { argument, .. } => { let _ = read(mut i, argument) }
+        .SubgroupGather { mode, argument, .. } => {
+            let _ = read(mut i, argument)
+            let _ = read_opt(mut i, gather_index(mode))
+        }
+    }
+    Flow {}
+}
+
+/// Item `k` of a statement's arguments.
+priv fn body_arg(b: Body, args: Run, k: u32) -> ExprId { ExprId { ix: b.lists[(args.start + k).to_u64()] } }
+
+/// The invocation a gather reads from, when an expression says.
+priv fn gather_index(g: GatherMode) -> Option<ExprId> {
+    match g {
+        .BroadcastFirst | .QuadSwap(_) => .None
+        .Broadcast(e) => .Some(e)
+        .Shuffle(e) => .Some(e)
+        .ShuffleDown(e) => .Some(e)
+        .ShuffleUp(e) => .Some(e)
+        .ShuffleXor(e) => .Some(e)
+        .QuadBroadcast(e) => .Some(e)
+    }
+}
+
+priv fn analyze_call(mut i: FunctionInfo, c: Checker, f: Function, callee: FnId, arguments: Run) -> Flow fails { ValidationError } {
+    for k in 0..arguments.len { let _ = read(mut i, body_arg(f.body, arguments, k)) }
+    let other = c.info.functions[callee.ix.to_u64()]
+    i.inlined_size = i.inlined_size.saturating_add(other.inlined_size)
+    add_samplings_of(mut i, other)
+    for slot in other.param_order.slots {
+        if slot == 0 { continue }
+        let s = other.sampling[(slot - 1).to_u64()]
+        let image = s.image
+        let sampler = s.sampler
+        if image is .Argument(k) {
+            if k >= arguments.len { break }
+            image = argument_resource(f, body_arg(f.body, arguments, k))?
+        }
+        if sampler is .Argument(k) {
+            if k >= arguments.len { break }
+            sampler = argument_resource(f, body_arg(f.body, arguments, k))?
+        }
+        add_sampling(mut i, image, sampler)
+    }
+    for k in 0..i.global_uses.len() { i.global_uses[k] |= other.global_uses[k] }
+    Flow { non_uniform: other.non_uniform, requirements: other.requirements, may_kill: other.may_kill }
+}
+
+priv fn argument_resource(f: Function, e: ExprId) -> GlobalOrArgument fails { ValidationError } {
+    try { resource_of(f.exprs, e)? } catch { why => fail because(invalid_expr(f.exprs, e, "Expression [${e.ix}] is invalid"), why) }
+}
+
+priv fn analyze_function(mut known: Vec<Known>, c: Checker, m: Module, f: Function) -> FunctionInfo fails { ValidationError } {
+    let n = f.exprs.items.len()
+    let i = FunctionInfo {
+        flags: c.o.flags, global_uses: Vec.filled(m.globals.len(), 0), exprs: Vec.with_capacity<ExprInfo>(n),
+        types: Vec.with_capacity<Resolution>(n), filter: f.filter, inlined_size: n,
+    }
+    let counts = counts_of(m)
+    // Functions are analyzed in order, then those of entry points, which may call any of them.
+    let current: Option<u32> = .Some(c.info.functions.len().to_u32())
+    for k in 0..n {
+        let id = ExprId { ix: k.to_u32() }
+        // Its ids have not been looked at yet. [[validate]] says what is wrong with one.
+        if !expr_sound(counts, f.exprs, id.ix, f, current) { fail invalid("Invalid handle") }
+        known.push(known_from(known, f.exprs.lists, f.exprs.items[k]))
+        try { analyze_expr(mut i, c, m, f, id)? } catch { e => fail because(invalid_expr(f.exprs, id, "Expression [$k] is invalid"), e) }
+    }
+    for v in f.locals { let _ = read_opt(mut i, v.init) }
+    let flow = analyze_block(mut i, c, m, f, f.body.root, .None)?
+    i.non_uniform = flow.non_uniform
+    i.requirements = flow.requirements
+    i.may_kill = flow.may_kill
+    for x in f.named {
+        // A variable only given a name still has to be declared.
+        if i.exprs[x.expr.ix.to_u64()].global is .Some(g) && i.global_uses[g.ix.to_u64()] == 0 { i.global_uses[g.ix.to_u64()] = USE_QUERY }
+    }
+    i
+}

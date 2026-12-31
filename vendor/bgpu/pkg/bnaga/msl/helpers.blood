@@ -1,0 +1,198 @@
+/// Functions that give operators of WGSL their meaning where Metal has another, or none.
+namespace bnaga.msl
+
+/// What helpers are told apart by. A helper has a version for each type it is used with.
+@derive(Copy, Eq)
+priv enum Helper {
+    Negate(Shape)
+    Divide(Shape, Shape)
+    Modulo(Shape, Shape)
+    Abs(Shape)
+    Dot(Shape)
+    Cast { from: Shape, to: bnaga.Scalar }
+    ExternalLoad
+    ExternalSample
+    /// The class matters, though the text is the same for each.
+    Sample(bnaga.ImageClass)
+    ExternalSize
+    CooperativeLoad { space: Space, columns: bnaga.CooperativeSize, rows: bnaga.CooperativeSize, scalar: bnaga.Scalar }
+    CooperativeMultiplyAdd {
+        columns: bnaga.CooperativeSize
+        rows: bnaga.CooperativeSize
+        inner: bnaga.CooperativeSize
+        ab: bnaga.Scalar
+        c: bnaga.Scalar
+    }
+    RayQueryIntersection { committed: bool }
+    RayQueryTMax
+}
+
+/// A scalar or vector.
+@derive(Copy, Eq)
+priv struct Shape { size: Option<bnaga.VectorSize>, scalar: bnaga.Scalar }
+
+/// The address spaces that Metal tells apart.
+@derive(Copy, Eq)
+priv enum Space { Thread, Constant, Device, Group, Other }
+
+priv fn space_of(s: bnaga.AddressSpace) -> Space {
+    match s {
+        .Uniform | .Immediate => .Constant
+        .Storage { .. } => .Device
+        .WorkGroup => .Group
+        .Private | .Function | .RayPayload => .Thread
+        _ => .Other
+    }
+}
+
+/// Whether `h` is yet to be written. It counts as written from now on.
+priv fn new_helper(mut w: Writer, h: Helper) -> bool {
+    if w.helpers.contains(h) { return false }
+    w.helpers.push(h)
+    true
+}
+
+priv fn shape_of(c: Ctx, e: bnaga.ExprId) -> Option<Shape> {
+    match type_at(c, e) {
+        .Scalar(scalar) => .Some(Shape { size: .None, scalar })
+        .Vector { size, scalar } => .Some(Shape { size: .Some(size), scalar })
+        _ => .None
+    }
+}
+
+priv fn shape_name(s: Shape) -> str fails { Error } {
+    let out = ""
+    put_numeric(mut out, s.size, s.scalar)?
+    out
+}
+
+priv fn unsigned(s: Shape) -> Shape { Shape { size: s.size, scalar: bnaga.Scalar { kind: .Uint, width: s.scalar.width } } }
+
+/// Writes the helpers that the function of `c` calls and no function before it did.
+priv fn put_helpers(mut w: Writer, c: Ctx) fails { Error } {
+    for i in 0..c.f.exprs.items.len() {
+        match c.f.exprs.items[i] {
+            .Unary { op: .Negate, expr } => if shape_of(c, expr) is .Some(s) && s.scalar.kind is .Sint { put_negate_helper(mut w, s)? }
+            .Binary { op, left, right } => if op is .Divide | .Modulo && c.o.emit_int_div_checks {
+                put_division_helper(mut w, c, op, bnaga.ExprId { ix: i.to_u32() }, left, right)?
+            }
+            .Math { fun: .Abs, arg, .. } => if shape_of(c, arg) is .Some(s) && s.scalar.kind is .Sint { put_abs_helper(mut w, s)? }
+            .Math { fun: .Dot, arg, .. } => if type_at(c, arg) is .Vector { size, scalar } && scalar.kind is .Sint | .Uint { put_dot_helper(mut w, size, scalar)? }
+            .As { expr, target } => if shape_of(c, expr) is .Some(s) && s.scalar.kind is .Float && target.kind is .Sint | .Uint { put_cast_helper(mut w, s, target)? }
+            .ImageLoad { image, .. } => if is_external(c, image) { put_external_load(mut w) }
+            .ImageSample { image, clamp_to_edge: true, .. } => put_clamping_sample(mut w, c, image)
+            .ImageQuery { image, query: .Size { .. } } => if is_external(c, image) { put_external_size(mut w) }
+            .CooperativeLoad { columns, rows, data, .. } => put_cooperative_load(mut w, c, columns, rows, data.pointer)?
+            .CooperativeMultiplyAdd { a, b, c: d } => put_cooperative_multiply_add(mut w, c, a, b, d)?
+            .RayQueryGetIntersection { committed, .. } => put_intersection_helper(mut w, c, committed)?
+            .RayQueryGetCurrentTMax { .. } => put_t_max_helper(mut w, c)
+            _ => {}
+        }
+    }
+}
+
+/// `-` of the least integer is undefined, so this works on unsigned ones.
+priv fn put_negate_helper(mut w: Writer, s: Shape) fails { Error } {
+    if !new_helper(mut w, .Negate(s)) { return }
+    let t = shape_name(s)?
+    let u = shape_name(unsigned(s))?
+    w.out.push("$t naga_neg($t val) {\n")
+    let value = if s.scalar.width < 4 { "static_cast<$u>(-as_type<$u>(val))" } else { "-as_type<$u>(val)" }
+    w.out.push("    return as_type<$t>($value);\n}\n\n")
+}
+
+priv fn put_abs_helper(mut w: Writer, s: Shape) fails { Error } {
+    if !new_helper(mut w, .Abs(s)) { return }
+    let t = shape_name(s)?
+    let u = shape_name(unsigned(s))?
+    let short = s.scalar.width < 4
+    let zero = if short { "$t(0)" } else { "0" }
+    let value = if short { "static_cast<$u>(-as_type<$u>(val))" } else { "-as_type<$u>(val)" }
+    w.out.push("$t naga_abs($t val) {\n    return metal::select(as_type<$t>($value), val, val >= $zero);\n}\n\n")
+}
+
+/// Dividing by zero, and the least integer by -1, are undefined. WGSL gives them the results of
+/// dividing by 1.
+priv fn put_division_helper(mut w: Writer, c: Ctx, op: bnaga.BinaryOp, e: bnaga.ExprId, left: bnaga.ExprId, right: bnaga.ExprId) fails { Error } {
+    let .Some(kind) = kind_at(c, e) else { return }
+    if !(kind is .Sint | .Uint) { return }
+    let .Some(l) = shape_of(c, left) else { return }
+    let .Some(r) = shape_of(c, right) else { return }
+    let divide = op is .Divide
+    if !new_helper(mut w, if divide { .Divide(l, r) } else { .Modulo(l, r) }) { return }
+    let .Some(s) = shape_of(c, e) else { return }
+    let t = shape_name(s)?
+    let signed = kind is .Sint
+    // Literals are at least as wide as `int`.
+    let (open, close) = if s.scalar.width < 4 { ("$t(", ")") } else { ("", "") }
+    let suffix = if s.scalar.width == 8 { if signed { "L" } else { "uL" } } else if s.scalar.width == 4 && !signed { "u" } else { "" }
+    w.out.push("$t naga_${if divide { "div" } else { "mod" }}($t lhs, $t rhs) {\n")
+    if !signed {
+        w.out.push("    return lhs ${if divide { "/" } else { "%" }} metal::select(rhs, ${open}1$suffix$close, rhs == ${open}0$suffix$close);\n}\n\n")
+        return
+    }
+    let least: bnaga.Literal = match s.scalar.width {
+        2 => .I16(-32768)
+        4 => .I32(-2147483648)
+        _ => .I64(-9223372036854775808)
+    }
+    w.out.push(if divide { "    return lhs / " } else { "    ${shape_name(r)?} divisor = " })
+    w.out.push("metal::select(rhs, ${open}1$suffix$close, (lhs == ")
+    put_literal(mut w.out, least)?
+    w.out.push(" & rhs == $open-1$suffix$close) | (rhs == ${open}0$suffix$close));\n")
+    if !divide { w.out.push("    return lhs - (lhs / divisor) * divisor;\n") }
+    w.out.push("}\n\n")
+}
+
+priv fn put_dot_helper(mut w: Writer, size: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    if !new_helper(mut w, .Dot(Shape { size: .Some(size), scalar: s })) { return }
+    let t = shape_name(Shape { size: .Some(size), scalar: s })?
+    put_scalar(mut w.out, s)?
+    w.out.push(" ")
+    put_dot_name(mut w.out, s, size)?
+    w.out.push("($t a, $t b) {\n    return (")
+    let parts: [str; 4] = ["x", "y", "z", "w"]
+    for i in 0..size.count().to_u64() { w.out.push(" + a.${parts[i]} * b.${parts[i]}") }
+    w.out.push(");\n}\n\n")
+}
+
+/// Floats that no integer is near to are clamped: converting them is undefined.
+priv fn put_cast_helper(mut w: Writer, from: Shape, to: bnaga.Scalar) fails { Error } {
+    if !new_helper(mut w, .Cast { from, to }) { return }
+    let name = float_to_int_name(to)?
+    let source = shape_name(from)?
+    let target = shape_name(Shape { size: from.size, scalar: to })?
+    let range = bnaga.float_range_of(from.scalar, to)
+    w.out.push("$target $name($source value) {\n    return static_cast<$target>(metal::clamp(value, ")
+    put_literal(mut w.out, range[0])?
+    w.out.push(", ")
+    put_literal(mut w.out, range[1])?
+    w.out.push("));\n}\n\n")
+}
+
+priv fn put_cooperative_load(mut w: Writer, c: Ctx, columns: bnaga.CooperativeSize, rows: bnaga.CooperativeSize, pointer: bnaga.ExprId) fails { Error } {
+    let i = type_at(c, pointer)
+    let .Some(space) = i.space() else { fail unreachable("a cooperative load from no pointer") }
+    let .Some(r) = i.pointee() else { fail unreachable("a cooperative load from no pointer") }
+    let .Some(scalar) = c.m.types.resolve(r).scalar() else { fail unreachable("a cooperative load of no scalar") }
+    if !new_helper(mut w, .CooperativeLoad { space: space_of(space), columns, rows, scalar }) { return }
+    let matrix = ""
+    put_cooperative(mut matrix, columns, rows, scalar)?
+    w.out.push("$matrix NagaCooperativeLoad(const ${space_name(space) ?? ""} ${scalar_name(scalar)?}* ptr, int stride, bool is_row_major) {\n")
+    w.out.push("    $matrix m;\n    simdgroup_load(m, ptr, stride, 0, is_row_major);\n    return m;\n}\n\n")
+}
+
+priv fn put_cooperative_multiply_add(mut w: Writer, c: Ctx, a: bnaga.ExprId, b: bnaga.ExprId, d: bnaga.ExprId) fails { Error } {
+    let .CooperativeMatrix { columns: inner, rows, scalar: ab, .. } = type_at(c, a) else { fail unreachable("not a cooperative matrix") }
+    let .CooperativeMatrix { columns, rows: b_rows, .. } = type_at(c, b) else { fail unreachable("not a cooperative matrix") }
+    let .CooperativeMatrix { scalar, .. } = type_at(c, d) else { fail unreachable("not a cooperative matrix") }
+    if !new_helper(mut w, .CooperativeMultiplyAdd { columns, rows, inner, ab, c: scalar }) { return }
+    let left = ""
+    put_cooperative(mut left, inner, rows, ab)?
+    let right = ""
+    put_cooperative(mut right, columns, b_rows, ab)?
+    let sum = ""
+    put_cooperative(mut sum, columns, rows, scalar)?
+    w.out.push("$sum NagaCooperativeMultiplyAdd(const thread $left& a, const thread $right& b, const thread $sum& c) {\n")
+    w.out.push("    $sum d;\n    simdgroup_multiply_accumulate(d,a,b,c);\n    return d;\n}\n\n")
+}

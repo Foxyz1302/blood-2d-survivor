@@ -1,0 +1,230 @@
+/// The state of the writer, and whole modules.
+///
+/// Text goes straight into one buffer, in the order of the file. GLSL has no pointers: what naga's IR
+/// calls one is written as the place it points to, wherever it is used.
+namespace bnaga.glsl_out
+
+/// How the value of an expression that has a variable is named.
+@derive(Copy)
+priv enum Held {
+    /// It has no variable: it is written out wherever it is used.
+    No
+    /// `_e` and its id.
+    Number
+    /// An index into [[Writer]]`.held_names`.
+    Named(u32)
+}
+
+priv struct Writer {
+    out: str = ""
+    names: bnaga.back.Names
+    namer: bnaga.back.Namer
+    /// `FEATURE_*` bits.
+    features: u32
+    /// How many interface blocks there are so far.
+    blocks: u32 = 0
+    /// What the host calls each global variable, or nothing.
+    global_names: Vec<str>
+    varyings: Vec<Varying> = []
+    clip_distances: u32 = 0
+    /// Checked arithmetic overloads already emitted for this module.
+    division_helpers: Vec<DivisionHelper> = []
+    div_name: str = ""
+    mod_name: str = ""
+    // What follows is about the function being written, by expression.
+    held: Vec<Held> = []
+    held_names: Vec<str> = []
+    /// Whether it gets a variable when it is evaluated.
+    bakes: Vec<bool> = []
+    /// Its name in the source, as an index into the function's `named` plus one.
+    source_names: Vec<u32> = []
+    /// Switches written as loops.
+    forwarding: bnaga.back.Forwarding
+}
+
+priv const NO_HOISTS: [bool; 0] = []
+
+/// The function being written. At module scope it is the entry point.
+@derive(Copy)
+priv struct Ctx {
+    m: view bnaga.Module
+    info: view bnaga.ModuleInfo
+    o: view Options
+    pipeline: view PipelineOptions
+    b: bnaga.back.BoundsChecks
+    entry: view bnaga.EntryPoint
+    /// The index of `entry`.
+    at: u32
+    owner: bnaga.back.Owner
+    f: view bnaga.Function
+    i: view bnaga.FunctionInfo
+    /// Only direct statements in this loop body can assign to its predeclared variables.
+    hoisted: [bool]
+}
+
+/// What GLSL's own variables start with, and those this writer names.
+priv const PREFIXES: [str; 3] = ["gl_", "_group", "_immediates_binding_"]
+
+priv fn number(mut out: str, n: u32) { std.text.push_u64(mut out, n.to_u64()) }
+priv fn indent(mut out: str, level: u32) { for _ in 0..level { out.push("    ") } }
+
+priv fn type_at(c: Ctx, e: bnaga.ExprId) -> bnaga.TypeInner { c.m.types.resolve(c.i.types[e.ix.to_u64()]) }
+
+/// What validation found out about the entry point.
+priv fn uses(c: Ctx) -> view bnaga.FunctionInfo { c.info.entry_points[c.at.to_u64()] }
+
+priv fn has_flag(c: Ctx, flag: u32) -> bool { c.o.writer_flags & flag != 0 }
+
+/// Writes the entry point `p` names, and what it uses. `info` is what validation found out about `m`,
+/// whose overrides [[bnaga.specialize]] has replaced with their values.
+pub fn write(m: bnaga.Module, info: bnaga.ModuleInfo, o: Options, p: PipelineOptions, bounds: bnaga.back.BoundsChecks) -> Output fails { Error } {
+    if !o.version.is_supported() { fail .VersionNotSupported }
+    let found: Option<u64> = .None
+    for i in 0..m.entry_points.len() {
+        if found.is_none() && m.entry_points[i].stage == p.shader_stage && m.entry_points[i].name == p.entry_point { found = .Some(i) }
+    }
+    let .Some(at) = found else { fail .EntryPointNotFound }
+    let features = needed_features(m, info, at, o, p, bounds)?
+    let namer = bnaga.back.Namer.new(.Glsl, PREFIXES.to_vec())
+    let names = namer.name_module(m)
+    let w = Writer { names, namer, features, forwarding: bnaga.back.Forwarding.new(), global_names: Vec.filled(m.globals.len(), "") }
+    let entry = m.entry_points[at]
+    let entry_info = info.entry_points[at]
+    let c = Ctx { m, info, o, pipeline: p, b: bounds, entry, at: at.to_u32(), owner: .Entry(at.to_u32()), f: entry.function, i: entry_info, hoisted: NO_HOISTS }
+
+    put_header(mut w, c, p)
+    put_structs(mut w, c)?
+    for d in m.special.predeclared { put_helper(mut w, c, d) }
+    put_constants(mut w, c)?
+    for i in 0..m.globals.len() {
+        if !has_flag(c, INCLUDE_UNUSED_ITEMS) && entry_info.global_uses[i] == 0 { continue }
+        put_global(mut w, c, bnaga.GlobalId { ix: i.to_u32() })?
+    }
+    for a in entry.function.arguments { put_varying(mut w, c, a.binding, a.ty, false)? }
+    if entry.function.result is .Some(r) { put_varying(mut w, c, r.binding, r.ty, true)? }
+    w.out.push("\n")
+    for i in 0..m.functions.len() {
+        let fi = info.functions[i]
+        if !has_flag(c, INCLUDE_UNUSED_ITEMS) && !uses_all_of(entry_info, fi) { continue }
+        // Validation has made sure that the entry point calls none of these.
+        if entry_info.available_stages & ~fi.available_stages != 0 { continue }
+        put_function(mut w, Ctx { owner: .Function(bnaga.FnId { ix: i.to_u32() }), f: m.functions[i], i: fi, ..c })?
+        w.out.push("\n")
+    }
+    put_function(mut w, c)?
+    w.out.push("\n")
+    let reflection = reflect(mut w, c)?
+    let Writer { out, .. } = move w
+    Output { text: out, reflection }
+}
+
+/// Whether `entry` uses every variable `f` does, in every way it does.
+priv fn uses_all_of(entry: bnaga.FunctionInfo, f: bnaga.FunctionInfo) -> bool {
+    for i in 0..f.global_uses.len() { if f.global_uses[i] & ~entry.global_uses[i] != 0 { return false } }
+    true
+}
+
+/// Everything before the first declaration of the module.
+priv fn put_header(mut w: Writer, c: Ctx, p: PipelineOptions) {
+    let v = c.o.version
+    let version = v.text()
+    w.out.push("#version ")
+    w.out.push(version)
+    w.out.push("\n")
+    put_extensions(mut w.out, w.features, c.o)
+    if v.is_es() { w.out.push("\nprecision highp float;\nprecision highp int;\n\n") }
+    let s = c.entry.workgroup_size
+    if c.entry.stage is .Compute { w.out.push("layout(local_size_x = ${s.x}, local_size_y = ${s.y}, local_size_z = ${s.z}) in;\n\n") }
+    if c.entry.stage is .Vertex && !has_flag(c, DRAW_PARAMETERS) && w.features & FEATURE_INSTANCE_INDEX != 0 {
+        w.out.push("uniform uint ")
+        w.out.push(FIRST_INSTANCE_BINDING)
+        w.out.push(";\n\n")
+    }
+    if v.has_early_depth_test() {
+        match c.entry.early_depth_test {
+            .None => {}
+            .Some(.Force) => w.out.push("layout(early_fragment_tests) in;\n")
+            .Some(.Allow { conservative }) => {
+                w.out.push("layout (depth_")
+                w.out.push(match conservative { .GreaterEqual => "greater", .LessEqual => "less", .Unchanged => "unchanged" })
+                w.out.push(") out float gl_FragDepth;\n")
+            }
+        }
+    }
+    if c.entry.stage is .Vertex && v.is_webgl() && p.multiview is .Some(n) { w.out.push("layout(num_views = $n) in;\n\n") }
+}
+
+/// A struct that ends in a runtime array can only be an interface block, not a type.
+priv fn is_block_only(c: Ctx, members: bnaga.Run) -> bool {
+    members.len > 0 && c.m.types.is_dynamically_sized(c.m.types.inner(c.m.types.member(members, members.len - 1).ty))
+}
+
+priv fn put_structs(mut w: Writer, c: Ctx) fails { Error } {
+    for i in 0..c.m.types.items.len() {
+        let .Struct { members, .. } = c.m.types.items[i].inner else { continue }
+        if is_block_only(c, members) { continue }
+        w.out.push("struct ")
+        w.out.push(w.names.types[i])
+        w.out.push(" ")
+        put_struct_body(mut w, c, members)?
+        w.out.push(";\n")
+    }
+}
+
+priv fn put_struct_body(mut w: Writer, c: Ctx, members: bnaga.Run) fails { Error } {
+    w.out.push("{\n")
+    for k in 0..members.len {
+        w.out.push("    ")
+        put_declaration(mut w, c, c.m.types.member(members, k).ty, members.start + k)?
+        w.out.push(";\n")
+    }
+    w.out.push("}")
+}
+
+/// `type name[length]` for the member at `at` in [[bnaga.Types]]`.members`.
+priv fn put_declaration(mut w: Writer, c: Ctx, ty: bnaga.TypeId, at: u32) fails { Error } {
+    put_type(mut w, c, ty)?
+    w.out.push(" ")
+    w.out.push(w.names.members[at.to_u64()])
+    put_lengths_of(mut w.out, c, ty)?
+}
+
+/// `naga_modf` or `naga_frexp`, which return both results in a struct.
+priv fn put_helper(mut w: Writer, c: Ctx, d: bnaga.Predeclared) {
+    let modf = d.kind is .ModfResult { .. }
+    let (size, scalar): (Option<bnaga.VectorSize>, bnaga.Scalar) = match d.kind {
+        .ModfResult { size, scalar } => (size, scalar)
+        .FrexpResult { size, scalar } => (size, scalar)
+        .AtomicCompareExchangeWeakResult(_) => return
+    }
+    let wide = scalar.width == 8
+    let arg = if size is .Some(n) { "${if wide { "d" } else { "" }}vec${n.count()}" } else if wide { "double" } else { "float" }
+    let other = if modf { arg.clone() } else if size is .Some(n) { "ivec${n.count()}" } else { "int" }
+    let result: view str = w.names.ty(d.ty)
+    let text = "\n$result ${if modf { "naga_modf" } else { "naga_frexp" }}($arg arg) {\n"
+    if modf || c.o.version.has_gpu_shader5() {
+        text.push("    $other other;\n    $arg fract = ${if modf { "modf" } else { "frexp" }}(arg, other);\n")
+    } else {
+        text.push("    $other other = arg == $arg(0) ? $other(0) : $other($arg(1) + log2(arg));\n    $arg fract = arg * exp2($arg(-other));\n")
+    }
+    text.push("    return $result(fract, other);\n}\n")
+    w.out.push(text)
+}
+
+priv fn put_constants(mut w: Writer, c: Ctx) fails { Error } {
+    let any = false
+    for i in 0..c.m.constants.len() {
+        let k = c.m.constants[i]
+        if k.name.is_none() { continue }
+        any = true
+        w.out.push("const ")
+        put_type(mut w, c, k.ty)?
+        w.out.push(" ")
+        w.out.push(w.names.constants[i])
+        put_lengths_of(mut w.out, c, k.ty)?
+        w.out.push(" = ")
+        put_const(mut w, c, k.init, true)?
+        w.out.push(";\n")
+    }
+    if any { w.out.push("\n") }
+}

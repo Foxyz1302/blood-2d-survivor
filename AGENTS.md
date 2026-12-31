@@ -6,19 +6,24 @@ Blood 0.0.28 (pinned) with Box2D 3.2 C, procedural 128×56-tile rooms, and a
 runtime world-anchored radiance sweep (material → sweep → display → composite
 every frame) with procedural tile/prop normal maps and a retained sweep
 light-direction field driving normal-mapped diffuse + Blinn-Phong specular.
-Native uses SDL3 + `gpu_exec.c` against the wgpu-native 29 C ABI;
-`lib/libwgpu_native.so` is **bgpu-native v0.1.4** (pure-Blood wgpu built with
-Blood 0.0.25, pixel-identical to wgpu-native on our shaders), with the Windows
-`wgpu_native.dll` + `.dll.lib` staged in `lib/` (Win32 HWND surface and
-`windows: Link` prepared; Windows build itself unverified). The web/WASM
-target was dropped for now (preserved in git history before this commit).
+Native host and renderer are Blood-native **bgpu v0.1.5** (`pkg/bgpu` +
+`pkg/bgpu-window`, vendored under `vendor/bgpu/` in a Blood workspace):
+`src/bgpu_host.blood` owns the GPU device/surface/resource tables and drives
+the same six WGSL shaders; `bgpu_window` handles the window, keys, mouse and
+title, while SDL3 is initialized only for audio + gamepad + timer (no SDL
+video window). C `gpu_exec.c`/`gpu_exec.h`, `include/webgpu/` and
+`lib/libwgpu_native.so` remain in the tree as unused legacy fallback only;
+nothing links or calls them. The web/WASM target was dropped for now
+(preserved in git history before this commit).
 
 ## Commands
 - Blood compiler: `BLOOD=/mnt/torrents/Projects/blood/tools/blood-0.0.28/blood`
   (or `blood` on PATH); store on HDD:
   `BLOOD_CACHE_DIR=/mnt/torrents/Projects/blood/.blood-cache`,
   `BLOOD_CACHE_MAX_GB=64` (shared 10 GiB default can evict other worktrees).
-- Native: `$BLOOD check`, `$BLOOD test` (74 tests), `$BLOOD build --release -o v2`.
+- Native: `$BLOOD check`, `$BLOOD test bloodrc2` (74 tests; plain `$BLOOD test`
+  also runs the vendored bgpu workspace members' tests), `$BLOOD build --release -o v2`.
+  Window display backend for tests: `B2D_DISPLAY=x11|wayland` (default `.Any`).
 - Live tuning: edit `tuning.json` while `./v2` runs (uniform dials applied next frame, no rebuild); WGSL shaders hot-reload via `Passes.reload`; Blood/C changes need `$BLOOD build --release -o v2`.
 - Tileset: `python3 tools/gen_tileset.py` regenerates `assets/tileset.png` + `assets/tileset.json` (~6 s, deterministic; `--preview` also writes raw/lit mock cave maps to `$TMPDIR/tileset_preview`, override `TILESET_PREVIEW_DIR`). The window hot-reloads the atlas when the PNG changes (polled every 30 frames, then `raster_world`); a missing/invalid atlas falls back to legacy procedural tiles.
 - Native runs: `./v2` (window), `./v2 --headless 120 out.ppm`,
@@ -46,8 +51,8 @@ target was dropped for now (preserved in git history before this commit).
   tone/noise/PolyBLEP pulse mixer using `pkg/audio`'s `audio.poly_blep`,
   per-voice equal-power L/R gains and one-pole low-pass state); existing
   cues are center-panned, `audio_spatial_tone`/`audio_play_sound` take pan +
-  cutoff; `main` calls `Sdl.init(8240)` (video+audio+gamepad), `audio_open`,
-  wall-time-paced `audio_pump(a, audio_frames_for_ns(dt))` (4 bytes/frame),
+  cutoff; `main` calls `Sdl.init(0x2011)` (timer+audio+gamepad, no video),
+  `audio_open`, wall-time-paced `audio_pump(a, audio_frames_for_ns(dt))` (4 bytes/frame),
   and closes on window exit. `src/sound_physics.blood` + `_tests.blood`: pure
   positional model (inverse distance `ref=96 px` to `range=1200 px` with
   last-25% fade, clamp `dx/640` equal-power pan, tile-DDA occlusion counting
@@ -88,8 +93,21 @@ target was dropped for now (preserved in git history before this commit).
   `write_tile_normal_pixel` (`Game.normal` CPU mirror).
   `src/passes_core.blood`: shared `Passes` runtime pipeline
   (material/sweep/display/composite, full/region uploads including normal
-  map slot 9 and light-direction field slot 10).
-  `src/main.blood` + `src/passes.blood`: thin native shell.
+  map slot 9 and light-direction field slot 10); `Passes` holds config,
+  shader byte cache, the 256-byte uniform shadow and `clear_needed`, while
+  GPU handles live in `GpuHost`.
+  `src/bgpu_host.blood`: Blood-native bgpu renderer/host (linear `GpuHost`
+  owning Instance/Adapter/Device/Surface; fixed 9-entry bind layout, shader/
+  pipeline/texture/bind tables, 1 MiB uniform arena with 256-byte dynamic
+  offset snapshots, compute+composite submission, offscreen headless target,
+  aligned readback, timestamp query set + async map readback, surface resize).
+  `src/main.blood` + `src/passes.blood`: thin native shell (bgpu_window event
+  loop + SDL3 audio/gamepad, capture/headless/bench commands).
+  `workspace.blood` + `vendor/bgpu/`: pinned bgpu v0.1.5 (MIT, commit
+  `320d8dc0f6cac5428bd3a4b7a96ba4095af1cdbd`) packages bnaga, bgpu-types,
+  bgpu-vk, bgpu-d3d12, bgpu-gl, bgpu-metal, bgpu-hal, bgpu-core, bgpu,
+  bgpu-window; only `bgpu-window` has a local patch (`Window.set_title` for
+  X11/Win32/AppKit/Wayland).
   `src/phys_harness.blood` + `src/phys_tests.blood`: native `--phystest`
   arena and pure helper unit tests.
 - `shaders/`: WGSL shaders loaded by `Passes.reload` and hot-reloaded live.
@@ -105,6 +123,35 @@ target was dropped for now (preserved in git history before this commit).
 - Reports live in `/mnt/torrents/Projects/blood/research-2026-12-28/`.
 
 ## Gotchas
+- Native host/uniform ordering: `GpuHost` is a linear value owned by `main`
+  and passed as `mut h`; `Game`/`Passes` hold only non-linear bgpu handles.
+  `gpu_dispatch` snapshots `p.uniform` (256 B) into the uniform arena at a
+  256-byte stride at dispatch time; `gpu_draw` snapshots the render uniform,
+  writes the arena once before submit, records all pending dispatches in one
+  compute pass (ping-pong bind slots still alternate), then the composite render
+  pass in the same command buffer. Never mutate uniforms mid-encode expecting
+  them to change; the snapshot already happened.
+- Workspace/testing: vendored bgpu packages are workspace members, so
+  `$BLOOD test` runs their tests too; use `$BLOOD test bloodrc2` for this
+  project's 74 tests. `$BLOOD check` covers the whole workspace.
+- Surface/resize: `bgpu_window.Window.next_event` emits `.Resized`; call
+  `gpu_host_resize(mut h, w, h)` to reconfigure the surface. Window frames
+  acquire surface texture, render, submit and `present_with_status` inside
+  `gpu_draw` (window-mode present_mode prefers Mailbox if offered, else
+  Fifo); headless renders into an RGBA8 offscreen target sized to the largest
+  RGBA8 texture (4096×1792), and `gpu_readback` copies with 256-byte aligned
+  rows. `gpu_shader`/`gpu_pipeline` use a Validation error scope so bad WGSL
+  keeps the previous pipeline and logs the bgpu diagnostic.
+- Timestamps: `GpuHost` requests `TIMESTAMP_QUERY` when the adapter supports
+  it, writes compute pass timestamps (0,1) and render pass timestamps (2,3),
+  resolves to a 32-byte buffer and starts `map_async(.Read)`; `gpu_time_ns`
+  polls non-stallingly (`poll(.Poll)`), reads/unmaps when `Mapped`, scales
+  ticks by `device.get_timestamp_period()` and returns `[compute_ns, draw_ns]`.
+  Window `P` retains the latest delivered sample; `--bench` prints p50/max.
+- Window/input: keys from `bgpu_window` are uppercase `Char(u8)` for letters/
+  digits and `Other(u32)` for symbols (`[`/`]` 91/93 or 219/221 on Win32);
+  left mouse is `.Left` on `.MouseButton`; click still spawns the spatial
+  test sound. SDL3 is only initialized with timer+audio+gamepad flags.
 - All six WGSL `Params` structs must stay byte-identical to the 256-byte
   uniform layout. Offsets 64 = player_gain (0.5), 68/72 = cell_x0/cell_y0
   (u32), 76 = bin_set (u32), 144 = light_atten (per-px distance decay),
@@ -171,9 +218,12 @@ target was dropped for now (preserved in git history before this commit).
   dispatches (191 total) instead of 736 (743 total). Frame uniforms (incl.
   player_x/y for 50% absorption) must be set before the material dispatch. Full
   texture upload (albedo slot 0, occ slot 1, normal slot 9) only on world
-  dirty; dynamic changes use `GpuUpload.upload_tex_rect` (`ge_upload_tex_rect`)
-  from `Game.dirty_rects`; `ge_sweep` batches step uniform snapshots +
-  ping-pong dispatches in C identically.
+  dirty; dynamic changes use `gpu_upload_tex_rect` from `Game.dirty_rects`;
+  `passes_core.sweep` snapshots each step uniform and alternates ping-pong
+  bind slots; `Passes.clear_history` only sets `clear_needed`, and
+  `Passes.frame` uploads zero history textures before the first frame after
+  init/configure/regenerate (so `game_core.step`/`regenerate` need no GPU
+  service).
 - Light-map presets must keep square cells aligned to the 32 px tile grid:
   `128×56`, `256×112`, `512×224` (native presets; grid of 512×224
   = 8 px cells). Cell size must divide 32 so aligned wall cells stay exactly
@@ -209,9 +259,9 @@ target was dropped for now (preserved in git history before this commit).
   Gaussian blur ±3 taps (reserved1=0; 7 → 6 → 7); composite samples slot 7 bilinearly
   via binding 5. Mask textures are 1280×1280 RGBA16F slots 6/7/8, computed `(mw+7)/8 × (mh+7)/8`
   dispatch grid (5 mask dispatches). Visibility is purely multiplicative.
-  Executor bind layout has 9 entries in native `gpu_exec.c` (0/1/2 sampled,
-  3 uniform, 4 rgba16float storage, 5/6/7 sampled, 8 second rgba16float
-  storage; missing entries default 1×1/zero). No exact emitter cone mask, no
+  Fixed bind layout has 9 entries in `src/bgpu_host.blood` (0/1/2 sampled,
+  3 dynamic uniform arena, 4 rgba16float storage, 5/6/7 sampled, 8 second
+  rgba16float storage; missing entries default 1×1 sample/storage). No exact emitter cone mask, no
   memory, no outer-block neighbour rule.
   Floor albedo pattern in `raster_tile_base` is baseline; personal light
   subtle dark-gated radius 64/gain 0.28.
@@ -252,16 +302,16 @@ target was dropped for now (preserved in git history before this commit).
   passed unchanged through `vis_blur.wgsl`, and added once in `composite.wgsl`
   as `alb × beam_rgb × B × vis × DIRECT_BEAM_GAIN` (uniform 180). Keeps bulb
   flare and player-body tint; no double counting with swept radiance.
-- Native `gpu_exec.c` optionally requests `WGPUFeatureName_TimestampQuery`
-  (4-query set: compute pass start/end, draw pass start/end) and exposes
-  `ge_gpu_time_ns(ctx, [compute_ns, draw_ns])` — a non-stalling async readback
-  returning 1 when a sample is ready. `--bench` prints compute/draw p50/max;
-  `P` in the window prints the latest sample.
-- `lib/libwgpu_native.so` / `wgpu_native.dll` are gitignored drop-in binaries
-  from `Joseluk/bgpu` release `bgpu-native-v0.1.4` (MIT, built with Blood
-  0.0.25, wgpu-native v29.0.1.1 ABI, byte-identical WebGPU headers). Restore
-  from `https://github.com/Joseluk/bgpu/releases/download/bgpu-native-v0.1.4/bgpu-native-{linux,windows}-x86_64.zip`
-  and verify with `SHA256SUMS`; wgpu-native 29.0.1.1 is an equivalent fallback.
+- Native `bgpu_host.blood` requests `TIMESTAMP_QUERY` when available and
+  exposes `gpu_time_ns` (4-query set: compute start/end, draw start/end) via
+  non-stalling async readback; `--bench` prints compute/draw p50/max and
+  window `P` prints the retained latest sample.
+- Legacy only, unused by the build: `gpu_exec.c`/`gpu_exec.h`,
+  `include/webgpu/`, `lib/libwgpu_native.so` (bgpu-native v0.1.4 C ABI).
+  bgpu is vendored source under `vendor/bgpu/`; Windows no longer needs a
+  wgpu-native DLL, but still needs SDL3 + box2d link libraries (and Vulkan/
+  D3D12 are loaded by bgpu at runtime); Windows build remains unverified.
+  Local vendor patch: `Window.set_title` in `bgpu-window`.
 - Do not commit `.blood`, native `v2`, `tools/ge_test`,
   `lib/libwgpu_native.so`, or `.ppm` frames.
 - Tileset atlas layout constants are duplicated in `tools/gen_tileset.py` and

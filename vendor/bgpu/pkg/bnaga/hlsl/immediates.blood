@@ -1,0 +1,108 @@
+/// Immediates. HLSL packs constant buffers in its own way, so they are declared as plain words, and
+/// each entry point starts by building the value the shader expects.
+namespace bnaga.hlsl
+
+priv fn put_immediate(mut w: Writer, mut shared: Shared, c: Ctx, id: bnaga.GlobalId) fails { Error } {
+    let .Some(target) = c.o.immediates_target else { fail unsupported("An immediate without a binding") }
+    let ty = c.m.globals[id.ix.to_u64()].ty
+    let words = (size_of(c, c.m.types.inner(ty)) + 3) / 4
+    let name: view str = c.names.global(id)
+    let block = w.namer.call("${name}_block")
+    let raw = w.namer.call("${name}_raw")
+    fill(mut w, "cbuffer @", [block])
+    register(mut w, "b", target)
+    let registers = "${(words + 3) / 4}"
+    fill(mut w, " { uint4 @[#]; };\nstatic ", [raw, registers])
+    put_type(mut w, c, ty)?
+    fill(mut w, " @;\n", [name])
+    let _ = shared.raw_immediates.insert(id.ix, raw)
+}
+
+/// Writes the constructors that [[put_immediate_loads]] uses.
+priv fn put_immediate_constructors(mut w: Writer, c: Ctx) fails { Error } {
+    for v in c.m.globals { if v.space is .Immediate { put_constructors(mut w, c, v.ty)? } }
+}
+
+priv fn put_immediate_loads(mut w: Writer, c: Ctx) fails { Error } {
+    for i in 0..c.m.globals.len() {
+        if !(c.m.globals[i].space is .Immediate) || c.info.global_uses[i] == 0 { continue }
+        let .Some(raw) = c.shared.raw_immediates.get_view(i.to_u32()) else { fail unsupported("An immediate without a binding") }
+        fill(mut w, "    @ = ", [c.names.globals[i]])
+        put_immediate_load(mut w, c, raw, c.m.globals[i].ty, 0)?
+        put(mut w, ";\n")
+    }
+}
+
+priv fn put_immediate_load(mut w: Writer, c: Ctx, raw: str, ty: bnaga.TypeId, offset: u32) fails { Error } {
+    let kind = c.m.types.inner(ty)
+    match kind {
+        .Scalar(s) => return put_immediate_scalar(mut w, raw, s, offset)?
+        .Vector { size, scalar } => return put_immediate_vector(mut w, raw, size, scalar, offset)?
+        .Matrix { columns, rows, scalar } => {
+            put_matrix(mut w, columns, rows, scalar)?
+            put(mut w, "(")
+            for i in 0..columns.count() {
+                if i > 0 { put(mut w, ", ") }
+                put_immediate_vector(mut w, raw, rows, scalar, offset + i * column_stride(rows, scalar))?
+            }
+        }
+        .Struct { members, .. } => {
+            put_constructor(mut w, c, ty)?
+            for i in 0..members.len {
+                if i > 0 { put(mut w, ", ") }
+                let x = c.m.types.member(members, i)
+                put_immediate_load(mut w, c, raw, x.ty, offset + x.offset)?
+            }
+        }
+        _ => fail .Unimplemented("immediate data of type ${c.m.type_debug(kind)}")
+    }
+    put(mut w, ")")
+}
+
+priv fn put_immediate_vector(mut w: Writer, raw: str, size: bnaga.VectorSize, s: bnaga.Scalar, offset: u32) fails { Error } {
+    put_vector(mut w, size, s)?
+    put(mut w, "(")
+    for i in 0..size.count() {
+        if i > 0 { put(mut w, ", ") }
+        put_immediate_scalar(mut w, raw, s, offset + i * s.width.to_u32())?
+    }
+    put(mut w, ")")
+}
+
+/// Writes word number `i` of `raw`.
+priv fn put_word(mut w: Writer, raw: str, i: u32) {
+    put(mut w, raw)
+    put(mut w, "[")
+    number(mut w, i / 4)
+    put(mut w, "].")
+    put_component(mut w, i % 4)
+}
+
+priv fn put_immediate_scalar(mut w: Writer, raw: str, s: bnaga.Scalar, offset: u32) fails { Error } {
+    if !(s.kind is .Float | .Sint | .Uint) { fail .UnsupportedScalar(s) }
+    let word = offset / 4
+    match s.width {
+        4 => {
+            put(mut w, cast_text(s.kind)?)
+            put(mut w, "(")
+            put_word(mut w, raw, word)
+            put(mut w, ")")
+        }
+        2 => {
+            put(mut w, if s.kind is .Float { "asfloat16(uint16_t" } else { scalar_text(s)? })
+            put(mut w, "(")
+            put_word(mut w, raw, word)
+            put(mut w, if offset % 4 == 0 { " >> 0u)" } else { " >> 16u)" })
+            if s.kind is .Float { put(mut w, ")") }
+        }
+        8 => {
+            let float = s.kind is .Float
+            put(mut w, if float { "asdouble(" } else if s.kind is .Sint { "int64_t(uint64_t(" } else { "(uint64_t(" })
+            put_word(mut w, raw, word)
+            put(mut w, if float { ", " } else { ") | (uint64_t(" })
+            put_word(mut w, raw, word + 1)
+            put(mut w, if float { ")" } else { ") << 32u))" })
+        }
+        _ => fail .UnsupportedScalar(s)
+    }
+}

@@ -1,0 +1,137 @@
+/// The limits of an adapter, as wgpu counts them.
+namespace bgpu_hal.vulkan
+
+@inline priv fn least(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn least_of(xs: [u32; 3]) -> u32 { least(xs[0], least(xs[1], xs[2])) }
+
+/// What limits of the first kind allow one stage, where the second covers all the stages of a pipeline.
+@inline priv fn per_stage(stage: u32, set: u32) -> u32 { least(stage, set / bgpu_hal.MAX_SHADER_STAGES_PER_PIPELINE) }
+
+fn PhysicalDeviceProperties.to_wgpu_limits(p: PhysicalDeviceProperties) -> bgpu_types.Limits {
+    let l = p.properties.limits
+    let mesh = p.mesh_shader
+    let indexing = p.descriptor_indexing
+    let structures = p.acceleration_structure
+
+    let max_buffer_size: u64 = if present(p.maintenance_4.s_type) { p.maintenance_4.max_buffer_size } else { u64.MAX }
+    if present(p.maintenance_3.s_type) { max_buffer_size = std.num.min(max_buffer_size, p.maintenance_3.max_memory_allocation_size) }
+    // No very large buffers on Mesa and most Android devices, and nowhere more than a double can count, for JavaScript.
+    let is_linux_but_not_nvidia = std.os.target() is std.os.Os.Linux && p.properties.vendor_id != bgpu_hal.VENDOR_NVIDIA
+    max_buffer_size = std.num.min(max_buffer_size, if is_linux_but_not_nvidia { 0x7FFF_FFFFu64 } else { 1u64 << 52 })
+
+    let max_binding_array_elements = least(
+        least(indexing.max_descriptor_set_update_after_bind_sampled_images, least(indexing.max_descriptor_set_update_after_bind_storage_images, indexing.max_descriptor_set_update_after_bind_storage_buffers)),
+        least(indexing.max_per_stage_descriptor_update_after_bind_sampled_images, least(indexing.max_per_stage_descriptor_update_after_bind_storage_images, indexing.max_per_stage_descriptor_update_after_bind_storage_buffers)),
+    )
+    let max_sampler_array_elements = least(indexing.max_descriptor_set_update_after_bind_samplers, indexing.max_per_stage_descriptor_update_after_bind_samplers)
+
+    let storage_textures = per_stage(l.max_per_stage_descriptor_storage_images, l.max_descriptor_set_storage_images)
+    let storage_buffers = per_stage(l.max_per_stage_descriptor_storage_buffers, l.max_descriptor_set_storage_buffers)
+    let color_attachments = least(l.max_color_attachments, l.max_fragment_output_attachments)
+    // These do not report `maxFragmentCombinedOutputResources` correctly: https://github.com/gpuweb/gpuweb/issues/4018 and
+    // https://github.com/gpuweb/gpuweb/issues/3631#issuecomment-1498747606
+    let vendor = p.properties.vendor_id
+    let misreports = vendor == bgpu_hal.VENDOR_INTEL || vendor == bgpu_hal.VENDOR_NVIDIA || vendor == bgpu_hal.VENDOR_AMD || vendor == bgpu_hal.VENDOR_IMGTEC
+        || p.is_driver(bgpu_vk.DriverId.MESA_AGXV)
+    if !misreports {
+        let outputs: [u32; 3] = [storage_textures, storage_buffers, color_attachments]
+        bgpu_hal.cap_limits_to_be_under_the_sum_limit(mut outputs, l.max_fragment_combined_output_resources)
+        storage_textures = outputs[0]
+        storage_buffers = outputs[1]
+        color_attachments = outputs[2]
+    }
+
+    let sampled_textures = per_stage(l.max_per_stage_descriptor_sampled_images, l.max_descriptor_set_sampled_images)
+    let uniform_buffers = per_stage(l.max_per_stage_descriptor_uniform_buffers, l.max_descriptor_set_uniform_buffers)
+    let resources: [u32; 5] = [sampled_textures, uniform_buffers, storage_textures, storage_buffers, color_attachments]
+    bgpu_hal.cap_limits_to_be_under_the_sum_limit(mut resources, l.max_per_stage_resources)
+    color_attachments = resources[4]
+
+    let per_set: u32 = if present(p.maintenance_3.s_type) { p.maintenance_3.max_per_set_descriptors } else { 256 }
+    let descriptors: [u32; 6] = [
+        resources[0], resources[1], resources[2], resources[3],
+        per_stage(l.max_per_stage_descriptor_samplers, l.max_descriptor_set_samplers),
+        per_stage(structures.max_per_stage_descriptor_acceleration_structures, structures.max_descriptor_set_acceleration_structures),
+    ]
+    bgpu_hal.cap_limits_to_be_under_the_sum_limit(mut descriptors, per_set / bgpu_hal.MAX_SHADER_STAGES_PER_PIPELINE)
+
+    bgpu_hal.adjust_raw_limits(bgpu_types.Limits {
+        max_texture_dimension_1d: l.max_image_dimension1_d,
+        max_texture_dimension_2d: least(least(l.max_image_dimension2_d, l.max_image_dimension_cube), least(l.max_framebuffer_width, l.max_framebuffer_height)),
+        max_texture_dimension_3d: l.max_image_dimension3_d,
+        max_texture_array_layers: l.max_image_array_layers,
+        max_bind_groups: l.max_bound_descriptor_sets,
+        max_bind_groups_plus_vertex_buffers: u32.MAX,
+        max_bindings_per_bind_group: std.num.max(per_set, 1000),
+        max_dynamic_uniform_buffers_per_pipeline_layout: l.max_descriptor_set_uniform_buffers_dynamic,
+        max_dynamic_storage_buffers_per_pipeline_layout: l.max_descriptor_set_storage_buffers_dynamic,
+        max_sampled_textures_per_shader_stage: descriptors[0],
+        max_uniform_buffers_per_shader_stage: descriptors[1],
+        max_storage_textures_per_shader_stage: descriptors[2],
+        max_storage_buffers_per_shader_stage: descriptors[3],
+        max_samplers_per_shader_stage: descriptors[4],
+        max_acceleration_structures_per_shader_stage: descriptors[5],
+        max_storage_buffers_in_vertex_stage: 0,
+        max_storage_buffers_in_fragment_stage: 0,
+        max_storage_textures_in_vertex_stage: 0,
+        max_storage_textures_in_fragment_stage: 0,
+        max_binding_array_elements_per_shader_stage: max_binding_array_elements,
+        max_binding_array_sampler_elements_per_shader_stage: max_sampler_array_elements,
+        max_binding_array_acceleration_structure_elements_per_shader_stage: if present(indexing.s_type) { descriptors[5] } else { 0 },
+        max_vertex_buffers: l.max_vertex_input_bindings,
+        max_buffer_size,
+        max_uniform_buffer_binding_size: least(l.max_uniform_buffer_range, bgpu_hal.MAX_I32_BINDING_SIZE).to_u64(),
+        max_storage_buffer_binding_size: least(l.max_storage_buffer_range, bgpu_hal.MAX_I32_BINDING_SIZE).to_u64(),
+        min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment.to_u32(),
+        min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment.to_u32(),
+        max_vertex_attributes: l.max_vertex_input_attributes,
+        max_vertex_buffer_array_stride: l.max_vertex_input_binding_stride,
+        // The position takes one of the locations.
+        max_inter_stage_shader_variables: least(l.max_vertex_output_components, l.max_fragment_input_components) / 4 - 1,
+        max_color_attachments: color_attachments,
+        max_color_attachment_bytes_per_sample: color_attachments * bgpu_types.TextureFormat.MAX_TARGET_PIXEL_BYTE_COST,
+        max_compute_workgroup_storage_size: l.max_compute_shared_memory_size,
+        max_compute_invocations_per_workgroup: l.max_compute_work_group_invocations,
+        max_compute_workgroup_size_x: l.max_compute_work_group_size[0],
+        max_compute_workgroup_size_y: l.max_compute_work_group_size[1],
+        max_compute_workgroup_size_z: l.max_compute_work_group_size[2],
+        max_compute_workgroups_per_dimension: least_of(l.max_compute_work_group_count),
+        max_immediate_size: l.max_push_constants_size,
+        max_non_sampler_bindings: u32.MAX,
+        max_task_workgroup_total_count: mesh.max_task_work_group_total_count,
+        max_task_workgroups_per_dimension: least_of(mesh.max_task_work_group_count),
+        max_mesh_workgroup_total_count: mesh.max_mesh_work_group_total_count,
+        max_mesh_workgroups_per_dimension: least_of(mesh.max_mesh_work_group_count),
+        max_task_invocations_per_workgroup: mesh.max_task_work_group_invocations,
+        max_task_invocations_per_dimension: least_of(mesh.max_task_work_group_size),
+        max_mesh_invocations_per_workgroup: mesh.max_mesh_work_group_invocations,
+        max_mesh_invocations_per_dimension: least_of(mesh.max_mesh_work_group_size),
+        max_task_payload_size: mesh.max_task_payload_size,
+        max_mesh_output_vertices: mesh.max_mesh_output_vertices,
+        max_mesh_output_primitives: mesh.max_mesh_output_primitives,
+        max_mesh_output_layers: mesh.max_mesh_output_layers,
+        max_mesh_multiview_view_count: mesh.max_mesh_multiview_view_count,
+        max_blas_primitive_count: structures.max_primitive_count.to_u32(),
+        max_blas_geometry_count: structures.max_geometry_count.to_u32(),
+        max_tlas_instance_count: structures.max_instance_count.to_u32(),
+        max_buffers_and_acceleration_structures_per_shader_stage: u32.MAX,
+        max_multiview_view_count: least(p.multiview.max_multiview_view_count, 32),
+        max_ray_dispatch_count: p.ray_tracing_pipeline.max_ray_dispatch_invocation_count,
+        max_ray_recursion_depth: p.ray_tracing_pipeline.max_ray_recursion_depth,
+    })
+}
+
+fn PhysicalDeviceProperties.to_hal_alignments(p: PhysicalDeviceProperties, using_robustness2: bool) -> bgpu_hal.Alignments {
+    let l = p.properties.limits
+    bgpu_hal.Alignments {
+        buffer_copy_offset: l.optimal_buffer_copy_offset_alignment,
+        buffer_copy_pitch: l.optimal_buffer_copy_row_pitch_alignment,
+        // Without `robustBufferAccess2`, naga's own checks keep to the exact size.
+        uniform_bounds_check_alignment: if using_robustness2 { p.robustness2.robust_uniform_buffer_access_size_alignment } else { 1 },
+        raw_tlas_instance_size: 64,
+        ray_tracing_scratch_buffer_alignment: p.acceleration_structure.min_acceleration_structure_scratch_offset_alignment,
+        ray_tracing_pipeline_group_data_size: p.ray_tracing_pipeline.shader_group_handle_size,
+        ray_tracing_pipeline_group_data_alignment: p.ray_tracing_pipeline.shader_group_handle_alignment,
+        ray_tracing_pipeline_data_offset_alignment: p.ray_tracing_pipeline.shader_group_base_alignment,
+    }
+}

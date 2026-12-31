@@ -1,0 +1,287 @@
+/// Math functions.
+namespace bnaga.spv
+
+/// The GLSL.std.450 instruction that does `f` on its own, by the kind of its first argument.
+priv fn gl_op(f: bnaga.MathFunction, kind: bnaga.ScalarKind) -> Option<u32> {
+    let float = kind is .Float
+    let signed = kind is .Sint
+    .Some(match f {
+        .Abs => if float { GL_F_ABS } else if signed { GL_S_ABS } else { return .None }
+        .Min => if float { GL_F_MIN } else if signed { GL_S_MIN } else { GL_U_MIN }
+        .Max => if float { GL_F_MAX } else if signed { GL_S_MAX } else { GL_U_MAX }
+        .Clamp => if float { GL_F_CLAMP } else { return .None }
+        .Sin => GL_SIN
+        .Sinh => GL_SINH
+        .Asin => GL_ASIN
+        .Cos => GL_COS
+        .Cosh => GL_COSH
+        .Acos => GL_ACOS
+        .Tan => GL_TAN
+        .Tanh => GL_TANH
+        .Atan => GL_ATAN
+        .Atan2 => GL_ATAN2
+        .Asinh => GL_ASINH
+        .Acosh => GL_ACOSH
+        .Atanh => GL_ATANH
+        .Radians => GL_RADIANS
+        .Degrees => GL_DEGREES
+        .Ceil => GL_CEIL
+        .Round => GL_ROUND_EVEN
+        .Floor => GL_FLOOR
+        .Fract => GL_FRACT
+        .Trunc => GL_TRUNC
+        .Modf => GL_MODF_STRUCT
+        .Frexp => GL_FREXP_STRUCT
+        .Ldexp => GL_LDEXP
+        .Cross => GL_CROSS
+        .Distance => GL_DISTANCE
+        .Length => GL_LENGTH
+        .Normalize => GL_NORMALIZE
+        .FaceForward => GL_FACE_FORWARD
+        .Reflect => GL_REFLECT
+        .Refract => GL_REFRACT
+        .Exp => GL_EXP
+        .Exp2 => GL_EXP2
+        .Log => GL_LOG
+        .Log2 => GL_LOG2
+        .Pow => GL_POW
+        .Sign => if float { GL_F_SIGN } else { GL_S_SIGN }
+        .Fma => GL_FMA
+        .Mix => GL_F_MIX
+        .Step => GL_STEP
+        .SmoothStep => GL_SMOOTH_STEP
+        .Sqrt => GL_SQRT
+        .InverseSqrt => GL_INVERSE_SQRT
+        .Inverse => GL_MATRIX_INVERSE
+        .Determinant => GL_DETERMINANT
+        .FirstTrailingBit => GL_FIND_I_LSB
+        .FirstLeadingBit => if signed { GL_FIND_S_MSB } else { GL_FIND_U_MSB }
+        .Pack4x8unorm => GL_PACK_UNORM4X8
+        .Pack4x8snorm => GL_PACK_SNORM4X8
+        .Pack2x16float => GL_PACK_HALF2X16
+        .Pack2x16unorm => GL_PACK_UNORM2X16
+        .Pack2x16snorm => GL_PACK_SNORM2X16
+        .Unpack4x8unorm => GL_UNPACK_UNORM4X8
+        .Unpack4x8snorm => GL_UNPACK_SNORM4X8
+        .Unpack2x16float => GL_UNPACK_HALF2X16
+        .Unpack2x16unorm => GL_UNPACK_UNORM2X16
+        .Unpack2x16snorm => GL_UNPACK_SNORM2X16
+        _ => return .None
+    })
+}
+
+/// Whether all of `wanted` are available, in which case they are used.
+priv fn have_all(mut w: Writer, wanted: [u32]) -> bool {
+    if w.o.capabilities is .Some(all) {
+        for c in wanted { if !all.contains(c) { return false } }
+    }
+    for c in wanted { use_capability(mut w, c) }
+    true
+}
+
+priv fn write_gl(mut w: Writer, mut b: Block, op: u32, ty: u32, id: u32, arguments: [u32]) { put2(mut b.body, OP_EXT_INST, [ty, id, w.gl, op], arguments) }
+
+priv fn write_math(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut b: Block, ty: u32, x: bnaga.Expr) -> u32 fails { Error } {
+    let .Math { fun, arg, arg1, arg2, arg3 } = x else { return 0 }
+    let v: Vec<u32> = [value_id(w, arg)]
+    for a in [arg1, arg2, arg3] { if a is .Some(e) { v.push(value_id(w, e)) } }
+    let t = inner_of(m, i, arg)
+    let s = t.scalar() ?? bnaga.F32
+    let n = numeric_of(t) ?? Numeric.Scalar(s)
+    let id = new_id(mut w)
+    if fun is .Mix && arg2 is .Some(e) && t is .Vector { size, .. } && inner_of(m, i, e) is .Scalar(k) {
+        // The weight has to be a vector too.
+        let all_ty = vector_type(mut w, size, k)
+        let all = new_id(mut w)
+        let parts: [u32; 4] = [v[2], v[2], v[2], v[2]]
+        put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [all_ty, all], parts[0..size.count().to_u64()])
+        v[2] = all
+    }
+    if gl_op(fun, s.kind) is .Some(op) {
+        write_gl(mut w, mut b, op, ty, id, v)
+        return id
+    }
+    match fun {
+        .Abs => put(mut b.body, OP_COPY_OBJECT, [ty, id, v[0]])
+        .Clamp => {
+            // Unlike the one instruction for this, two are defined when the limits are swapped.
+            let signed = s.kind is .Sint
+            let most = new_id(mut w)
+            write_gl(mut w, mut b, if signed { GL_S_MAX } else { GL_U_MAX }, ty, most, [v[0], v[1]])
+            write_gl(mut w, mut b, if signed { GL_S_MIN } else { GL_U_MIN }, ty, id, [most, v[2]])
+        }
+        .Saturate => {
+            let zero = small_constant(mut w, 0, s)
+            let one = small_constant(mut w, 1, s)
+            zero = splat_constant(mut w, n, zero)
+            one = splat_constant(mut w, n, one)
+            write_gl(mut w, mut b, GL_F_CLAMP, ty, id, [v[0], zero, one])
+        }
+        .Dot => {
+            if s.kind is .Float { put(mut b.body, OP_DOT, [ty, id, v[0], v[1]]) } else if t is .Vector { size, .. } {
+                write_dot(mut w, mut b, id, ty, v[0], v[1], size.count(), 0, [0, 0, 0, 0], 0)
+            }
+        }
+        .Dot4I8Packed | .Dot4U8Packed => {
+            let signed = fun is .Dot4I8Packed
+            if have_all(mut w, [CAP_DOT_PRODUCT, CAP_DOT_PRODUCT_INPUT_4X8_BIT_PACKED]) {
+                if w.o.minor < 6 { use_extension(mut w, "SPV_KHR_integer_dot_product") }
+                put(mut b.body, if signed { OP_S_DOT } else { OP_U_DOT }, [ty, id, v[0], v[1], 0])
+                return id
+            }
+            if signed {
+                for k in 0..2u64 {
+                    let cast = new_id(mut w)
+                    put(mut b.body, OP_BITCAST, [ty, cast, v[k]])
+                    v[k] = cast
+                }
+            }
+            let eight = index_constant(mut w, 8)
+            let shifts: [u32; 4] = [index_constant(mut w, 0), index_constant(mut w, 8), index_constant(mut w, 16), index_constant(mut w, 24)]
+            write_dot(mut w, mut b, id, ty, v[0], v[1], 4, if signed { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT }, shifts, eight)
+        }
+        .Outer => put(mut b.body, OP_OUTER_PRODUCT, [ty, id, v[0], v[1]])
+        .Transpose => put(mut b.body, OP_TRANSPOSE, [ty, id, v[0]])
+        .QuantizeToF16 => put(mut b.body, OP_QUANTIZE_TO_F16, [ty, id, v[0]])
+        .ReverseBits => put(mut b.body, OP_BIT_REVERSE, [ty, id, v[0]])
+        .CountOneBits => put(mut b.body, OP_BIT_COUNT, [ty, id, v[0]])
+        .CountTrailingZeros => {
+            // The lowest bit of zero is -1, which is the most as an unsigned number.
+            let bits = small_constant(mut w, s.width * 8, s)
+            bits = splat_constant(mut w, n, bits)
+            let lowest = new_id(mut w)
+            write_gl(mut w, mut b, GL_FIND_I_LSB, ty, lowest, [v[0]])
+            write_gl(mut w, mut b, GL_U_MIN, ty, id, [bits, lowest])
+        }
+        .CountLeadingZeros => {
+            let last = small_constant(mut w, s.width * 8 - 1, s)
+            let from = numeric_type(mut w, n)
+            last = splat_constant(mut w, n, last)
+            let highest = new_id(mut w)
+            write_gl(mut w, mut b, GL_FIND_U_MSB, from, highest, [v[0]])
+            put(mut b.body, OP_I_SUB, [ty, id, last, highest])
+        }
+        .ExtractBits | .InsertBits => {
+            let insert = fun is .InsertBits
+            let first: u64 = if insert { 2 } else { 1 }
+            let width = index_constant(mut w, s.width.to_u32() * 8)
+            let u = u32_type(mut w)
+            // Both instructions are undefined past the end of the number.
+            let offset = new_id(mut w)
+            write_gl(mut w, mut b, GL_U_MIN, u, offset, [v[first], width])
+            let most = new_id(mut w)
+            put(mut b.body, OP_I_SUB, [u, most, width, offset])
+            let count = new_id(mut w)
+            write_gl(mut w, mut b, GL_U_MIN, u, count, [v[first + 1], most])
+            if insert { put(mut b.body, OP_BIT_FIELD_INSERT, [ty, id, v[0], v[1], offset, count]) } else {
+                put(mut b.body, if s.kind is .Sint { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT }, [ty, id, v[0], offset, count])
+            }
+        }
+        .Pack4xI8 => write_pack(mut w, mut b, ty, id, v[0], true, false)
+        .Pack4xU8 => write_pack(mut w, mut b, ty, id, v[0], false, false)
+        .Pack4xI8Clamp => write_pack(mut w, mut b, ty, id, v[0], true, true)
+        .Pack4xU8Clamp => write_pack(mut w, mut b, ty, id, v[0], false, true)
+        .Unpack4xI8 => write_unpack(mut w, mut b, ty, id, v[0], true)
+        .Unpack4xU8 => write_unpack(mut w, mut b, ty, id, v[0], false)
+        _ => fail bad_module("unexpected math function")
+    }
+    id
+}
+
+/// A dot product of integers. Components come out with `extract`, at `shifts` and `eight` bits long,
+/// or are those of a vector if that is 0.
+priv fn write_dot(mut w: Writer, mut b: Block, id: u32, ty: u32, x: u32, y: u32, n: u32, extract: u32, shifts: [u32; 4], eight: u32) {
+    let sum = null_constant(mut w, ty)
+    for k in 0..n {
+        let parts: [u32; 2] = [0, 0]
+        for (at, from) in [(0u64, x), (1u64, y)] {
+            parts[at] = new_id(mut w)
+            if extract == 0 { put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, parts[at], from, k]) } else {
+                put(mut b.body, extract, [ty, parts[at], from, shifts[k.to_u64()], eight])
+            }
+        }
+        let product = new_id(mut w)
+        put(mut b.body, OP_I_MUL, [ty, product, parts[0], parts[1]])
+        let next = if k + 1 == n { id } else { new_id(mut w) }
+        put(mut b.body, OP_I_ADD, [ty, next, sum, product])
+        sum = next
+    }
+}
+
+/// The limits of an 8-bit integer.
+priv fn byte_limits(signed: bool) -> (bnaga.Literal, bnaga.Literal) {
+    if signed { (bnaga.Literal.I32(-128), bnaga.Literal.I32(127)) } else { (bnaga.Literal.U32(0), bnaga.Literal.U32(255)) }
+}
+
+/// Packs four integers into the bytes of a `u32`.
+priv fn write_pack(mut w: Writer, mut b: Block, ty: u32, id: u32, v: u32, signed: bool, clamp: bool) {
+    let s = if signed { bnaga.I32 } else { bnaga.U32 }
+    let clamp_op = if signed { GL_S_CLAMP } else { GL_U_CLAMP }
+    let (least, most) = byte_limits(signed)
+    if have_all(mut w, [CAP_INT8]) {
+        let wide: Numeric = .Vector { size: .Quad, scalar: s }
+        let wide_ty = numeric_type(mut w, wide)
+        let bytes = vector_type(mut w, .Quad, bnaga.Scalar { kind: .Uint, width: 1 })
+        let from = v
+        if clamp {
+            let low = scalar_constant(mut w, least)
+            low = splat_constant(mut w, wide, low)
+            let high = scalar_constant(mut w, most)
+            high = splat_constant(mut w, wide, high)
+            from = new_id(mut w)
+            write_gl(mut w, mut b, clamp_op, wide_ty, from, [v, low, high])
+        }
+        let packed = new_id(mut w)
+        put(mut b.body, OP_U_CONVERT, [bytes, packed, from])
+        return put(mut b.body, OP_BITCAST, [ty, id, packed])
+    }
+    let u = u32_type(mut w)
+    let int = scalar_type(mut w, s)
+    let sum = index_constant(mut w, 0)
+    let eight = index_constant(mut w, 8)
+    for k in 0..4u32 {
+        let offset = index_constant(mut w, k * 8)
+        let one = new_id(mut w)
+        put(mut b.body, OP_COMPOSITE_EXTRACT, [int, one, v, k])
+        if signed {
+            let cast = new_id(mut w)
+            put(mut b.body, OP_BITCAST, [u, cast, one])
+            one = cast
+        }
+        if clamp {
+            let low = scalar_constant(mut w, least)
+            let high = scalar_constant(mut w, most)
+            let clamped = new_id(mut w)
+            write_gl(mut w, mut b, clamp_op, ty, clamped, [one, low, high])
+            one = clamped
+        }
+        let next = if k == 3 { id } else { new_id(mut w) }
+        put(mut b.body, OP_BIT_FIELD_INSERT, [ty, next, sum, one, offset, eight])
+        sum = next
+    }
+}
+
+/// The four bytes of a `u32` as integers.
+priv fn write_unpack(mut w: Writer, mut b: Block, ty: u32, id: u32, v: u32, signed: bool) {
+    let kind: bnaga.ScalarKind = if signed { .Sint } else { .Uint }
+    if have_all(mut w, [CAP_INT8]) {
+        let bytes = vector_type(mut w, .Quad, bnaga.Scalar { kind, width: 1 })
+        let packed = new_id(mut w)
+        put(mut b.body, OP_BITCAST, [bytes, packed, v])
+        return put(mut b.body, if signed { OP_S_CONVERT } else { OP_U_CONVERT }, [ty, id, packed])
+    }
+    let sint = scalar_type(mut w, bnaga.I32)
+    let eight = index_constant(mut w, 8)
+    let int = scalar_type(mut w, bnaga.Scalar { kind, width: 4 })
+    let from = v
+    if signed {
+        from = new_id(mut w)
+        put(mut b.body, OP_BITCAST, [sint, from, v])
+    }
+    let parts: [u32; 4] = [new_id(mut w), new_id(mut w), new_id(mut w), new_id(mut w)]
+    for k in 0..4u32 {
+        let offset = index_constant(mut w, k * 8)
+        put(mut b.body, if signed { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT }, [int, parts[k.to_u64()], from, offset, eight])
+    }
+    put2(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id], parts)
+}

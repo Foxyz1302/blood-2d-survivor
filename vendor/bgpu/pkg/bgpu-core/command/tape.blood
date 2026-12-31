@@ -1,0 +1,186 @@
+/// What encoders and passes write down: commands in a few bytes, with what does not fit in lists beside them.
+///
+/// Recording takes no lock, so nothing is known yet of the resources that a command names. `finish` looks at all of it.
+/// A resource may be dropped meanwhile. So that `finish` can tell what was dropped before it was named, which is a
+/// mistake, from what was dropped after, a tape says `Clock` whenever the clock of the device has moved: see [[Clock]].
+namespace bgpu_core
+
+/// An id of this device, or, if `epoch` is 0, the place of any other id in [[Tape.others]].
+@derive(Copy, Eq) struct Name { index: u32, epoch: u32 }
+
+/// Some of the things in a list.
+@derive(Copy) struct Span { first: u32 = 0, count: u32 = 0 }
+
+fn Span.end(s: Span) -> u32 { s.first + s.count }
+
+@derive(Copy) struct NamedBufferState { buffer: Name, state: u16 }
+/// `texture` is a view in a pass.
+@derive(Copy) struct NamedTextureState { texture: Name, selector: Option<bgpu_types.TextureSelector>, state: u32 }
+
+/// What commands need beside themselves, in the order they were recorded.
+@derive(std.Default) struct Tape {
+    others: Vec<Ref> = []
+    /// The labels of debug groups and markers, one after another.
+    text: str = ""
+    buffer_states: Vec<NamedBufferState> = []
+    texture_states: Vec<NamedTextureState> = []
+}
+
+@inline(always)
+fn Tape.name(mut t: Tape, at: Ref, device: u32) -> Name {
+    if at.device == device && at.epoch != 0 { return Name { index: at.index, epoch: at.epoch } }
+    t.others.push(at)
+    Name { index: (t.others.len() - 1).to_u32(), epoch: 0 }
+}
+
+@inline
+fn Tape.ref_of(t: Tape, n: Name, device: u32) -> Ref {
+    if n.epoch == 0 { t.others[n.index.to_u64()] } else { Ref { index: n.index, epoch: n.epoch, device } }
+}
+
+/// Keeps a label, and answers its length.
+fn Tape.add_text(mut t: Tape, label: str) -> u32 {
+    t.text.push(label)
+    label.len().to_u32()
+}
+
+/// The label of that length at `from_`.
+fn Tape.label(t: Tape, from_: u64, n: u32) -> str { t.text[from_..from_ + n.to_u64()].clone() }
+
+fn Tape.clear(mut t: Tape) {
+    t.others.clear()
+    t.text = ""
+    t.buffer_states.clear()
+    t.texture_states.clear()
+}
+
+@derive(Copy, Eq) struct TexturePlace { texture: Name, mip: u32, origin: bgpu_types.Origin3d, aspect: bgpu_types.TextureAspect }
+
+/// The parts that a kind of copy does not have are left out.
+@derive(Copy) struct TextureCopyCommand {
+    buffer: Name = Name { index: 0, epoch: 0 }
+    layout: bgpu_types.TexelCopyBufferLayout = bgpu_types.TexelCopyBufferLayout {}
+    src: Option<TexturePlace> = .None
+    dst: Option<TexturePlace> = .None
+    size: bgpu_types.Extent3d
+}
+
+@derive(Copy) enum Command {
+    /// From here on the time is this.
+    Clock(u64),
+    CopyBuffers { src: Name, dst: Name, src_offset: u64, dst_offset: u64, size: Option<u64> },
+    /// These are places in [[EncoderTape.copies]].
+    CopyBufferToTexture(u32),
+    CopyTextureToBuffer(u32),
+    CopyTextures(u32),
+    ClearBuffer { buffer: Name, offset: u64, size: Option<u64> },
+    /// A place in [[EncoderTape.clears]].
+    ClearTexture(u32),
+    WriteTimestamp { set: Name, index: u32 },
+    ResolveQueries { set: Name, first: u32, count: u32, buffer: Name, offset: u64 },
+    /// The length of the label.
+    PushGroup(u32),
+    PopGroup,
+    Marker(u32),
+    /// Of [[Tape.buffer_states]] and [[Tape.texture_states]].
+    Transition { buffers: Span, textures: Span },
+    /// A place in [[EncoderTape.compute_passes]].
+    Compute(u32),
+    /// A place in [[EncoderTape.render_passes]].
+    Render(u32),
+    /// A place in [[EncoderTape.ray_passes]].
+    Rays(u32),
+    /// A place in [[BuildTape.builds]].
+    Build(u32),
+}
+
+@derive(std.Default) struct EncoderTape {
+    commands: Vec<Command> = []
+    more: Tape = Tape {}
+    copies: Vec<TextureCopyCommand> = []
+    clears: Vec<(Name, bgpu_types.ImageSubresourceRange)> = []
+    compute_passes: Vec<ComputeRun> = []
+    /// Tapes of passes of earlier encoders, for their memory.
+    spare_compute: Vec<ComputeTape> = []
+    render_passes: Vec<RenderRun> = []
+    /// Those of passes that are gone, for the next.
+    spare_render: Vec<RenderTape> = []
+    ray_passes: Vec<RayRun> = []
+    spare_rays: Vec<RayTape> = []
+    rays: BuildTape = BuildTape {}
+}
+
+fn EncoderTape.clear(mut t: EncoderTape) {
+    t.commands.clear()
+    t.more.clear()
+    t.copies.clear()
+    t.clears.clear()
+    let runs = std.mem.take(mut t.compute_passes)
+    for r in move runs {
+        let ComputeRun { tape, .. } = move r
+        tape.clear()
+        t.spare_compute.push(move tape)
+    }
+    let drawn = std.mem.take(mut t.render_passes)
+    for p in move drawn {
+        let RenderRun { tape, .. } = move p
+        tape.clear()
+        t.spare_render.push(move tape)
+    }
+    let traced = std.mem.take(mut t.ray_passes)
+    for p in move traced {
+        let RayRun { tape, .. } = move p
+        tape.clear()
+        t.spare_rays.push(move tape)
+    }
+    t.rays.clear()
+}
+
+@derive(Copy) enum ComputeCommand {
+    Clock(u64),
+    SetPipeline(Name),
+    /// `offsets` is how many of [[ComputeTape.offsets]] are its.
+    SetGroup { index: u32, offsets: u32, group: Name },
+    ClearGroup { index: u32, offsets: u32 },
+    /// `words` is how many of [[ComputeTape.words]] are its.
+    SetImmediates { offset: u32, words: u32 },
+    Dispatch { x: u32, y: u32, z: u32 },
+    DispatchIndirect { buffer: Name, offset: u64 },
+    PushGroup(u32),
+    PopGroup,
+    Marker(u32),
+    WriteTimestamp { set: Name, index: u32 },
+    BeginStatistics { set: Name, index: u32 },
+    EndStatistics,
+    /// The textures are views.
+    Transition { buffers: Span, textures: Span },
+}
+
+/// The commands of a compute pass.
+@derive(std.Default) struct ComputeTape {
+    commands: Vec<ComputeCommand> = []
+    more: Tape = Tape {}
+    offsets: Vec<u32> = []
+    words: Vec<u32> = []
+}
+
+fn ComputeTape.clear(mut t: ComputeTape) {
+    t.commands.clear()
+    t.more.clear()
+    t.offsets.clear()
+    t.words.clear()
+}
+
+/// Queries that get the time when a pass begins and ends.
+@derive(Copy) struct NamedTimestamps { set: Name, begin: Option<u32>, end: Option<u32> }
+
+/// A compute pass that has ended.
+struct ComputeRun {
+    label: str
+    tape: ComputeTape
+    /// The time when it began.
+    clock: u64
+    timestamps: Option<NamedTimestamps>
+    /// What was wrong with a command that is not on the tape. It and those after it do not count.
+    error: Option<ComputePassError>
+}

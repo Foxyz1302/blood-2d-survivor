@@ -1,0 +1,289 @@
+/// The images of a surface, that take turns to be shown.
+namespace bgpu_hal.vulkan
+
+linear struct Swapchain {
+    c: Context
+    refs: Refs
+    functor: bgpu_vk.KhrSwapchainDevice
+    raw: bgpu_vk.SwapchainKHR
+    images: Vec<bgpu_vk.Image>
+    /// Signaled when the image that was acquired is ready. Only used on Windows and with vertical synchronization: there
+    /// the driver may use DXGI below, and frames pace badly without it. See https://github.com/gfx-rs/wgpu/issues/8310,
+    /// https://github.com/gfx-rs/wgpu/issues/8354 and https://github.com/gfx-rs/wgpu/issues/9559
+    fence: Option<bgpu_vk.Fence>
+    /// An image that was acquired, but the wait for its fence took too long. The next call goes on with it.
+    pending: Option<(u32, bool)> = .None
+    format: bgpu_types.TextureFormat
+    width: u32
+    height: u32
+    /// Which acquire semaphore is next.
+    next_acquire: u32 = 0
+    /// Where its semaphores are in the table that the queue also sees.
+    sync: u32
+    /// `VK_GOOGLE_display_timing` is enabled.
+    has_display_timing: bool
+    /// When to show the next image, for that extension.
+    next_time: Option<bgpu_vk.PresentTimeGOOGLE> = .None
+    /// Structs for the next time an image is presented, or null.
+    next_chain: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+}
+
+/// A semaphore that says an acquired image is ready to draw on. The first submission that does waits for it.
+@derive(Copy) struct AcquireSemaphore {
+    raw: bgpu_vk.Semaphore
+    must_wait: bool = true
+    /// The last submission that drew on the image. The semaphore is free again when it is done.
+    last_value: u64 = 0
+}
+
+/// Semaphores that say an image is drawn. Presenting waits for those of all the submissions that drew on it, which is the
+/// first `used` of them.
+struct PresentSemaphores { all: Vec<bgpu_vk.Semaphore> = [], used: u64 = 0 }
+
+/// The semaphores of a swapchain. Nobody knows which image comes next, so those to acquire with take turns instead, and
+/// `acquired_with` has the one each image came with.
+/// One that presents through DXGI has `interop` instead.
+struct SurfaceSync { acquire: Vec<AcquireSemaphore> = [], present: Vec<PresentSemaphores> = [], acquired_with: Vec<u32> = [], interop: Option<InteropSync> = .None }
+
+/// Takes the semaphores of a swapchain out of the table to work on them. There are none if it is gone. They must be put
+/// back before the lock is given up.
+fn Sync.take_surface(mut s: Sync, entry: u32) -> SurfaceSync {
+    let nothing: Option<SurfaceSync> = .None
+    std.mem.replace(mut s.surfaces.items[entry.to_u64() - 1], move nothing) ?? SurfaceSync {}
+}
+
+fn Sync.put_surface(mut s: Sync, entry: u32, move x: SurfaceSync) { s.surfaces.items[entry.to_u64() - 1] = .Some(move x) }
+
+/// What a submission that draws on `textures` waits for, and signals for them to be presented.
+fn Context.use_surface_textures(c: Context, r: Refs, textures: [bgpu_hal.SurfaceTexture], value: u64, mut wait: SemaphoreList, mut signal: SemaphoreList) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    for i in 0..textures.len() {
+        let t = textures[i]
+        std.sync.Shared.with_mutex(r.sync, |mut s: Sync| {
+            let x = s.take_surface(t.sync)
+            let done = try x.use_image(c, t.index.to_u64(), value, mut wait, mut signal)
+            s.put_surface(t.sync, move x)
+            (move done)?
+        })
+    }
+}
+
+priv fn SurfaceSync.use_image(mut s: SurfaceSync, c: Context, image: u64, value: u64, mut wait: SemaphoreList, mut signal: SemaphoreList) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if s.interop is .Some(i) {
+        let changed = i.clone()
+        changed.use_image(image, mut wait, mut signal)
+        s.interop = .Some(move changed)
+        return
+    }
+    if image >= s.present.len() { return }
+    let a = s.acquired_with[image].to_u64()
+    s.acquire[a].last_value = value
+    // A semaphore can be waited for once, and submissions run in order, so only the first one waits.
+    if s.acquire[a].must_wait {
+        s.acquire[a].must_wait = false
+        wait.push(s.acquire[a].raw, .None, bgpu_vk.PipelineStageFlags.TOP_OF_PIPE)
+    }
+    let k = s.present[image].used
+    if k == s.present[image].all.len() { s.present[image].all.push(c.new_binary_semaphore("SwapchainImageSemaphore: Image $image present semaphore $k")?) }
+    s.present[image].used += 1
+    signal.push(s.present[image].all[k], .None, bgpu_vk.PipelineStageFlags.TOP_OF_PIPE)
+}
+
+/// Makes the semaphores of an image ready for its next turn, and gives those that presenting it waits for.
+priv fn SurfaceSync.finish_image(mut s: SurfaceSync, image: u64) -> Vec<bgpu_vk.Semaphore> {
+    let out: Vec<bgpu_vk.Semaphore> = []
+    if image >= s.present.len() { return out }
+    for k in 0..s.present[image].used { out.push(s.present[image].all[k]) }
+    s.present[image].used = 0
+    s.acquire[s.acquired_with[image].to_u64()].must_wait = true
+    out
+}
+
+@cold priv fn device_lost(e: bgpu_vk.Error) -> bgpu_hal.SurfaceError needs { std.Log } { .Device(lost_error(e)) }
+
+@cold priv fn create_error(e: bgpu_vk.Error) -> bgpu_hal.SurfaceError needs { std.Log } {
+    if e.result == bgpu_vk.VkResult.ERROR_SURFACE_LOST_KHR || e.result == bgpu_vk.VkResult.ERROR_INITIALIZATION_FAILED { return .Lost }
+    if e.result == bgpu_vk.VkResult.ERROR_NATIVE_WINDOW_IN_USE_KHR { return .Other("Native window is in use") }
+    device_lost(e)
+}
+
+fn Swapchain.create(s: Surface, d: Device, config: bgpu_hal.SurfaceConfiguration, old: bgpu_vk.SwapchainKHR, chain: bgpu_vk.Ptr) -> Swapchain needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let functor = bgpu_vk.KhrSwapchainDevice.load_partial(d.instance.raw, d.c.raw.handle)
+    let format = d.c.private_caps.map_texture_format(config.format)
+    let view_formats: Vec<bgpu_vk.Format> = []
+    defer bgpu_vk.keep(view_formats)
+    let info = bgpu_vk.SwapchainCreateInfoKHR {
+        surface: s.raw,
+        min_image_count: config.maximum_frame_latency + 1,
+        image_format: format,
+        image_color_space: map_surface_color_space(config.color_space),
+        image_extent: bgpu_vk.Extent2D { width: config.extent.width, height: config.extent.height },
+        image_array_layers: config.extent.depth_or_array_layers,
+        image_usage: map_texture_usage(config.usage),
+        image_sharing_mode: bgpu_vk.SharingMode.EXCLUSIVE,
+        pre_transform: bgpu_vk.SurfaceTransformFlagsKHR.IDENTITY,
+        composite_alpha: map_composite_alpha_mode(config.composite_alpha_mode),
+        present_mode: map_present_mode(config.present_mode),
+        clipped: 1,
+        old_swapchain: old,
+    }
+    let list = bgpu_vk.ImageFormatListCreateInfo {}
+    if !config.view_formats.is_empty() {
+        for f in config.view_formats { view_formats.push(d.c.private_caps.map_texture_format(f)) }
+        view_formats.push(format)
+        list.set_view_formats(view_formats)
+        info.flags = bgpu_vk.SwapchainCreateFlagsKHR.MUTABLE_FORMAT
+        info.p_next = bgpu_vk.At.image_format_list_create_info(list)
+    }
+    info.p_next = chain_before(chain, info.p_next)
+    let raw = try { functor.create_swapchain(info)? } catch { e => fail create_error(e) }
+    errdefer functor.destroy_swapchain(raw)
+    let images = try { functor.get_swapchain_images(raw)? } catch { e => fail bgpu_hal.SurfaceError.Device(oom_error(e)) }
+
+    let sync = SurfaceSync { acquired_with: Vec.filled(images.len(), 0) }
+    errdefer sync.destroy(d.c)
+    for i in 0..images.len() {
+        let acquire = try { d.c.new_binary_semaphore("SwapchainImageSemaphore: Index $i acquire")? } catch { e => fail bgpu_hal.SurfaceError.Device(e) }
+        sync.acquire.push(AcquireSemaphore { raw: acquire })
+        sync.present.push(PresentSemaphores {})
+    }
+    let fence: Option<bgpu_vk.Fence> = .None
+    if std.os.target() is std.os.Os.Windows && config.present_mode is .Fifo | .FifoRelaxed {
+        fence = .Some(try { d.c.raw.create_fence(bgpu_vk.FenceCreateInfo {})? } catch { e => fail bgpu_hal.SurfaceError.Device(oom_error(e)) })
+    }
+    let entry = std.sync.Shared.with_mutex(d.refs.sync, |mut t: Sync| -> u32 { t.surfaces.insert(move sync) })
+    Swapchain {
+        c: d.c.clone(), refs: d.refs.share(), functor, raw, images: move images, fence, format: config.format, width: config.extent.width, height: config.extent.height, sync: entry,
+        has_display_timing: d.extensions.contains(bgpu_vk.GOOGLE_DISPLAY_TIMING_NAME),
+    }
+}
+
+fn SurfaceSync.destroy(s: SurfaceSync, c: Context) needs { bgpu_hal.Gpu } {
+    for a in s.acquire { c.raw.destroy_semaphore(a.raw) }
+    for p in s.present { for k in p.all { c.raw.destroy_semaphore(k) } }
+}
+
+/// Waits for the device, and destroys all but the swapchain itself.
+fn Swapchain.release_resources(mut s: Swapchain) needs { bgpu_hal.Gpu } {
+    // There is no portable way to wait only until what was presented is shown.
+    let _ = try s.c.raw.device_wait_idle()
+    if s.fence is .Some(f) {
+        // An acquire that took too long may still be about to signal it.
+        if s.pending is .Some {
+            let fences: [bgpu_vk.Fence; 1] = [f]
+            let _ = try s.c.raw.wait_for_fences(fences, 1, u64.MAX)
+        }
+        s.c.raw.destroy_fence(f)
+    }
+    s.pending = .None
+    s.fence = .None
+    if s.sync == 0 { return }
+    let gone = std.sync.Shared.with_mutex(s.refs.sync, |mut t: Sync| -> Option<SurfaceSync> { t.surfaces.remove(s.sync) })
+    s.sync = 0
+    if gone is .Some(x) { x.destroy(s.c) }
+}
+
+fn Swapchain.close(move s: Swapchain) needs { bgpu_hal.Gpu } {
+    s.release_if_needed()
+    let Swapchain { c, refs, functor, raw, .. } = move s
+    functor.destroy_swapchain(raw)
+    Refs.release(move refs, c)
+}
+
+/// For a surface that is closed while it is configured.
+priv fn Swapchain.release_if_needed(mut s: Swapchain) needs { bgpu_hal.Gpu } { if s.sync != 0 { s.release_resources() } }
+
+@cold priv fn acquire_error(e: bgpu_vk.Error) -> bgpu_hal.SurfaceError needs { std.Log } {
+    if e.result == bgpu_vk.VkResult.ERROR_OUT_OF_DATE_KHR { return .Outdated }
+    if e.result == bgpu_vk.VkResult.ERROR_SURFACE_LOST_KHR { return .Lost }
+    device_lost(e)
+}
+
+fn Swapchain.acquire(mut s: Swapchain, nanoseconds: u64, fence: bgpu_hal.Fence) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let slot = s.next_acquire.to_u64()
+    let semaphore = std.sync.Shared.with_mutex(s.refs.sync, |mut t: Sync| -> AcquireSemaphore {
+        let x = t.take_surface(s.sync)
+        let a = x.acquire[slot]
+        t.put_surface(s.sync, move x)
+        a
+    })
+    // Everything else about a frame only gets started. This wait is what keeps the CPU from getting far ahead of the GPU,
+    // and what makes the semaphore free to use again.
+    let is_free = try { s.c.wait_for_fence(s.refs, fence, semaphore.last_value, nanoseconds)? } catch { e => fail bgpu_hal.SurfaceError.Device(e) }
+    if !is_free { fail bgpu_hal.SurfaceError.Timeout }
+
+    let acquired = s.pending
+    s.pending = .None
+    let (index, is_suboptimal) = acquired ?? s.acquire_next(nanoseconds, semaphore.raw)?
+    if s.fence is .Some(f) {
+        let fences: [bgpu_vk.Fence; 1] = [f]
+        let result = try { s.c.raw.wait_for_fences(fences, 1, nanoseconds)? } catch { e => fail device_lost(e) }
+        if result == bgpu_vk.VkResult.TIMEOUT {
+            s.pending = .Some((index, is_suboptimal))
+            fail bgpu_hal.SurfaceError.Timeout
+        }
+        try { s.c.raw.reset_fences(fences)? } catch { e => fail device_lost(e) }
+    }
+    s.next_acquire = (s.next_acquire + 1) % s.images.len().to_u32()
+    // Intel's driver may return strange numbers.
+    if s.c.vendor_id == bgpu_hal.VENDOR_INTEL && index > 0x100 { fail bgpu_hal.SurfaceError.Outdated }
+    std.sync.Shared.with_mutex(s.refs.sync, |mut t: Sync| {
+        let x = t.take_surface(s.sync)
+        x.acquired_with[index.to_u64()] = slot.to_u32()
+        t.put_surface(s.sync, move x)
+    })
+    let texture = bgpu_hal.Texture {
+        raw: s.images[index.to_u64()].raw, id: std.sync.next_unique_id(), format: s.format, copy_size: bgpu_hal.CopyExtent { width: s.width, height: s.height, depth: 1 },
+    }
+    bgpu_hal.AcquiredSurfaceTexture { texture: bgpu_hal.SurfaceTexture { texture, index, sync: s.sync }, suboptimal: is_suboptimal }
+}
+
+/// The next image, and whether it no longer fits the surface exactly.
+priv fn Swapchain.acquire_next(s: Swapchain, nanoseconds: u64, semaphore: bgpu_vk.Semaphore) -> (u32, bool) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let (index, result) = try { s.functor.acquire_next_image(s.raw, nanoseconds, semaphore, s.fence ?? bgpu_vk.Fence {})? } catch { e => fail acquire_error(e) }
+    if result == bgpu_vk.VkResult.TIMEOUT { fail bgpu_hal.SurfaceError.Timeout }
+    if result == bgpu_vk.VkResult.NOT_READY { fail bgpu_hal.SurfaceError.Outdated }
+    (index, result == bgpu_vk.VkResult.SUBOPTIMAL_KHR)
+}
+
+fn Swapchain.present(mut s: Swapchain, q: Queue, texture: bgpu_hal.SurfaceTexture, damage_rects: [bgpu_types.Rect]) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    // They are made ready for the next frame first, so that they are even if this fails.
+    let wait = std.sync.Shared.with_mutex(s.refs.sync, |mut t: Sync| -> Vec<bgpu_vk.Semaphore> {
+        let x = t.take_surface(texture.sync)
+        let out = x.finish_image(texture.index.to_u64())
+        t.put_surface(texture.sync, move x)
+        out
+    })
+    defer bgpu_vk.keep(wait)
+    let swapchains: [bgpu_vk.SwapchainKHR; 1] = [s.raw]
+    let indices: [u32; 1] = [texture.index]
+    let info = bgpu_vk.PresentInfoKHR {
+        wait_semaphore_count: wait.len().to_u32(), p_wait_semaphores: bgpu_vk.At.semaphore_slice(wait),
+        swapchain_count: 1, p_swapchains: bgpu_vk.At.swapchain_khr_slice(swapchains), p_image_indices: bgpu_vk.At.u32_slice(indices),
+    }
+    let times: [bgpu_vk.PresentTimeGOOGLE; 1] = [s.next_time ?? bgpu_vk.PresentTimeGOOGLE {}]
+    let timing = bgpu_vk.PresentTimesInfoGOOGLE { swapchain_count: 1, p_times: bgpu_vk.At.present_time_google_slice(times) }
+    if s.next_time is .Some {
+        info.p_next = bgpu_vk.At.present_times_info_google(timing)
+        s.next_time = .None
+    }
+    let rects: Vec<bgpu_vk.RectLayerKHR> = []
+    defer bgpu_vk.keep(rects)
+    let changed = bgpu_vk.PresentRegionKHR {}
+    let regions = bgpu_vk.PresentRegionsKHR { swapchain_count: 1 }
+    if s.c.private_caps.incremental_present && damage_rects.len() > 0 {
+        for i in 0..damage_rects.len() {
+            let r = damage_rects[i]
+            rects.push(bgpu_vk.RectLayerKHR { offset: bgpu_vk.Offset2D { x: r.x.to_i32(), y: r.y.to_i32() }, extent: bgpu_vk.Extent2D { width: r.w, height: r.h } })
+        }
+        changed.set_rectangles(rects)
+        regions.p_regions = bgpu_vk.At.present_region_khr(changed)
+        regions.p_next = info.p_next
+        info.p_next = bgpu_vk.At.present_regions_khr(regions)
+    }
+    info.p_next = chain_before(s.next_chain, info.p_next)
+    s.next_chain = bgpu_vk.Ptr {}
+    let result = std.sync.Mutex.with(q.order, |mut _o: QueueOrder| -> bgpu_vk.VkResult {
+        try { s.functor.queue_present(q.raw, info)? } catch { e => fail acquire_error(e) }
+    })
+    if result == bgpu_vk.VkResult.SUBOPTIMAL_KHR { std.Log.debug("Suboptimal present of frame ${texture.index}") }
+}

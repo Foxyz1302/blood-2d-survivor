@@ -1,0 +1,393 @@
+/// Statements.
+namespace bnaga.hlsl
+
+priv fn put_block(mut w: Writer, c: Ctx, block: bnaga.Run, level: u32) fails { Error } {
+    for i in 0..block.len { put_stmt(mut w, c, statement(c, block, i), level)? }
+}
+
+/// Whether a block ends by going somewhere else.
+priv fn leaves(c: Ctx, block: bnaga.Run) -> bool {
+    block.len > 0 && statement(c, block, block.len - 1) is .Break | .Continue | .Return { .. } | .Kill
+}
+
+priv fn put_stmt(mut w: Writer, c: Ctx, s: bnaga.Stmt, level: u32) fails { Error } {
+    match s {
+        .Emit { start, end } => for i in start..end { put_emitted(mut w, c, bnaga.ExprId { ix: i }, level)? }
+        .Block(block) => {
+            put_at(mut w, level, "{\n")
+            put_block(mut w, c, block, level + 1)?
+            put_at(mut w, level, "}\n")
+        }
+        .If { condition, accept, reject } => {
+            put_at(mut w, level, "if (")
+            put_expr(mut w, c, condition)?
+            put(mut w, ") {\n")
+            put_block(mut w, c, accept, level + 1)?
+            if reject.len > 0 {
+                put_at(mut w, level, "} else {\n")
+                put_block(mut w, c, reject, level + 1)?
+            }
+            put_at(mut w, level, "}\n")
+        }
+        .Switch { selector, cases } => put_switch(mut w, c, selector, cases, level)?
+        .Loop { body, continuing, break_if } => put_loop(mut w, c, body, continuing, break_if, level)?
+        .Break => put_at(mut w, level, "break;\n")
+        .Continue => {
+            if w.forwarding.on_continue() is .Some(variable) {
+                put_at(mut w, level, variable)
+                put(mut w, " = true;\n")
+                put_at(mut w, level, "break;\n")
+            } else { put_at(mut w, level, "continue;\n") }
+        }
+        .Return { value } => {
+            if value is .Some(e) && !returns_nothing(c) { put_return(mut w, c, e, level)? } else { put_at(mut w, level, "return;\n") }
+        }
+        .Kill => put_at(mut w, level, "discard;\n")
+        .ControlBarrier(bits) => put_barrier(mut w, bits, level, "WithGroupSync();\n")
+        .MemoryBarrier(bits) => put_barrier(mut w, bits, level, "();\n")
+        .Store { pointer, value } => put_store(mut w, c, pointer, value, level)?
+        .ImageStore { image, coordinate, array_index, value } => {
+            indent(mut w, level)
+            put_expr(mut w, c, image)?
+            put(mut w, "[")
+            if array_index is .Some(i) { put_two(mut w, c, "int3(@, #)", coordinate, i)? } else { put_expr(mut w, c, coordinate)? }
+            put(mut w, "] = ")
+            put_expr(mut w, c, value)?
+            put(mut w, ";\n")
+        }
+        .Atomic { pointer, fun, value, result } => put_atomic(mut w, c, pointer, fun, value, result, level)?
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            put_at(mut w, level, "Interlocked")
+            put(mut w, atomic_suffix(fun))
+            put(mut w, "(")
+            put_expr(mut w, c, image)?
+            put(mut w, "[")
+            put_coordinates(mut w, c, "int", coordinate, array_index, .None)?
+            put(mut w, "],")
+            put_expr(mut w, c, value)?
+            put(mut w, ");\n")
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            put_barrier(mut w, bnaga.BARRIER_WORK_GROUP, level, "WithGroupSync();\n")
+            indent(mut w, level)
+            put_named(mut w, c, pointer, BAKED, result)?
+            put_barrier(mut w, bnaga.BARRIER_WORK_GROUP, level, "WithGroupSync();\n")
+        }
+        .Call { function, arguments, result } => put_call(mut w, c, function, arguments, result, level)?
+        .RayQuery { query, fun } => put_ray_query(mut w, c, query, fun, level)?
+        .SubgroupBallot { result, predicate } => {
+            put_at(mut w, level, "const uint4 ")
+            put_name(mut w, result, BAKED)
+            name_value(mut w, result, BAKED)
+            put_with(mut w, c, " = WaveActiveBallot(@);\n", predicate)?
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            put_result(mut w, c, result, level)?
+            put_with(mut w, c, collective_text(op, collective_op)?, argument)?
+        }
+        .SubgroupGather { mode, argument, result } => {
+            put_result(mut w, c, result, level)?
+            match mode {
+                .BroadcastFirst => put_with(mut w, c, "WaveReadLaneFirst(@);\n", argument)?
+                .Broadcast(i) => put_two(mut w, c, "WaveReadLaneAt(@, #);\n", argument, i)?
+                .Shuffle(i) => put_two(mut w, c, "WaveReadLaneAt(@, #);\n", argument, i)?
+                .ShuffleDown(i) => put_two(mut w, c, "WaveReadLaneAt(@, WaveGetLaneIndex() + #);\n", argument, i)?
+                .ShuffleUp(i) => put_two(mut w, c, "WaveReadLaneAt(@, WaveGetLaneIndex() - #);\n", argument, i)?
+                .ShuffleXor(i) => put_two(mut w, c, "WaveReadLaneAt(@, WaveGetLaneIndex() ^ #);\n", argument, i)?
+                .QuadBroadcast(i) => put_two(mut w, c, "QuadReadLaneAt(@, #);\n", argument, i)?
+                .QuadSwap(.X) => put_with(mut w, c, "QuadReadAcrossX(@);\n", argument)?
+                .QuadSwap(.Y) => put_with(mut w, c, "QuadReadAcrossY(@);\n", argument)?
+                .QuadSwap(.Diagonal) => put_with(mut w, c, "QuadReadAcrossDiagonal(@);\n", argument)?
+            }
+        }
+        .SubgroupBallotFindBit { order, argument, result } => put_find_bit(mut w, c, order, argument, result, level)?
+        .RayPipeline(_) | .HitObject { .. } => fail unsupported("A ray tracing pipeline")
+        .CooperativeStore { .. } => fail unsupported("A cooperative matrix")
+        .DebugPrintf { .. } => fail unsupported("debugPrintf")
+    }
+}
+
+/// Gives the expression a variable if it needs one.
+priv fn put_emitted(mut w: Writer, c: Ctx, e: bnaga.ExprId, level: u32) fails { Error } {
+    let i = e.ix.to_u64()
+    if w.source_names[i] == 0 && !w.baked[i] || inner(c, e).space().is_some() { return }
+    let code = BAKED
+    if w.source_names[i] != 0 {
+        let name = w.namer.call(c.f.named[(w.source_names[i] - 1).to_u64()].name)
+        code = value_name(mut w, name)
+    }
+    indent(mut w, level)
+    put_named(mut w, c, e, code, e)?
+}
+
+/// Declares a variable called `code`, with the value of `from`, for uses of `e`.
+priv fn put_named(mut w: Writer, c: Ctx, from: bnaga.ExprId, code: u32, e: bnaga.ExprId) fails { Error } {
+    if c.f.exprs.get(e) is .Load { pointer } && is_atomic_pointer(c, inner(c, pointer)) {
+        // There is no atomic load. This changes nothing and gives the old value.
+        put_inner(mut w, c, inner(c, from))?
+        put(mut w, " ")
+        put_name(mut w, e, code)
+        put(mut w, "; ")
+        put_interlocked(mut w, c, pointer, "Or", "")?
+        put(mut w, ", 0, ")
+        put_name(mut w, e, code)
+        put(mut w, ");\n")
+        return name_value(mut w, e, code)
+    }
+    let ty = c.info.types[e.ix.to_u64()]
+    put_resolution(mut w, c, ty)?
+    put(mut w, " ")
+    put_name(mut w, e, code)
+    if c.m.types.resolve(ty) is .Array { base, size, .. } { put_array_size(mut w, c, base, size)? }
+    put(mut w, " = ")
+    put_expr(mut w, c, from)?
+    put(mut w, ";\n")
+    name_value(mut w, e, code)
+}
+
+/// Writes `const T _e0 = ` for the result of a statement.
+priv fn put_result(mut w: Writer, c: Ctx, result: bnaga.ExprId, level: u32) fails { Error } {
+    put_at(mut w, level, "const ")
+    put_resolution(mut w, c, c.info.types[result.ix.to_u64()])?
+    put(mut w, " ")
+    put_name(mut w, result, BAKED)
+    put(mut w, " = ")
+    name_value(mut w, result, BAKED)
+}
+
+priv fn put_barrier(mut w: Writer, bits: u32, level: u32, end: str) {
+    let which: [(u32, str); 3] = [
+        (bnaga.BARRIER_STORAGE, "DeviceMemoryBarrier"), (bnaga.BARRIER_WORK_GROUP, "GroupMemoryBarrier"),
+        (bnaga.BARRIER_TEXTURE, "DeviceMemoryBarrier"),
+    ]
+    for x in which {
+        if bits & x.0 == 0 { continue }
+        put_at(mut w, level, x.1)
+        put(mut w, end)
+    }
+}
+
+priv fn put_return(mut w: Writer, c: Ctx, e: bnaga.ExprId, level: u32) fails { Error } {
+    let .Struct { members, .. } = target_type(c, e) else {
+        put_at(mut w, level, "return ")
+        put_expr(mut w, c, e)?
+        return put(mut w, ";\n")
+    }
+    let .Some(ty) = stored(c, e) else { fail unsupported("Returning a pointer") }
+    let struct_name: view str = c.names.ty(ty)
+    let label = std.text.ascii_lower_str(struct_name.to_owned())
+    let variable = w.namer.call(label)
+    indent(mut w, level)
+    fill(mut w, "const @ # = ", [struct_name, variable])
+    put_expr(mut w, c, e)?
+    put(mut w, ";\n")
+    if c.owner is .Entry(i) && c.shared.interfaces[i.to_u64()].output is .Some(out) {
+        let whole = w.namer.call(variable)
+        indent(mut w, level)
+        fill(mut w, "const @ # = { ", [out.ty, whole])
+        for k in 0..out.members.len() {
+            if k > 0 { put(mut w, ", ") }
+            fill(mut w, "@.#", [variable, c.names.member(members, out.members[k].index)])
+        }
+        put(mut w, " };\n")
+        variable = whole
+    }
+    put_at(mut w, level, "return ")
+    put(mut w, variable)
+    put(mut w, ";\n")
+}
+
+priv fn put_call(
+    mut w: Writer, c: Ctx, function: bnaga.FnId, arguments: bnaga.Run, result: Option<bnaga.ExprId>, level: u32,
+) fails { Error } {
+    indent(mut w, level)
+    if result is .Some(e) {
+        put(mut w, "const ")
+        let ty = c.info.types[e.ix.to_u64()]
+        put_resolution(mut w, c, ty)?
+        put(mut w, " ")
+        put_name(mut w, e, BAKED)
+        if c.m.types.resolve(ty) is .Array { base, size, .. } { put_array_size(mut w, c, base, size)? }
+        put(mut w, " = ")
+        name_value(mut w, e, BAKED)
+    }
+    let id = function.ix.to_u64()
+    put(mut w, c.names.functions[id].name)
+    put(mut w, "(")
+    for i in 0..arguments.len {
+        if i > 0 { put(mut w, ", ") }
+        put_expr(mut w, c, bnaga.ExprId { ix: c.f.body.lists[(arguments.start + i).to_u64()] })?
+    }
+    if w.payloads[id] is .Some(g) {
+        if arguments.len > 0 { put(mut w, ", ") }
+        put(mut w, c.names.global(g))
+    }
+    put(mut w, ");\n")
+}
+
+// ---------------------------------------------------------------- control flow
+
+priv fn put_switch(mut w: Writer, c: Ctx, selector: bnaga.ExprId, cases: bnaga.Run, level: u32) fails { Error } {
+    if w.forwarding.enter_switch(mut w.namer) is .Some(variable) {
+        indent(mut w, level)
+        fill(mut w, "bool @ = false;\n", [variable])
+    }
+    // FXC takes a switch with a single body for a mistake.
+    let one_body = true
+    for i in 0..cases.len {
+        let k = c.f.body.cases[(cases.start + i).to_u64()]
+        if i + 1 < cases.len && !(k.fall_through && k.body.len == 0) { one_body = false }
+    }
+    if one_body {
+        put_at(mut w, level, "do {\n")
+        if cases.len > 0 { put_block(mut w, c, c.f.body.cases[(cases.start + cases.len - 1).to_u64()].body, level + 1)? }
+        put_at(mut w, level, "} while(false);\n")
+    } else {
+        put_at(mut w, level, "switch(")
+        put_expr(mut w, c, selector)?
+        put(mut w, ") {\n")
+        for i in 0..cases.len { put_case(mut w, c, cases, i, level + 1)? }
+        put_at(mut w, level, "}\n")
+    }
+    let (leave, variable) = match w.forwarding.exit_switch() {
+        .Nothing => return
+        .Continue { variable: v } => ("continue;\n", v)
+        .Break { variable: v } => ("break;\n", v)
+    }
+    indent(mut w, level)
+    fill(mut w, "if (@) {\n", [variable])
+    put_at(mut w, level + 1, leave)
+    put_at(mut w, level, "}\n")
+}
+
+/// Writes case `i` of `cases`.
+priv fn put_case(mut w: Writer, c: Ctx, cases: bnaga.Run, i: u32, level: u32) fails { Error } {
+    let k = c.f.body.cases[(cases.start + i).to_u64()]
+    match k.value {
+        .I32(v) => {
+            put_at(mut w, level, "case ")
+            std.text.push_i64(mut w.out, v.to_i64())
+            put(mut w, ":")
+        }
+        .U32(v) => {
+            put_at(mut w, level, "case ")
+            number(mut w, v)
+            put(mut w, "u:")
+        }
+        .Default => put_at(mut w, level, "default:")
+    }
+    if k.fall_through && k.body.len == 0 { return put(mut w, "\n") }
+    put(mut w, " {\n")
+    let last = k
+    if k.fall_through {
+        // HLSL does not fall through, so this case gets a copy of each one it goes on to.
+        for at in i..cases.len {
+            last = c.f.body.cases[(cases.start + at).to_u64()]
+            put_at(mut w, level + 1, "{\n")
+            let known = w.named_order.len()
+            put_block(mut w, c, last.body, level + 2)?
+            forget_names(mut w, known)
+            put_at(mut w, level + 1, "}\n")
+            if !last.fall_through { break }
+        }
+    } else {
+        put_block(mut w, c, k.body, level + 1)?
+    }
+    if !leaves(c, last.body) { put_at(mut w, level + 1, "break;\n") }
+    put_at(mut w, level, "}\n")
+}
+
+priv fn put_loop(
+    mut w: Writer, c: Ctx, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>, level: u32,
+) fails { Error } {
+    let bound: Option<str> = if c.o.force_loop_bounding { .Some(w.namer.call("loop_bound")) } else { .None }
+    let gate: Option<str> = if continuing.len > 0 || break_if.is_some() { .Some(w.namer.call("loop_init")) } else { .None }
+    if bound is .Some(name) {
+        indent(mut w, level)
+        fill(mut w, "uint2 @ = uint2(4294967295u, 4294967295u);\n", [name])
+    }
+    if gate is .Some(name) {
+        indent(mut w, level)
+        fill(mut w, "bool @ = true;\n", [name])
+    }
+    w.forwarding.enter_loop()
+    put_at(mut w, level, "while(true) {\n")
+    if bound is .Some(name) {
+        indent(mut w, level + 1)
+        fill(mut w, "if (all(@ == uint2(0u, 0u))) { break; }\n", [name])
+        indent(mut w, level + 1)
+        fill(mut w, "@ -= uint2(@.y == 0u, 1u);\n", [name])
+    }
+    if gate is .Some(name) {
+        indent(mut w, level + 1)
+        fill(mut w, "if (!@) {\n", [name])
+        put_block(mut w, c, continuing, level + 2)?
+        if break_if is .Some(e) {
+            indent(mut w, level + 2)
+            put_with(mut w, c, "if (@) {\n", e)?
+            put_at(mut w, level + 3, "break;\n")
+            put_at(mut w, level + 2, "}\n")
+        }
+        put_at(mut w, level + 1, "}\n")
+        indent(mut w, level + 1)
+        fill(mut w, "@ = false;\n", [name])
+    }
+    put_block(mut w, c, body, level + 1)?
+    put_at(mut w, level, "}\n")
+    w.forwarding.exit_loop()
+}
+
+// ---------------------------------------------------------------- subgroups
+
+/// What calls the operation on `@`.
+priv fn collective_text(op: bnaga.SubgroupOperation, how: bnaga.CollectiveOperation) -> str fails { Error } {
+    match how {
+        .Reduce => match op {
+            .All => "WaveActiveAllTrue(@);\n"
+            .Any => "WaveActiveAnyTrue(@);\n"
+            .Add => "WaveActiveSum(@);\n"
+            .Mul => "WaveActiveProduct(@);\n"
+            .Max => "WaveActiveMax(@);\n"
+            .Min => "WaveActiveMin(@);\n"
+            .And => "WaveActiveBitAnd(@);\n"
+            .Or => "WaveActiveBitOr(@);\n"
+            .Xor => "WaveActiveBitXor(@);\n"
+        }
+        .ExclusiveScan if op is .Add => "WavePrefixSum(@);\n"
+        .ExclusiveScan if op is .Mul => "WavePrefixProduct(@);\n"
+        .InclusiveScan if op is .Add => "@ + WavePrefixSum(@);\n"
+        .InclusiveScan if op is .Mul => "@ * WavePrefixProduct(@);\n"
+        _ => fail unsupported("This subgroup operation")
+    }
+}
+
+/// Finds the first or last bit of a ballot, 32 bits at a time.
+priv fn put_find_bit(
+    mut w: Writer, c: Ctx, order: bnaga.BallotFindBitOrder, argument: bnaga.ExprId, result: bnaga.ExprId, level: u32,
+) fails { Error } {
+    let words: Vec<str> = []
+    let parts: [str; 4] = [".x;\n", ".y;\n", ".z;\n", ".w;\n"]
+    for i in 0..4u64 {
+        let name = w.namer.call("")
+        put_at(mut w, level, "const uint ")
+        put(mut w, name)
+        put(mut w, " = ")
+        put_expr(mut w, c, argument)?
+        put(mut w, parts[i])
+        words.push(name)
+    }
+    put_result(mut w, c, result, level)?
+    let first = order is .Lsb
+    let fun = if first { "firstbitlow" } else { "firstbithigh" }
+    for step in 0..4u64 {
+        let i = if first { step } else { 3 - step }
+        if step < 3 { fill(mut w, "(@ != 0u ? ", [words[i]]) }
+        fill(mut w, "#(@)", [words[i], fun])
+        if i > 0 {
+            let offset = "${i * 32}"
+            fill(mut w, " + @u", [offset])
+        }
+        if step < 3 { put(mut w, " : ") }
+    }
+    put(mut w, ")));\n")
+}

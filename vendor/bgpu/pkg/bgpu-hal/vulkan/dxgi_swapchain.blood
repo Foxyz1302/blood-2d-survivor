@@ -1,0 +1,431 @@
+/// A swapchain of DXGI whose images Vulkan draws on. A device of Direct3D 12 on the same GPU owns them, and two fences that
+/// both APIs see put their work in order.
+namespace bgpu_hal.vulkan
+
+/// `D3D12_RESOURCE_STATE_COMMON`, which is also the state to present in, and `D3D12_RESOURCE_STATE_RENDER_TARGET`.
+priv const STATE_COMMON: i32 = 0
+priv const STATE_RENDER_TARGET: i32 = 4
+priv const DESCRIPTOR_HEAP_RTV: i32 = 2
+priv const GENERIC_ALL: u32 = 0x1000_0000
+
+/// A timeline semaphore of Vulkan that is a fence of Direct3D 12.
+@derive(Copy) struct SharedFence { semaphore: bgpu_vk.Semaphore = bgpu_vk.Semaphore {}, fence: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {} }
+
+/// A list of commands for Direct3D 12, and the value of the fence when it was last done with.
+@derive(Copy) struct SyncList { allocator: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {}, list: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {}, submitted: u64 = 0 }
+
+@derive(Copy) struct BackBuffer {
+    image: ImportedImage = ImportedImage {}
+    resource: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {}
+    target_view: u64 = 0
+    acquire: SyncList = SyncList {}
+    present: SyncList = SyncList {}
+}
+
+/// A pipeline that draws nothing. A draw is what makes Direct3D 12 take a back buffer for drawn on.
+@derive(Copy) struct NoopPipeline { root_signature: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {}, state: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {} }
+
+/// What a submission has to know of a swapchain like this, in the table that the queue sees.
+struct InteropSync {
+    /// Vulkan signals the first, and Direct3D 12 the second.
+    vulkan_progress: bgpu_vk.Semaphore
+    interop_progress: bgpu_vk.Semaphore
+    /// The last value given to `vulkan_progress`.
+    vulkan_value: u64 = 0
+    /// For each image, what Vulkan signals after drawing on it, and what it waits for before the first time. Zero is
+    /// nothing.
+    drawn: Vec<u64>
+    ready: Vec<u64>
+}
+
+/// What a submission that draws on `image` waits for and signals.
+fn InteropSync.use_image(mut x: InteropSync, image: u64, mut wait: SemaphoreList, mut signal: SemaphoreList) {
+    if x.ready[image] != 0 { wait.push(x.interop_progress, .Some(x.ready[image]), bgpu_vk.PipelineStageFlags.TOP_OF_PIPE) }
+    x.ready[image] = 0
+    x.vulkan_value += 1
+    x.drawn[image] = x.vulkan_value
+    signal.push(x.vulkan_progress, .Some(x.vulkan_value), bgpu_vk.PipelineStageFlags.TOP_OF_PIPE)
+}
+
+linear struct DxgiSwapchain {
+    c: Context
+    refs: Refs
+    interop: bgpu_hal.dxgi.Interop
+    /// `IDXGISwapChain3`.
+    swapchain: bgpu_hal.dxgi.Object
+    /// Windows signals this handle once for each frame it is ready for.
+    waitable: u64
+    /// How many of those signals have not been waited for.
+    pending_presents: u32
+    format: bgpu_types.TextureFormat
+    width: u32
+    height: u32
+    present_mode: bgpu_types.PresentMode
+    buffers: Vec<BackBuffer> = []
+    pipeline: NoopPipeline = NoopPipeline {}
+    view_heap: bgpu_hal.dxgi.Object = bgpu_hal.dxgi.Object {}
+    vulkan_progress: SharedFence = SharedFence {}
+    interop_progress: SharedFence = SharedFence {}
+    interop_value: u64 = 0
+    sync: u32 = 0
+}
+
+/// Whether a semaphore can be a fence of Direct3D 12.
+priv fn supports_d3d12_fence_import(i: InstanceShared, physical: bgpu_vk.PhysicalDevice) -> bool needs { bgpu_hal.Gpu } {
+    let ty = bgpu_vk.SemaphoreTypeCreateInfo { semaphore_type: bgpu_vk.SemaphoreType.TIMELINE }
+    let info = bgpu_vk.PhysicalDeviceExternalSemaphoreInfo { p_next: bgpu_vk.At.semaphore_type_create_info(ty), handle_type: bgpu_vk.ExternalSemaphoreHandleTypeFlags.D3D12_FENCE }
+    let out = bgpu_vk.ExternalSemaphoreProperties {}
+    i.raw.get_physical_device_external_semaphore_properties(physical, info, mut out)
+    out.external_semaphore_features.contains(bgpu_vk.ExternalSemaphoreFeatureFlags.IMPORTABLE)
+}
+
+/// Whether the adapter has all that presenting through DXGI takes.
+fn Adapter.can_interop(a: Adapter) -> bool needs { bgpu_hal.Gpu } {
+    a.private_caps.device_luid is .Some && a.private_caps.timeline_semaphores && a.properties.supports(bgpu_vk.KHR_EXTERNAL_MEMORY_WIN32_NAME)
+        && a.properties.supports(bgpu_vk.KHR_EXTERNAL_SEMAPHORE_WIN32_NAME) && a.instance.instance_api_version >= bgpu_vk.API_VERSION_1_1
+        && supports_d3d12_fence_import(a.instance, a.raw)
+}
+
+/// Whether Vulkan can draw on an image of DXGI with this format. `usage` is `TextureUses` bits.
+fn Adapter.supports_back_buffer_import(a: Adapter, format: bgpu_types.TextureFormat, usage: u32) -> bool needs { bgpu_hal.Gpu } {
+    let base = format.remove_srgb_suffix()
+    let external = bgpu_vk.PhysicalDeviceExternalImageFormatInfo { handle_type: bgpu_vk.ExternalMemoryHandleTypeFlags.D3D12_RESOURCE }
+    let info = bgpu_vk.PhysicalDeviceImageFormatInfo2 {
+        p_next: bgpu_vk.At.physical_device_external_image_format_info(external), format: a.private_caps.map_texture_format(base), ty: bgpu_vk.ImageType.TYPE_2D,
+        tiling: bgpu_vk.ImageTiling.OPTIMAL, usage: map_texture_usage(usage), flags: if base != base.add_srgb_suffix() { bgpu_vk.ImageCreateFlags.MUTABLE_FORMAT } else { bgpu_vk.ImageCreateFlags {} },
+    }
+    let external_out = bgpu_vk.ExternalImageFormatProperties {}
+    let out = bgpu_vk.ImageFormatProperties2 { p_next: bgpu_vk.At.external_image_format_properties(mut external_out) }
+    try { a.instance.raw.get_physical_device_image_format_properties2(a.raw, info, mut out)? } catch { bgpu_vk.Error { .. } => return false }
+    external_out.external_memory_properties.external_memory_features.contains(bgpu_vk.ExternalMemoryFeatureFlags.IMPORTABLE)
+}
+
+@cold priv fn d3d_failed(what: str, h: bgpu_hal.dxgi.HResult) -> bgpu_hal.SurfaceError needs { std.Log } { .Device(h.to_device(what)) }
+
+@cold priv fn dxgi_failed(what: str, h: bgpu_hal.dxgi.HResult) -> bgpu_hal.SurfaceError needs { std.Log } {
+    std.Log.error("DXGI swapchain on Vulkan: $what failed: ${h.text()}")
+    .Other(what.clone())
+}
+
+/// A fence that both APIs see.
+priv fn SharedFence.new(d: Device, device: bgpu_hal.dxgi.Object, name: str) -> SharedFence needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let fence = bgpu_hal.dxgi.Object {}
+    // `D3D12_FENCE_FLAG_SHARED`.
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_fence(device.method(36), device.addr, 0, 1, bgpu_hal.dxgi.IID_ID3D12FENCE, mut fence.addr))? } catch { h => fail d3d_failed("ID3D12Device::CreateFence", h) }
+    errdefer fence.release()
+    let handle: u64 = 0
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_shared_handle(device.method(31), device.addr, fence.addr, 0, GENERIC_ALL, 0, mut handle))? } catch { h => fail d3d_failed("ID3D12Device::CreateSharedHandle (fence)", h) }
+    defer bgpu_hal.dxgi.close_handle(handle)
+    let semaphore = try { d.c.new_timeline_semaphore(name)? } catch { e => fail bgpu_hal.SurfaceError.Device(e) }
+    errdefer d.c.raw.destroy_semaphore(semaphore)
+    let info = bgpu_vk.ImportSemaphoreWin32HandleInfoKHR { semaphore, handle_type: bgpu_vk.ExternalSemaphoreHandleTypeFlags.D3D12_FENCE, handle }
+    try { d.external_semaphore_win32.import_semaphore_win32_handle(info)? } catch { e => fail bgpu_hal.SurfaceError.Device(oom_error(e)) }
+    SharedFence { semaphore, fence }
+}
+
+priv fn SharedFence.destroy(f: SharedFence, c: Context) needs { bgpu_hal.Gpu } {
+    if f.semaphore.raw != 0 { c.raw.destroy_semaphore(f.semaphore) }
+    f.fence.release()
+}
+
+/// Puts a number, or an address, at a byte of a struct made of words.
+priv fn put(mut words: [u32; 164], byte: u64, value: u32) { words[byte / 4] = value }
+priv fn put_address(mut words: [u32; 164], byte: u64, value: u64) {
+    words[byte / 4] = (value & 0xFFFF_FFFF).to_u32()
+    words[byte / 4 + 1] = (value >> 32).to_u32()
+}
+
+priv fn NoopPipeline.new(device: bgpu_hal.dxgi.Object, format: i32) -> NoopPipeline needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let p = NoopPipeline {}
+    let vs = bgpu_hal.dxgi.NOOP_DRAW_VS
+    let ps = bgpu_hal.dxgi.NOOP_DRAW_PS
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_root_signature(device.method(16), device.addr, 0, vs, vs.len(), bgpu_hal.dxgi.IID_ID3D12ROOTSIGNATURE, mut p.root_signature.addr))? } catch {
+        h => fail d3d_failed("ID3D12Device::CreateRootSignature", h)
+    }
+    // A `D3D12_GRAPHICS_PIPELINE_STATE_DESC`: 656 bytes, nearly all zeros.
+    let w: [u32; 164] = [0; 164]
+    put_address(mut w, 0, p.root_signature.addr)
+    put_address(mut w, 8, bgpu_vk.At.u8_slice(vs).addr)
+    put_address(mut w, 16, vs.len())
+    put_address(mut w, 24, bgpu_vk.At.u8_slice(ps).addr)
+    put_address(mut w, 32, ps.len())
+    // Each of the eight targets is written as it is: `ONE`, `ZERO`, `ADD`, twice; no logic operation; all channels.
+    for i in 0..8 {
+        let at = 128 + i * 40
+        let blend: [u32; 8] = [2, 1, 1, 2, 1, 1, 4, 15]
+        for k in 0..8 { put(mut w, at + 8 + k * 4, blend[k]) }
+    }
+    put(mut w, 448, u32.MAX)
+    // Solid, without culling, and clipped by depth.
+    put(mut w, 452, 3)
+    put(mut w, 456, 1)
+    put(mut w, 476, 1)
+    // Depth and both sides of the stencil keep everything and always pass.
+    put(mut w, 504, 8)
+    for side in 0..2 {
+        for k in 0..3 { put(mut w, 516 + side * 16 + k * 4, 1) }
+        put(mut w, 528 + side * 16, 8)
+    }
+    // Triangles, on one target, with one sample.
+    put(mut w, 572, 3)
+    put(mut w, 576, 1)
+    put(mut w, 580, format.to_u32())
+    put(mut w, 616, 1)
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_pipeline(device.method(10), device.addr, w, bgpu_hal.dxgi.IID_ID3D12PIPELINESTATE, mut p.state.addr))? } catch {
+        h => {
+            p.root_signature.release()
+            fail d3d_failed("ID3D12Device::CreateGraphicsPipelineState", h)
+        }
+    }
+    p
+}
+
+priv fn SyncList.new(device: bgpu_hal.dxgi.Object) -> SyncList needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let s = SyncList {}
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_allocator(device.method(9), device.addr, 0, bgpu_hal.dxgi.IID_ID3D12COMMANDALLOCATOR, mut s.allocator.addr))? } catch { h => fail d3d_failed("CreateCommandAllocator", h) }
+    errdefer s.release()
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_list(device.method(12), device.addr, 0, 0, s.allocator.addr, 0, bgpu_hal.dxgi.IID_ID3D12GRAPHICSCOMMANDLIST, mut s.list.addr))? } catch { h => fail d3d_failed("CreateCommandList", h) }
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call(s.list.method(9), s.list.addr))? } catch { h => fail d3d_failed("ID3D12GraphicsCommandList::Close", h) }
+    s
+}
+
+priv fn SyncList.release(s: SyncList) needs { bgpu_hal.Gpu } {
+    s.list.release()
+    s.allocator.release()
+}
+
+/// Records the draw of nothing on a back buffer, and runs it.
+priv fn DxgiSwapchain.run_list(x: DxgiSwapchain, b: BackBuffer, s: SyncList) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let l = s.list
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call(s.allocator.method(8), s.allocator.addr))? } catch { h => fail d3d_failed("ID3D12CommandAllocator::Reset", h) }
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call_two(l.method(10), l.addr, s.allocator.addr, x.pipeline.state.addr))? } catch { h => fail d3d_failed("ID3D12GraphicsCommandList::Reset", h) }
+    let to_target = bgpu_hal.dxgi.Transition { resource: b.resource.addr, before: STATE_COMMON, after: STATE_RENDER_TARGET }
+    bgpu_hal.dxgi.Com.barrier(l.method(26), l.addr, 1, to_target)
+    let targets: [u64; 1] = [b.target_view]
+    bgpu_hal.dxgi.Com.set_targets(l.method(46), l.addr, 1, targets, 0, 0)
+    bgpu_hal.dxgi.Com.set_viewports(l.method(21), l.addr, 1, bgpu_hal.dxgi.Viewport { width: x.width.to_f32(), height: x.height.to_f32() })
+    bgpu_hal.dxgi.Com.set_scissors(l.method(22), l.addr, 1, bgpu_hal.dxgi.WindowRect { right: x.width.to_i32(), bottom: x.height.to_i32() })
+    bgpu_hal.dxgi.Com.set_object(l.method(30), l.addr, x.pipeline.root_signature.addr)
+    // `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
+    bgpu_hal.dxgi.Com.set_topology(l.method(20), l.addr, 4)
+    bgpu_hal.dxgi.Com.draw(l.method(12), l.addr, 3, 1, 0, 0)
+    bgpu_hal.dxgi.Com.barrier(l.method(26), l.addr, 1, bgpu_hal.dxgi.Transition { resource: b.resource.addr, before: STATE_RENDER_TARGET, after: STATE_COMMON })
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call(l.method(9), l.addr))? } catch { h => fail d3d_failed("ID3D12GraphicsCommandList::Close", h) }
+    let lists: [u64; 1] = [l.addr]
+    bgpu_hal.dxgi.Com.execute(x.interop.queue.method(10), x.interop.queue.addr, 1, lists)
+}
+
+/// Signals that what the queue of Direct3D 12 has been given is done.
+priv fn DxgiSwapchain.signal(mut x: DxgiSwapchain) -> u64 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let value = x.interop_value + 1
+    let q = x.interop.queue
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call_two(q.method(14), q.addr, x.interop_progress.fence.addr, value))? } catch { h => fail d3d_failed("ID3D12CommandQueue::Signal", h) }
+    x.interop_value = value
+    value
+}
+
+/// A second, so that a broken driver is an error and not a program that hangs.
+priv const INTEROP_WAIT_MILLISECONDS: u32 = 1000
+
+/// Blocks until Direct3D 12 has done what it was given up to `value`.
+priv fn DxgiSwapchain.wait_for_value(x: DxgiSwapchain, value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let f = x.interop_progress.fence
+    if f.addr == 0 || bgpu_hal.dxgi.Com.get_u64(f.method(8), f.addr) >= value { return }
+    let event = bgpu_hal.dxgi.new_event()
+    if event == 0 { fail bgpu_hal.SurfaceError.Device(.Unexpected) }
+    defer bgpu_hal.dxgi.close_handle(event)
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call_two(f.method(9), f.addr, value, event))? } catch { h => fail d3d_failed("SetEventOnCompletion", h) }
+    let waited = bgpu_hal.dxgi.wait_for_handle(event, INTEROP_WAIT_MILLISECONDS)
+    if waited != bgpu_hal.dxgi.Waited.Signaled {
+        std.Log.error("DXGI swapchain on Vulkan: the wait for interop fence value $value failed (timeout $INTEROP_WAIT_MILLISECONDS ms)")
+        fail bgpu_hal.SurfaceError.Device(.Lost)
+    }
+}
+
+/// Makes the swapchain itself, and shows it in the window.
+priv fn create_dxgi_swapchain(r: bgpu_hal.dxgi.Runtime, i: bgpu_hal.dxgi.Interop, target: bgpu_hal.dxgi.Target, composition: Option<bgpu_hal.dxgi.Composition>, desc: bgpu_hal.dxgi.SwapChainDesc) -> bgpu_hal.dxgi.Object needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let first = bgpu_hal.dxgi.Object {}
+    let f = r.factory
+    let code = match target {
+        .Window(hwnd) => bgpu_hal.dxgi.Com.swapchain_for_window(f.method(15), f.addr, i.queue.addr, hwnd, desc, 0, 0, mut first.addr)
+        .Visual(_) => bgpu_hal.dxgi.Com.swapchain_for_composition(f.method(24), f.addr, i.queue.addr, desc, 0, mut first.addr)
+    }
+    try { bgpu_hal.dxgi.HResult.check(code)? } catch { h => fail dxgi_failed("swapchain creation", h) }
+    defer first.release()
+    match target {
+        // Without its own handling of Alt+Enter, or of any change to the window.
+        .Window(hwnd) => try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.associate_window(f.method(8), f.addr, hwnd, 3))? } catch { h => fail dxgi_failed("IDXGIFactory::MakeWindowAssociation", h) }
+        .Visual(_) => if composition is .Some(c) { c.show(first)? }
+    }
+    try { first.cast(bgpu_hal.dxgi.IID_IDXGISWAPCHAIN3)? } catch { h => fail dxgi_failed("swapchain cast to version 3", h) }
+}
+
+fn DxgiSwapchain.create(d: Device, r: bgpu_hal.dxgi.Runtime, target: bgpu_hal.dxgi.Target, composition: Option<bgpu_hal.dxgi.Composition>, config: bgpu_hal.SurfaceConfiguration) -> DxgiSwapchain needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let i = d.interop(r)?
+    let count = std.num.clamp(config.maximum_frame_latency + 1, 2, 16)
+    let format = bgpu_hal.dxgi.map_format(config.format)
+    // `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` and `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`.
+    let flags: u32 = if r.supports_allow_tearing { 0x840 } else { 0x40 }
+    let desc = bgpu_hal.dxgi.SwapChainDesc {
+        width: config.extent.width, height: config.extent.height, format, buffer_count: count, alpha_mode: bgpu_hal.dxgi.map_alpha_mode(config.composite_alpha_mode), flags,
+    }
+    let s = create_dxgi_swapchain(r, i, target, composition, desc)?
+    let x = DxgiSwapchain {
+        c: d.c.clone(), refs: d.refs.share(), interop: i, swapchain: s, waitable: 0, pending_presents: config.maximum_frame_latency,
+        format: config.format, width: config.extent.width, height: config.extent.height, present_mode: config.present_mode,
+    }
+    let done = try x.fill(d, config, count, format)
+    if done is .Ok(_) { return x }
+    x.release_resources()
+    DxgiSwapchain.close(move x)
+    (move done)?
+    fail bgpu_hal.SurfaceError.Lost
+}
+
+/// Makes everything beside the swapchain. What there is when it fails is released with the swapchain.
+priv fn DxgiSwapchain.fill(mut x: DxgiSwapchain, d: Device, config: bgpu_hal.SurfaceConfiguration, count: u32, format: i32) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let s = x.swapchain
+    let device = x.interop.device
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call_u32(s.method(38), s.addr, bgpu_hal.dxgi.map_color_space(config.color_space)))? } catch { h => fail dxgi_failed("IDXGISwapChain3::SetColorSpace1", h) }
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call_u32(s.method(31), s.addr, config.maximum_frame_latency))? } catch { h => fail dxgi_failed("IDXGISwapChain2::SetMaximumFrameLatency", h) }
+    x.waitable = bgpu_hal.dxgi.Com.get_u64(s.method(33), s.addr)
+    x.pipeline = NoopPipeline.new(device, format)?
+    let heap = bgpu_hal.dxgi.FourNumbers { a: DESCRIPTOR_HEAP_RTV, b: count.to_i32() }
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_with(device.method(14), device.addr, heap, bgpu_hal.dxgi.IID_ID3D12DESCRIPTORHEAP, mut x.view_heap.addr))? } catch { h => fail d3d_failed("CreateDescriptorHeap (RTV)", h) }
+    let step = bgpu_hal.dxgi.Com.increment(device.method(15), device.addr, DESCRIPTOR_HEAP_RTV)
+    let start: u64 = 0
+    let _ = bgpu_hal.dxgi.Com.heap_start(x.view_heap.method(9), x.view_heap.addr, mut start)
+
+    // The images have no sRGB, and views of them may.
+    let base = config.format.remove_srgb_suffix()
+    let view_formats = config.view_formats.clone()
+    if config.format != base && !view_formats.contains(config.format) { view_formats.push(config.format) }
+    let texture = bgpu_hal.TextureDescriptor { size: config.extent, format: base, usage: config.usage, view_formats }
+    for k in 0..count {
+        x.buffers.push(BackBuffer { target_view: start + k.to_u64() * step.to_u64() })
+        x.fill_buffer(d, k, texture)?
+    }
+    x.vulkan_progress = SharedFence.new(d, device, "DXGI swapchain vulkan_progress")?
+    x.interop_progress = SharedFence.new(d, device, "DXGI swapchain interop_progress")?
+    let shared = InteropSync {
+        vulkan_progress: x.vulkan_progress.semaphore, interop_progress: x.interop_progress.semaphore, drawn: Vec.filled(count.to_u64(), 0), ready: Vec.filled(count.to_u64(), 0),
+    }
+    x.sync = std.sync.Shared.with_mutex(x.refs.sync, |mut t: Sync| -> u32 { t.surfaces.insert(SurfaceSync { interop: .Some(move shared) }) })
+    std.Log.debug("Configured DXGI interop swapchain: $count back buffers")
+}
+
+/// Shares back buffer `k` with Vulkan, and makes what Direct3D 12 needs to draw on it.
+priv fn DxgiSwapchain.fill_buffer(mut x: DxgiSwapchain, d: Device, k: u32, desc: bgpu_hal.TextureDescriptor) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let at = k.to_u64()
+    let device = x.interop.device
+    let resource = bgpu_hal.dxgi.Object {}
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.interface_at(x.swapchain.method(9), x.swapchain.addr, k, bgpu_hal.dxgi.IID_ID3D12RESOURCE, mut resource.addr))? } catch { h => fail d3d_failed("IDXGISwapChain::GetBuffer", h) }
+    x.buffers[at].resource = resource
+    let handle: u64 = 0
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.create_shared_handle(device.method(31), device.addr, resource.addr, 0, GENERIC_ALL, 0, mut handle))? } catch { h => fail d3d_failed("ID3D12Device::CreateSharedHandle (back buffer)", h) }
+    defer bgpu_hal.dxgi.close_handle(handle)
+    bgpu_hal.dxgi.Com.create_target_view(device.method(20), device.addr, resource.addr, 0, x.buffers[at].target_view)
+    x.buffers[at].acquire = SyncList.new(device)?
+    x.buffers[at].present = SyncList.new(device)?
+    x.buffers[at].image = try { d.import_shared_image(handle, bgpu_vk.ExternalMemoryHandleTypeFlags.D3D12_RESOURCE, desc)? } catch { e => fail bgpu_hal.SurfaceError.Device(e) }
+}
+
+/// Waits for both APIs, and destroys all but the swapchain itself.
+fn DxgiSwapchain.release_resources(mut x: DxgiSwapchain) needs { bgpu_hal.Gpu, std.Log } {
+    let _ = try x.c.raw.device_wait_idle()
+    let gone: Option<SurfaceSync> = .None
+    if x.sync != 0 { gone = std.sync.Shared.with_mutex(x.refs.sync, |mut t: Sync| -> Option<SurfaceSync> { t.surfaces.remove(x.sync) }) }
+    x.sync = 0
+    // An image that was acquired and never drawn on leaves Direct3D 12 waiting for Vulkan. So the CPU says it is done.
+    if gone is .Some(s) {
+        if s.interop is .Some(i) {
+            let f = x.vulkan_progress.fence
+            if bgpu_hal.dxgi.Com.get_u64(f.method(8), f.addr) < i.vulkan_value {
+                let code = bgpu_hal.dxgi.Com.call_u64(f.method(10), f.addr, i.vulkan_value)
+                if code < 0 { std.Log.error("DXGI swapchain on Vulkan: the CPU signal of the Vulkan progress fence failed: ${bgpu_hal.dxgi.HResult { code }.text()}") }
+            }
+        }
+    }
+    let _ = try x.wait_for_value(x.interop_value)
+    for b in x.buffers {
+        b.image.destroy(x.c)
+        b.acquire.release()
+        b.present.release()
+        b.resource.release()
+    }
+    x.vulkan_progress.destroy(x.c)
+    x.interop_progress.destroy(x.c)
+    x.vulkan_progress = SharedFence {}
+    x.interop_progress = SharedFence {}
+}
+
+fn DxgiSwapchain.close(move x: DxgiSwapchain) needs { bgpu_hal.Gpu } {
+    let DxgiSwapchain { c, refs, swapchain, waitable, pipeline, view_heap, .. } = move x
+    view_heap.release()
+    pipeline.state.release()
+    pipeline.root_signature.release()
+    bgpu_hal.dxgi.close_handle(waitable)
+    swapchain.release()
+    Refs.release(move refs, c)
+}
+
+fn DxgiSwapchain.acquire(mut x: DxgiSwapchain, nanoseconds: u64) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    if x.pending_presents > 0 {
+        let milliseconds: u32 = if nanoseconds == u64.MAX { u32.MAX } else { std.num.min(nanoseconds / 1_000_000, 0xFFFF_FFFE).to_u32() }
+        match bgpu_hal.dxgi.wait_for_handle(x.waitable, milliseconds) {
+            .Signaled => ()
+            .TimedOut => fail bgpu_hal.SurfaceError.Timeout
+            .Failed(status) => {
+                std.Log.error("Unexpected wait status: $status")
+                fail bgpu_hal.SurfaceError.Lost
+            }
+        }
+        x.pending_presents -= 1
+    }
+    let index = bgpu_hal.dxgi.Com.get_u32(x.swapchain.method(36), x.swapchain.addr)
+    let at = index.to_u64()
+    x.wait_for_value(x.buffers[at].acquire.submitted)?
+    x.run_list(x.buffers[at], x.buffers[at].acquire)?
+    let value = x.signal()?
+    x.buffers[at].acquire.submitted = value
+    std.sync.Shared.with_mutex(x.refs.sync, |mut t: Sync| {
+        let s = t.take_surface(x.sync)
+        s.interop = match move s.interop {
+            .Some(i) => {
+                let changed = i.clone()
+                changed.drawn[at] = 0
+                changed.ready[at] = value
+                .Some(move changed)
+            }
+            .None => .None
+        }
+        t.put_surface(x.sync, move s)
+    })
+    let texture = bgpu_hal.Texture {
+        raw: x.buffers[at].image.raw.raw, id: std.sync.next_unique_id(), format: x.format, copy_size: bgpu_hal.CopyExtent { width: x.width, height: x.height, depth: 1 }, presents_externally: true,
+    }
+    bgpu_hal.AcquiredSurfaceTexture { texture: bgpu_hal.SurfaceTexture { texture, index, sync: x.sync }, suboptimal: false }
+}
+
+fn DxgiSwapchain.present(mut x: DxgiSwapchain, texture: bgpu_hal.SurfaceTexture) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    let at = texture.index.to_u64()
+    let drawn = std.sync.Shared.with_mutex(x.refs.sync, |mut t: Sync| -> u64 {
+        let s = t.take_surface(x.sync)
+        let value = match s.interop {
+            .Some(i) => i.drawn[at]
+            .None => 0u64
+        }
+        t.put_surface(x.sync, move s)
+        value
+    })
+    x.wait_for_value(x.buffers[at].present.submitted)?
+    let q = x.interop.queue
+    try { bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.call_two(q.method(15), q.addr, x.vulkan_progress.fence.addr, drawn))? } catch { h => fail d3d_failed("ID3D12CommandQueue::Wait", h) }
+    x.run_list(x.buffers[at], x.buffers[at].present)?
+    let (interval, flags) = bgpu_hal.dxgi.present_flags(x.present_mode)
+    let presented = try bgpu_hal.dxgi.HResult.check(bgpu_hal.dxgi.Com.present(x.swapchain.method(8), x.swapchain.addr, interval, flags))
+    if presented is .Ok(_) { x.pending_presents += 1 }
+    let value = x.signal()?
+    x.buffers[at].present.submitted = value
+    try { (move presented)? } catch { h => fail d3d_failed("IDXGISwapChain::Present", h) }
+}

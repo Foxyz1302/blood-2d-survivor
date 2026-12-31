@@ -1,0 +1,162 @@
+/// The values of naga's tests of its constant evaluator, in `src/proc/constant_evaluator.rs`, asked
+/// for with `const_assert`: naga builds the expressions by hand, here WGSL says them.
+namespace bnaga
+
+/// Whether every `const_assert` of `source` holds. One that does not is an error.
+priv fn naga_holds(source: str) -> bool {
+    try {
+        let _ = parse_str(source)?
+        true
+    } catch { e => !e.emit_to_string(source).contains("error:") }
+}
+
+priv fn naga_assert(mut out: str, condition: str) { out = "${out}const_assert $condition;\n" }
+
+test "const_assert_can_fail" {
+    assert naga_holds("const_assert 1 == 1;")
+    assert !naga_holds("const_assert 1 == 2;")
+}
+
+test "const_extract_and_insert_bits" {
+    let s = ""
+    for c in [
+        "extractBits(0xffffffffu, 0u, 0u) == 0u", "extractBits(-1i, 32u, 0u) == 0i",
+        "extractBits(0x12345678u, 0u, 32u) == 0x12345678u", "extractBits(i32(-2147483648), 0u, 32u) == i32(-2147483648)",
+        "extractBits(0x12345678u, 8u, 8u) == 0x56u", "extractBits(0xf0000000u, 28u, 4u) == 0xfu",
+        "extractBits(0x12345678u, 31u, 1u) == 0u", "extractBits(0x12345678i, 8u, 8u) == 0x56i",
+        "extractBits(8i, 3u, 1u) == -1i", "extractBits(i32(-268435456), 28u, 4u) == -1i",
+        "extractBits(0x70000000i, 28u, 4u) == 7i",
+        "insertBits(0x12345678u, 0xffffffffu, 0u, 0u) == 0x12345678u", "insertBits(-1i, 0i, 32u, 0u) == -1i",
+        "insertBits(0xffffffffu, 0x12345678u, 0u, 32u) == 0x12345678u",
+        "insertBits(0i, i32(-2147483648), 0u, 32u) == i32(-2147483648)",
+        "insertBits(0x12345678u, 0xffu, 8u, 8u) == 0x1234ff78u", "insertBits(0x12345678u, 0xabcdu, 8u, 8u) == 0x1234cd78u",
+        "insertBits(0u, 0xfu, 28u, 4u) == 0xf0000000u", "insertBits(0u, 1u, 31u, 1u) == 0x80000000u",
+        "insertBits(0i, -1i, 31u, 1u) == i32(-2147483648)", "insertBits(-1i, 0i, 0u, 31u) == i32(-2147483648)",
+    ] { naga_assert(mut s, c) }
+    assert naga_holds(s)
+    // Bits past the end are an error, and none at the end are not.
+    for c in [
+        "extractBits(0u, 30u, 8u)", "extractBits(0u, 33u, 0u)", "extractBits(0u, 4294967295u, 4294967295u)",
+        "insertBits(0u, 0u, 30u, 8u)", "insertBits(0u, 0u, 33u, 0u)", "insertBits(0u, 0u, 4294967295u, 4294967295u)",
+    ] { assert !naga_holds("const x = $c;") }
+    assert naga_holds("const x = extractBits(0u, 32u, 0u); const y = insertBits(0u, 0u, 32u, 0u);")
+}
+
+test "const_first_trailing_and_leading_bit" {
+    let s = ""
+    for c in [
+        "firstTrailingBit(0i) == -1i", "firstTrailingBit(1i) == 0i", "firstTrailingBit(2i) == 1i",
+        "firstTrailingBit(-1i) == 0i", "firstTrailingBit(i32(-2147483648)) == 31i", "firstTrailingBit(2147483647i) == 0i",
+        "firstTrailingBit(0u) == 4294967295u", "firstTrailingBit(1u) == 0u", "firstTrailingBit(2u) == 1u",
+        "firstTrailingBit(2147483648u) == 31u", "firstTrailingBit(4294967295u) == 0u",
+        "firstLeadingBit(-1i) == -1i", "firstLeadingBit(0i) == -1i", "firstLeadingBit(1i) == 0i",
+        "firstLeadingBit(-2i) == 0i", "firstLeadingBit(5801i) == 12i", "firstLeadingBit(2147483647i) == 30i",
+        "firstLeadingBit(i32(-2147483648)) == 30i", "firstLeadingBit(0u) == 4294967295u", "firstLeadingBit(1u) == 0u",
+        "firstLeadingBit(4294967295u) == 31u",
+    ] { naga_assert(mut s, c) }
+    for i in 0..32 {
+        let bit: u32 = 1u32 << i.to_u32()
+        let signed = if i < 31 { "${bit}i" } else { "i32(-2147483648)" }
+        naga_assert(mut s, "firstTrailingBit($signed) == ${i}i")
+        naga_assert(mut s, "firstTrailingBit(${bit}u) == ${i}u")
+        naga_assert(mut s, "firstLeadingBit(${bit}u) == ${i}u")
+        if i < 31 { naga_assert(mut s, "firstLeadingBit(${bit}i) == ${i}i") }
+        if i >= 1 && i < 31 { naga_assert(mut s, "firstLeadingBit(-${bit}i) == ${i - 1}i") }
+    }
+    assert naga_holds(s)
+}
+
+test "const_face_forward_reflect_and_refract" {
+    let s = ""
+    for c in [
+        "all(faceForward(vec2f(1, 2), vec2f(-1, 0), vec2f(1, 0)) == vec2f(1, 2))",
+        "all(faceForward(vec2f(1, 2), vec2f(1, 0), vec2f(1, 0)) == vec2f(-1, -2))",
+        "all(faceForward(vec2f(1, 2), vec2f(0, 1), vec2f(1, 0)) == vec2f(-1, -2))",
+        "all(faceForward(vec3f(1, 2, 3), vec3f(-1, 0, 0), vec3f(1, 0, 0)) == vec3f(1, 2, 3))",
+        "all(reflect(vec2f(1, -1), vec2f(0, 1)) == vec2f(1, 1))",
+        "all(reflect(vec3f(1, -1, 0), vec3f(0, 1, 0)) == vec3f(1, 1, 0))",
+        "all(reflect(vec2f(1, 0), vec2f(1, 0)) == vec2f(-1, 0))",
+        "all(reflect(vec2f(1, 0), vec2f(0, 1)) == vec2f(1, 0))",
+        "all(refract(vec2f(0, -1), vec2f(0, 1), 1.0) == vec2f(0, -1))",
+        "all(refract(vec2f(0.5, -0.5), vec2f(0, 1), 1.0) == vec2f(0.5, -0.5))",
+        "all(refract(vec2f(0.5, -0.5), vec2f(0, -1), 1.0) == vec2f(0.5, 0.5))",
+        "all(refract(vec2f(0, -1), vec2f(0, 1), 0.5) == vec2f(0, -1))",
+        "all(refract(vec2f(0.8, -0.6), vec2f(0, 1), 2.0) == vec2f(0, 0))",
+    ] { naga_assert(mut s, c) }
+    assert naga_holds(s)
+    // A dot product too large to compute.
+    let huge = "vec2f(3.4028234663852886e38, 0)"
+    assert !naga_holds("const x = faceForward(vec2f(1, 0), $huge, $huge);")
+    assert !naga_holds("const x = reflect(vec2f(1, 0), $huge);")
+}
+
+test "const_operators_casts_and_access" {
+    let s = """
+        const four = 4i;
+        const pair = vec2<i32>(4i, 8i);
+        const rows = mat2x3<f32>(vec3f(0, 1, 2), vec3f(3, 4, 5));
+
+        """
+    for c in [
+        "-four == -4i", "~four == -5i", "all(~pair == vec2<i32>(-5i, -9i))", "bool(four) == true",
+        "all(rows[1] == vec3f(3, 4, 5))", "rows[1][2] == 5.0", "rows[1].z == 5.0",
+        "all(-vec2<i32>(four, four) == vec2<i32>(-4i))", "all(-vec2<i32>(four) == vec2<i32>(-4i))",
+        "all(vec2f(5.0) + vec2f() == vec2f(5.0))",
+    ] { naga_assert(mut s, c) }
+    assert naga_holds(s)
+}
+
+/// A matrix of `columns` columns and `rows` rows, or the vector of one column, holding 0, 1, 2 and on.
+priv fn naga_counting(columns: u64, rows: u64) -> str {
+    let parts: Vec<str> = []
+    for i in 0..columns * rows { parts.push("$i.0") }
+    let kind = if columns == 1 { "vec$rows<f32>" } else { "mat${columns}x$rows<f32>" }
+    "$kind(${std.text.join(parts, ", ")})"
+}
+
+/// The product of the counting matrices of `l` columns by `rows`, and of `columns` by `l`, written
+/// as the matrix or the vector that it is.
+priv fn naga_product(rows: u64, l: u64, columns: u64) -> str {
+    let parts: Vec<str> = []
+    for c in 0..columns {
+        for r in 0..rows {
+            let sum: u64 = 0
+            for k in 0..l { sum += (k * rows + r) * (c * l + k) }
+            parts.push("$sum.0")
+        }
+    }
+    let kind = if columns == 1 { "vec$rows<f32>" } else if rows == 1 { "vec$columns<f32>" } else { "mat${columns}x$rows<f32>" }
+    "$kind(${std.text.join(parts, ", ")})"
+}
+
+/// Whether two values of `columns` columns are the same.
+priv fn naga_same(a: str, b: str, columns: u64) -> str {
+    if columns == 1 { return "all($a == $b)" }
+    let parts: Vec<str> = []
+    for c in 0..columns { parts.push("all($a[$c] == $b[$c])") }
+    std.text.join(parts, " && ")
+}
+
+test "const_matrix_products" {
+    let s = ""
+    for n in 2..5 {
+        for m in 2..5 {
+            // A vector by a matrix is a row by it: `(k)` times `(c, k)`.
+            let parts: Vec<str> = []
+            for c in 0..n {
+                let sum: u64 = 0
+                for k in 0..m { sum += k * (c * m + k) }
+                parts.push("$sum.0")
+            }
+            let row = "vec$n<f32>(${std.text.join(parts, ", ")})"
+            naga_assert(mut s, naga_same("(${naga_counting(1, m)} * ${naga_counting(n, m)})", row, 1))
+            naga_assert(mut s, naga_same("(${naga_counting(n, m)} * ${naga_counting(1, n)})", naga_product(m, n, 1), 1))
+            for k in 2..5 {
+                let product = "(${naga_counting(k, n)} * ${naga_counting(m, k)})"
+                naga_assert(mut s, naga_same(product, naga_product(n, k, m), m))
+            }
+        }
+    }
+    assert naga_holds(s)
+    assert !naga_holds("const_assert all(mat2x2f(0, 1, 2, 3) * vec2f(0, 1) == vec2f(0, 0));")
+}

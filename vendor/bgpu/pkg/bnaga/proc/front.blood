@@ -1,0 +1,75 @@
+/// What front ends other than WGSL's need of a module under construction.
+namespace bnaga
+
+/// Extends `layouts` to every type in `m`. False if one is too large, or has a width that is not a
+/// power of two.
+pub fn Module.extend_layouts(m: Module, mut layouts: Vec<Layout>) -> bool {
+    for i in layouts.len()..m.types.items.len() {
+        let width: Option<u8> = match m.types.items[i].inner {
+            .Scalar(s) | .Atomic(s) => .Some(s.width)
+            .Vector { scalar, .. } | .Matrix { scalar, .. } | .CooperativeMatrix { scalar, .. } => .Some(scalar.width)
+            _ => .None
+        }
+        if width is .Some(w) && (w == 0 || w & (w - 1) != 0) { return false }
+    }
+    try { update_layouts(mut layouts, m)? } catch { TooLarge { .. } => return false }
+    true
+}
+
+/// The struct that a compare-exchange of `scalar` returns, declared if it is new.
+pub fn Module.exchange_result(mut m: Module, scalar: Scalar) -> TypeId {
+    declare_predeclared(mut m, .AtomicCompareExchangeWeakResult(scalar))
+}
+
+/// Gives `b` the interpolation that a value of type `inner` has when the shader names none.
+pub fn Binding.with_default_interpolation(b: Binding, inner: TypeInner) -> Binding {
+    let .Location { location, interpolation: .None, sampling, blend_src, per_primitive } = b else { return b }
+    let .Some(s) = inner.scalar() else { return b }
+    if !(s.kind is .Float) { return b }
+    .Location { location, interpolation: .Some(.Perspective), sampling: .Some(sampling ?? Sampling.Center), blend_src, per_primitive }
+}
+
+/// Expression `id` as Rust's `Debug` prints it.
+@cold
+pub fn Exprs.describe(e: Exprs, id: ExprId) -> str {
+    match e.get(id) {
+        .Compose { ty, components } => {
+            let items: Vec<str> = []
+            for i in 0..components.len { items.push("[${e.item(components, i).ix}]") }
+            "Compose { ty: [${ty.ix}], components: [${std.text.join(items, ", ")}] }"
+        }
+        .Literal(l) => match l {
+            .F32(v) => "Literal(F32(${bnaga.back.f32_debug(v)}))"
+            .F16(v) => "Literal(F16(${bnaga.back.f32_debug(half_to_f64(v).to_f32())}))"
+            .F64(v) => "Literal(F64(${bnaga.back.f64_debug(v)}))"
+            _ => debug("${e.get(id)}")
+        }
+        x => debug("$x")
+    }
+}
+
+test "types can be found and replaced" {
+    let t = Types {}
+    assert t.find(.Scalar(U32)).is_none()
+    let u = t.insert(.None, .Scalar(U32), Span {})
+    let f = t.insert(.Some("real"), .Scalar(F32), Span {})
+    let v = t.insert(.None, .Vector { size: .Bi, scalar: F32 }, Span {})
+    assert t.find(.Vector { size: .Bi, scalar: F32 }) == Option<TypeId>.Some(v)
+    assert t.find(.Scalar(F32)).is_none()
+    assert t.replace(f, .None, .Scalar(F32)) && t.items.len() == 3 && t.find(.Scalar(F32)) == Option<TypeId>.Some(f)
+    assert !t.replace(v, .None, .Scalar(U32)) && t.items.len() == 3 && t.find(.Scalar(U32)) == Option<TypeId>.Some(u)
+    assert t.insert(.Some("real"), .Scalar(F32), Span {}).ix == 3
+}
+
+test "layouts refuse odd widths and huge types" {
+    let m = Module {}
+    let layouts: Vec<Layout> = []
+    let u = m.types.insert(.None, .Scalar(U32), Span {})
+    assert m.extend_layouts(mut layouts) && layouts == [Layout { size: 4, align: 4 }]
+    let _ = m.types.insert(.None, .Array { base: u, size: .Constant(0x4000_0000), stride: 4 }, Span {})
+    assert !m.extend_layouts(mut layouts)
+    let odd = Module {}
+    let _ = odd.types.insert(.None, .Scalar(Scalar { kind: .Uint, width: 3 }), Span {})
+    let none: Vec<Layout> = []
+    assert !odd.extend_layouts(mut none)
+}

@@ -1,0 +1,100 @@
+/// Automatic conversions: https://www.w3.org/TR/WGSL/#feasible-automatic-conversion
+namespace bnaga
+
+/// `id` as a value of type `goal`, which `goal_span` asks for.
+priv fn convert_to(mut l: Lower, id: ExprId, goal: Resolution, goal_span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    let from = resolution(mut l, id)?
+    let t = l.b.m.types
+    if same_type(t, from, goal) { return id }
+    let have = t.resolve(from)
+    if t.is_abstract(have) {
+        if automatic_goal(t, have, t.resolve(goal)) is .Some(scalar) {
+            let span = expr_span(l.b, id)
+            return convert_leaves(mut l, id, span, scalar)?
+        }
+    }
+    let span = expr_span(l.b, id)
+    let source = resolution_name(l.b.m, from)
+    let dest = resolution_name(l.b.m, goal)
+    if t.is_abstract(have) {
+        let e = refusal(goal_span, "automatic conversions cannot convert `$source` to `$dest`", "a value of type $dest is required here")
+        e.labels.push(bnaga.wgsl.Label { span, text: "this expression has type $source" })
+        fail e
+    }
+    let e = refusal(span, "expected `$dest`, found `$source`", "this expression has type `$source`")
+    if span != goal_span {
+        e.labels.push(bnaga.wgsl.Label { span: goal_span, text: "a value of type `$dest` is required here" })
+    }
+    fail e
+}
+
+/// `id` with its scalars converted to `goal`, whatever its shape.
+priv fn convert_scalars(mut l: Lower, id: ExprId, goal: Scalar, goal_span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    let from = resolution(mut l, id)?
+    let scalar = convertible_scalar(l.b.m.types, l.b.m.types.resolve(from))
+    let span = expr_span(l.b, id)
+    if scalar is .Some(s) && converts_to(s, goal) {
+        if s == goal { return id }
+        return convert_leaves(mut l, id, span, goal)?
+    }
+    let source = resolution_name(l.b.m, from)
+    let dest = scalar_name(goal)
+    let e = refusal(goal_span, "automatic conversions cannot convert elements of `$source` to `$dest`", "a value with elements of type $dest is required here")
+    e.labels.push(bnaga.wgsl.Label { span, text: "this expression has type $source" })
+    fail e
+}
+
+priv fn convert_leaves(mut l: Lower, id: ExprId, span: Span, goal: Scalar) -> ExprId fails { bnaga.wgsl.Error } {
+    if inner(mut l, id)? is .Array { .. } {
+        return try { cast_array(mut l.b, id, goal, span)? } catch { e => fail eval_failure(mut l, e, span) }
+    }
+    add(mut l, .As { expr: id, target: goal }, span)?
+}
+
+/// Converts `id` if its scalar is not `goal` already, without asking whether it may.
+priv fn force_scalars(mut l: Lower, id: ExprId, goal: Scalar) -> ExprId fails { bnaga.wgsl.Error } {
+    if inner(mut l, id)?.scalar() == Option<Scalar>.Some(goal) { return id }
+    let span = expr_span(l.b, id)
+    add(mut l, .As { expr: id, target: goal }, span)?
+}
+
+/// `id` with a concrete type.
+priv fn concretize(mut l: Lower, id: ExprId) -> ExprId fails { bnaga.wgsl.Error } {
+    let r = resolution(mut l, id)?
+    let .Some(s) = convertible_scalar(l.b.m.types, l.b.m.types.resolve(r)) else { return id }
+    if !s.is_abstract() { return id }
+    let goals: [Scalar; 3] = [I32, U32, F32]
+    let span = expr_span(l.b, id)
+    let notes: Vec<str> = []
+    let first: u64 = if s.kind is .AbstractInt { 0 } else { 2 }
+    for k in first..3 {
+        let goal = goals[k]
+        let done: Option<ExprId> = try { .Some(cast_array(mut l.b, id, goal, span)?) } catch {
+            e => {
+                if e.fault is .TooLarge(ty) { fail type_too_large(l.b.m.types.spans[ty.ix.to_u64()]) }
+                notes.push("the expression couldn't be converted to have ${scalar_name(goal)} scalar type: ${e.text}")
+                .None
+            }
+        }
+        if done is .Some(e) { return e }
+    }
+    let e = refusal(span, "failed to convert expression to a concrete type", "this expression has type ${resolution_name(l.b.m, r)}")
+    e.notes = notes
+    fail e
+}
+
+/// The scalar all of `ids` convert to, starting from `base`; or the first that does not fit.
+priv fn consensus(mut l: Lower, base: Option<Scalar>, ids: [ExprId]) -> Result<Scalar, u64> fails { bnaga.wgsl.Error } {
+    let best = base
+    for i in 0..ids.len() {
+        let .Some(s) = inner(mut l, ids[i])?.scalar() else { return .Err(i) }
+        if best is .Some(b) {
+            best = combine(b, s)
+            if best.is_none() { return .Err(i) }
+        } else {
+            best = .Some(s)
+        }
+    }
+    let .Some(s) = best else { return .Err(0) }
+    .Ok(s)
+}

@@ -1,0 +1,307 @@
+/// What traces say of render passes, bundles and surfaces.
+namespace bgpu_core
+
+priv fn ron_color(c: bgpu_types.Color) -> [str; 4] { [bnaga.back.f64_debug(c.r), bnaga.back.f64_debug(c.g), bnaga.back.f64_debug(c.b), bnaga.back.f64_debug(c.a)] }
+
+priv fn Ron.color(mut r: Ron, before: str, c: bgpu_types.Color, after: str) {
+    let parts = ron_color(c)
+    r.open("$before(")
+    r.line("r: ${parts[0]}")
+    r.line("g: ${parts[1]}")
+    r.line("b: ${parts[2]}")
+    r.line("a: ${parts[3]}")
+    r.close(")$after")
+}
+
+priv fn Ron.attachments(mut r: Ron, s: State, p: RenderRun) {
+    let m = p.tape.more
+    if r.open_list("color_attachments: ", p.tape.colors.len()) {
+        for c in p.tape.colors {
+            let .Some(x) = c else {
+                r.line("None")
+                continue
+            }
+            r.open("Some((")
+            r.line("view: ${m.id(x.view)}")
+            r.line("depth_slice: ${ron_some(x.depth_slice)}")
+            r.line("resolve_target: ${if x.resolve is .Some(n) { "Some(${m.id(n)})" } else { "None" }}")
+            match x.load {
+                .Clear(color) => r.color("load_op: clear(", color, ")"),
+                // A trace has no way to say `DontCare`, and what was there will do.
+                .Load | .DontCare(_) => r.line("load_op: load"),
+            }
+            r.line("store_op: ${ron_kebab(x.store)}")
+            r.close("))")
+        }
+        r.close("]")
+    }
+    let .Some(d) = p.depth_stencil else {
+        r.line("depth_stencil_attachment: None")
+        return
+    }
+    r.open("depth_stencil_attachment: Some((")
+    r.line("view: ${m.id(d.view)}")
+    // What is said of an aspect that the format does not have does not count.
+    let format: Option<bgpu_types.TextureFormat> = if s.views.is_good(d.view, 0) { .Some(s.views.items[d.view.index.to_u64()].format) } else { .None }
+    let has_depth = if format is .Some(f) { f.has_depth_aspect() } else { d.depth.load_op is .Some }
+    let has_stencil = if format is .Some(f) { f.has_stencil_aspect() } else { d.stencil.load_op is .Some }
+    let depth: Option<str> = .None
+    if d.depth.load_op is .Some(.Clear(v)) { depth = .Some(ron_f32(v ?? 0.0)) }
+    r.channel("depth", d.depth.read_only || !has_depth, depth, d.depth.store_op)
+    let stencil: Option<str> = .None
+    if d.stencil.load_op is .Some(.Clear(v)) { stencil = .Some("${v ?? 0}") }
+    r.channel("stencil", d.stencil.read_only || !has_stencil, stencil, d.stencil.store_op)
+    r.close("))")
+}
+
+/// `clear` is the value, if it is cleared.
+priv fn Ron.channel(mut r: Ron, name: str, read_only: bool, clear: Option<str>, store: Option<bgpu_types.StoreOp>) {
+    if read_only {
+        r.line("$name: ReadOnly")
+        return
+    }
+    r.open("$name: Operational((")
+    r.line(if clear is .Some(v) { "load: clear($v)" } else { "load: load" })
+    r.line("store: ${ron_kebab(store ?? bgpu_types.StoreOp.Store)}")
+    r.close("))")
+}
+
+fn Ron.render_pass(mut r: Ron, s: State, p: RenderRun) {
+    let t = p.tape
+    let m = t.more
+    let count: u64 = 0
+    for c in t.commands { if !(c is .Clock(_)) { count += 1 } }
+    let words: u64 = 0
+    if r.open_pass("RunRenderPass", p.label, count) {
+        for c in t.commands { r.render_command(t, c, mut words) }
+        r.close("]")
+    }
+    r.end_pass(t.offsets, m.text)
+    r.close(")")
+    r.attachments(s, p)
+    r.timestamps(m, p.timestamps)
+    r.line("occlusion_query_set: ${if p.occlusion is .Some(q) { "Some(${m.id(q)})" } else { "None" }}")
+    r.line("multiview_mask: ${if p.multiview_mask != 0 { "Some(${p.multiview_mask})" } else { "None" }}")
+    r.close(")")
+}
+
+priv fn Ron.vertex_buffer(mut r: Ron, slot: u32, buffer: str, offset: u64, size: Option<u64>) {
+    r.open("SetVertexBuffer(")
+    r.line("slot: $slot")
+    r.line("buffer: $buffer")
+    r.line("offset: $offset")
+    r.line("size: ${ron_some(size)}")
+    r.close(")")
+}
+
+priv fn Ron.index_buffer(mut r: Ron, buffer: str, is_wide: bool, offset: u64, size: Option<u64>) {
+    r.open("SetIndexBuffer(")
+    r.line("buffer: $buffer")
+    r.line("index_format: ${if is_wide { "uint32" } else { "uint16" }}")
+    r.line("offset: $offset")
+    r.line("size: ${ron_some(size)}")
+    r.close(")")
+}
+
+priv fn Ron.draw(mut r: Ron, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    r.open("Draw(")
+    r.line("vertex_count: $vertices")
+    r.line("instance_count: $instances")
+    r.line("first_vertex: $first_vertex")
+    r.line("first_instance: $first_instance")
+    r.close(")")
+}
+
+priv fn Ron.draw_indexed(mut r: Ron, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    r.open("DrawIndexed(")
+    r.line("index_count: $indices")
+    r.line("instance_count: $instances")
+    r.line("first_index: $first_index")
+    r.line("base_vertex: $base_vertex")
+    r.line("first_instance: $first_instance")
+    r.close(")")
+}
+
+/// Only bundles know the limits: the most vertices or indices, and the most instances, that the buffers have.
+priv fn Ron.draw_indirect(mut r: Ron, buffer: str, offset: u64, count: u32, family: DrawCommandFamily, limit: Option<u64>, instance_limit: Option<u64>) {
+    r.open("DrawIndirect(")
+    r.line("buffer: $buffer")
+    r.line("offset: $offset")
+    r.line("count: $count")
+    r.line("family: ${bnaga.rust_debug("$family")}")
+    r.line("vertex_or_index_limit: ${ron_some(limit)}")
+    r.line("instance_limit: ${ron_some(instance_limit)}")
+    r.close(")")
+}
+
+priv fn Ron.render_command(mut r: Ron, t: RenderTape, c: RenderCommand, mut words: u64) {
+    let m = t.more
+    match c {
+        .Clock(_) => (),
+        .SetPipeline(n) => r.line("SetPipeline(${m.id(n)})"),
+        .SetGroup { index, offsets, group } => r.set_group(index, offsets, "Some(${m.id(group)})"),
+        .ClearGroup { index, offsets } => r.set_group(index, offsets, "None"),
+        .SetVertexBuffer { slot, buffer, offset } => r.vertex_buffer(slot, "Some(${m.id(buffer)})", offset, .None),
+        .SetVertexBufferPart { slot, buffer, offset, size } => r.vertex_buffer(slot, "Some(${m.id(buffer)})", offset, .Some(size)),
+        .ClearVertexBuffer { slot, offset, size } => r.vertex_buffer(slot, "None", offset, size),
+        .SetIndexBuffer { is_wide, buffer, offset } => r.index_buffer(m.id(buffer), is_wide, offset, .None),
+        .SetIndexBufferPart { is_wide, buffer, offset, size } => r.index_buffer(m.id(buffer), is_wide, offset, .Some(size)),
+        .SetImmediates { offset, words: n } => {
+            r.set_immediates(offset, t.words.view_of()[words..words + n.to_u64()])
+            words += n.to_u64()
+        }
+        .SetBlendConstant(v) => r.color("SetBlendConstant(", bgpu_types.Color { r: v[0].to_f64(), g: v[1].to_f64(), b: v[2].to_f64(), a: v[3].to_f64() }, ")"),
+        // No format has more bits.
+        .SetStencilReference(v) => r.line("SetStencilReference(${v & 0xFF})"),
+        .SetViewport { x, y, w, h, min_depth, max_depth } => {
+            r.open("SetViewport(")
+            r.open("rect: (")
+            r.line("x: ${ron_f32(x)}")
+            r.line("y: ${ron_f32(y)}")
+            r.line("w: ${ron_f32(w)}")
+            r.line("h: ${ron_f32(h)}")
+            r.close(")")
+            r.line("depth_min: ${ron_f32(min_depth)}")
+            r.line("depth_max: ${ron_f32(max_depth)}")
+            r.close(")")
+        }
+        .SetScissor(b) => {
+            r.open("SetScissor((")
+            r.line("x: ${b.x}")
+            r.line("y: ${b.y}")
+            r.line("w: ${b.w}")
+            r.line("h: ${b.h}")
+            r.close("))")
+        }
+        .Draw { first_vertex, vertices, first_instance, instances } => r.draw(vertices, instances, first_vertex, first_instance),
+        .DrawIndexed { first_index, indices, base_vertex, first_instance, instances } => r.draw_indexed(indices, instances, first_index, base_vertex, first_instance),
+        .DrawMeshTasks { x, y, z } => {
+            r.open("DrawMeshTasks(")
+            r.line("group_count_x: $x")
+            r.line("group_count_y: $y")
+            r.line("group_count_z: $z")
+            r.close(")")
+        }
+        .DrawIndirect { buffer, offset, count, family, .. } => r.draw_indirect(m.id(buffer), offset, count, family, .None, .None),
+        .DrawIndirectCount(i) => {
+            let x = t.counted[i.to_u64()]
+            r.open("MultiDrawIndirectCount(")
+            r.line("buffer: ${m.id(x.buffer)}")
+            r.line("offset: ${x.offset}")
+            r.line("count_buffer: ${m.id(x.count_buffer)}")
+            r.line("count_buffer_offset: ${x.count_offset}")
+            r.line("max_count: ${x.max_count}")
+            r.line("family: ${bnaga.rust_debug("${x.family}")}")
+            r.close(")")
+        }
+        .PushGroup(n) => r.named_text("PushDebugGroup", n),
+        .PopGroup => r.line("PopDebugGroup"),
+        .Marker(n) => r.named_text("InsertDebugMarker", n),
+        .WriteTimestamp { set, index } => r.query("WriteTimestamp", m.id(set), index),
+        .BeginOcclusion(index) => {
+            r.open("BeginOcclusionQuery(")
+            r.line("query_index: $index")
+            r.close(")")
+        }
+        .EndOcclusion => r.line("EndOcclusionQuery"),
+        .BeginStatistics { set, index } => r.query("BeginPipelineStatisticsQuery", m.id(set), index),
+        .EndStatistics => r.line("EndPipelineStatisticsQuery"),
+        .ExecuteBundle(n) => r.line("ExecuteBundle(${m.id(n)})"),
+    }
+}
+
+/// A bundle as it came out, with what `finish` left out and found. `target` is what it was to be drawn on.
+@cold
+fn State.trace_bundle(mut s: State, i: u32, target: BundleTarget) needs { bgpu_hal.Gpu } {
+    let b = s.bundles.items[i.to_u64()]
+    let r = Ron {}
+    r.open("CreateRenderBundle(")
+    r.line("id: ${trace_id(s.bundles.ref_to(i, 0))}")
+    r.open("desc: (")
+    r.line("label: ${ron_label(b.label)}")
+    if r.open_list("color_formats: ", target.context.color_count.to_u64()) {
+        for k in 0..target.context.color_count { r.line(if target.context.colors[k.to_u64()] is .Some(f) { "Some(${ron_format(f)})" } else { "None" }) }
+        r.close("]")
+    }
+    if target.context.depth_stencil is .Some(f) {
+        r.open("depth_stencil: Some((")
+        r.line("format: ${ron_format(f)}")
+        r.line("depth_read_only: ${target.is_depth_read_only}")
+        r.line("stencil_read_only: ${target.is_stencil_read_only}")
+        r.close("))")
+    } else { r.line("depth_stencil: None") }
+    r.line("sample_count: ${target.context.sample_count}")
+    r.line("multiview: ${if target.context.multiview_mask != 0 { "Some(${target.context.multiview_mask})" } else { "None" }}")
+    r.close(")")
+    r.open("base: (")
+    r.line("label: ${ron_label(b.label)}")
+    if r.open_list("commands: ", b.calls.len()) {
+        let words: u64 = 0
+        for c in b.calls { s.trace_bundle_call(mut r, b, c, mut words) }
+        r.close("]")
+    }
+    r.end_pass(b.offsets, b.text)
+    r.close(")")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+priv fn State.buffer_trace_id(s: State, at: u32) -> str { trace_id(s.buffers.ref_to(at, 0)) }
+
+priv fn State.trace_bundle_call(s: State, mut r: Ron, b: RenderBundle, c: BundleCall, mut words: u64) {
+    match c {
+        .SetPipeline(raw) => for i in b.held.render_pipelines {
+            if s.render_pipelines.items[i.to_u64()].raw != raw { continue }
+            r.line("SetPipeline(${trace_id(s.render_pipelines.ref_to(i, 0))})")
+            break
+        },
+        .SetGroup { index, offsets, at, .. } => r.set_group(index, offsets, "Some(${trace_id(s.groups.ref_to(at, 0))})"),
+        .SetVertexBuffer { slot, at, binding } => r.vertex_buffer(slot, "Some(${s.buffer_trace_id(at)})", binding.offset, .Some(binding.size)),
+        .SetIndexBuffer { format, at, binding } => r.index_buffer(s.buffer_trace_id(at), format is .Uint32, binding.offset, .Some(binding.size)),
+        .SetImmediates { words: n, .. } => {
+            r.set_immediates(0, b.words.view_of()[words..words + n.to_u64()])
+            words += n.to_u64()
+        }
+        .Draw { first_vertex, vertices, first_instance, instances } => r.draw(vertices, instances, first_vertex, first_instance),
+        .DrawIndexed { first_index, indices, base_vertex, first_instance, instances } => r.draw_indexed(indices, instances, first_index, base_vertex, first_instance),
+        .DrawIndirect { at, offset, family, limit, instance_limit } => r.draw_indirect(s.buffer_trace_id(at), offset, 1, family, .Some(limit), .Some(instance_limit)),
+        .PushGroup(n) => r.named_text("PushDebugGroup", n),
+        .PopGroup => r.line("PopDebugGroup"),
+        .Marker(n) => r.named_text("InsertDebugMarker", n),
+    }
+}
+
+/// `number` is that of the surface.
+@cold
+fn State.trace_configure(mut s: State, number: u64, c: bgpu_types.SurfaceConfiguration) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("ConfigureSurface(PointerId($number), (")
+    r.line("usage: \"${bgpu_types.TextureUsages.text(c.usage)}\"")
+    r.line("format: ${ron_format(c.format)}")
+    r.line("color_space: ${bnaga.rust_debug("${c.color_space}")}")
+    r.line("width: ${c.width}")
+    r.line("height: ${c.height}")
+    r.line("present_mode: ${bnaga.rust_debug("${c.present_mode}")}")
+    r.line("desired_maximum_frame_latency: ${c.desired_maximum_frame_latency}")
+    r.line("alpha_mode: ${lower_name(bnaga.rust_debug("${c.alpha_mode}"))}")
+    if r.open_list("view_formats: ", c.view_formats.len()) {
+        for f in c.view_formats { r.line(ron_format(f)) }
+        r.close("]")
+    }
+    r.close("))")
+    s.trace.write(r.text)
+}
+
+@cold
+fn State.trace_frame(mut s: State, number: u64, texture: u32) needs { bgpu_hal.Gpu } {
+    let r = Ron {}
+    r.open("GetSurfaceTexture(")
+    r.line("id: ${trace_id(s.textures.ref_to(texture, 0))}")
+    r.line("parent: PointerId($number)")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+/// `Present` or `DiscardSurfaceTexture`.
+@cold
+fn State.trace_surface(mut s: State, action: str, number: u64) needs { bgpu_hal.Gpu } { s.trace.write("$action(PointerId($number)),\n") }

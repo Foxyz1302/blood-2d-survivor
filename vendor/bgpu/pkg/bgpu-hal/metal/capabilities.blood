@@ -1,0 +1,227 @@
+/// What a device can do, as Metal says it.
+namespace bgpu_hal.metal
+
+/// When the GPU can write down the time. The later ones only count with the first.
+@derive(Copy) struct TimestampSupport { stage_boundaries: bool = false, in_render: bool = false, in_compute: bool = false, in_blit: bool = false }
+
+/// What making and recording need to know.
+@derive(Copy) struct Capabilities {
+    msl: bgpu_metal.MTLLanguageVersion = bgpu_metal.MTLLanguageVersion {}
+    low_power: bool = false
+    headless: bool = false
+    unified_memory: bool = false
+    timestamps: TimestampSupport = TimestampSupport {}
+    memoryless: bool = false
+    mesh_shaders: bool = false
+    debug_printf: bool = false
+    component_swizzle: bool = false
+    /// Multi-draws may go through indirect command buffers, also those of mesh shaders, and whether it helps to optimize them.
+    indirect_buffers: bool = false
+    indirect_mesh: bool = false
+    optimize_icb: bool = false
+    /// Intel's drivers before macOS 10.14 do not add the near depth of a viewport.
+    broken_viewport_near_depth: bool = false
+    is_intel: bool = false
+}
+
+/// What depends on the format of a texture.
+@derive(Copy) struct FormatCaps {
+    read_write_tier: u64 = 0
+    /// `TextureFormatCapabilities` bits.
+    sample_counts: u32 = 0
+    int64_atomics: bool = false
+    msl_3_1: bool = false
+    apple3: bool = false
+    is_not_apple1: bool = false
+    format_rgba8_srgb_all: bool = false
+    format_rgb10a2_unorm_all: bool = false
+    format_rgb10a2_uint_write: bool = false
+    format_rg11b10_all: bool = false
+    format_depth16_filter: bool = false
+    format_depth24_stencil8: bool = false
+    format_eac_etc: bool = false
+    format_astc: bool = false
+    format_astc_hdr: bool = false
+}
+
+/// The rest, which only the features and limits depend on.
+@derive(Copy) struct Query {
+    caps: Capabilities = Capabilities {}
+    formats: FormatCaps = FormatCaps {}
+    fragment_writes: bool = false
+    argument_buffers_tier2: bool = false
+    comparison_samplers: bool = false
+    clamp_to_border: bool = false
+    indirect: bool = false
+    dual_source_blending: bool = false
+    cube_arrays: bool = false
+    astc_3d: bool = false
+    textures: (u32, u32) = Query.no_textures()
+    array_elements: u32 = 31
+    array_samplers: u32 = 16
+    max_buffer_size: u64 = 0
+    max_texture_size: u32 = 8192
+    max_color_targets: u32 = 4
+    max_color_bytes: u32 = 16
+    max_varyings: u32 = 15
+    max_threads: u32 = 512
+    max_threadgroup_memory: u32 = 16384
+    texture_arrays: bool = false
+    texture_arrays_write: bool = false
+    primitive_index: bool = false
+    simd_groups: bool = false
+    int64: bool = false
+    float_atomics: bool = false
+    barycentrics: bool = false
+    amplification: u32 = 1
+    max_task_groups: u32 = 0
+    max_mesh_groups: u32 = 0
+    cooperative_matrix: bool = false
+    ray_tracing: bool = false
+    per_vertex: bool = false
+}
+fn Query.no_textures() -> (u32, u32) { (23, 8) }
+
+/// A device and how to ask it.
+@derive(Copy) priv struct Asked { apple1: bool, apple2: bool, apple3: bool, apple4: bool, apple6: bool, apple7: bool, apple8: bool, apple9: bool, apple10: bool, mac2: bool, metal3: bool, metal4: bool }
+
+priv fn supports_any(c: Context, sets: [bgpu_metal.MTLFeatureSet]) -> bool needs { bgpu_hal.Gpu } {
+    for i in 0..sets.len() { if c.device.supports_feature_set(c.objc, sets[i]) { return true } }
+    false
+}
+
+/// The system's version, as one number that can be compared: 1500 is 15.0.
+fn system_version(o: bgpu_metal.Objc) -> i64 needs { bgpu_hal.Gpu } {
+    let v = bgpu_metal.NSProcessInfo.process_info(o).operating_system_version(o)
+    v.major_version * 100 + v.minor_version
+}
+
+/// The newest version of the shading language that the system knows.
+priv fn system_msl(version: i64) -> bgpu_metal.MTLLanguageVersion {
+    if version >= 2600 { return bgpu_metal.MTLLanguageVersion.Version4_0 }
+    if version >= 1500 { return bgpu_metal.MTLLanguageVersion.Version3_2 }
+    if version >= 1400 { return bgpu_metal.MTLLanguageVersion.Version3_1 }
+    if version >= 1300 { return bgpu_metal.MTLLanguageVersion.Version3_0 }
+    if version >= 1200 { return bgpu_metal.MTLLanguageVersion.Version2_4 }
+    bgpu_metal.MTLLanguageVersion.Version2_3
+}
+
+priv const MSL_VERSIONS: u64 = 12
+/// Every version, the newest first.
+priv fn msl_versions() -> [(bgpu_types.MetalShadingLanguageVersion, bgpu_metal.MTLLanguageVersion); 12] {
+    [
+        (.Version4_0, bgpu_metal.MTLLanguageVersion.Version4_0), (.Version3_2, bgpu_metal.MTLLanguageVersion.Version3_2), (.Version3_1, bgpu_metal.MTLLanguageVersion.Version3_1),
+        (.Version3_0, bgpu_metal.MTLLanguageVersion.Version3_0), (.Version2_4, bgpu_metal.MTLLanguageVersion.Version2_4), (.Version2_3, bgpu_metal.MTLLanguageVersion.Version2_3),
+        (.Version2_2, bgpu_metal.MTLLanguageVersion.Version2_2), (.Version2_1, bgpu_metal.MTLLanguageVersion.Version2_1), (.Version2_0, bgpu_metal.MTLLanguageVersion.Version2_0),
+        (.Version1_2, bgpu_metal.MTLLanguageVersion.Version1_2), (.Version1_1, bgpu_metal.MTLLanguageVersion.Version1_1), (.Version1_0, bgpu_metal.MTLLanguageVersion.Version1_0),
+    ]
+}
+
+/// The version to write shaders in: the one asked for, the first that compiles if that was asked, or the system's newest.
+/// `.None` if there is none.
+priv fn choose_msl(c: Context, newest: bgpu_metal.MTLLanguageVersion, options: bgpu_types.MetalBackendOptions) -> Option<bgpu_metal.MTLLanguageVersion> needs { bgpu_hal.Gpu } {
+    let all = msl_versions()
+    if options.msl_version is .Some(wanted) {
+        for i in 0..MSL_VERSIONS { if all[i].0 == wanted { return if all[i].1.raw <= newest.raw { .Some(all[i].1) } else { .None } } }
+    }
+    if !options.probe_msl_version { return .Some(newest) }
+    let source = bgpu_metal.NSString.of(c.objc, "kernel void bgpu_msl_probe() {}")
+    defer c.objc.release(source.raw)
+    for i in 0..MSL_VERSIONS {
+        if all[i].1.raw > newest.raw { continue }
+        let how = bgpu_metal.MTLCompileOptions.new(c.objc)
+        how.set_language_version(c.objc, all[i].1)
+        let error = bgpu_metal.NSError {}
+        let library = c.device.new_library(c.objc, source, how, mut error)
+        c.objc.release(how.raw)
+        if library.is_null() { continue }
+        c.objc.release(library.raw)
+        return .Some(all[i].1)
+    }
+    .None
+}
+
+/// Asks the device of `c` all there is to ask. `.None` if it cannot use the version of the language that `options` want.
+/// A pool must be open.
+fn Query.ask(c: Context, options: bgpu_types.MetalBackendOptions) -> Option<Query> needs { bgpu_hal.Gpu } {
+    let (o, d) = (c.objc.clone(), c.device)
+    let version = system_version(o)
+    let .Some(msl) = choose_msl(c, system_msl(version), options) else { return .None }
+    let a = Asked {
+        apple1: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple1), apple2: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple2), apple3: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple3),
+        apple4: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple4), apple6: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple6), apple7: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple7),
+        apple8: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple8), apple9: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple9), apple10: d.supports_family(o, bgpu_metal.MTLGPUFamily.Apple10),
+        mac2: d.supports_family(o, bgpu_metal.MTLGPUFamily.Mac2), metal3: d.supports_family(o, bgpu_metal.MTLGPUFamily.Metal3), metal4: d.supports_family(o, bgpu_metal.MTLGPUFamily.Metal4),
+    }
+    let name = d.name(o).to_str(o)
+    let is_virtual = std.text.lower(name).contains("virtual")
+    let at_stages = d.supports_counter_sampling(o, bgpu_metal.MTLCounterSamplingPoint.AtStageBoundary)
+    let mac1 = bgpu_metal.MTLFeatureSet.macOS_GPUFamily1_v1
+    let counts = bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X4
+    if d.supports_texture_sample_count(o, 2) { counts |= bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X2 }
+    if d.supports_texture_sample_count(o, 8) { counts |= bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X8 }
+    if d.supports_texture_sample_count(o, 16) { counts |= bgpu_hal.TextureFormatCapabilities.MULTISAMPLE_X16 }
+    let is_mac1 = supports_any(c, [mac1])
+    let mesh = msl.raw >= bgpu_metal.MTLLanguageVersion.Version3_0.raw && (a.metal3 || a.apple7 || a.mac2) && !is_virtual
+    let amplification: u32 = 1
+    while amplification < 32 && d.supports_vertex_amplification_count(o, amplification.to_u64() * 2) { amplification *= 2 }
+
+    // Virtual devices, and GPUs that only have the first tier of argument buffers, draw wrong or fail.
+    let draws_icbs = !is_virtual && d.argument_buffers_support(o).raw >= bgpu_metal.MTLArgumentBuffersTier.Tier2.raw && c.flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE == 0
+    let caps = Capabilities {
+        msl, low_power: d.is_low_power(o), headless: d.is_headless(o), unified_memory: d.has_unified_memory(o),
+        timestamps: TimestampSupport {
+            stage_boundaries: at_stages,
+            in_render: at_stages && d.supports_counter_sampling(o, bgpu_metal.MTLCounterSamplingPoint.AtDrawBoundary),
+            in_compute: at_stages && d.supports_counter_sampling(o, bgpu_metal.MTLCounterSamplingPoint.AtDispatchBoundary),
+            in_blit: at_stages && d.supports_counter_sampling(o, bgpu_metal.MTLCounterSamplingPoint.AtBlitBoundary),
+        },
+        memoryless: a.metal4 || a.apple1, mesh_shaders: mesh, debug_printf: msl.raw >= bgpu_metal.MTLLanguageVersion.Version3_2.raw,
+        component_swizzle: a.metal3 || a.mac2 || a.apple2,
+        indirect_buffers: draws_icbs, indirect_mesh: draws_icbs && version >= 2600 && a.apple9, optimize_icb: !a.apple4,
+        broken_viewport_near_depth: name.starts_with("Intel") && !d.supports_feature_set(o, bgpu_metal.MTLFeatureSet.macOS_GPUFamily1_v4),
+        is_intel: name.starts_with("Intel"),
+    }
+    let formats = FormatCaps {
+        read_write_tier: d.read_write_texture_support(o).raw, sample_counts: counts,
+        int64_atomics: a.apple9 || (a.apple8 && a.mac2), msl_3_1: msl.raw >= bgpu_metal.MTLLanguageVersion.Version3_1.raw,
+        apple3: a.apple3 || supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v4]),
+        is_not_apple1: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily2_v1, mac1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily1_v1]),
+        format_rgba8_srgb_all: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily2_v3, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily1_v2]),
+        format_rgb10a2_unorm_all: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily2_v1, mac1]),
+        format_rgb10a2_uint_write: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily2_v1, mac1]),
+        format_rg11b10_all: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily2_v1, mac1]),
+        format_depth16_filter: a.metal3 || a.apple3 || a.mac2, format_depth24_stencil8: d.is_depth24_stencil8_pixel_format_supported(o),
+        format_eac_etc: a.apple7,
+        format_astc: a.apple2 || supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily2_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily1_v1]),
+        format_astc_hdr: a.apple6,
+    }
+    .Some(Query {
+        caps, formats, fragment_writes: msl.raw >= bgpu_metal.MTLLanguageVersion.Version1_2.raw,
+        argument_buffers_tier2: d.argument_buffers_support(o).raw >= bgpu_metal.MTLArgumentBuffersTier.Tier2.raw,
+        comparison_samplers: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v1, mac1]),
+        clamp_to_border: supports_any(c, [bgpu_metal.MTLFeatureSet.macOS_GPUFamily1_v2]),
+        indirect: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily2_v1, mac1]),
+        dual_source_blending: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily1_v4, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily1_v3, bgpu_metal.MTLFeatureSet.macOS_GPUFamily1_v2]),
+        cube_arrays: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily4_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily1_v2, mac1]),
+        astc_3d: a.apple3, textures: (96, 32),
+        array_elements: if d.argument_buffers_support(o).raw >= bgpu_metal.MTLArgumentBuffersTier.Tier2.raw { 1_000_000 } else if a.apple4 { 96 } else { 31 },
+        array_samplers: if a.apple9 { 500_000 } else if a.apple7 || a.mac2 { 996 } else if a.apple6 { 128 } else { 16 },
+        max_buffer_size: d.max_buffer_length(o),
+        max_texture_size: if a.apple10 { 32768 } else if supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v1, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily2_v1, mac1]) { 16384 } else { 8192 },
+        max_color_targets: if formats.is_not_apple1 { 8 } else { 4 },
+        max_color_bytes: if a.apple4 { 64 } else if a.apple2 { 32 } else if is_mac1 { 8 * bgpu_types.TextureFormat.MAX_TARGET_PIXEL_BYTE_COST } else { 16 },
+        max_varyings: if a.apple4 { 31 } else if is_mac1 { 30 } else { 15 },
+        max_threads: if supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily4_v1, mac1]) { 1024 } else { 512 },
+        max_threadgroup_memory: if supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily4_v1, mac1]) { 32768 } else { 16384 },
+        texture_arrays: supports_any(c, [bgpu_metal.MTLFeatureSet.iOS_GPUFamily3_v2, bgpu_metal.MTLFeatureSet.tvOS_GPUFamily2_v1, bgpu_metal.MTLFeatureSet.macOS_GPUFamily1_v3]),
+        texture_arrays_write: a.metal3 || a.apple6 || a.mac2, primitive_index: a.metal3 || a.apple7 || a.mac2, simd_groups: a.metal3 || a.mac2 || a.apple7,
+        int64: a.metal3 || a.apple3, float_atomics: a.metal3 || a.apple7 || a.mac2,
+        barycentrics: a.metal4 || a.apple7 || a.mac2 || d.supports_shader_barycentric_coordinates(o), amplification,
+        max_task_groups: if !mesh { 0 } else if a.metal4 || a.apple7 { u32.MAX } else { 1024 },
+        max_mesh_groups: if !mesh { 0 } else if a.apple10 { 1 << 22 } else if a.apple9 { 1 << 20 } else { 1024 },
+        cooperative_matrix: a.apple7 || a.mac2,
+        ray_tracing: version >= 1500 && (a.apple6 || (d.supports_raytracing(o) && d.supports_raytracing_from_render(o))),
+        per_vertex: a.apple10,
+    })
+}

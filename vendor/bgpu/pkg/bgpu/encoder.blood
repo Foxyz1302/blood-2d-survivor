@@ -1,0 +1,70 @@
+/// Command encoders: writing down what the GPU is to do.
+namespace bgpu
+
+/// Takes down commands, on one thread. A mistake in one is told by [[CommandEncoder.finish]].
+pub linear struct CommandEncoder { priv core: bgpu_core.CommandEncoder }
+
+/// Starts to take down commands. End it with [[CommandEncoder.finish]] or [[CommandEncoder.discard]].
+pub fn Device.create_command_encoder(d: Device, label: str = "") -> CommandEncoder needs { Gpu, std.Log } { CommandEncoder { core: d.core.create_command_encoder(label) } }
+
+/// Checks everything that was written down, and makes it ready for [[Device.submit]].
+pub fn CommandEncoder.finish(move e: CommandEncoder, label: str = "") -> CommandBuffer needs { Gpu, std.Log } {
+    let CommandEncoder { core } = move e
+    let id = core.finish(label)
+    bgpu_core.CommandEncoder.close(move core)
+    CommandBuffer { id }
+}
+
+/// Forgets everything that was written down.
+pub fn CommandEncoder.discard(move e: CommandEncoder) needs { Gpu, std.Log } {
+    let CommandEncoder { core } = move e
+    bgpu_core.CommandEncoder.close(move core)
+}
+
+/// Copies bytes between buffers. Without a size it copies up to the end of `src`.
+pub fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, size: Option<u64> = .None) {
+    e.core.copy_buffer_to_buffer(src.id, src_offset, dst.id, dst_offset, size)
+}
+
+/// Each row of the texture takes `bytes_per_row` in the buffer, a multiple of 256.
+pub fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_types.TexelCopyBufferInfo<Buffer>, dst: bgpu_types.TexelCopyTextureInfo<Texture>, size: bgpu_types.Extent3d) {
+    e.core.copy_buffer_to_texture(buffer_info(src), texture_info(dst), size)
+}
+/// The other way round. The rows are 256 bytes apart, or a multiple of that.
+pub fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: bgpu_types.TexelCopyTextureInfo<Texture>, dst: bgpu_types.TexelCopyBufferInfo<Buffer>, size: bgpu_types.Extent3d) {
+    e.core.copy_texture_to_buffer(texture_info(src), buffer_info(dst), size)
+}
+/// Both must have the same format, or differ only in sRGB.
+pub fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_types.TexelCopyTextureInfo<Texture>, dst: bgpu_types.TexelCopyTextureInfo<Texture>, size: bgpu_types.Extent3d) {
+    e.core.copy_texture_to_texture(texture_info(src), texture_info(dst), size)
+}
+
+/// Fills part of a buffer with zeros, by default all of it.
+pub fn CommandEncoder.clear_buffer(mut e: CommandEncoder, buffer: Buffer, offset: u64 = 0, size: Option<u64> = .None) { e.core.clear_buffer(buffer.id, offset, size) }
+/// Fills part of a texture with zeros. Needs `Features.CLEAR_TEXTURE`.
+pub fn CommandEncoder.clear_texture(mut e: CommandEncoder, texture: Texture, range: bgpu_types.ImageSubresourceRange = bgpu_types.ImageSubresourceRange {}) { e.core.clear_texture(texture.id, range) }
+
+/// Needs `Features.TIMESTAMP_QUERY_INSIDE_ENCODERS`.
+pub fn CommandEncoder.write_timestamp(mut e: CommandEncoder, set: QuerySet, index: u32) { e.core.write_timestamp(set.id, index) }
+/// Copies the results of some queries to a buffer, 8 bytes each. `offset` is a multiple of 256.
+pub fn CommandEncoder.resolve_query_set(mut e: CommandEncoder, set: QuerySet, queries: std.Range, buffer: Buffer, offset: u64) {
+    let (first, count) = span(queries)
+    e.core.resolve_query_set(set.id, first, count, buffer.id, offset)
+}
+
+/// Debuggers show what comes until [[CommandEncoder.pop_debug_group]] as one.
+pub fn CommandEncoder.push_debug_group(mut e: CommandEncoder, label: str) { e.core.push_debug_group(label) }
+/// Ends the last group that was pushed.
+pub fn CommandEncoder.pop_debug_group(mut e: CommandEncoder) { e.core.pop_debug_group() }
+/// Leaves a name at this point for debuggers.
+pub fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) { e.core.insert_debug_marker(label) }
+
+/// Puts resources in the states that a call to the native API will find them in.
+pub fn CommandEncoder.transition_resources(mut e: CommandEncoder, buffers: [bgpu_types.BufferTransition<Buffer>], textures: [bgpu_types.TextureTransition<Texture>]) {
+    let b: Vec<bgpu_types.BufferTransition<bgpu_core.BufferId>> = [bgpu_types.BufferTransition { buffer: x.buffer.id, state: x.state } for x in buffers]
+    let t: Vec<bgpu_types.TextureTransition<bgpu_core.TextureId>> = [bgpu_types.TextureTransition { texture: x.texture.id, selector: x.selector, state: x.state } for x in textures]
+    e.core.transition_resources(b, t)
+}
+
+/// The first number of a range and how many there are.
+@inline fn span(r: std.Range) -> (u32, u32) { (r.cur.to_u32(), (r.end - r.cur).to_u32()) }

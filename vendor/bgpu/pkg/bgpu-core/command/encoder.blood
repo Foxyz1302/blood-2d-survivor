@@ -1,0 +1,252 @@
+/// Command encoders: recording what is not in a pass.
+namespace bgpu_core
+
+@derive(Copy, Eq) enum EncoderState {
+    Recording,
+    /// A pass is open.
+    Locked,
+    /// It gave its command buffer.
+    Consumed,
+    /// `finish` will say why.
+    Error,
+}
+
+/// Takes down commands for the GPU. It belongs to one thread, and touches nothing of the device until [[finish]].
+///
+/// A mistake in a command is told by `finish`, and only the first one.
+pub linear struct CommandEncoder {
+    priv link: DeviceLink
+    priv label: str
+    /// Its number for the clock of the device.
+    priv number: u64
+    priv state: EncoderState = .Recording
+    priv error: Option<CommandEncoderError> = .None
+    /// The encoder of the hal, by its place in [[Gear.encoders]].
+    priv raw: Option<u32>
+    /// The time of the last command.
+    priv seen: u64
+    priv tape: EncoderTape
+    /// The encoder of the hal is recording what somebody writes to it: see [[CommandEncoder.open_hal]].
+    priv is_native: bool = false
+    /// What to map once its command buffer is submitted.
+    priv maps: Vec<DeferredMap> = []
+}
+
+/// What an encoder starts with.
+priv struct FreshEncoder { number: u64, raw: Option<u32>, seen: u64, tape: EncoderTape, error: Option<CommandEncoderError> }
+
+pub fn Device.create_command_encoder(d: Device, label: str) -> CommandEncoder needs { bgpu_hal.Gpu, std.Log } {
+    let fresh = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> FreshEncoder { open_encoder(mut l.state[0], mut l.gear[0], label) })
+    let FreshEncoder { number, raw, seen, tape, error } = move fresh
+    let state: EncoderState = if error.is_some() { .Error } else { .Recording }
+    CommandEncoder { link: d.link.share(), label: label.clone(), number, state, error: move error, raw, seen, tape: move tape }
+}
+
+priv fn open_encoder(mut s: State, mut g: Gear, label: str) -> FreshEncoder needs { bgpu_hal.Gpu, std.Log } {
+    let number = s.clock.open_encoder()
+    let raw: Option<u32> = .None
+    let error: Option<CommandEncoderError> = .None
+    try {
+        if !s.valid { fail DeviceError.Lost }
+        raw = .Some(try { acquire_encoder(mut s, mut g)? } catch { e => fail s.hal_error(e) })
+    } catch { e => {
+        s.handle_error(ErrorSource.Device(e.clone()), label, "Device::create_command_encoder")
+        error = .Some(CommandEncoderError.Device(move e))
+    } }
+    FreshEncoder { number, raw, seen: s.clock.now, tape: s.spare_tapes.try_pop() ?? EncoderTape {}, error: move error }
+}
+
+/// Gives it up. What it recorded and was not finished is forgotten.
+pub fn CommandEncoder.close(move e: CommandEncoder) needs { bgpu_hal.Gpu, std.Log } {
+    e.let_go()
+    let CommandEncoder { link, .. } = move e
+    DeviceLink.close(move link)
+}
+
+/// Gives back what the device lent it.
+priv fn CommandEncoder.let_go(mut e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    if e.state is .Consumed { return }
+    e.state = .Consumed
+    let number = e.number
+    let raw = e.raw
+    let is_native = e.is_native
+    std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| {
+        if is_native && raw is .Some(r) { l.gear[0].encoders[r.to_u64()].discard_encoding() }
+        close_encoder(mut l.state[0], mut l.gear[0], number, raw, mut e.tape)
+    })
+}
+
+fn close_encoder(mut s: State, mut g: Gear, number: u64, raw: Option<u32>, mut tape: EncoderTape) needs { bgpu_hal.Gpu } {
+    if raw is .Some(r) { s.idle_encoders.push(r) }
+    tape.clear()
+    s.spare_tapes.push(std.mem.take(mut tape))
+    s.clock.close_encoder(number)
+    unpark(mut s, mut g)
+}
+
+fn CommandEncoder.report(e: CommandEncoder, move source: ErrorSource, with_label: bool, fn_ident: str) {
+    let label = if with_label { e.label.clone() } else { "" }
+    std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| { l.state[0].handle_error(move source, label, fn_ident) })
+}
+
+fn CommandEncoder.invalidate(mut e: CommandEncoder, move error: CommandEncoderError) {
+    e.state = .Error
+    e.error = .Some(move error)
+}
+
+/// Gives up because something was asked while a pass is open. If an earlier command names what is not valid, that was the
+/// first mistake, and the answer is false.
+@cold
+fn CommandEncoder.fail_locked(mut e: CommandEncoder) -> bool {
+    let earlier = std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| -> Option<CommandEncoderError> { find_wrong_name(l.state[0], l.gear[0], e.tape) })
+    let is_first = earlier.is_none()
+    e.invalidate(move earlier ?? CommandEncoderError.State(.Locked))
+    is_first
+}
+
+/// The time of the device, if it moved since `seen`.
+@inline(always)
+fn DeviceLink.new_time(l: DeviceLink, mut seen: u64) -> bool {
+    let now = std.sync.Shared.with(l.clock, |c: std.sync.Atomic<u64>| -> u64 { c.load(.Acquire) })
+    if now == seen { return false }
+    seen = now
+    true
+}
+
+/// Takes down a command, if the encoder is recording.
+fn CommandEncoder.push(mut e: CommandEncoder, c: Command, fn_ident: str) {
+    if !(e.state is .Recording) {
+        e.refuse(fn_ident)
+        return
+    }
+    if e.link.new_time(mut e.seen) { e.tape.commands.push(.Clock(e.seen)) }
+    e.tape.commands.push(c)
+}
+
+@cold
+priv fn CommandEncoder.refuse(mut e: CommandEncoder, fn_ident: str) {
+    match e.state {
+        .Locked => { let _ = e.fail_locked() }
+        // For some reason wgpu leaves the label out of this one.
+        .Consumed => e.report(.EncoderState(.Ended), fn_ident != "CommandEncoder::write_timestamp", fn_ident),
+        .Recording | .Error => (),
+    }
+}
+
+/// Without a size it copies all from `src_offset` on.
+pub fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: BufferId, src_offset: u64, dst: BufferId, dst_offset: u64, size: Option<u64>) {
+    let from_ = e.tape.more.name(src.at, e.link.tag)
+    let to = e.tape.more.name(dst.at, e.link.tag)
+    e.push(.CopyBuffers { src: from_, dst: to, src_offset, dst_offset, size }, "CommandEncoder::copy_buffer_to_buffer")
+}
+
+fn Tape.place(mut t: Tape, i: bgpu_types.TexelCopyTextureInfo<TextureId>, device: u32) -> TexturePlace {
+    TexturePlace { texture: t.name(i.texture.at, device), mip: i.mip_level, origin: i.origin, aspect: i.aspect }
+}
+
+priv fn CommandEncoder.add_copy(mut e: CommandEncoder, c: TextureCopyCommand) -> u32 {
+    e.tape.copies.push(c)
+    (e.tape.copies.len() - 1).to_u32()
+}
+
+pub fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_types.TexelCopyBufferInfo<BufferId>, dst: bgpu_types.TexelCopyTextureInfo<TextureId>, size: bgpu_types.Extent3d) {
+    let buffer = e.tape.more.name(src.buffer.at, e.link.tag)
+    let to = e.tape.more.place(dst, e.link.tag)
+    let i = e.add_copy(TextureCopyCommand { buffer, layout: src.layout, dst: .Some(to), size })
+    e.push(.CopyBufferToTexture(i), "CommandEncoder::copy_buffer_to_texture")
+}
+
+pub fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: bgpu_types.TexelCopyTextureInfo<TextureId>, dst: bgpu_types.TexelCopyBufferInfo<BufferId>, size: bgpu_types.Extent3d) {
+    let from_ = e.tape.more.place(src, e.link.tag)
+    let buffer = e.tape.more.name(dst.buffer.at, e.link.tag)
+    let i = e.add_copy(TextureCopyCommand { buffer, layout: dst.layout, src: .Some(from_), size })
+    e.push(.CopyTextureToBuffer(i), "CommandEncoder::copy_texture_to_buffer")
+}
+
+pub fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_types.TexelCopyTextureInfo<TextureId>, dst: bgpu_types.TexelCopyTextureInfo<TextureId>, size: bgpu_types.Extent3d) {
+    let from_ = e.tape.more.place(src, e.link.tag)
+    let to = e.tape.more.place(dst, e.link.tag)
+    let i = e.add_copy(TextureCopyCommand { src: .Some(from_), dst: .Some(to), size })
+    e.push(.CopyTextures(i), "CommandEncoder::copy_texture_to_texture")
+}
+
+/// Fills with zeros from `offset` on, or `size` bytes.
+pub fn CommandEncoder.clear_buffer(mut e: CommandEncoder, buffer: BufferId, offset: u64, size: Option<u64>) {
+    let name = e.tape.more.name(buffer.at, e.link.tag)
+    e.push(.ClearBuffer { buffer: name, offset, size }, "CommandEncoder::clear_buffer")
+}
+
+pub fn CommandEncoder.clear_texture(mut e: CommandEncoder, texture: TextureId, range: bgpu_types.ImageSubresourceRange) {
+    let name = e.tape.more.name(texture.at, e.link.tag)
+    e.tape.clears.push((name, range))
+    e.push(.ClearTexture((e.tape.clears.len() - 1).to_u32()), "CommandEncoder::clear_texture")
+}
+
+pub fn CommandEncoder.write_timestamp(mut e: CommandEncoder, set: QuerySetId, index: u32) {
+    let name = e.tape.more.name(set.at, e.link.tag)
+    e.push(.WriteTimestamp { set: name, index }, "CommandEncoder::write_timestamp")
+}
+
+/// Puts the results of some queries in a buffer.
+pub fn CommandEncoder.resolve_query_set(mut e: CommandEncoder, set: QuerySetId, first: u32, count: u32, buffer: BufferId, offset: u64) {
+    let from_ = e.tape.more.name(set.at, e.link.tag)
+    let to = e.tape.more.name(buffer.at, e.link.tag)
+    e.push(.ResolveQueries { set: from_, first, count, buffer: to, offset }, "CommandEncoder::resolve_query_set")
+}
+
+pub fn CommandEncoder.push_debug_group(mut e: CommandEncoder, label: str) {
+    let n = e.tape.more.add_text(label)
+    e.push(.PushGroup(n), "CommandEncoder::push_debug_group")
+}
+
+pub fn CommandEncoder.pop_debug_group(mut e: CommandEncoder) { e.push(.PopGroup, "CommandEncoder::pop_debug_group") }
+
+pub fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) {
+    let n = e.tape.more.add_text(label)
+    e.push(.Marker(n), "CommandEncoder::insert_debug_marker")
+}
+
+/// Puts resources in the states that a call to the native API will find them in.
+pub fn CommandEncoder.transition_resources(mut e: CommandEncoder, buffers: [bgpu_types.BufferTransition<BufferId>], textures: [bgpu_types.TextureTransition<TextureId>]) {
+    let first_buffer = e.tape.more.buffer_states.len().to_u32()
+    let first_texture = e.tape.more.texture_states.len().to_u32()
+    for b in buffers {
+        let buffer = e.tape.more.name(b.buffer.at, e.link.tag)
+        e.tape.more.buffer_states.push(NamedBufferState { buffer, state: b.state })
+    }
+    for t in textures {
+        let texture = e.tape.more.name(t.texture.at, e.link.tag)
+        e.tape.more.texture_states.push(NamedTextureState { texture, selector: t.selector, state: t.state })
+    }
+    let c = Command.Transition { buffers: Span { first: first_buffer, count: buffers.len().to_u32() }, textures: Span { first: first_texture, count: textures.len().to_u32() } }
+    e.push(c, "CommandEncoder::transition_resources")
+}
+
+/// Checks everything that was recorded, and makes a command buffer of it. The encoder is of no use after this.
+///
+/// The errors of all that was recorded are told here, except that something was destroyed: that is no mistake until the
+/// command buffer is submitted.
+pub fn CommandEncoder.finish(mut e: CommandEncoder, label: str) -> CommandBufferId needs { bgpu_hal.Gpu, std.Log } {
+    if e.state is .Locked { let _ = e.fail_locked() }
+    let error: Option<CommandEncoderError> = match e.state {
+        .Recording | .Locked => .None,
+        .Consumed => .Some(.State(.Ended)),
+        .Error => std.mem.take(mut e.error),
+    }
+    let was = e.state
+    e.state = .Consumed
+    if e.is_native && e.has_own_commands() { stop_mixing() }
+    let maps = std.mem.take(mut e.maps)
+    let request = FinishRequest { maps: move maps, number: e.number, raw: e.raw, is_native: e.is_native, is_open: !(was is .Consumed), label: label.clone(), encoder_label: e.label.clone(), error: move error }
+    let tag = e.link.tag
+    std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| -> CommandBufferId {
+        let i = finish_encoder(mut l.state[0], mut l.gear[0], move request, mut e.tape)
+        CommandBufferId { at: l.state[0].command_buffers.ref_to(i, tag) }
+    })
+}
+
+/// What `finish` needs to know of an encoder beside its tape. `is_open` says whether it still has something of the
+/// device's, and `is_native` whether its encoder is recording.
+struct FinishRequest { maps: Vec<DeferredMap>, number: u64, raw: Option<u32>, is_native: bool, is_open: bool, label: str, encoder_label: str, error: Option<CommandEncoderError> }
+
+pub fn Device.drop_command_buffer(d: Device, id: CommandBufferId) needs { bgpu_hal.Gpu } { d.drop_resource(.CommandBuffer, id.at) }

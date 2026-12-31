@@ -1,0 +1,299 @@
+/// Tests of acceleration structures and ray tracing.
+namespace bgpu_core
+
+priv const RAYS: bgpu_types.Features = bgpu_types.Features.EXPERIMENTAL_RAY_QUERY.union(bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES)
+
+priv fn ray_device() -> bgpu_types.DeviceDescriptor {
+    let limits = bgpu_types.Limits.defaults()
+    limits.max_blas_primitive_count = 100
+    limits.max_blas_geometry_count = 4
+    limits.max_tlas_instance_count = 4
+    limits.max_acceleration_structures_per_shader_stage = 1
+    bgpu_types.DeviceDescriptor { label: "rays", required_features: RAYS, required_limits: limits, experimental_features: bgpu_types.ExperimentalFeatures.enabled() }
+}
+
+/// What the tests build: one triangle, and one instance of it.
+@derive(Copy) struct Scene { vertices: BufferId, blas: BlasId, tlas: TlasId, layout: BindGroupLayoutId, pipeline_layout: PipelineLayoutId, pipeline: ComputePipelineId, group: BindGroupId }
+
+priv const TRIANGLE: bgpu_types.BlasTriangleGeometrySizeDescriptor = bgpu_types.BlasTriangleGeometrySizeDescriptor { vertex_format: .Float32x3, vertex_count: 3, index_format: .None, index_count: .None, flags: 0 }
+
+priv const QUERY: str = """
+enable wgpu_ray_query;
+@group(0) @binding(0) var s: acceleration_structure;
+fn look() {
+    var r: ray_query;
+    rayQueryInitialize(&r, s, RayDesc(0u, 0xFFu, 0.1, 100.0, vec3f(0.0), vec3f(0.0, 0.0, 1.0)));
+    rayQueryProceed(&r);
+}
+@compute @workgroup_size(1) fn main() { look(); }
+@vertex fn vs() -> @builtin(position) vec4f { return vec4f(); }
+@fragment fn fs() -> @location(0) vec4f {
+    look();
+    return vec4f();
+}
+"""
+
+priv fn triangle_blas(d: Device, label: str, flags: u8) -> BlasId needs { bgpu_hal.Gpu, std.Log } {
+    d.create_blas(bgpu_types.CreateBlasDescriptor { label: label.clone(), flags, update_mode: .Build }, .Triangles { descriptors: [TRIANGLE] })
+}
+
+priv fn make_scene(d: Device) -> Scene needs { bgpu_hal.Gpu, std.Log } {
+    let vertices = d.create_buffer(bgpu_types.BufferDescriptor { size: 64, usage: bgpu_types.BufferUsages.BLAS_INPUT, mapped_at_creation: false })
+    let blas = triangle_blas(d, "blas", 0)
+    let tlas = d.create_tlas(bgpu_types.CreateTlasDescriptor { label: "tlas", max_instances: 2, flags: 0, update_mode: .Build })
+    let stages = bgpu_types.ShaderStages.COMPUTE | bgpu_types.ShaderStages.FRAGMENT
+    let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: stages, ty: .AccelerationStructure { vertex_return: false }, count: .None }
+    let layout = d.create_bind_group_layout(BindGroupLayoutDescriptor { label: "", entries: [entry] })
+    let pipeline_layout = d.create_pipeline_layout(PipelineLayoutDescriptor { label: "", bind_group_layouts: [.Some(layout)] })
+    let module = d.create_shader_module(ShaderModuleDescriptor { label: "" }, .Wgsl(QUERY))
+    let pipeline = d.create_compute_pipeline(ComputePipelineDescriptor { label: "", layout: .Some(pipeline_layout), stage: ProgrammableStage { module, constants: [] } })
+    d.drop_shader_module(module)
+    let group = d.create_bind_group(BindGroupDescriptor { label: "", layout, entries: [BindGroupEntry { binding: 0, resource: .AccelerationStructure(tlas) }] })
+    Scene { vertices, blas, tlas, layout, pipeline_layout, pipeline, group }
+}
+
+priv fn build(d: Device, blases: [BlasId], vertices: BufferId, tlases: [TlasBuildEntry]) -> CommandBufferId needs { bgpu_hal.Gpu, std.Log } {
+    let e = d.create_command_encoder("build")
+    let geometry = [BlasTriangleGeometry { size: TRIANGLE, vertex_buffer: vertices, vertex_stride: 12 }]
+    let all: Vec<BlasBuildEntry> = []
+    for b in blases { all.push(BlasBuildEntry { blas: b, geometries: .Triangles(geometry) }) }
+    e.build_acceleration_structures(all, tlases)
+    let c = e.finish("")
+    CommandEncoder.close(move e)
+    c
+}
+
+priv fn trace_in(d: Device, s: Scene) -> CommandBufferId needs { bgpu_hal.Gpu, std.Log } {
+    let e = d.create_command_encoder("trace")
+    let p = e.begin_compute_pass(ComputePassDescriptor { label: "" })
+    p.set_pipeline(s.pipeline)
+    p.set_bind_group(0, .Some(s.group), [])
+    p.dispatch_workgroups(1, 1, 1)
+    p.end(mut e)
+    ComputePass.close(move p)
+    let c = e.finish("")
+    CommandEncoder.close(move e)
+    c
+}
+
+priv fn errors_of(d: Device) -> str {
+    let out = ""
+    for e in d.take_uncaptured_errors() { out.push(e.text().replace("Validation Error\n\nCaused by:\n", "")) }
+    out
+}
+
+test "what a refused submission would have built is not built" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(ray_device())?
+        let s = make_scene(d)
+        let never = triangle_blas(d, "never", 0)
+        let instance = [Option.Some(TlasInstance { blas: s.blas })]
+        let missing = [Option.Some(TlasInstance { blas: never })]
+        let good = build(d, [s.blas], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: instance }])
+        let bad = build(d, [], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: missing }])
+        let refused = d.submit([good, bad]).is_none()
+        let why = errors_of(d)
+        let traced = d.submit([trace_in(d, s)]).is_some()
+        let after = errors_of(d)
+        let again = d.submit([build(d, [s.blas], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: instance }]), trace_in(d, s)]).is_some()
+        let fine = errors_of(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert refused && !traced && again && fine == ""
+        assert why.contains("Blas ResourceErrorIdent { type: \"Blas\", label: \"never\" } is used before it is built")
+        assert after.contains("Tlas ResourceErrorIdent { type: \"Tlas\", label: \"tlas\" } is used before it is built")
+    } }
+}
+
+test "a bundle only runs if the structures it reads are built" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(ray_device())?
+        let s = make_scene(d)
+        let size = bgpu_types.Extent3d { width: 4, height: 4 }
+        let t = d.create_texture(bgpu_types.TextureDescriptor { size, mip_level_count: 1, sample_count: 1, dimension: .D2, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT })
+        let view = d.create_view(t, bgpu_types.TextureViewDescriptor { label: "" })
+        let module = d.create_shader_module(ShaderModuleDescriptor { label: "" }, .Wgsl(QUERY))
+        let target: [Option<bgpu_types.ColorTargetState>; 1] = [.Some(bgpu_types.ColorTargetState { format: .Rgba8Unorm })]
+        let pipeline = d.create_render_pipeline(RenderPipelineDescriptor {
+            label: "", layout: .Some(s.pipeline_layout), vertex: .Vertex(VertexState { stage: ProgrammableStage { module, constants: [] }, buffers: [] }),
+            fragment: .Some(FragmentState { stage: ProgrammableStage { module, constants: [] }, targets: target }),
+        })
+        let formats: [Option<bgpu_types.TextureFormat>; 1] = [.Some(.Rgba8Unorm)]
+        let b = d.create_render_bundle_encoder(RenderBundleEncoderDescriptor { label: "", color_formats: formats, sample_count: 1 })
+        b.set_pipeline(pipeline)
+        b.set_bind_group(0, .Some(s.group), [])
+        b.draw(3, 1, 0, 0)
+        let bundle = RenderBundleEncoder.finish(move b, "")
+        let made = errors_of(d)
+        let early = d.submit([run_bundle_once(d, view, bundle)]).is_none()
+        let why = errors_of(d)
+        let _ = d.submit([build(d, [s.blas], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: [.Some(TlasInstance { blas: s.blas })] }])])
+        let fine = d.submit([run_bundle_once(d, view, bundle)]).is_some()
+        // The bottom one is newer now.
+        let _ = d.submit([build(d, [s.blas], s.vertices, [])])
+        let stale = d.submit([run_bundle_once(d, view, bundle)]).is_none()
+        Device.close(move d)
+        Instance.close(move i)
+        assert made == "" && early && fine && stale && why.contains("is used before it is built")
+    } }
+}
+
+priv fn run_bundle_once(d: Device, view: TextureViewId, bundle: RenderBundleId) -> CommandBufferId needs { bgpu_hal.Gpu, std.Log } {
+    let e = d.create_command_encoder("draw")
+    let colors: [Option<RenderPassColorAttachment>; 1] = [.Some(RenderPassColorAttachment { view, load: .Clear(bgpu_types.Color {}) })]
+    let p = e.begin_render_pass(RenderPassDescriptor { label: "", color_attachments: colors })
+    p.execute_bundles([bundle])
+    p.end(mut e)
+    RenderPass.close(move p)
+    let c = e.finish("")
+    CommandEncoder.close(move e)
+    c
+}
+
+test "a build takes nothing of another device" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(ray_device())?
+        let others: Vec<Device> = Vec.new_linear()
+        match move try { i.request_adapter(AdapterRequest {}, bgpu_types.Backends.ALL_BITS)? } {
+            .Ok(a) => {
+                match move try { a.request_device(ray_device())? } { .Ok(x) => others.push_linear(move x), .Err(_) => () }
+                Adapter.close(move a)
+            }
+            .Err(_) => (),
+        }
+        let has_two = others.len_linear() == 1
+        let s = make_scene(d)
+        let errors: u64 = 0
+        let refused: u64 = 0
+        if has_two {
+            let theirs = make_scene(others[0])
+            let instance = [Option.Some(TlasInstance { blas: s.blas })]
+            let foreign = [Option.Some(TlasInstance { blas: theirs.blas })]
+            let builds = [
+                build(d, [theirs.blas], s.vertices, []), build(d, [s.blas], theirs.vertices, []),
+                build(d, [s.blas], s.vertices, [TlasBuildEntry { tlas: theirs.tlas, instances: instance }]), build(d, [s.blas], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: foreign }]),
+            ]
+            for e in d.take_uncaptured_errors() { if e.text().contains("doesn't match Device with 'rays' label") { errors += 1 } }
+            for b in builds { if d.submit([b]).is_none() { refused += 1 } }
+        }
+        others.drain_with(|move x: Device| { Device.close(move x) })
+        Device.close(move d)
+        Instance.close(move i)
+        assert has_two && errors == 4 && refused == 4
+    } }
+}
+
+test "indices that start in the middle of a word are cleared with all of it" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(ray_device())?
+        let s = make_scene(d)
+        let size = bgpu_types.BlasTriangleGeometrySizeDescriptor { index_format: .Some(.Uint16), index_count: .Some(3), ..TRIANGLE }
+        let blas = d.create_blas(bgpu_types.CreateBlasDescriptor { label: "", flags: 0, update_mode: .Build }, .Triangles { descriptors: [size] })
+        let indices = d.create_buffer(bgpu_types.BufferDescriptor { size: 64, usage: bgpu_types.BufferUsages.BLAS_INPUT, mapped_at_creation: false })
+        let e = d.create_command_encoder("")
+        let geometry = [BlasTriangleGeometry { size, vertex_buffer: s.vertices, vertex_stride: 12, index_buffer: .Some(indices), first_index: .Some(5) }]
+        e.build_acceleration_structures([BlasBuildEntry { blas, geometries: .Triangles(geometry) }], [])
+        let c = e.finish("")
+        CommandEncoder.close(move e)
+        let _ = d.take_hal_calls()
+        let ok = d.submit([c]).is_some()
+        let calls = std.text.join(d.take_hal_calls(), "\n")
+        let why = errors_of(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert ok && why == "" && calls.contains(" 8..16")
+    } }
+}
+
+test "a structure can be dropped as soon as what reads it is submitted" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(ray_device())?
+        let s = make_scene(d)
+        let second = triangle_blas(d, "second", 0)
+        let _ = d.submit([build(d, [s.blas, second], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: [.Some(TlasInstance { blas: s.blas })] }])])
+        let trace = trace_in(d, s)
+        // The top level one gets other instances right after it is read.
+        let rebuild = build(d, [], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: [.Some(TlasInstance { blas: second })] }])
+        d.drop_blas(s.blas)
+        let ok = d.submit([trace, rebuild]).is_some()
+        d.drop_blas(second)
+        d.drop_bind_group(s.group)
+        d.drop_tlas(s.tlas)
+        let gone = d.submit([build(d, [second], s.vertices, [])]).is_none()
+        let why = errors_of(d)
+        Device.close(move d)
+        Instance.close(move i)
+        assert ok && gone && why.contains("Blas with '' label is invalid")
+    } }
+}
+
+test "a build takes back that a structure was to be compacted" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        let (i, d) = open_noop(ray_device())?
+        let s = make_scene(d)
+        let b = triangle_blas(d, "big", bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION)
+        let _ = d.submit([build(d, [b], s.vertices, [])])
+        let _ = d.prepare_compact_blas(b)
+        let waiting = d.compaction_status(b)
+        let rebuild = build(d, [b], s.vertices, [])
+        let _ = d.submit([rebuild])
+        let taken_back = d.compaction_status(b)
+        let _ = d.prepare_compact_blas(b)
+        let _ = match try { d.poll(.Poll)? } { .Ok(_) => true, .Err(_) => false }
+        let ready = d.compaction_status(b)
+        let small = d.compact_blas(b)
+        d.drop_blas(b)
+        let used = d.submit([build(d, [], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: [.Some(TlasInstance { blas: small })] }]), trace_in(d, s)]).is_some()
+        let why = errors_of(d)
+        let made = d.compaction_status(small)
+        Device.close(move d)
+        Instance.close(move i)
+        assert waiting == .Waiting && taken_back == .Idle && ready == .Ready && made == .Compacted && used && why == ""
+    } }
+}
+
+/// The structures that the back end was told of for each command buffer that reads some.
+priv fn told(d: Device) -> Vec<str> { [std.text.split(line, " ")[2].clone() for line in d.take_hal_calls() if line.starts_with("dependencies ")] }
+
+test "a back end that asks is told which structures each command buffer reads through others" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+        for asks in [true, false] {
+            let of = noop_desc(0)
+            of.backend_options.noop.needs_structure_dependencies = asks
+            let (i, d) = open_first(of, ray_device())?
+            // Its structures are `a1` and `a2`, and this one is `a3`.
+            let s = make_scene(d)
+            let other = triangle_blas(d, "other", 0)
+            let one = [Option.Some(TlasInstance { blas: s.blas })]
+            let both = [Option.Some(TlasInstance { blas: s.blas }), Option.Some(TlasInstance { blas: other })]
+            let built = d.submit([build(d, [s.blas, other], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: one }])]).is_some()
+            let at_build = told(d)
+            // Building only bottom-level ones reads nothing through others.
+            let bottom = d.submit([build(d, [other], s.vertices, [])]).is_some()
+            let at_bottom = told(d)
+            let traced = d.submit([trace_in(d, s)]).is_some()
+            let at_trace = told(d)
+            // The first of these runs before the build, and the last after it.
+            let order = [trace_in(d, s), build(d, [], s.vertices, [TlasBuildEntry { tlas: s.tlas, instances: both }]), trace_in(d, s)]
+            let ordered = d.submit(order).is_some()
+            let at_order = told(d)
+            let e = d.create_command_encoder("twice")
+            e.build_acceleration_structures([], [TlasBuildEntry { tlas: s.tlas, instances: one }])
+            e.build_acceleration_structures([], [TlasBuildEntry { tlas: s.tlas, instances: [Option.Some(TlasInstance { blas: other })] }])
+            let twice = d.submit([e.finish("")]).is_some()
+            CommandEncoder.close(move e)
+            let at_twice = told(d)
+            let why = errors_of(d)
+            Device.close(move d)
+            Instance.close(move i)
+            assert twice && built && bottom && traced && ordered && why == ""
+            if asks {
+                assert at_build == ["a1"] && at_bottom.is_empty() && at_trace == ["a1"]
+                assert at_order == ["a1", "a1,a3", "a1,a3"]
+                assert at_twice.len() == 1 && at_twice[0].contains("a1") && at_twice[0].contains("a3")
+            } else {
+                assert at_build.is_empty() && at_bottom.is_empty() && at_trace.is_empty() && at_order.is_empty() && at_twice.is_empty()
+            }
+        }
+    } }
+}

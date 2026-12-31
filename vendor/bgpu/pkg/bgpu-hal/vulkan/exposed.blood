@@ -1,0 +1,182 @@
+/// What wgpu calls the features and limits an adapter has.
+namespace bgpu_hal.vulkan
+
+/// What the interface is told an adapter can do: features, and `DownlevelFlags`.
+@derive(Copy) struct Exposed { features: bgpu_types.Features, downlevel: u32 }
+
+fn supports_format(i: InstanceShared, physical: bgpu_vk.PhysicalDevice, format: bgpu_vk.Format, wanted: bgpu_vk.FormatFeatureFlags) -> bool needs { bgpu_hal.Gpu } {
+    i.raw.get_physical_device_format_properties(physical, format).optimal_tiling_features.contains(wanted)
+}
+
+priv fn supports_formats(i: InstanceShared, physical: bgpu_vk.PhysicalDevice, formats: [bgpu_vk.Format], wanted: bgpu_vk.FormatFeatureFlags) -> bool needs { bgpu_hal.Gpu } {
+    for k in 0..formats.len() { if !supports_format(i, physical, formats[k], wanted) { return false } }
+    true
+}
+
+/// Whether a format can be a depth or stencil attachment that shaders also read.
+fn supports_depth_format(i: InstanceShared, physical: bgpu_vk.PhysicalDevice, format: bgpu_vk.Format) -> bool needs { bgpu_hal.Gpu } {
+    supports_format(i, physical, format, bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE.or(bgpu_vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT))
+}
+
+/// Whether every ASTC format works for 3D textures. Their numbers run from 4x4 UNORM to 12x12 SRGB.
+priv fn supports_astc_3d(i: InstanceShared, physical: bgpu_vk.PhysicalDevice) -> bool needs { bgpu_hal.Gpu } {
+    for raw in bgpu_vk.Format.ASTC_4X4_UNORM_BLOCK.raw..=bgpu_vk.Format.ASTC_12X12_SRGB_BLOCK.raw {
+        let works = try {
+            let _ = i.raw.get_physical_device_image_format_properties(
+                physical, bgpu_vk.Format { raw }, bgpu_vk.ImageType.TYPE_3D, bgpu_vk.ImageTiling.OPTIMAL, bgpu_vk.ImageUsageFlags.SAMPLED, bgpu_vk.ImageCreateFlags {},
+            )?
+            true
+        } catch { bgpu_vk.Error { .. } => false }
+        if !works { return false }
+    }
+    true
+}
+
+/// Whether shaders can write BGRA storage textures, whose format SPIR-V has no name for.
+priv fn supports_bgra8unorm_storage(i: InstanceShared, physical: bgpu_vk.PhysicalDevice, version: u32) -> bool needs { bgpu_hal.Gpu } {
+    if version < bgpu_vk.API_VERSION_1_3 { return false }
+    let properties3 = bgpu_vk.FormatProperties3 {}
+    let properties2 = bgpu_vk.FormatProperties2 { p_next: bgpu_vk.At.format_properties3(mut properties3) }
+    i.raw.get_physical_device_format_properties2(physical, bgpu_vk.Format.B8G8R8A8_UNORM, mut properties2)
+    properties2.format_properties.optimal_tiling_features.contains(bgpu_vk.FormatFeatureFlags.STORAGE_IMAGE)
+        && properties3.optimal_tiling_features.contains(bgpu_vk.FormatFeatureFlags2.STORAGE_WRITE_WITHOUT_FORMAT)
+}
+
+/// `timestamp_valid_bits` is of the queue family that will be used.
+fn PhysicalDeviceFeatures.to_wgpu(f: PhysicalDeviceFeatures, i: InstanceShared, physical: bgpu_vk.PhysicalDevice, p: PhysicalDeviceProperties, timestamp_valid_bits: u32) -> Exposed needs { bgpu_hal.Gpu } {
+    let w: u64 = bgpu_types.FeaturesWGPU.ADDRESS_MODE_CLAMP_TO_BORDER | bgpu_types.FeaturesWGPU.ADDRESS_MODE_CLAMP_TO_ZERO
+        | bgpu_types.FeaturesWGPU.CLEAR_TEXTURE | bgpu_types.FeaturesWGPU.MAPPABLE_PRIMARY_BUFFERS
+        | bgpu_types.FeaturesWGPU.MEMORY_DECORATION_COHERENT | bgpu_types.FeaturesWGPU.MEMORY_DECORATION_VOLATILE
+        | bgpu_types.FeaturesWGPU.PASSTHROUGH_SHADERS | bgpu_types.FeaturesWGPU.PIPELINE_CACHE | bgpu_types.FeaturesWGPU.SHADER_EARLY_DEPTH_TEST
+        | bgpu_types.FeaturesWGPU.TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | bgpu_types.FeaturesWGPU.TEXTURE_ATOMIC
+        | bgpu_types.FeaturesWGPU.UNRESTRICTED_BYTES_PER_ROW
+    let g: u64 = bgpu_types.FeaturesWebGPU.IMMEDIATES
+    let d: u32 = bgpu_types.DownlevelFlags.ARBITRARY_BINDING_VIEW_DIMENSIONS | bgpu_types.DownlevelFlags.BASE_VERTEX
+        | bgpu_types.DownlevelFlags.BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED | bgpu_types.DownlevelFlags.COMPARISON_SAMPLERS
+        | bgpu_types.DownlevelFlags.COMPUTE_SHADERS | bgpu_types.DownlevelFlags.DEPTH_TEXTURE_AND_BUFFER_COPIES
+        | bgpu_types.DownlevelFlags.FRAGMENT_STORAGE | bgpu_types.DownlevelFlags.INDIRECT_EXECUTION | bgpu_types.DownlevelFlags.LINEAR_INTERPOLATION
+        | bgpu_types.DownlevelFlags.MSL2_1 | bgpu_types.DownlevelFlags.NONBLOCKING_QUERY_RESOLVE
+        | bgpu_types.DownlevelFlags.NON_POWER_OF_TWO_MIPMAPPED_TEXTURES | bgpu_types.DownlevelFlags.UNRESTRICTED_EXTERNAL_TEXTURE_COPIES
+        | bgpu_types.DownlevelFlags.UNRESTRICTED_INDEX_BUFFER | bgpu_types.DownlevelFlags.VERTEX_STORAGE | bgpu_types.DownlevelFlags.VIEW_FORMATS
+    let v = p.device_api_version
+    let c = f.core
+
+    if v >= bgpu_vk.API_VERSION_1_1 || p.supports(bgpu_vk.KHR_MAINTENANCE2_NAME) { d = d | bgpu_types.DownlevelFlags.READ_ONLY_DEPTH_STENCIL }
+    if p.supports(bgpu_vk.KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME) || !p.supports(bgpu_vk.KHR_SWAPCHAIN_NAME) { d = d | bgpu_types.DownlevelFlags.SURFACE_VIEW_FORMATS }
+    if c.image_cube_array != 0 { d = d | bgpu_types.DownlevelFlags.CUBE_ARRAY_TEXTURES }
+    if c.sampler_anisotropy != 0 { d = d | bgpu_types.DownlevelFlags.ANISOTROPIC_FILTERING }
+    if c.fragment_stores_and_atomics != 0 { d = d | bgpu_types.DownlevelFlags.FRAGMENT_WRITABLE_STORAGE }
+    if c.sample_rate_shading != 0 { d = d | bgpu_types.DownlevelFlags.MULTISAMPLED_SHADING }
+    if c.independent_blend != 0 { d = d | bgpu_types.DownlevelFlags.INDEPENDENT_BLEND }
+    if c.full_draw_index_uint32 != 0 { d = d | bgpu_types.DownlevelFlags.FULL_DRAW_INDEX_UINT32 }
+    if c.depth_bias_clamp != 0 { d = d | bgpu_types.DownlevelFlags.DEPTH_BIAS_CLAMP }
+
+    if timestamp_valid_bits >= 36 {
+        g = g | bgpu_types.FeaturesWebGPU.TIMESTAMP_QUERY
+        w = w | bgpu_types.FeaturesWGPU.TIMESTAMP_QUERY_INSIDE_ENCODERS | bgpu_types.FeaturesWGPU.TIMESTAMP_QUERY_INSIDE_PASSES
+    }
+    if c.draw_indirect_first_instance != 0 { g = g | bgpu_types.FeaturesWebGPU.INDIRECT_FIRST_INSTANCE }
+    if c.fill_mode_non_solid != 0 { w = w | bgpu_types.FeaturesWGPU.POLYGON_MODE_LINE | bgpu_types.FeaturesWGPU.POLYGON_MODE_POINT }
+    if c.texture_compression_etc2 != 0 { g = g | bgpu_types.FeaturesWebGPU.TEXTURE_COMPRESSION_ETC2 }
+    if c.texture_compression_astc_ldr != 0 {
+        g = g | bgpu_types.FeaturesWebGPU.TEXTURE_COMPRESSION_ASTC
+        if supports_astc_3d(i, physical) { g = g | bgpu_types.FeaturesWebGPU.TEXTURE_COMPRESSION_ASTC_SLICED_3D }
+    }
+    if c.texture_compression_bc != 0 { g = g | bgpu_types.FeaturesWebGPU.TEXTURE_COMPRESSION_BC | bgpu_types.FeaturesWebGPU.TEXTURE_COMPRESSION_BC_SLICED_3D }
+    if c.pipeline_statistics_query != 0 { w = w | bgpu_types.FeaturesWGPU.PIPELINE_STATISTICS_QUERY }
+    if c.vertex_pipeline_stores_and_atomics != 0 { w = w | bgpu_types.FeaturesWGPU.VERTEX_WRITABLE_STORAGE }
+    if c.shader_float64 != 0 { w = w | bgpu_types.FeaturesWGPU.SHADER_F64 }
+    if c.shader_int64 != 0 { w = w | bgpu_types.FeaturesWGPU.SHADER_INT64 }
+    let storage16 = f.storage_16bit.storage_buffer16_bit_access != 0 && f.storage_16bit.uniform_and_storage_buffer16_bit_access != 0
+    if storage16 && c.shader_int16 != 0 { w = w | bgpu_types.FeaturesWGPU.SHADER_I16 }
+    if storage16 && f.shader_float16_int8.shader_float16 != 0 { g = g | bgpu_types.FeaturesWebGPU.SHADER_F16 }
+    if c.geometry_shader != 0 { g = g | bgpu_types.FeaturesWebGPU.PRIMITIVE_INDEX }
+    if c.depth_clamp != 0 { g = g | bgpu_types.FeaturesWebGPU.DEPTH_CLIP_CONTROL }
+    if c.dual_src_blend != 0 { g = g | bgpu_types.FeaturesWebGPU.DUAL_SOURCE_BLENDING }
+    if c.shader_clip_distance != 0 { g = g | bgpu_types.FeaturesWebGPU.CLIP_DISTANCES }
+
+    if f.shader_atomic_int64.shader_buffer_int64_atomics != 0 && f.shader_atomic_int64.shader_shared_int64_atomics != 0 {
+        w = w | bgpu_types.FeaturesWGPU.SHADER_INT64_ATOMIC_ALL_OPS | bgpu_types.FeaturesWGPU.SHADER_INT64_ATOMIC_MIN_MAX
+    }
+    // The original looks at a copy where it has just turned this on, so having the extension is enough.
+    if present(f.shader_image_atomic_int64.s_type) { w = w | bgpu_types.FeaturesWGPU.TEXTURE_INT64_ATOMIC }
+    if f.shader_atomic_float.shader_buffer_float32_atomics != 0 && f.shader_atomic_float.shader_buffer_float32_atomic_add != 0 {
+        w = w | bgpu_types.FeaturesWGPU.SHADER_FLOAT32_ATOMIC
+    }
+    if f.shader_barycentrics.fragment_shader_barycentric != 0 { w = w | bgpu_types.FeaturesWGPU.SHADER_BARYCENTRICS | bgpu_types.FeaturesWGPU.SHADER_PER_VERTEX }
+    if p.supports(bgpu_vk.KHR_DRAW_INDIRECT_COUNT_NAME) { w = w | bgpu_types.FeaturesWGPU.MULTI_DRAW_INDIRECT_COUNT }
+    if p.supports(bgpu_vk.EXT_CONSERVATIVE_RASTERIZATION_NAME) { w = w | bgpu_types.FeaturesWGPU.CONSERVATIVE_RASTERIZATION }
+    if p.supports(bgpu_vk.KHR_RAY_TRACING_POSITION_FETCH_NAME) { w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_RAY_HIT_VERTEX_RETURN }
+
+    let indexing = f.descriptor_indexing
+    if indexing.shader_sampled_image_array_non_uniform_indexing != 0 && indexing.descriptor_binding_sampled_image_update_after_bind != 0
+        && indexing.shader_storage_image_array_non_uniform_indexing != 0 && indexing.descriptor_binding_storage_image_update_after_bind != 0
+        && indexing.shader_storage_buffer_array_non_uniform_indexing != 0 && indexing.descriptor_binding_storage_buffer_update_after_bind != 0 {
+        w = w | bgpu_types.FeaturesWGPU.BUFFER_BINDING_ARRAY | bgpu_types.FeaturesWGPU.TEXTURE_BINDING_ARRAY
+            | bgpu_types.FeaturesWGPU.STORAGE_RESOURCE_BINDING_ARRAY
+            | bgpu_types.FeaturesWGPU.SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | bgpu_types.FeaturesWGPU.STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING
+    }
+    if indexing.descriptor_binding_partially_bound != 0 { w = w | bgpu_types.FeaturesWGPU.PARTIALLY_BOUND_BINDING_ARRAY }
+    if f.multiview.multiview != 0 { w = w | bgpu_types.FeaturesWGPU.MULTIVIEW | bgpu_types.FeaturesWGPU.SELECTIVE_MULTIVIEW }
+    if f.astc_hdr.texture_compression_astc_hdr != 0 { w = w | bgpu_types.FeaturesWGPU.TEXTURE_COMPRESSION_ASTC_HDR }
+
+    let norm16 = [bgpu_vk.Format.R16_UNORM, bgpu_vk.Format.R16_SNORM, bgpu_vk.Format.R16G16_UNORM, bgpu_vk.Format.R16G16_SNORM, bgpu_vk.Format.R16G16B16A16_UNORM, bgpu_vk.Format.R16G16B16A16_SNORM]
+    let copied = bgpu_vk.FormatFeatureFlags.TRANSFER_SRC.or(bgpu_vk.FormatFeatureFlags.TRANSFER_DST)
+    let sampled = bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE.or(copied)
+    if supports_formats(i, physical, norm16, sampled.or(bgpu_vk.FormatFeatureFlags.STORAGE_IMAGE)) { w = w | bgpu_types.FeaturesWGPU.TEXTURE_FORMAT_16BIT_NORM }
+
+    if (v >= bgpu_vk.API_VERSION_1_3 || p.supports(bgpu_vk.EXT_SUBGROUP_SIZE_CONTROL_NAME)) && p.subgroup.supported_operations.contains(SUBGROUP_OPERATIONS) {
+        let stages = p.subgroup.supported_stages
+        if stages.contains(bgpu_vk.ShaderStageFlags.COMPUTE.or(bgpu_vk.ShaderStageFlags.FRAGMENT)) { w = w | bgpu_types.FeaturesWGPU.SUBGROUP }
+        if stages.contains(bgpu_vk.ShaderStageFlags.VERTEX) { w = w | bgpu_types.FeaturesWGPU.SUBGROUP_VERTEX }
+        w = w | bgpu_types.FeaturesWGPU.SUBGROUP_BARRIER
+    }
+
+    let d24_s8 = supports_depth_format(i, physical, bgpu_vk.Format.D24_UNORM_S8_UINT)
+    let d32_s8 = supports_depth_format(i, physical, bgpu_vk.Format.D32_SFLOAT_S8_UINT)
+    let s8 = supports_depth_format(i, physical, bgpu_vk.Format.S8_UINT)
+    if (s8 || d24_s8) && (d24_s8 || d32_s8) && supports_depth_format(i, physical, bgpu_vk.Format.D32_SFLOAT) { d = d | bgpu_types.DownlevelFlags.WEBGPU_TEXTURE_FORMAT_SUPPORT }
+    if d32_s8 { g = g | bgpu_types.FeaturesWebGPU.DEPTH32FLOAT_STENCIL8 }
+
+    if p.supports(bgpu_vk.KHR_DEFERRED_HOST_OPERATIONS_NAME) && p.supports(bgpu_vk.KHR_ACCELERATION_STRUCTURE_NAME) && p.supports(bgpu_vk.KHR_BUFFER_DEVICE_ADDRESS_NAME) {
+        if p.supports(bgpu_vk.KHR_RAY_QUERY_NAME) {
+            w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_RAY_QUERY | bgpu_types.FeaturesWGPU.EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS
+            if f.acceleration_structure.descriptor_binding_acceleration_structure_update_after_bind != 0 { w = w | bgpu_types.FeaturesWGPU.ACCELERATION_STRUCTURE_BINDING_ARRAY }
+        }
+        if p.supports(bgpu_vk.KHR_RAY_TRACING_PIPELINE_NAME) {
+            w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_RAY_TRACING_PIPELINES | bgpu_types.FeaturesWGPU.EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS
+            if f.ray_tracing_invocation_reorder.ray_tracing_invocation_reorder != 0 { w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER }
+            if f.ray_tracing_pipeline.ray_tracing_pipeline_trace_rays_indirect != 0 { w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT }
+        }
+    }
+
+    let drawn = bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT.or(bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT_BLEND)
+    if supports_format(i, physical, bgpu_vk.Format.B10G11R11_UFLOAT_PACK32, drawn) { g = g | bgpu_types.FeaturesWebGPU.RG11B10UFLOAT_RENDERABLE }
+    if supports_bgra8unorm_storage(i, physical, v) { g = g | bgpu_types.FeaturesWebGPU.BGRA8UNORM_STORAGE }
+    let float32 = [bgpu_vk.Format.R32_SFLOAT, bgpu_vk.Format.R32G32_SFLOAT, bgpu_vk.Format.R32G32B32A32_SFLOAT]
+    if supports_formats(i, physical, float32, bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE_FILTER_LINEAR) { g = g | bgpu_types.FeaturesWebGPU.FLOAT32_FILTERABLE }
+    if supports_formats(i, physical, float32, bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT_BLEND) { g = g | bgpu_types.FeaturesWebGPU.FLOAT32_BLENDABLE }
+    if present(f.sampler_ycbcr_conversion.s_type) && !p.is_driver(bgpu_vk.DriverId.MOLTENVK) {
+        if supports_format(i, physical, bgpu_vk.Format.G8_B8R8_2PLANE_420_UNORM, sampled) { w = w | bgpu_types.FeaturesWGPU.TEXTURE_FORMAT_NV12 }
+        if supports_format(i, physical, bgpu_vk.Format.G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, sampled) { w = w | bgpu_types.FeaturesWGPU.TEXTURE_FORMAT_P010 }
+    }
+
+    if p.supports(bgpu_vk.EXT_MESH_SHADER_NAME) { w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_MESH_SHADER | bgpu_types.FeaturesWGPU.EXPERIMENTAL_MESH_SHADER_POINTS }
+    if f.mesh_shader.multiview_mesh_shader != 0 { w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_MESH_SHADER_MULTIVIEW }
+    // Only what Vulkan runs on top of something else lacks these, and says so.
+    let whole = !present(f.portability_subset.s_type)
+    if whole || f.portability_subset.image_view_format_swizzle == 1 { g = g | bgpu_types.FeaturesWebGPU.TEXTURE_COMPONENT_SWIZZLE }
+    if whole || f.portability_subset.multisample_array_image == 1 { w = w | bgpu_types.FeaturesWGPU.MULTISAMPLE_ARRAY }
+    if p.cooperative_matrix_properties.len() > 0 && f.vulkan_memory_model.vulkan_memory_model == 1 && f.vulkan_memory_model.vulkan_memory_model_device_scope == 1 {
+        w = w | bgpu_types.FeaturesWGPU.EXPERIMENTAL_COOPERATIVE_MATRIX
+    }
+    if f.shader_draw_parameters.shader_draw_parameters != 0 || p.supports(bgpu_vk.KHR_SHADER_DRAW_PARAMETERS_NAME) { w = w | bgpu_types.FeaturesWGPU.SHADER_DRAW_INDEX }
+    if v >= bgpu_vk.API_VERSION_1_3 || p.supports(bgpu_vk.KHR_SHADER_NON_SEMANTIC_INFO_NAME) { w = w | bgpu_types.FeaturesWGPU.DEBUG_PRINTF }
+    Exposed { features: bgpu_types.Features { features_wgpu: w, features_webgpu: g }, downlevel: d }
+}
+
+/// What WGSL's subgroup functions need.
+const SUBGROUP_OPERATIONS: bgpu_vk.SubgroupFeatureFlags = bgpu_vk.SubgroupFeatureFlags.BASIC.or(bgpu_vk.SubgroupFeatureFlags.VOTE)
+    .or(bgpu_vk.SubgroupFeatureFlags.ARITHMETIC).or(bgpu_vk.SubgroupFeatureFlags.BALLOT).or(bgpu_vk.SubgroupFeatureFlags.SHUFFLE)
+    .or(bgpu_vk.SubgroupFeatureFlags.SHUFFLE_RELATIVE).or(bgpu_vk.SubgroupFeatureFlags.QUAD)

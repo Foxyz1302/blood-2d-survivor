@@ -1,0 +1,498 @@
+/// Statements.
+namespace bnaga.glsl_out
+
+/// Every nested block starts with its own declaration scope.
+priv fn put_statements(mut w: Writer, parent: Ctx, block: bnaga.Run, level: u32, hoisted: [bool] = NO_HOISTS) fails { Error } {
+    let c = Ctx { hoisted, ..parent }
+    for k in block.start.to_u64()..(block.start + block.len).to_u64() {
+        put_statement(mut w, c, c.f.body.stmts[c.f.body.lists[k].to_u64()], level)?
+    }
+}
+
+/// `name(a, b, ...` and what closes it.
+priv fn put_call(mut w: Writer, c: Ctx, name: str, arguments: [bnaga.ExprId], end: str) fails { Error } {
+    w.out.push(name)
+    for i in 0..arguments.len() {
+        if i > 0 { w.out.push(", ") }
+        put_expr(mut w, c, arguments[i])?
+    }
+    w.out.push(end)
+}
+
+priv fn put_held_number(mut out: str, e: bnaga.ExprId) {
+    out.push("_e")
+    number(mut out, e.ix)
+}
+
+priv fn put_held_declaration(mut w: Writer, c: Ctx, e: bnaga.ExprId, held: Held) fails { Error } {
+    put_resolution(mut w, c, c.i.types[e.ix.to_u64()])?
+    w.out.push(" ")
+    put_held(mut w, held, e)
+    if type_at(c, e) is .Array { base, size, .. } { put_lengths(mut w.out, c, base, size)? }
+}
+
+/// A result may have a name from a sibling block without a declaration in this block.
+priv fn is_hoisted(c: Ctx, e: bnaga.ExprId) -> bool { !c.hoisted.is_empty() && c.hoisted[e.ix.to_u64()] }
+
+priv fn put_assignment(mut w: Writer, c: Ctx, e: bnaga.ExprId, held: Held) fails { Error } {
+    if is_hoisted(c, e) { put_held(mut w, held, e) } else { put_held_declaration(mut w, c, e, held)? }
+    w.out.push(" = ")
+}
+
+priv fn put_result(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    put_assignment(mut w, c, e, .Number)?
+    w.held[e.ix.to_u64()] = .Number
+}
+
+/// The initializer differs from the result only for workgroup loads.
+priv fn put_variable(mut w: Writer, c: Ctx, from: bnaga.ExprId, e: bnaga.ExprId, held: Held) fails { Error } {
+    put_assignment(mut w, c, e, held)?
+    // Write the original expression, even if a continuing block already used its name.
+    w.held[e.ix.to_u64()] = .No
+    put_expr(mut w, c, from)?
+    w.out.push(";\n")
+    w.held[e.ix.to_u64()] = held
+}
+
+priv fn put_held(mut w: Writer, held: Held, e: bnaga.ExprId) {
+    match held {
+        .No => {}
+        .Number => put_held_number(mut w.out, e)
+        .Named(i) => w.out.push(w.held_names[i.to_u64()])
+    }
+}
+
+priv fn emit_name(mut w: Writer, c: Ctx, e: bnaga.ExprId) -> Held {
+    let at = e.ix.to_u64()
+    if !(w.held[at] is .No) { return w.held[at] }
+    if type_at(c, e).space().is_some() { return .No }
+    let source = w.source_names[at]
+    if source == 0 { return if w.bakes[at] { .Number } else { .No } }
+    let name = w.namer.call(c.f.named[source.to_u64() - 1].name)
+    w.held_names.push(name)
+    .Named(w.held_names.len().to_u32() - 1)
+}
+
+priv fn put_emit(mut w: Writer, c: Ctx, e: bnaga.ExprId, level: u32) fails { Error } {
+    let at = e.ix.to_u64()
+    let held = emit_name(mut w, c, e)
+    if c.b.image_load is .Restrict && c.f.exprs.items[at] is .ImageLoad { image, level: .Some(lod), .. } {
+        if type_at(c, image) is .Image { class: .Sampled { .. }, .. } {
+            indent(mut w.out, level)
+            put_clamped_lod(mut w, c, e, image, lod)?
+        }
+    }
+    if held is .No { return }
+    indent(mut w.out, level)
+    put_variable(mut w, c, e, e, held)?
+}
+
+priv fn put_statement(mut w: Writer, c: Ctx, s: bnaga.Stmt, level: u32) fails { Error } {
+    match s {
+        .Emit { start, end } => for i in start..end { put_emit(mut w, c, bnaga.ExprId { ix: i }, level)? }
+        .Block(block) => {
+            indent(mut w.out, level)
+            w.out.push("{\n")
+            put_statements(mut w, c, block, level + 1)?
+            indent(mut w.out, level)
+            w.out.push("}\n")
+        }
+        .If { condition, accept, reject } => {
+            indent(mut w.out, level)
+            put_call(mut w, c, "if (", [condition], ") {\n")?
+            put_statements(mut w, c, accept, level + 1)?
+            if reject.len > 0 {
+                indent(mut w.out, level)
+                w.out.push("} else {\n")
+                put_statements(mut w, c, reject, level + 1)?
+            }
+            indent(mut w.out, level)
+            w.out.push("}\n")
+        }
+        .Switch { selector, cases } => put_switch(mut w, c, selector, cases, level)?
+        .Loop { body, continuing, break_if } => put_loop(mut w, c, body, continuing, break_if, level)?
+        .Break => put_line(mut w.out, level, "break;\n")
+        .Continue => {
+            if w.forwarding.on_continue() is .Some(variable) {
+                put_line(mut w.out, level, variable)
+                w.out.push(" = true;\n")
+                put_line(mut w.out, level, "break;\n")
+            } else { put_line(mut w.out, level, "continue;\n") }
+        }
+        .Return { value } => put_return(mut w, c, value, level)?
+        .Kill => put_line(mut w.out, level, "discard;\n")
+        .ControlBarrier(flags) => put_control_barrier(mut w.out, flags, level)
+        .MemoryBarrier(flags) => put_memory_barrier(mut w.out, flags, level)
+        .Store { pointer, value } => {
+            indent(mut w.out, level)
+            if is_atomic(c, pointer) { put_call(mut w, c, "atomicExchange(", [pointer, value], ");\n")? } else {
+                put_expr(mut w, c, pointer)?
+                w.out.push(" = ")
+                put_expr(mut w, c, value)?
+                w.out.push(";\n")
+            }
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            put_control_barrier(mut w.out, bnaga.BARRIER_WORK_GROUP, level)
+            indent(mut w.out, level)
+            put_variable(mut w, c, pointer, result, .Number)?
+            put_control_barrier(mut w.out, bnaga.BARRIER_WORK_GROUP, level)
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            indent(mut w.out, level)
+            put_image_write(mut w, c, "imageStore(", image, coordinate, array_index, array_index.is_some(), value)?
+        }
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            indent(mut w.out, level)
+            w.out.push("imageAtomic")
+            // naga leaves the layer out of the size of the coordinates.
+            put_image_write(mut w, c, "${atomic_text(fun)}(", image, coordinate, array_index, false, value)?
+        }
+        .Call { function, arguments, result } => {
+            indent(mut w.out, level)
+            let callee = c.m.functions[function.ix.to_u64()]
+            if result is .Some(e) {
+                if callee.result.is_none() { fail unsupported("the result of a function without one") }
+                put_result(mut w, c, e)?
+            }
+            w.out.push(w.names.functions[function.ix.to_u64()].name)
+            w.out.push("(")
+            let first = true
+            for k in 0..arguments.len {
+                if c.m.types.inner(callee.arguments[k.to_u64()].ty) is .Sampler { .. } { continue }
+                if !first { w.out.push(", ") }
+                first = false
+                put_expr(mut w, c, bnaga.ExprId { ix: c.f.body.lists[(arguments.start + k).to_u64()] })?
+            }
+            w.out.push(");\n")
+        }
+        .Atomic { pointer, fun, value, result } => put_atomic(mut w, c, pointer, fun, value, result, level)?
+        .SubgroupBallot { result, predicate } => {
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            put_call(mut w, c, "subgroupBallot(", [predicate], ");\n")?
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            put_call(mut w, c, collective_text(collective_op, op)?, [argument], ");\n")?
+        }
+        .SubgroupGather { mode, argument, result } => {
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            put_gather(mut w, c, mode, argument)?
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            indent(mut w.out, level)
+            put_result(mut w, c, result)?
+            put_call(mut w, c, if order is .Lsb { "subgroupBallotFindLSB(" } else { "subgroupBallotFindMSB(" }, [argument], ");\n")?
+        }
+        .RayQuery { .. } | .RayPipeline(_) | .HitObject { .. } => fail unsupported("ray tracing")
+        .CooperativeStore { .. } => fail unsupported("cooperative matrices")
+        .DebugPrintf { .. } => fail unsupported("debug printing")
+    }
+}
+
+priv fn put_line(mut out: str, level: u32, text: str) {
+    indent(mut out, level)
+    out.push(text)
+}
+
+// ---------------------------------------------------------------- control flow
+
+/// Some drivers get a `switch` with a single body wrong, so it is written as a loop that runs once:
+/// https://github.com/gfx-rs/wgpu/issues/4514
+priv fn put_switch(mut w: Writer, c: Ctx, selector: bnaga.ExprId, cases: bnaga.Run, level: u32) fails { Error } {
+    let from = cases.start.to_u64()
+    let to = from + cases.len.to_u64()
+    let one_body = true
+    for k in from..to {
+        let one = c.f.body.cases[k]
+        if k + 1 < to && !(one.fall_through && one.body.len == 0) { one_body = false }
+    }
+    if one_body {
+        let declared = w.forwarding.enter_switch(mut w.namer)
+        if declared is .Some(variable) {
+            put_line(mut w.out, level, "bool ")
+            w.out.push(variable)
+            w.out.push(" = false;\n")
+        }
+        put_line(mut w.out, level, "do {\n")
+        if to > from { put_statements(mut w, c, c.f.body.cases[to - 1].body, level + 1)? }
+        put_line(mut w.out, level, "} while(false);\n")
+        match w.forwarding.exit_switch() {
+            .Nothing => {}
+            .Continue { variable } => put_forwarded(mut w.out, level, variable, "continue;\n")
+            .Break { variable } => put_forwarded(mut w.out, level, variable, "break;\n")
+        }
+        return
+    }
+    indent(mut w.out, level)
+    put_call(mut w, c, "switch(", [selector], ") {\n")?
+    for k in from..to {
+        let one = c.f.body.cases[k]
+        match one.value {
+            .I32(v) => {
+                put_line(mut w.out, level + 1, "case ")
+                std.text.push_i64(mut w.out, v.to_i64())
+            }
+            .U32(v) => {
+                put_line(mut w.out, level + 1, "case ")
+                number(mut w.out, v)
+                w.out.push("u")
+            }
+            .Default => put_line(mut w.out, level + 1, "default")
+        }
+        if one.fall_through && one.body.len == 0 {
+            w.out.push(":\n")
+            continue
+        }
+        w.out.push(": {\n")
+        put_statements(mut w, c, one.body, level + 2)?
+        if !one.fall_through && !leaves(c, one.body) { put_line(mut w.out, level + 2, "break;\n") }
+        put_line(mut w.out, level + 1, "}\n")
+    }
+    put_line(mut w.out, level, "}\n")
+}
+
+priv fn put_forwarded(mut out: str, level: u32, variable: str, leave: str) {
+    put_line(mut out, level, "if (")
+    out.push(variable)
+    out.push(") {\n")
+    put_line(mut out, level + 1, leave)
+    put_line(mut out, level, "}\n")
+}
+
+/// Whether nothing can run after `block`.
+priv fn leaves(c: Ctx, block: bnaga.Run) -> bool {
+    if block.len == 0 { return false }
+    c.f.body.stmts[c.f.body.lists[(block.start + block.len - 1).to_u64()].to_u64()] is .Break | .Continue | .Return { .. } | .Kill
+}
+
+/// Declare body values read on the next iteration before the loop. Keep the assignments
+/// at their original statements so a later store cannot change a captured load.
+priv fn hoist(mut w: Writer, c: Ctx, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>, level: u32) -> Vec<bool> fails { Error } {
+    let b = c.f.body
+    let candidates: Vec<bool> = Vec.filled(c.f.exprs.items.len(), false)
+    let any = false
+    for k in body.start.to_u64()..(body.start + body.len).to_u64() {
+        match b.stmts[b.lists[k].to_u64()] {
+            .Emit { start, end } => for i in start.to_u64()..end.to_u64() {
+                if !w.bakes[i] && w.source_names[i] == 0 { continue }
+                if c.m.types.resolve(c.i.types[i]).space().is_some() { continue }
+                candidates[i] = true
+                any = true
+            }
+            .Atomic { result: .Some(r), .. } | .Call { result: .Some(r), .. } | .WorkGroupUniformLoad { result: r, .. }
+            | .SubgroupBallot { result: r, .. } | .SubgroupBallotFindBit { result: r, .. }
+            | .SubgroupGather { result: r, .. } | .SubgroupCollective { result: r, .. } => {
+                candidates[r.ix.to_u64()] = true
+                any = true
+            }
+            _ => {}
+        }
+    }
+    if !any { return [] }
+    let used = c.m.exprs_used(c.f, continuing, break_if, candidates)
+    let opened = false
+    for i in 0..used.len() {
+        candidates[i] = candidates[i] && used[i]
+        if !candidates[i] { continue }
+        // Keep this loop's declarations out of the scope of any following sibling.
+        if !opened {
+            put_line(mut w.out, level, "{\n")
+            opened = true
+        }
+        let e = bnaga.ExprId { ix: i.to_u32() }
+        // Statement results always use their expression number.
+        let held = match c.f.exprs.items[i] {
+            .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .SubgroupBallotResult | .SubgroupOperationResult { .. } => Held.Number
+            _ => emit_name(mut w, c, e)
+        }
+        indent(mut w.out, level + 1)
+        put_held_declaration(mut w, c, e, held)?
+        w.out.push(";\n")
+        w.held[i] = held
+    }
+    if opened { candidates } else { [] }
+}
+
+/// The continuing block goes first, and is skipped the first time round.
+priv fn put_loop(mut w: Writer, c: Ctx, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>, outer: u32) fails { Error } {
+    w.forwarding.enter_loop()
+    let bound: Option<str> = if c.pipeline.force_loop_bounding { .Some(w.namer.call("loop_bound")) } else { .None }
+    let init: Option<str> = if continuing.len > 0 || break_if.is_some() { .Some(w.namer.call("loop_init")) } else { .None }
+    let preserve = c.pipeline.preserve_loop_values || c.pipeline.force_loop_bounding || c.pipeline.int_div_checks
+    let hoisted: Vec<bool> = if preserve && init.is_some() { hoist(mut w, c, body, continuing, break_if, outer)? } else { [] }
+    let level = if hoisted.is_empty() { outer } else { outer + 1 }
+    if bound is .Some(name) { put_line(mut w.out, level, "uvec2 $name = uvec2(0xffffffffu);\n") }
+    if init is .Some(gate) { put_line(mut w.out, level, "bool $gate = true;\n") }
+    put_line(mut w.out, level, "while(true) {\n")
+    if bound is .Some(name) {
+        put_line(mut w.out, level + 1, "if ($name == uvec2(0u)) { break; }\n")
+        put_line(mut w.out, level + 1, "$name -= uvec2(uint($name.y == 0u), 1u);\n")
+    }
+    if init is .Some(gate) {
+        put_line(mut w.out, level + 1, "if (!")
+        w.out.push(gate)
+        w.out.push(") {\n")
+        put_statements(mut w, c, continuing, level + 2)?
+        if break_if is .Some(e) {
+            indent(mut w.out, level + 2)
+            put_call(mut w, c, "if (", [e], ") {\n")?
+            put_line(mut w.out, level + 3, "break;\n")
+            put_line(mut w.out, level + 2, "}\n")
+        }
+        put_line(mut w.out, level + 1, "}\n")
+        put_line(mut w.out, level + 1, gate)
+        w.out.push(" = false;\n")
+    }
+    put_statements(mut w, c, body, level + 1, hoisted)?
+    put_line(mut w.out, level, "}\n")
+    if !hoisted.is_empty() { put_line(mut w.out, outer, "}\n") }
+    w.forwarding.exit_loop()
+}
+
+priv fn put_return(mut w: Writer, c: Ctx, value: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    indent(mut w.out, level)
+    if c.owner is .Function(_) {
+        if value is .Some(e) { return put_call(mut w, c, "return ", [e], ";\n")? }
+        return w.out.push("return;\n")
+    }
+    let has_point_size = false
+    if c.f.result is .Some(r) {
+        let .Some(e) = value else { fail unsupported("an entry point that returns nothing") }
+        if c.m.types.inner(r.ty) is .Struct { members, .. } {
+            let composed = c.f.exprs.get(e) is .Compose { .. }
+            if composed {
+                w.out.push(w.names.ty(r.ty))
+                put_call(mut w, c, " _tmp_return = ", [e], ";\n")?
+                indent(mut w.out, level)
+            }
+            for k in 0..members.len {
+                let binding = c.m.types.member(members, k).binding
+                if binding is .Some(.BuiltIn(.PointSize)) { has_point_size = true }
+                put_varying_name(mut w.out, c, binding, true)?
+                w.out.push(" = ")
+                if composed { w.out.push("_tmp_return") } else { put_expr(mut w, c, e)? }
+                w.out.push(".")
+                w.out.push(w.names.member(members, k))
+                w.out.push(";\n")
+                indent(mut w.out, level)
+            }
+        } else {
+            put_varying_name(mut w.out, c, r.binding, true)?
+            put_call(mut w, c, " = ", [e], ";\n")?
+            indent(mut w.out, level)
+        }
+    }
+    if c.entry.stage is .Vertex {
+        if has_flag(c, ADJUST_COORDINATE_SPACE) {
+            w.out.push("gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n")
+            indent(mut w.out, level)
+        }
+        if has_flag(c, FORCE_POINT_SIZE) && !has_point_size {
+            w.out.push("gl_PointSize = 1.0;\n")
+            indent(mut w.out, level)
+        }
+    }
+    w.out.push("return;\n")
+}
+
+// ---------------------------------------------------------------- synchronization
+
+priv fn put_control_barrier(mut out: str, flags: u32, level: u32) {
+    put_memory_barrier(mut out, flags, level)
+    put_line(mut out, level, "barrier();\n")
+}
+
+priv fn put_memory_barrier(mut out: str, flags: u32, level: u32) {
+    if flags & bnaga.BARRIER_STORAGE != 0 { put_line(mut out, level, "memoryBarrierBuffer();\n") }
+    if flags & bnaga.BARRIER_WORK_GROUP != 0 { put_line(mut out, level, "memoryBarrierShared();\n") }
+    if flags & bnaga.BARRIER_SUB_GROUP != 0 { put_line(mut out, level, "subgroupMemoryBarrier();\n") }
+    if flags & bnaga.BARRIER_TEXTURE != 0 { put_line(mut out, level, "memoryBarrierImage();\n") }
+}
+
+/// Whether `pointer` points to an atomic.
+priv fn is_atomic(c: Ctx, pointer: bnaga.ExprId) -> bool {
+    type_at(c, pointer) is .Pointer { base, .. } && c.m.types.inner(base) is .Atomic(_)
+}
+
+/// What follows `atomic` and `imageAtomic`.
+priv fn atomic_text(f: bnaga.AtomicFunction) -> view str {
+    match f {
+        .Add | .Subtract => "Add"
+        .And => "And"
+        .InclusiveOr => "Or"
+        .ExclusiveOr => "Xor"
+        .Min => "Min"
+        .Max => "Max"
+        .Exchange { compare: .None } => "Exchange"
+        // Only textures get here, and naga writes nothing for them.
+        .Exchange { .. } => ""
+    }
+}
+
+priv fn put_atomic(mut w: Writer, c: Ctx, pointer: bnaga.ExprId, fun: bnaga.AtomicFunction, value: bnaga.ExprId, result: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    indent(mut w.out, level)
+    if fun is .Exchange { compare: .Some(compare) } {
+        let .Some(e) = result else { fail unsupported("a comparison without a result") }
+        if !is_hoisted(c, e) {
+            put_held_declaration(mut w, c, e, .Number)?
+            w.out.push("; ")
+        }
+        put_held_number(mut w.out, e)
+        put_call(mut w, c, ".old_value = atomicCompSwap(", [pointer, compare, value], ");\n")?
+        indent(mut w.out, level)
+        put_held_number(mut w.out, e)
+        w.out.push(".exchanged = (")
+        put_held_number(mut w.out, e)
+        put_call(mut w, c, ".old_value == ", [compare], ");\n")?
+        w.held[e.ix.to_u64()] = .Number
+        return
+    }
+    if result is .Some(e) { put_result(mut w, c, e)? }
+    w.out.push("atomic")
+    w.out.push(atomic_text(fun))
+    put_call(mut w, c, "(", [pointer], ", ")?
+    // GLSL has no subtraction. The space keeps a negative number from making a `--`.
+    put_call(mut w, c, if fun is .Subtract { "- " } else { "" }, [value], ");\n")?
+}
+
+// ---------------------------------------------------------------- subgroups
+
+priv fn collective_text(how: bnaga.CollectiveOperation, op: bnaga.SubgroupOperation) -> view str fails { Error } {
+    match how {
+        .Reduce => match op {
+            .All => "subgroupAll("
+            .Any => "subgroupAny("
+            .Add => "subgroupAdd("
+            .Mul => "subgroupMul("
+            .Min => "subgroupMin("
+            .Max => "subgroupMax("
+            .And => "subgroupAnd("
+            .Or => "subgroupOr("
+            .Xor => "subgroupXor("
+        }
+        .InclusiveScan if op is .Add => "subgroupInclusiveAdd("
+        .InclusiveScan if op is .Mul => "subgroupInclusiveMul("
+        .ExclusiveScan if op is .Add => "subgroupExclusiveAdd("
+        .ExclusiveScan if op is .Mul => "subgroupExclusiveMul("
+        _ => fail unsupported("this subgroup operation")
+    }
+}
+
+priv fn put_gather(mut w: Writer, c: Ctx, mode: bnaga.GatherMode, argument: bnaga.ExprId) fails { Error } {
+    match mode {
+        .BroadcastFirst => put_call(mut w, c, "subgroupBroadcastFirst(", [argument], ");\n")?
+        .Broadcast(i) => put_call(mut w, c, "subgroupBroadcast(", [argument, i], ");\n")?
+        .Shuffle(i) => put_call(mut w, c, "subgroupShuffle(", [argument, i], ");\n")?
+        .ShuffleDown(i) => put_call(mut w, c, "subgroupShuffleDown(", [argument, i], ");\n")?
+        .ShuffleUp(i) => put_call(mut w, c, "subgroupShuffleUp(", [argument, i], ");\n")?
+        .ShuffleXor(i) => put_call(mut w, c, "subgroupShuffleXor(", [argument, i], ");\n")?
+        .QuadBroadcast(i) => put_call(mut w, c, "subgroupQuadBroadcast(", [argument, i], ");\n")?
+        .QuadSwap(.X) => put_call(mut w, c, "subgroupQuadSwapHorizontal(", [argument], ");\n")?
+        .QuadSwap(.Y) => put_call(mut w, c, "subgroupQuadSwapVertical(", [argument], ");\n")?
+        .QuadSwap(.Diagonal) => put_call(mut w, c, "subgroupQuadSwapDiagonal(", [argument], ");\n")?
+    }
+}

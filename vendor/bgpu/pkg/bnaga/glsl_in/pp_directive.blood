@@ -1,0 +1,377 @@
+/// The preprocessor's directives, ported from `pp.rs` of pp-rs 0.2.1.
+///
+/// pp-rs is Copyright (c) 2020, Corentin Wallez, under the BSD 3-Clause License (see `pp_lexer.blood`).
+namespace bnaga.glsl_in
+
+/// The first names every preprocessor holds, so that their numbers are constants.
+priv const LINE_NAME: u32 = 0
+priv const DEFINED_NAME: u32 = 1
+
+@derive(Copy)
+priv struct Block {
+    start: Location
+    had_valid_segment: bool
+    had_else: bool = false
+    outer_skipped: bool
+}
+
+priv fn pp_new(src: str) -> Pp {
+    let names = Names {}
+    let _ = intern_name(mut names, "__LINE__")
+    let _ = intern_name(mut names, "defined")
+    Pp { names, scanner: new_scanner(src) }
+}
+
+/// A token of the source, `.None` at its end.
+priv fn pp_lex(mut p: Pp) -> Option<LexToken> fails { PpFail } {
+    match scan_token(mut p.scanner, mut p.names) {
+        .Token(t) => .Some(t)
+        .Error(e) => fail PpFail { error: e, at: Location {} }
+        .End => .None
+    }
+}
+
+/// What stops a directive: its source ending, or an error.
+@derive(Copy)
+priv enum Stop {
+    End
+    Bad(PpFail)
+}
+
+priv fn lex_token(mut p: Pp) -> LexToken fails { Stop } {
+    let got: Option<LexToken> = try { pp_lex(mut p)? } catch { e => fail .Bad(e) }
+    let .Some(t) = got else { fail .End }
+    t
+}
+
+priv fn expect_token(mut p: Pp, at: Location) -> LexToken fails { Stop } {
+    try { lex_token(mut p)? } catch {
+        Stop.End => fail .Bad(PpFail { error: .UnexpectedEndOfInput, at })
+        Stop.Bad(e) => fail .Bad(e)
+    }
+}
+
+priv fn unexpected(t: LexToken) -> Stop {
+    let error: PpError = match t.value {
+        .NewLine => .UnexpectedNewLine
+        .Hash => .UnexpectedHash
+        v => .UnexpectedToken(v)
+    }
+    .Bad(PpFail { error, at: t.at })
+}
+
+priv fn expect_newline(mut p: Pp, at: Location) fails { Stop } {
+    let t = expect_token(mut p, at)?
+    if !(t.value is .NewLine) { fail unexpected(t) }
+}
+
+priv fn expect_name(mut p: Pp, at: Location) -> (u32, Location) fails { Stop } {
+    let t = expect_token(mut p, at)?
+    if t.value is .Ident(name) { return (name, t.at) }
+    fail unexpected(t)
+}
+
+priv fn skip_line(mut p: Pp) fails { Stop } {
+    loop {
+        if lex_token(mut p)?.value is .NewLine { return }
+    }
+}
+
+priv fn plain_token(t: LexToken) -> PpToken fails { Stop } {
+    if t.value is .Hash { fail .Bad(PpFail { error: .UnexpectedHash, at: t.at }) }
+    PpToken { value: t.value, at: t.at }
+}
+
+priv fn gather_line(mut p: Pp) -> Vec<PpToken> fails { Stop } {
+    let out: Vec<PpToken> = []
+    loop {
+        let t = lex_token(mut p)?
+        if t.value is .NewLine { return out }
+        out.push(plain_token(t)?)
+    }
+}
+
+/// Adds a macro the caller defines, over any before it.
+priv fn add_define(mut p: Pp, name: str, content: str) fails { PpFail } {
+    let id = intern_name(mut p.names, name)
+    let define = Define { name: id }
+    let scanner = new_scanner(content)
+    loop {
+        match scan_token(mut scanner, mut p.names) {
+            .Token(t) => {
+                if t.value is .NewLine { continue }
+                if t.value is .Hash { fail PpFail { error: .UnexpectedHash, at: t.at } }
+                define.tokens.push(PpToken { value: t.value, at: t.at })
+            }
+            .Error(e) => fail PpFail { error: e, at: Location {} }
+            .End => break
+        }
+    }
+    p.defines.push(move define)
+    let _ = p.by_name.insert(id, p.defines.len() - 1)
+}
+
+priv fn same_value(a: PpValue, b: PpValue) -> bool {
+    match a {
+        .Ident(x) => b is .Ident(y) && x == y
+        .Integer { value, signed, width } => b is .Integer { value: v, signed: s, width: w } && value == v && signed == s && width == w
+        .Float { value, width } => b is .Float { value: v, width: w } && value == v && width == w
+        .Punct(x) => b is .Punct(y) && x == y
+        .Hash => b is .Hash
+        .NewLine => b is .NewLine
+        _ => false
+    }
+}
+
+priv fn legal_redefinition(a: Define, b: Define) -> bool {
+    if a.function_like != b.function_like || a.params != b.params || a.tokens.len() != b.tokens.len() { return false }
+    for i in 0..a.tokens.len() {
+        if !same_value(a.tokens[i].value, b.tokens[i].value) { return false }
+    }
+    true
+}
+
+priv fn define_directive(mut p: Pp, at: Location) fails { Stop } {
+    if p.skipping { return skip_line(mut p)? }
+    let (name, name_at) = expect_name(mut p, at)?
+    let define = Define { name }
+    let token = lex_token(mut p)?
+    if token.value is .Punct(.LeftParen) && !token.leading_whitespace {
+        define.function_like = true
+        let first = true
+        loop {
+            token = lex_token(mut p)?
+            match token.value {
+                .Punct(.RightParen) => {
+                    token = lex_token(mut p)?
+                    break
+                }
+                .Ident(param) => {
+                    if !first { fail unexpected(token) }
+                    first = false
+                    define.params.push(param)
+                }
+                .Punct(.Comma) => {
+                    if first { fail unexpected(token) }
+                    let (param, param_at) = expect_name(mut p, token.at)?
+                    if define.params.contains(param) { fail .Bad(PpFail { error: .DuplicateParameter, at: param_at }) }
+                    define.params.push(param)
+                }
+                _ => fail unexpected(token)
+            }
+        }
+    }
+    loop {
+        if token.value is .NewLine { break }
+        define.tokens.push(plain_token(token)?)
+        token = lex_token(mut p)?
+    }
+    if p.by_name.lookup(name) is .Some(old) {
+        if !legal_redefinition(p.defines[old], define) { fail .Bad(PpFail { error: .DefineRedefined, at: name_at }) }
+    } else {
+        p.defines.push(move define)
+        let _ = p.by_name.insert(name, p.defines.len() - 1)
+    }
+}
+
+priv fn undef_directive(mut p: Pp, at: Location) fails { Stop } {
+    if p.skipping { return skip_line(mut p)? }
+    let (name, name_at) = expect_name(mut p, at)?
+    let _ = p.by_name.remove(name)
+    expect_newline(mut p, name_at)?
+}
+
+priv fn line_directive(mut p: Pp, at: Location) fails { Stop } {
+    if p.skipping { return skip_line(mut p)? }
+    let tokens = gather_line(mut p)?
+    let parser = IfParser { src: Source { main: false, tokens }, at, parsing_if: false }
+    let line = try { evaluate_if(mut p, mut parser)? } catch { e => fail .Bad(e) }
+    if line < 0 || line >= 4294967296 { fail .Bad(PpFail { error: .LineOverflow, at }) }
+    p.line_offset = line - at.line.to_i64()
+    try {
+        if if_peek(mut p, mut parser)?.is_some() { let _ = evaluate_if(mut p, mut parser)? }
+        if if_peek(mut p, mut parser)? is .Some(t) { fail PpFail { error: .UnexpectedToken(t.value), at: t.at } }
+    } catch { e => fail .Bad(e) }
+}
+
+priv fn condition(mut p: Pp, at: Location, move tokens: Vec<PpToken>) -> bool fails { Stop } {
+    let parser = IfParser { src: Source { main: false, tokens }, at, parsing_if: true }
+    try {
+        let value = evaluate_if(mut p, mut parser)?
+        if if_peek(mut p, mut parser)? is .Some(t) { fail PpFail { error: .UnexpectedToken(t.value), at: t.at } }
+        value != 0
+    } catch { e => fail .Bad(e) }
+}
+
+/// What an `#if`, `#ifdef` or `#ifndef` tests.
+@derive(Copy)
+priv enum IfKind { If, Ifdef, Ifndef }
+
+priv fn if_directive(mut p: Pp, at: Location, kind: IfKind) fails { Stop } {
+    if p.skipping {
+        p.blocks.push(Block { start: at, had_valid_segment: false, outer_skipped: true })
+        return skip_line(mut p)?
+    }
+    let result = false
+    if kind is .If {
+        let tokens = gather_line(mut p)?
+        result = condition(mut p, at, tokens)?
+    } else {
+        let (name, name_at) = expect_name(mut p, at)?
+        expect_newline(mut p, name_at)?
+        result = p.by_name.lookup(name).is_some() == (kind is .Ifdef)
+    }
+    p.skipping = !result
+    p.blocks.push(Block { start: at, had_valid_segment: result, outer_skipped: false })
+}
+
+priv fn elif_directive(mut p: Pp, at: Location) fails { Stop } {
+    p.skipping = true
+    if p.blocks.is_empty() { fail .Bad(PpFail { error: .ElifOutsideOfBlock, at }) }
+    let top = p.blocks.len() - 1
+    if p.blocks[top].had_else { fail .Bad(PpFail { error: .ElifAfterElse, at }) }
+    if p.blocks[top].outer_skipped || p.blocks[top].had_valid_segment { return skip_line(mut p)? }
+    let tokens = gather_line(mut p)?
+    if condition(mut p, at, tokens)? {
+        p.skipping = false
+        p.blocks[top].had_valid_segment = true
+    }
+}
+
+priv fn else_directive(mut p: Pp, at: Location) fails { Stop } {
+    expect_newline(mut p, at)?
+    if p.blocks.is_empty() { fail .Bad(PpFail { error: .ElseOutsideOfBlock, at }) }
+    let top = p.blocks.len() - 1
+    if p.blocks[top].had_else { fail .Bad(PpFail { error: .MoreThanOneElse, at }) }
+    p.skipping = p.blocks[top].outer_skipped || p.blocks[top].had_valid_segment
+    p.blocks[top].had_else = true
+}
+
+priv fn endif_directive(mut p: Pp, at: Location) fails { Stop } {
+    if p.blocks.is_empty() { fail .Bad(PpFail { error: .EndifOutsideOfBlock, at }) }
+    let outer = p.blocks[p.blocks.len() - 1].outer_skipped
+    p.blocks.truncate(p.blocks.len() - 1)
+    p.skipping = outer
+    if outer { skip_line(mut p)? } else { expect_newline(mut p, at)? }
+}
+
+/// `#version`, `#extension` and `#pragma`, which the preprocessor hands on.
+priv fn passed_on(mut p: Pp, name: str, at: Location) -> PpToken fails { Stop } {
+    let first = !(p.had_directive || p.had_non_directive_token)
+    let non_directive = p.had_non_directive_token
+    let tokens = gather_line(mut p)?
+    let id = p.directives.len().to_u32()
+    let value: PpValue = match name {
+        "version" => .Version(id)
+        "extension" => .Extension(id)
+        _ => .Pragma(id)
+    }
+    p.directives.push(Directive { tokens, is_first_directive: name == "version" && first && !(name == "extension" && non_directive) })
+    PpToken { value, at }
+}
+
+priv fn parse_directive(mut p: Pp, hash: Location) -> Step fails { Stop } {
+    let token = expect_token(mut p, hash)?
+    let .Ident(id) = token.value else {
+        if !p.skipping { fail unexpected(token) }
+        return .Continue
+    }
+    let name = name_text(p.names, id)
+    let at = token.at
+    match name {
+        "error" => {
+            if !p.skipping { fail .Bad(PpFail { error: .ErrorDirective, at }) }
+            skip_line(mut p)?
+        }
+        "line" => line_directive(mut p, at)?
+        "define" => define_directive(mut p, at)?
+        "undef" => undef_directive(mut p, at)?
+        "if" => if_directive(mut p, at, .If)?
+        "ifdef" => if_directive(mut p, at, .Ifdef)?
+        "ifndef" => if_directive(mut p, at, .Ifndef)?
+        "elif" => elif_directive(mut p, at)?
+        "else" => else_directive(mut p, at)?
+        "endif" => endif_directive(mut p, at)?
+        "version" | "extension" | "pragma" => {
+            if p.skipping {
+                skip_line(mut p)?
+                p.had_directive = true
+                return .Continue
+            }
+            let result: Step = try { .Token(passed_on(mut p, name, at)?) } catch {
+                e => {
+                    p.had_directive = true
+                    fail e
+                }
+            }
+            p.had_directive = true
+            return result
+        }
+        _ => {
+            if !p.skipping { fail .Bad(PpFail { error: .UnknownDirective, at }) }
+        }
+    }
+    p.had_directive = true
+    .Continue
+}
+
+/// One move over the source, running any directive it starts.
+priv fn step_directives(mut p: Pp) -> Step {
+    let step: Step = try {
+        let t = lex_token(mut p)?
+        match t.value {
+            .NewLine => .Continue
+            .Hash => {
+                if t.start_of_line {
+                    parse_directive(mut p, t.at)?
+                } else if !p.skipping {
+                    fail unexpected(t)
+                } else {
+                    .Continue
+                }
+            }
+            _ => {
+                if p.skipping {
+                    .Continue
+                } else {
+                    p.had_non_directive_token = true
+                    .Token(plain_token(t)?)
+                }
+            }
+        }
+    } catch {
+        Stop.End => .Finished
+        Stop.Bad(e) => .Failed(e)
+    }
+    if step is .Finished && !p.blocks.is_empty() {
+        let start = p.blocks[p.blocks.len() - 1].start
+        p.blocks.truncate(p.blocks.len() - 1)
+        return pp_fail(.UnfinishedBlock, start)
+    }
+    step
+}
+
+/// The preprocessed tokens of a source, one at a time.
+priv struct Preprocessor {
+    p: Pp
+    expander: Expander = Expander {}
+    main: Source = Source { main: true }
+}
+
+/// The next token or error; `Finished` at the end.
+priv fn pp_next(mut q: Preprocessor) -> Step {
+    loop {
+        let step = step_expander(mut q.p, mut q.expander, mut q.main)
+        let token: PpToken = match step {
+            .Token(t) => t
+            .Continue => continue
+            other => return other
+        }
+        if token.value is .Ident(name) {
+            try {
+                if start_invocation(mut q.p, mut q.expander, mut q.main, name, token.at)? { continue }
+            } catch { e => return .Failed(e) }
+        }
+        return .Token(token)
+    }
+}

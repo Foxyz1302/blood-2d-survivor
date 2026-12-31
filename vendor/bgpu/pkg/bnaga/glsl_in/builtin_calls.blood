@@ -1,0 +1,293 @@
+/// The IR of a call to a built-in function: `MacroCall::call` of naga's `front/glsl/builtins.rs`.
+namespace bnaga.glsl_in
+
+priv fn math_of(mut p: Front, fun: bnaga.MathFunction, args: Vec<bnaga.ExprId>) -> bnaga.ExprId fails { Error } {
+    let arg1: Option<bnaga.ExprId> = if args.len() > 1 { .Some(args[1]) } else { .None }
+    let arg2: Option<bnaga.ExprId> = if args.len() > 2 { .Some(args[2]) } else { .None }
+    let arg3: Option<bnaga.ExprId> = if args.len() > 3 { .Some(args[3]) } else { .None }
+    add_expression(mut p, .Math { fun, arg: args[0], arg1, arg2, arg3 }, bnaga.Span {})?
+}
+
+priv fn call_macro(mut p: Front, call: MacroCall, mut args: Vec<bnaga.ExprId>, meta: bnaga.Span)
+    -> Option<bnaga.ExprId> fails { Error } {
+    let none = bnaga.Span {}
+    let out = match call {
+        .Sampler => {
+            let _ = p.frame.samplers.insert(args[0].ix, args[1])
+            args[0]
+        }
+        .SamplerShadow => {
+            sampled_to_depth(mut p, args[0], meta)
+            invalidate(mut p, args[0], meta)?
+            let _ = p.frame.samplers.insert(args[0].ix, args[1])
+            args[0]
+        }
+        .Texture { proj, offset, shadow, level_type } =>
+            texture_macro(mut p, args, proj, offset, shadow, level_type, meta)?
+        .TextureSize { arrayed } => texture_size(mut p, args, arrayed, meta)?
+        .TextureQueryLevels => {
+            let expr = add_expression(mut p, .ImageQuery { image: args[0], query: .NumLevels }, none)?
+            add_expression(mut p, .As { expr, target: bnaga.I32 }, none)?
+        }
+        .ImageLoad { multi } => {
+            let comps = coordinate_components(mut p, args[0], args[1], .None, meta)?
+            let sample: Option<bnaga.ExprId> = .None
+            let level: Option<bnaga.ExprId> = .None
+            if args.len() > 2 {
+                if multi { sample = .Some(args[2]) } else { level = .Some(args[2]) }
+            }
+            add_expression(mut p, .ImageLoad {
+                image: args[0], coordinate: comps.coordinate, array_index: comps.array_index, sample, level,
+            }, none)?
+        }
+        .ImageStore => {
+            let comps = coordinate_components(mut p, args[0], args[1], .None, meta)?
+            emit_restart(mut p)
+            push_stmt(mut p, .ImageStore {
+                image: args[0], coordinate: comps.coordinate, array_index: comps.array_index, value: args[2],
+            }, meta)
+            return .None
+        }
+        .Math(fun) => math_of(mut p, fun, args)?
+        .FindLsbUint => find_bit_uint(mut p, .FirstTrailingBit, args[0])?
+        .FindMsbUint => find_bit_uint(mut p, .FirstLeadingBit, args[0])?
+        .SubgroupBallotFindLsb => ballot_find(mut p, .Lsb, args[0], meta)?
+        .SubgroupBallotFindMsb => ballot_find(mut p, .Msb, args[0], meta)?
+        .BitfieldInsert => {
+            let offset = add_expression(mut p, .As { expr: args[2], target: bnaga.U32 }, none)?
+            let count = add_expression(mut p, .As { expr: args[3], target: bnaga.U32 }, none)?
+            add_expression(mut p, .Math {
+                fun: .InsertBits, arg: args[0], arg1: .Some(args[1]), arg2: .Some(offset), arg3: .Some(count),
+            }, none)?
+        }
+        .BitfieldExtract => {
+            let offset = add_expression(mut p, .As { expr: args[1], target: bnaga.U32 }, none)?
+            let count = add_expression(mut p, .As { expr: args[2], target: bnaga.U32 }, none)?
+            add_expression(mut p, .Math {
+                fun: .ExtractBits, arg: args[0], arg1: .Some(offset), arg2: .Some(count), arg3: .None,
+            }, none)?
+        }
+        .Relational(fun) => add_expression(mut p, .Relational { fun, argument: args[0] }, none)?
+        .Unary(op) => add_expression(mut p, .Unary { op, expr: args[0] }, none)?
+        .Binary(op) => add_expression(mut p, .Binary { op, left: args[0], right: args[1] }, none)?
+        .Mod { size } => {
+            args[1] = implicit_splat(mut p, args[1], meta, size)?
+            let div = add_expression(mut p, .Binary { op: .Divide, left: args[0], right: args[1] }, none)?
+            let floor = add_expression(mut p, .Math {
+                fun: .Floor, arg: div, arg1: .None, arg2: .None, arg3: .None,
+            }, none)?
+            let mult = add_expression(mut p, .Binary { op: .Multiply, left: floor, right: args[1] }, none)?
+            add_expression(mut p, .Binary { op: .Subtract, left: args[0], right: mult }, none)?
+        }
+        .Splatted { fun, size, index } => {
+            let i = index.to_u64()
+            args[i] = implicit_splat(mut p, args[i], meta, size)?
+            math_of(mut p, fun, args)?
+        }
+        .MixBoolean => add_expression(mut p, .Select { condition: args[2], accept: args[1], reject: args[0] }, none)?
+        .Clamp { size } => {
+            args[1] = implicit_splat(mut p, args[1], meta, size)?
+            args[2] = implicit_splat(mut p, args[2], meta, size)?
+            math_of(mut p, .Clamp, args)?
+        }
+        .BitCast(kind) => {
+            let scalar = bnaga.Scalar { kind, width: 4 }
+            let inner: bnaga.TypeInner = match resolve_type(mut p, args[0], meta)? {
+                .Scalar(_) => .Scalar(scalar)
+                .Vector { size, .. } => .Vector { size, scalar }
+                _ => fail internal("Bit cast of a value that is no scalar or vector", meta)
+            }
+            let ty = insert_type(mut p, .None, inner, none)
+            add_expression(mut p, .Bitcast { expr: args[0], ty }, meta)?
+        }
+        .Derivate { axis, ctrl } => add_expression(mut p, .Derivative { axis, ctrl, expr: args[0] }, none)?
+        .Barrier => {
+            emit_restart(mut p)
+            push_stmt(mut p, .ControlBarrier(15), meta)
+            return .None
+        }
+        .SmoothStep { splatted } => {
+            args[0] = implicit_splat(mut p, args[0], meta, splatted)?
+            args[1] = implicit_splat(mut p, args[1], meta, splatted)?
+            math_of(mut p, .SmoothStep, args)?
+        }
+    }
+    .Some(out)
+}
+
+priv fn find_bit_uint(mut p: Front, fun: bnaga.MathFunction, arg: bnaga.ExprId) -> bnaga.ExprId fails { Error } {
+    let expr = add_expression(mut p, .Math { fun, arg, arg1: .None, arg2: .None, arg3: .None }, bnaga.Span {})?
+    add_expression(mut p, .As { expr, target: bnaga.I32 }, bnaga.Span {})?
+}
+
+priv fn ballot_find(mut p: Front, order: bnaga.BallotFindBitOrder, argument: bnaga.ExprId, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    p.s.emit_end()
+    let ty = insert_type(mut p, .None, .Scalar(bnaga.U32), bnaga.Span {})
+    let result = add_expression(mut p, .SubgroupOperationResult { ty }, meta)?
+    push_stmt(mut p, .SubgroupBallotFindBit { order, argument, result }, meta)
+    p.s.emit_start()
+    result
+}
+
+priv fn texture_size(mut p: Front, args: Vec<bnaga.ExprId>, arrayed: bool, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    let none = bnaga.Span {}
+    let level: Option<bnaga.ExprId> = if args.len() > 1 { .Some(args[1]) } else { .None }
+    let expr = add_expression(mut p, .ImageQuery { image: args[0], query: .Size { level } }, none)?
+    if arrayed {
+        let components: Vec<bnaga.ExprId> = []
+        let size: bnaga.VectorSize = .Bi
+        match resolve_type(mut p, expr, meta)? {
+            .Vector { size: original, .. } => {
+                for index in 0..original.count() { components.push(access_index(mut p, expr, index, none)?) }
+                size = if original is .Bi { .Tri } else { .Quad }
+            }
+            _ => components.push(expr)
+        }
+        components.push(add_expression(mut p, .ImageQuery { image: args[0], query: .NumLayers }, none)?)
+        let ty = insert_type(mut p, .None, .Vector { size, scalar: bnaga.U32 }, none)
+        expr = add_compose(mut p, ty, components, meta)?
+    }
+    add_expression(mut p, .As { expr, target: bnaga.I32 }, none)?
+}
+
+@derive(Copy)
+priv struct CoordComponents {
+    coordinate: bnaga.ExprId
+    depth_ref: Option<bnaga.ExprId>
+    array_index: Option<bnaga.ExprId>
+    used_extra: bool
+}
+
+priv fn coordinate_components(mut p: Front, image: bnaga.ExprId, coord: bnaga.ExprId, extra: Option<bnaga.ExprId>,
+    meta: bnaga.Span) -> CoordComponents fails { Error } {
+    let none = bnaga.Span {}
+    let .Image { dim, arrayed, class } = resolve_type(mut p, image, meta)? else {
+        push_error(mut p, semantic_str("Type is not an image", meta))
+        return CoordComponents { coordinate: coord, depth_ref: .None, array_index: .None, used_extra: false }
+    }
+    let image_size: Option<bnaga.VectorSize> = match dim {
+        .D1 => .None
+        .D2 => .Some(.Bi)
+        _ => .Some(.Tri)
+    }
+    let given = resolve_type(mut p, coord, meta)?
+    let coord_size: Option<bnaga.VectorSize> = if given is .Vector { size, .. } { .Some(size) } else { .None }
+    let shadow = class is .Depth { .. }
+    let storage = class is .Storage { .. }
+    let coordinate = coord
+    if image_size is .Some(size) && coord_size is .Some(have) {
+        if size != have { coordinate = vector_resize(mut p, size, coord, none)? }
+    } else if image_size.is_none() && coord_size.is_some() {
+        coordinate = access_index(mut p, coord, 0, none)?
+    }
+    let index: u32 = if image_size is .Some(s) { s.count() } else { 1 }
+    let array_index: Option<bnaga.ExprId> = .None
+    if arrayed && !(storage && dim is .Cube) {
+        array_index = .Some(access_index(mut p, coord, index, none)?)
+        index += 1
+    }
+    let used_extra = false
+    let depth_ref: Option<bnaga.ExprId> = .None
+    if shadow {
+        if index == 4 {
+            used_extra = true
+            depth_ref = extra
+        } else {
+            depth_ref = .Some(access_index(mut p, coord, index, none)?)
+        }
+    }
+    CoordComponents { coordinate, depth_ref, array_index, used_extra }
+}
+
+priv fn texture_macro(mut p: Front, args: Vec<bnaga.ExprId>, proj: bool, offset: bool, shadow: bool,
+    level_type: TextureLevelType, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let none = bnaga.Span {}
+    let coords = args[1]
+    if proj {
+        let .Vector { size, .. } = resolve_type(mut p, coords, meta)? else {
+            fail internal("Projected coordinates that are no vector", meta)
+        }
+        let right = access_index(mut p, coords, size.count() - 1, none)?
+        let left = coords
+        if size is .Bi {
+            left = access_index(mut p, coords, 0, none)?
+        } else {
+            let smaller: bnaga.VectorSize = if size is .Tri { .Bi } else { .Tri }
+            right = add_expression(mut p, .Splat { size: smaller, value: right }, none)?
+            left = vector_resize(mut p, smaller, coords, none)?
+        }
+        coords = add_expression(mut p, .Binary { op: .Divide, left, right }, none)?
+    }
+    let extra: Option<bnaga.ExprId> = if args.len() > 2 { .Some(args[2]) } else { .None }
+    let comps = coordinate_components(mut p, args[0], coords, extra, meta)?
+    let used = if comps.used_extra { 3u64 } else { 2u64 }
+    let level: bnaga.SampleLevel = .Auto
+    match level_type {
+        .Lod => {
+            level = if shadow { .Zero } else { .Exact(args[2]) }
+            used += 1
+        }
+        .Grad => {
+            level = if shadow { .Zero } else { .Gradient { x: args[2], y: args[3] } }
+            used += 2
+        }
+        .Plain => {}
+    }
+    let texture_offset: Option<bnaga.ExprId> = .None
+    if offset {
+        texture_offset = .Some(args[used])
+        used += 1
+    }
+    if level_type == .Plain && used < args.len() { level = .Bias(args[used]) }
+    texture_call(mut p, args[0], level, comps, texture_offset, meta)?
+}
+
+priv fn texture_call(mut p: Front, image: bnaga.ExprId, level: bnaga.SampleLevel, comps: CoordComponents,
+    offset: Option<bnaga.ExprId>, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let .Some(found) = p.frame.samplers.lookup(image.ix) else { fail semantic_str("Bad call", meta) }
+    let sampler = found
+    let array_index = comps.array_index
+    if array_index is .Some(index) { array_index = .Some(conversion(mut p, index, meta, bnaga.I32)?) }
+    add_expression(mut p, .ImageSample {
+        image, sampler, gather: .None, coordinate: comps.coordinate, array_index, offset, level,
+        depth_ref: comps.depth_ref, clamp_to_edge: false,
+    }, meta)?
+}
+
+/// Turns the texture that `image` names into a depth texture, as a comparison sampler needs.
+priv fn sampled_to_depth(mut p: Front, image: bnaga.ExprId, meta: bnaga.Span) {
+    let ty = bnaga.TypeId { ix: 0 }
+    let global: Option<bnaga.GlobalId> = .None
+    let argument: Option<u64> = .None
+    match local_expr(p, image) {
+        .Some(.GlobalVariable(handle)) => {
+            global = .Some(handle)
+            ty = p.s.b.m.globals[handle.ix.to_u64()].ty
+        }
+        .Some(.FunctionArgument(i)) => {
+            argument = .Some(i.to_u64())
+            p.frame.parameters_info[i.to_u64()].depth = true
+            ty = p.s.b.f.arguments[i.to_u64()].ty
+        }
+        _ => {
+            push_error(mut p, semantic_str("Not a valid texture expression", meta))
+            return
+        }
+    }
+    match type_inner(p, ty) {
+        .Image { dim, arrayed, class } => match class {
+            .Sampled { multi, .. } =>
+                ty = insert_type(mut p, .None, .Image { dim, arrayed, class: .Depth { multi } }, bnaga.Span {})
+            .Depth { .. } => {}
+            _ => push_error(mut p, semantic_str("Not a texture", meta))
+        }
+        _ => push_error(mut p, semantic_str("Not a texture", meta))
+    }
+    if global is .Some(handle) { p.s.b.m.globals[handle.ix.to_u64()].ty = ty }
+    if argument is .Some(i) {
+        p.s.b.f.arguments[i].ty = ty
+        p.frame.parameters[i] = ty
+    }
+}

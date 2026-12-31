@@ -1,0 +1,53 @@
+/// Telling RenderDoc what to capture: https://renderdoc.org/docs/in_application_api.html
+namespace bgpu_hal
+
+/// Two of its functions, if the program runs in it. Zeros otherwise.
+@derive(Copy) struct RenderDoc { start: u64 = 0, end: u64 = 0 }
+
+/// Version 1.4.1 of its interface, a table of functions, and the places of the two that matter.
+priv const RENDERDOC_VERSION: i32 = 10401
+priv const RENDERDOC_START: u64 = 19
+priv const RENDERDOC_END: u64 = 21
+
+/// Looks for the library, which RenderDoc loads before the program starts. It loads nothing itself.
+priv fn RenderDoc.find() -> RenderDoc needs { Gpu } {
+    let .Some(library) = bgpu_gl.DynamicLibrary.if_loaded(if std.os.target() is std.os.Os.Windows { "renderdoc.dll" } else { "librenderdoc.so" }) else { return RenderDoc {} }
+    let get_api = library.symbol(c"RENDERDOC_GetAPI")
+    if get_api == 0 { return RenderDoc {} }
+    let api = bgpu_gl.Ptr {}
+    if bgpu_hal.gles.System.renderdoc_get_api(get_api, RENDERDOC_VERSION, mut api) != 1 || api.is_null() { return RenderDoc {} }
+    let words: [u64; 22] = [0; 22]
+    let _ = bgpu_hal.gles.System.get_words(mut words, bgpu_vk.Ptr { addr: api.addr }, 22 * 8)
+    RenderDoc { start: words[RENDERDOC_START], end: words[RENDERDOC_END] }
+}
+
+/// What RenderDoc knows a device by.
+priv fn Device.debugger_handle(d: Device) -> bgpu_gl.Ptr needs { Gpu } {
+    match d.backend {
+        .Vulkan => {
+            // Not the instance but what it points to: the table of the loader.
+            let table: [u64; 1] = [0]
+            let _ = bgpu_hal.gles.System.get_words(mut table, bgpu_vk.Ptr { addr: d.vulkan[0].instance.raw.handle.raw }, 8)
+            bgpu_gl.Ptr { addr: table[0] }
+        }
+        .Dx12 => bgpu_gl.Ptr { addr: d.dx12[0].c.raw.raw },
+        .Gles => bgpu_gl.Ptr { addr: d.gles[0].common.context.raw_context() },
+        .Noop | .Metal | .Web => bgpu_gl.Ptr {},
+    }
+}
+
+/// Whether there was a debugger to tell.
+fn Device.start_renderdoc(d: Device) -> bool needs { Gpu, std.Log } {
+    let r = RenderDoc.find()
+    if r.start == 0 {
+        std.Log.warn("Could not start RenderDoc frame capture: the program does not run in RenderDoc")
+        return false
+    }
+    let _ = bgpu_hal.gles.System.renderdoc_capture(r.start, d.debugger_handle(), bgpu_gl.Ptr {})
+    true
+}
+
+fn Device.stop_renderdoc(d: Device) needs { Gpu } {
+    let r = RenderDoc.find()
+    if r.end != 0 { let _ = bgpu_hal.gles.System.renderdoc_capture(r.end, d.debugger_handle(), bgpu_gl.Ptr {}) }
+}

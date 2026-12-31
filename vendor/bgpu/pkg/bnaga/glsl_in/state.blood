@@ -1,0 +1,305 @@
+/// The whole state of one parse: naga's `Frontend`, `ParsingContext` and `Context` in one struct,
+/// so that every step is a function of it.
+namespace bnaga.glsl_in
+
+/// The `#version` profile; naga knows no other.
+@derive(Copy, Eq, Show)
+pub enum Profile { Core }
+
+/// What a shader's directives and layout qualifiers say about it.
+pub struct ShaderMetadata {
+    pub version: u16 = 0
+    pub profile: Profile = .Core
+    pub stage: bnaga.ShaderStage = .Vertex
+    pub workgroup_size_x: u32 = 0
+    pub workgroup_size_y: u32 = 0
+    pub workgroup_size_z: u32 = 0
+    pub early_fragment_tests: bool = false
+    pub extensions: Vec<str> = []
+}
+
+/// What a global name stands for.
+@derive(Copy)
+priv enum GlobalKind {
+    Variable(bnaga.GlobalId)
+    Constant { id: bnaga.ConstId, ty: bnaga.TypeId }
+    Override { id: bnaga.OverrideId, ty: bnaga.TypeId }
+    BlockSelect { global: bnaga.GlobalId, index: u32 }
+}
+
+@derive(Copy)
+priv struct GlobalLookup {
+    kind: GlobalKind
+    entry_arg: Option<u64>
+    mutable: bool
+}
+
+priv struct GlobalName { name: str, lookup: GlobalLookup }
+
+@derive(Copy, Eq)
+priv enum Storage {
+    Space(bnaga.AddressSpace)
+    Input
+    Output
+    Const
+}
+
+/// A global that the entry point reads before calling `main` or writes after.
+priv struct EntryArg {
+    name: Option<str>
+    binding: bnaga.Binding
+    global: bnaga.GlobalId
+    storage: Storage
+}
+
+@derive(Copy)
+priv struct VarRef {
+    expr: bnaga.ExprId
+    load: bool
+    mutable: bool
+    constant: Option<(bnaga.ConstId, bnaga.TypeId)>
+    entry_arg: Option<u64>
+}
+
+/// The expressions of one statement, before they are lowered.
+@derive(Copy)
+priv enum HirKind {
+    /// Lists lie in [[Front]]`.hir_lists`.
+    Sequence(bnaga.Run)
+    Access { base: u32, index: u32 }
+    Select { base: u32, field: u32 }
+    Literal(bnaga.Literal)
+    Binary { left: u32, op: bnaga.BinaryOp, right: u32 }
+    Unary { op: bnaga.UnaryOp, expr: u32 }
+    Variable(VarRef)
+    Call { target: CallTarget, args: bnaga.Run }
+    Conditional { condition: u32, accept: u32, reject: u32 }
+    Assign { tgt: u32, value: u32 }
+    PrePostfix { op: bnaga.BinaryOp, postfix: bool, expr: u32 }
+    Method { expr: u32, name: u32, args: bnaga.Run }
+}
+
+@derive(Copy)
+priv enum CallTarget {
+    Constructor(bnaga.TypeId)
+    Function(u32)
+}
+
+@derive(Copy)
+priv struct HirExpr {
+    kind: HirKind
+    meta: bnaga.Span
+    /// How deep the tree below is, to bound the recursion that lowers it.
+    depth: u32
+}
+
+/// What a context holds besides the function being built.
+priv struct Frame {
+    scopes: Vec<Map<str, VarRef>> = []
+    /// Sampler of each texture expression that stands for a combined sampler.
+    samplers: Map<u32, bnaga.ExprId> = Map.new()
+    parameters: Vec<bnaga.TypeId> = []
+    parameters_info: Vec<ParameterInfo> = []
+    /// Where the statements of the block being built start.
+    body_base: u64 = 0
+    is_const: bool = false
+    /// Where this context's expressions start in [[Front]]`.hir`.
+    hir_base: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum ParameterQualifier { In, Out, InOut, Const }
+
+priv fn is_lhs(q: ParameterQualifier) -> bool { q is .Out | .InOut }
+
+@derive(Copy)
+priv struct ParameterInfo {
+    qualifier: ParameterQualifier
+    depth: bool
+}
+
+/// A preprocessor result with its token read as GLSL.
+priv enum Lexed {
+    Token(Token)
+    Directive { kind: DirectiveKind, tokens: Vec<PpToken>, first: bool, meta: bnaga.Span }
+    Error(PpFail)
+    End
+}
+
+@derive(Copy)
+priv enum DirectiveKind { Version, Extension, Pragma }
+
+/// How deeply parsing may nest, and how deep an expression tree may get. All that comes after goes down the tree by
+/// recursion.
+priv const MAX_NESTING: u32 = 400
+priv const MAX_TREE_DEPTH: u32 = 1000
+/// Errors past this many are dropped.
+priv const MAX_ERRORS: u64 = 10000
+
+priv struct Front {
+    q: Preprocessor
+    type_names: Vec<bnaga.TypeInner> = []
+    ahead: Option<Lexed> = .None
+    backtracked: Option<Token> = .None
+    last_meta: bnaga.Span = bnaga.Span {}
+    meta: ShaderMetadata = ShaderMetadata {}
+    functions: Vec<FunctionDecl> = []
+    function_ids: Map<str, u64> = Map.new()
+    lookup_type: Map<str, bnaga.TypeId> = Map.new()
+    globals: Vec<GlobalName> = []
+    entry_args: Vec<EntryArg> = []
+    errors: Vec<Error> = []
+    s: bnaga.Shaper = bnaga.Shaper {}
+    frame: Frame = Frame {}
+    hir: Vec<HirExpr> = []
+    hir_lists: Vec<u32> = []
+    nesting: u32 = 0
+    /// What [[calculate_offset]] has answered, by type and layout.
+    placed: Map<u64, Placed> = Map.new()
+}
+
+priv fn push_error(mut p: Front, move e: Error) {
+    if p.errors.len() < MAX_ERRORS { p.errors.push(e) }
+}
+
+priv fn name_of(p: Front, id: u32) -> str { name_text(p.q.p.names, id) }
+
+/// Counts one more level of nesting; the caller gives it back with [[leave_level]].
+priv fn enter_level(mut p: Front) fails { Error } {
+    if p.nesting >= MAX_NESTING { fail internal("Nesting is too deep", p.last_meta) }
+    p.nesting += 1
+}
+
+priv fn leave_level(mut p: Front) { p.nesting -= 1 }
+
+// ---------------------------------------------------------------- tokens
+
+priv fn type_name_id(mut p: Front, inner: bnaga.TypeInner) -> u32 {
+    for i in 0..p.type_names.len() {
+        if p.type_names[i] == inner { return i.to_u32() }
+    }
+    p.type_names.push(inner)
+    (p.type_names.len() - 1).to_u32()
+}
+
+priv fn glsl_token(mut p: Front, t: PpToken) -> Lexed {
+    let meta = location_span(t.at)
+    let value: Tok = match t.value {
+        .Float { value, width } => .FloatConstant { bits: value.to_bits(), width }
+        .Integer { value, signed, width } => .IntConstant { value, signed, width }
+        .Ident(id) => {
+            let word = name_of(p, id)
+            if keyword(word) is .Some(k) {
+                k
+            } else if parse_type(word) is .Some(inner) {
+                .TypeName(type_name_id(mut p, inner))
+            } else {
+                .Identifier(id)
+            }
+        }
+        .Punct(punct) => punct_token(punct)
+        .Version(id) => return directive_of(p, .Version, id, meta)
+        .Extension(id) => return directive_of(p, .Extension, id, meta)
+        .Pragma(id) => return directive_of(p, .Pragma, id, meta)
+        // The preprocessor gives neither.
+        .Hash | .NewLine => return .Error(PpFail { error: .UnexpectedCharacter, at: t.at })
+    }
+    .Token(Token { value, meta })
+}
+
+priv fn directive_of(p: Front, kind: DirectiveKind, id: u32, meta: bnaga.Span) -> Lexed {
+    let d = p.q.p.directives[id.to_u64()]
+    .Directive { kind, tokens: d.tokens.clone(), first: d.is_first_directive, meta }
+}
+
+priv fn lex_next(mut p: Front) -> Lexed {
+    match pp_next(mut p.q) {
+        .Token(t) => glsl_token(mut p, t)
+        .Failed(e) => .Error(e)
+        _ => .End
+    }
+}
+
+/// Reads ahead to the next token, handling what comes before it.
+priv fn fill(mut p: Front) {
+    loop {
+        if p.ahead is .None { p.ahead = .Some(lex_next(mut p)) }
+        if p.ahead is .Some(.Token(_)) || p.ahead is .Some(.End) { return }
+        let got = std.mem.replace(mut p.ahead, .None)
+        if got is .Some(lexed) { handle_lexed(mut p, lexed) }
+    }
+}
+
+priv fn handle_lexed(mut p: Front, move lexed: Lexed) {
+    match lexed {
+        .Directive { kind, tokens, first, meta } => handle_directive(mut p, kind, tokens, first, meta)
+        .Error(e) => {
+            let text = pp_error_debug(p.q.p.names, e.error)
+            push_error(mut p, error_of(.PreprocessorError, move text, location_span(e.at)))
+        }
+        _ => {}
+    }
+}
+
+/// The next token without taking it.
+priv fn peek(mut p: Front) -> Option<Token> {
+    if p.backtracked is .Some(t) { return .Some(t) }
+    fill(mut p)
+    if p.ahead is .Some(.Token(t)) { .Some(t) } else { .None }
+}
+
+priv fn next_token(mut p: Front) -> Option<Token> {
+    if p.backtracked is .Some(t) {
+        p.backtracked = .None
+        p.last_meta = t.meta
+        return .Some(t)
+    }
+    fill(mut p)
+    if p.ahead is .Some(.Token(t)) {
+        p.ahead = .None
+        p.last_meta = t.meta
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn backtrack(mut p: Front, token: Token) fails { Error } {
+    if p.backtracked is .Some(old) { fail internal("The parser tried to backtrack twice in a row", old.meta) }
+    p.backtracked = .Some(token)
+}
+
+priv fn bump(mut p: Front) -> Token fails { Error } {
+    let .Some(t) = next_token(mut p) else { fail end_of_file(p.last_meta) }
+    t
+}
+
+priv fn expect_peek(mut p: Front) -> Token fails { Error } {
+    let meta = p.last_meta
+    let .Some(t) = peek(mut p) else { fail end_of_file(meta) }
+    t
+}
+
+/// Takes the next token if it is `value`.
+priv fn bump_if(mut p: Front, value: Tok) -> Option<Token> {
+    if peek(mut p) is .Some(t) && t.value == value { next_token(mut p) } else { .None }
+}
+
+priv fn mismatch(p: Front, found: Token, expected: [Expected]) -> Error {
+    invalid_token(p.q.p.names, p.type_names, found, expected)
+}
+
+priv fn expect(mut p: Front, value: Tok) -> Token fails { Error } {
+    let token = bump(mut p)?
+    if token.value != value {
+        let wanted: [Expected; 1] = [.Token(value)]
+        fail mismatch(p, token, wanted)
+    }
+    token
+}
+
+priv fn expect_ident(mut p: Front) -> (u32, bnaga.Span) fails { Error } {
+    let token = bump(mut p)?
+    if token.value is .Identifier(name) { return (name, token.meta) }
+    let wanted: [Expected; 1] = [.Identifier]
+    fail mismatch(p, token, wanted)
+}

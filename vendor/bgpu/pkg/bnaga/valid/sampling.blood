@@ -1,0 +1,74 @@
+/// What a function samples. naga keeps this in hash sets and writes them in their order, so that order is kept
+/// too: hashbrown's layout, with `rustc-hash` 1.1's hash.
+namespace bnaga
+
+/// Where each item of a list is in naga's hash set: a slot holds an item's index plus one, or 0.
+pub struct HashOrder { pub slots: Vec<u32> = [] }
+
+priv fn add_word(hash: u64, word: u64) -> u64 { (((hash << 5) | (hash >> 59)) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95) }
+
+/// Rust hashes a handle as its index plus one.
+priv fn add_global(hash: u64, g: GlobalId) -> u64 { add_word(hash, g.ix.to_u64() + 1) }
+
+priv fn sampling_hash(k: SamplingKey) -> u64 { add_global(add_global(0, k.image), k.sampler) }
+
+/// An enum hashes its variant's number, then what it holds.
+priv fn add_participant(hash: u64, g: GlobalOrArgument) -> u64 {
+    match g {
+        .Global(id) => add_global(add_word(hash, 0), id)
+        .Argument(i) => add_word(add_word(hash, 1), i.to_u64())
+    }
+}
+
+priv fn param_hash(k: ParamSampling) -> u64 { add_participant(add_participant(0, k.image), k.sampler) }
+
+priv fn place(mut o: HashOrder, hash: u64, item: u32) {
+    let mask = o.slots.len() - 1
+    let at = hash & mask
+    while o.slots[at] != 0 { at = (at + 1) & mask }
+    o.slots[at] = item + 1
+}
+
+/// Grows as hashbrown does when it is told that `additional` items may come.
+priv fn reserve(mut o: HashOrder, hashes: Vec<u64>, additional: u64) {
+    let size = o.slots.len()
+    let capacity = if size == 0 { 0 } else if size < 8 { size - 1 } else { size / 8 * 7 }
+    if additional <= capacity - hashes.len() { return }
+    let wanted = std.num.max(hashes.len() + additional, capacity + 1)
+    let new: u64 = if wanted < 4 { 4 } else if wanted < 8 { 8 } else if wanted < 15 { 16 } else {
+        let n = 32u64
+        while n < wanted * 8 / 7 { n *= 2 }
+        n
+    }
+    let old = std.mem.replace(mut o.slots, Vec.filled(new, 0))
+    for x in old { if x != 0 { place(mut o, hashes[(x - 1).to_u64()], x - 1) } }
+}
+
+priv fn add_sampling(mut i: FunctionInfo, image: GlobalOrArgument, sampler: GlobalOrArgument) {
+    // As hashbrown does, room is made before it is known whether the item is new.
+    if image is .Global(t) && sampler is .Global(s) {
+        let key = SamplingKey { image: t, sampler: s }
+        reserve(mut i.sampling_order, [sampling_hash(k) for k in i.sampling_set], 1)
+        for k in i.sampling_set { if k == key { return } }
+        place(mut i.sampling_order, sampling_hash(key), i.sampling_set.len().to_u32())
+        i.sampling_set.push(key)
+        return
+    }
+    let one = ParamSampling { image, sampler }
+    reserve(mut i.param_order, [param_hash(k) for k in i.sampling], 1)
+    for k in i.sampling { if k == one { return } }
+    place(mut i.param_order, param_hash(one), i.sampling.len().to_u32())
+    i.sampling.push(one)
+}
+
+/// Adds every pair a callee samples, in its order.
+priv fn add_samplings_of(mut i: FunctionInfo, callee: FunctionInfo) {
+    let coming = callee.sampling_set.len()
+    let additional = if i.sampling_set.is_empty() { coming } else { (coming + 1) / 2 }
+    reserve(mut i.sampling_order, [sampling_hash(k) for k in i.sampling_set], additional)
+    for x in callee.sampling_order.slots {
+        if x == 0 { continue }
+        let k = callee.sampling_set[(x - 1).to_u64()]
+        add_sampling(mut i, .Global(k.image), .Global(k.sampler))
+    }
+}

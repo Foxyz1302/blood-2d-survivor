@@ -1,0 +1,118 @@
+/// The vertex buffers of a pass or a bundle.
+namespace bgpu_core
+
+@derive(Copy) struct VertexSlot { buffer: u32 = 0, start: u64 = 0, size: u64 = 0 }
+
+struct VertexSlots {
+    slots: [VertexSlot; 16] = [VertexSlot {}; 16]
+    /// A bit for each slot that has a buffer, and for each of those that the hal does not know.
+    set: u32 = 0
+    dirty: u32 = 0
+    limits: VertexLimits = VertexLimits {}
+    /// The limits are of other buffers or of another pipeline.
+    is_stale: bool = true
+}
+
+fn State.max_vertex_buffers(s: State) -> u32 { std.num.min(s.facts.limits.max_vertex_buffers, 16) }
+
+@inline
+fn VertexSlots.put(mut v: VertexSlots, slot: u32, x: VertexSlot) {
+    v.slots[slot.to_u64()] = x
+    v.set = v.set | 1u32 << slot
+    v.dirty = v.dirty | 1u32 << slot
+    v.is_stale = true
+}
+
+fn VertexSlots.take_away(mut v: VertexSlots, slot: u32) {
+    v.set = v.set & ~(1u32 << slot)
+    v.dirty = v.dirty & ~(1u32 << slot)
+    v.is_stale = true
+}
+
+fn VertexSlots.reset(mut v: VertexSlots) {
+    v.set = 0
+    v.dirty = 0
+    v.is_stale = true
+}
+
+/// Works out the limits for a pipeline, if something has changed. The pipeline must have the buffers it needs.
+@inline
+fn VertexSlots.refresh(mut v: VertexSlots, steps: Vec<Option<VertexStep>>) {
+    if !v.is_stale { return }
+    v.is_stale = false
+    v.limits = VertexLimits.none()
+    for i in 0..steps.len() { if steps[i] is .Some(step) { v.limits.narrow(i.to_u32(), step, v.slots[i].size) } }
+}
+
+/// The part of a buffer that a vertex or index buffer is.
+fn State.vertex_range(s: State, i: u32, offset: u64, size: Option<u64>) -> VertexSlot fails { BufferBindingError } {
+    let buffer_size = s.buffers.items[i.to_u64()].size
+    let n = buffer_size.saturating_sub(offset)
+    if size is .Some(x) {
+        if x > buffer_size || offset > buffer_size - x { fail BufferBindingError.BindingRangeTooLarge { buffer: s.buffer_ident(i), offset, binding_size: x, buffer_size } }
+        n = x
+    } else if offset > buffer_size { fail BufferBindingError.BindingOffsetTooLarge { buffer: s.buffer_ident(i), offset, buffer_size } }
+    // The hal takes nothing without a size. There is room for it at the end of each buffer.
+    VertexSlot { buffer: i, start: if n == 0 { bgpu_types.align_to(buffer_size, bgpu_types.VERTEX_ALIGNMENT) } else { offset }, size: n }
+}
+
+/// What a pipeline has to have to draw, but for what only a pass or only a bundle asks.
+@derive(Copy) struct DrawNeeds { family: DrawCommandFamily, index_format: Option<bgpu_types.IndexFormat>, lacks_blend_constant: bool = false, checks_family: bool }
+
+/// Requires that all that render pipeline `i` needs is set.
+@inline
+fn check_draw_ready(s: State, p: PassState, v: VertexSlots, i: u32, needs_of: DrawNeeds) fails { DrawError } {
+    let x = s.render_pipelines.items[i.to_u64()]
+    try { p.binder.check_compatibility(x.late_sizes)? } catch { e => fail DrawError.IncompatibleBindGroup(s.binder_error(p, e, s.render_pipeline_ident(i))) }
+    if needs_of.lacks_blend_constant { fail DrawError.MissingBlendConstant }
+    let missing = x.vertex_needs & ~v.set
+    if missing != 0 { fail DrawError.MissingVertexBuffer { pipeline: s.render_pipeline_ident(i), index: missing.trailing_zeros().to_u64() } }
+    let groups: u32 = if p.binder.last_assigned_index() is .Some(n) { n + 1 } else { 0 }
+    let given = groups + 32 - v.set.leading_zeros()
+    let limit = s.facts.limits.max_bind_groups_plus_vertex_buffers
+    if given > limit { fail DrawError.TooManyBindGroupsPlusVertexBuffers { given, limit } }
+    if needs_of.family is .DrawIndexed {
+        let .Some(format) = needs_of.index_format else { fail DrawError.MissingIndexBuffer }
+        if x.topology.is_strip() && x.strip_index_format != .Some(format) {
+            fail DrawError.UnmatchedStripIndexFormat { pipeline: s.render_pipeline_ident(i), strip_index_format: x.strip_index_format, buffer_format: format }
+        }
+    }
+    if needs_of.checks_family && (needs_of.family is .DrawMeshTasks) != x.is_mesh { fail DrawError.WrongPipelineType { wanted_mesh_pipeline: !x.is_mesh } }
+    if !p.immediates_set.contains(x.immediates) { fail DrawError.MissingImmediateData { missing: x.immediates.difference(p.immediates_set) } }
+}
+
+priv fn PassContext.formats(c: PassContext) -> Vec<Option<bgpu_types.TextureFormat>> { [c.colors[i] for i in 0..c.color_count.to_u64()] }
+
+/// How attachments differ from what a pipeline or a bundle was made for.
+@cold
+fn PassContext.incompatibility(a: PassContext, b: PassContext, move res: ResourceIdent) -> PassCompatibilityError {
+    if a.colors != b.colors || a.color_count != b.color_count {
+        let indices: Vec<u32> = [i for i in 0..std.num.min(a.color_count, b.color_count) if a.colors[i.to_u64()] != b.colors[i.to_u64()]]
+        return PassCompatibilityError.IncompatibleColorAttachment { indices, expected: a.formats(), actual: b.formats(), res: move res }
+    }
+    if a.depth_stencil != b.depth_stencil { return PassCompatibilityError.IncompatibleDepthStencilAttachment { expected: a.depth_stencil, actual: b.depth_stencil, res: move res } }
+    if a.sample_count != b.sample_count { return PassCompatibilityError.IncompatibleSampleCount { expected: a.sample_count, actual: b.sample_count, res: move res } }
+    PassCompatibilityError.IncompatibleMultiview { expected: a.multiview_mask, actual: b.multiview_mask, res: move res }
+}
+
+/// Which aspects of the depth attachment may not be written.
+@derive(Copy) struct ReadOnlyAspects { depth: bool = false, stencil: bool = false }
+
+/// Requires that render pipeline `i` is for these attachments, and writes none that is only read.
+fn check_pipeline_fits(s: State, context: PassContext, read_only: ReadOnlyAspects, i: u32) fails { RenderCommandError } {
+    let x = s.render_pipelines.items[i.to_u64()]
+    if context != x.pass { fail RenderCommandError.IncompatiblePipelineTargets(context.incompatibility(x.pass, s.render_pipeline_ident(i))) }
+    if read_only.depth && x.flags & PipelineFlags.WRITES_DEPTH != 0 { fail RenderCommandError.IncompatibleDepthAccess(s.render_pipeline_ident(i)) }
+    if read_only.stencil && x.flags & PipelineFlags.WRITES_STENCIL != 0 { fail RenderCommandError.IncompatibleStencilAccess(s.render_pipeline_ident(i)) }
+}
+
+/// The bytes that the arguments of one indirect draw take.
+fn DrawCommandFamily.args_size(f: DrawCommandFamily) -> u64 { match f { .Draw => 16, .DrawIndexed => 20, .DrawMeshTasks => 12 } }
+
+/// Requires `count` draws to fit in a buffer, and answers their size. `shown` is the count that the error tells.
+fn State.indirect_args_size(s: State, buffer: u32, offset: u64, count: u32, shown: u32, family: DrawCommandFamily) -> u64 fails { RenderCommandError } {
+    let buffer_size = s.buffers.items[buffer.to_u64()].size
+    let args_size = family.args_size() * count.to_u64()
+    if args_size > buffer_size || buffer_size - args_size < offset { fail RenderCommandError.IndirectBufferOverrun { count: shown, offset, args_size, buffer_size } }
+    args_size
+}

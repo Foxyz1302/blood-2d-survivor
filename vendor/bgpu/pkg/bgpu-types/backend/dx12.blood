@@ -1,0 +1,142 @@
+/// Direct3D 12 and Vulkan settings.
+namespace bgpu_types
+
+/// Forces a shader model, which the caller promises the adapter supports.
+@derive(Copy, Eq) pub struct ForceShaderModelToken { priv inner: Option<DxcShaderModel> = .None }
+
+pub fn ForceShaderModelToken.default() -> ForceShaderModelToken { ForceShaderModelToken {} }
+pub fn ForceShaderModelToken.with_shader_model(sm: DxcShaderModel) -> ForceShaderModelToken { ForceShaderModelToken { inner: .Some(sm) } }
+pub fn ForceShaderModelToken.get(t: ForceShaderModelToken) -> Option<DxcShaderModel> { t.inner }
+
+@derive(Copy, Eq, Show) pub enum Dx12AgilitySDKLoadFailure { Fallback, Error }
+pub fn Dx12AgilitySDKLoadFailure.default() -> Dx12AgilitySDKLoadFailure { .Fallback }
+
+pub fn Dx12AgilitySDKLoadFailure.from_env() -> Option<Dx12AgilitySDKLoadFailure> needs { std.sys.Env } {
+    let v = env_var("WGPU_DX12_AGILITY_SDK_REQUIRE")?
+    if v == "1" { return .Some(.Error) }
+    if v == "0" { return .Some(.Fallback) }
+    .None
+}
+
+pub fn Dx12AgilitySDKLoadFailure.with_env(v: Dx12AgilitySDKLoadFailure) -> Dx12AgilitySDKLoadFailure needs { std.sys.Env } {
+    Dx12AgilitySDKLoadFailure.from_env() ?? v
+}
+
+@derive(Eq) pub struct Dx12AgilitySDK {
+    pub sdk_version: u32
+    pub sdk_path: str
+    pub on_load_failure: Dx12AgilitySDKLoadFailure
+}
+
+pub fn Dx12AgilitySDK.from_env() -> Option<Dx12AgilitySDK> needs { std.sys.Env } {
+    let sdk_path = env_var("WGPU_DX12_AGILITY_SDK_PATH")?
+    let version = env_var("WGPU_DX12_AGILITY_SDK_VERSION")?
+    let sdk_version = parse_decimal_u32(version)?
+    let on_load_failure = Dx12AgilitySDKLoadFailure.from_env() ?? .Fallback
+    .Some(Dx12AgilitySDK { sdk_version, sdk_path, on_load_failure })
+}
+
+pub fn Dx12AgilitySDK.with_env(move sdk: Dx12AgilitySDK) -> Dx12AgilitySDK needs { std.sys.Env } {
+    let out = sdk
+    if env_var("WGPU_DX12_AGILITY_SDK_PATH") is .Some(path) { out.sdk_path = path }
+    if env_var("WGPU_DX12_AGILITY_SDK_VERSION") is .Some(version) {
+        if parse_decimal_u32(version) is .Some(v) { out.sdk_version = v }
+    }
+    out.on_load_failure = out.on_load_failure.with_env()
+    out
+}
+
+priv fn agility_sdk_with_env(sdk: Option<Dx12AgilitySDK>) -> Option<Dx12AgilitySDK> needs { std.sys.Env } {
+    match sdk {
+        .Some(s) => .Some(s.clone().with_env()),
+        .None => Dx12AgilitySDK.from_env(),
+    }
+}
+
+@derive(Eq) pub struct Dx12BackendOptions {
+    pub shader_compiler: Dx12Compiler = .Auto
+    pub presentation_system: Dx12SwapchainKind = .DxgiFromHwnd
+    pub latency_waitable_object: Dx12UseFrameLatencyWaitableObject = .Wait
+    pub force_shader_model: ForceShaderModelToken = ForceShaderModelToken {}
+    pub agility_sdk: Option<Dx12AgilitySDK> = .None
+}
+
+pub fn Dx12BackendOptions.default() -> Dx12BackendOptions { Dx12BackendOptions {} }
+
+pub fn Dx12BackendOptions.from_env_or_default() -> Dx12BackendOptions needs { std.sys.Env } {
+    Dx12BackendOptions {
+        shader_compiler: Dx12Compiler.from_env() ?? .Auto,
+        presentation_system: Dx12SwapchainKind.from_env() ?? .DxgiFromHwnd,
+        latency_waitable_object: Dx12UseFrameLatencyWaitableObject.from_env() ?? .Wait,
+        agility_sdk: Dx12AgilitySDK.from_env(),
+    }
+}
+
+/// A forced shader model does not survive this, as in wgpu.
+pub fn Dx12BackendOptions.with_env(o: Dx12BackendOptions) -> Dx12BackendOptions needs { std.sys.Env } {
+    Dx12BackendOptions {
+        shader_compiler: o.shader_compiler.with_env(),
+        presentation_system: o.presentation_system.with_env(),
+        latency_waitable_object: o.latency_waitable_object.with_env(),
+        agility_sdk: agility_sdk_with_env(o.agility_sdk),
+    }
+}
+
+@derive(Copy, Eq, Show) pub enum Dx12SwapchainKind { DxgiFromHwnd, DxgiFromVisual }
+pub fn Dx12SwapchainKind.default() -> Dx12SwapchainKind { .DxgiFromHwnd }
+
+pub fn Dx12SwapchainKind.from_env() -> Option<Dx12SwapchainKind> needs { std.sys.Env } {
+    let v = env_lower("WGPU_DX12_PRESENTATION_SYSTEM")?
+    if v == "dxgifromvisual" || v == "visual" { return .Some(.DxgiFromVisual) }
+    if v == "dxgifromhwnd" || v == "hwnd" { return .Some(.DxgiFromHwnd) }
+    .None
+}
+
+pub fn Dx12SwapchainKind.with_env(v: Dx12SwapchainKind) -> Dx12SwapchainKind needs { std.sys.Env } {
+    Dx12SwapchainKind.from_env() ?? v
+}
+
+@derive(Eq) pub struct VulkanBackendOptions {
+    pub swapchain_kind: VulkanSwapchainKind = .Native
+    pub agility_sdk: Option<Dx12AgilitySDK> = .None
+}
+
+pub fn VulkanBackendOptions.default() -> VulkanBackendOptions { VulkanBackendOptions {} }
+
+pub fn VulkanBackendOptions.from_env_or_default() -> VulkanBackendOptions needs { std.sys.Env } {
+    VulkanBackendOptions { swapchain_kind: VulkanSwapchainKind.from_env() ?? .Native, agility_sdk: Dx12AgilitySDK.from_env() }
+}
+
+pub fn VulkanBackendOptions.with_env(o: VulkanBackendOptions) -> VulkanBackendOptions needs { std.sys.Env } {
+    VulkanBackendOptions { swapchain_kind: o.swapchain_kind.with_env(), agility_sdk: agility_sdk_with_env(o.agility_sdk) }
+}
+
+@derive(Copy, Eq, Show) pub enum VulkanSwapchainKind { Native, DxgiFromHwnd, DxgiFromVisual }
+pub fn VulkanSwapchainKind.default() -> VulkanSwapchainKind { .Native }
+
+pub fn VulkanSwapchainKind.from_env() -> Option<VulkanSwapchainKind> needs { std.sys.Env } {
+    let v = env_lower("WGPU_VULKAN_SWAPCHAIN_KIND")?
+    if v == "native" { return .Some(.Native) }
+    if v == "dxgi-hwnd" { return .Some(.DxgiFromHwnd) }
+    if v == "dxgi-visual" { return .Some(.DxgiFromVisual) }
+    .None
+}
+
+pub fn VulkanSwapchainKind.with_env(v: VulkanSwapchainKind) -> VulkanSwapchainKind needs { std.sys.Env } {
+    VulkanSwapchainKind.from_env() ?? v
+}
+
+@derive(Copy, Eq, Show) pub enum Dx12UseFrameLatencyWaitableObject { None, Wait, DontWait }
+pub fn Dx12UseFrameLatencyWaitableObject.default() -> Dx12UseFrameLatencyWaitableObject { .Wait }
+
+pub fn Dx12UseFrameLatencyWaitableObject.from_env() -> Option<Dx12UseFrameLatencyWaitableObject> needs { std.sys.Env } {
+    let v = env_lower("WGPU_DX12_USE_FRAME_LATENCY_WAITABLE_OBJECT")?
+    if v == "none" { return .Some(Dx12UseFrameLatencyWaitableObject.None) }
+    if v == "wait" { return .Some(.Wait) }
+    if v == "dontwait" { return .Some(.DontWait) }
+    .None
+}
+
+pub fn Dx12UseFrameLatencyWaitableObject.with_env(v: Dx12UseFrameLatencyWaitableObject) -> Dx12UseFrameLatencyWaitableObject needs { std.sys.Env } {
+    Dx12UseFrameLatencyWaitableObject.from_env() ?? v
+}

@@ -1,0 +1,332 @@
+/// Windows on Windows.
+namespace bgpu_window
+
+@derive(Copy) @repr(C) struct Message { hwnd: u64 = 0, message: u32 = 0, w: u64 = 0, l: u64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, more: u32 = 0 }
+@derive(Copy) @repr(C) struct WindowRect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+@derive(Copy) @repr(C) struct WindowClass {
+    size: u32
+    style: u32 = 0
+    procedure: u64
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+    small_icon: u64 = 0
+}
+
+@derive(Copy) @repr(C) struct ScreenPoint { x: i32 = 0, y: i32 = 0 }
+/// `RAWINPUTDEVICE`: the mouse is page 1, usage 2.
+@derive(Copy) @repr(C) struct RawDevice { page: u16 = 1, usage: u16 = 2, flags: u32 = 0, hwnd: u64 = 0 }
+/// `RAWINPUT` of a mouse, after its header of 24 bytes.
+@derive(Copy) @repr(C) struct RawMouse {
+    kind: u32 = 0
+    size: u32 = 0
+    device: u64 = 0
+    w: u64 = 0
+    flags: u16 = 0
+    unused: u16 = 0
+    buttons: u32 = 0
+    raw_buttons: u32 = 0
+    dx: i32 = 0
+    dy: i32 = 0
+    extra: u32 = 0
+}
+
+/// What the windows of Windows need.
+pub extern service User32 {
+    @target(os: "windows") fn focus() -> u64 = "GetFocus"
+    @target(os: "windows") fn registrations(@ptr mut devices: [RawDevice], mut count: u32, size: u32) -> u32 = "GetRegisteredRawInputDevices"
+    @target(os: "windows") fn foreground_window() -> u64 = "GetForegroundWindow"
+    @target(os: "windows") fn to_screen(hwnd: u64, mut p: ScreenPoint) -> i32 = "ClientToScreen"
+    @target(os: "windows") fn show_cursor(on: i32) -> i32 = "ShowCursor"
+    @target(os: "windows") fn clip_cursor(@ptr sides: Option<[i32]>) -> i32 = "ClipCursor"
+    @target(os: "windows") fn register_raw(d: RawDevice, count: u32, size: u32) -> i32 = "RegisterRawInputDevices"
+    @target(os: "windows") fn raw_input(handle: u64, what: u32, mut data: RawMouse, mut size: u32, header: u32) -> u32 = "GetRawInputData"
+    @target(os: "windows") fn module_handle(name: u64) -> u64 = "GetModuleHandleA"
+    @target(os: "windows") fn register_class(c: WindowClass) -> u16 = "RegisterClassExA"
+    @target(os: "windows") fn create_window(ex_style: u32, class: std.ffi.CStr, @ptr name: [u8], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExA"
+    @target(os: "windows") fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    @target(os: "windows") fn show_window(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    @target(os: "windows") fn set_window_text(hwnd: u64, @ptr text: [u8]) -> i32 = "SetWindowTextA"
+    @target(os: "windows") fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    @target(os: "windows") fn adjust_rect(mut r: WindowRect, style: u32, has_menu: i32) -> i32 = "AdjustWindowRect"
+    @target(os: "windows") fn client_rect(hwnd: u64, mut r: WindowRect) -> i32 = "GetClientRect"
+    @target(os: "windows") fn peek_message(mut m: Message, hwnd: u64, first: u32, last: u32, how: u32) -> i32 = "PeekMessageA"
+    @target(os: "windows") fn dispatch_message(m: Message) -> i64 = "DispatchMessageA"
+    @target(os: "windows") fn load_cursor(instance: u64, name: u64) -> u64 = "LoadCursorA"
+    @target(os: "windows") fn post_message(hwnd: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageA"
+    @target(os: "windows") fn default_procedure(hwnd: u64, message: u32, w: u64, l: u64) -> i64 = "DefWindowProcA"
+    @c_symbol("bgpu_window_procedure") fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i64>
+}
+
+const OVERLAPPED_WINDOW: u32 = 0x00CF_0000
+/// Messages of ours, for what Windows only tells the procedure.
+const CLOSE_ASKED: u32 = 0x8001
+const SIZE_CHANGED: u32 = 0x8002
+
+/// Windows calls it. What the program wants to know goes to the end of the queue, where [[Window.next_event]] finds it.
+@c_fn("bgpu_window_procedure")
+pub fn window_procedure(hwnd: u64, message: u32, w: u64, l: u64) -> i64 {
+    if std.os.target() is std.os.Os.Windows {
+        provide { User32 } {
+            // `WM_CLOSE`: whether it closes is for the program to say.
+            if message == 0x10 {
+                let _ = User32.post_message(hwnd, CLOSE_ASKED, 0, 0)
+                return 0
+            }
+            // `WM_SIZE`.
+            if message == 0x05 { let _ = User32.post_message(hwnd, SIZE_CHANGED, 0, l) }
+            return User32.default_procedure(hwnd, message, w, l)
+        }
+    }
+    0
+}
+
+/// The size of the whole window whose inner part has this size.
+priv fn outer_size(width: u32, height: u32) -> (i32, i32) needs { User32 } {
+    let r = WindowRect { right: width.to_i32(), bottom: height.to_i32() }
+    if std.os.target() is std.os.Os.Windows { let _ = User32.adjust_rect(mut r, OVERLAPPED_WINDOW, 0) }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+fn open_win32(o: WindowOptions) -> Window needs { User32 } fails { Error } {
+    if std.os.target() is std.os.Os.Windows {
+        let instance = User32.module_handle(0)
+        let name = c"bgpu_window"
+        // The arrow. A second window finds the class there already.
+        let class = WindowClass { size: std.mem.size_of<WindowClass>().to_u32(), procedure: User32.procedure().raw(), instance, cursor: User32.load_cursor(0, 32512), name: name.as_ptr() }
+        let _ = User32.register_class(class)
+        let title = ended(o.title)
+        let (w, h) = outer_size(o.width, o.height)
+        // `CW_USEDEFAULT`.
+        let anywhere = (0x8000_0000u32).to_i32()
+        let id = User32.create_window(0, name, title, OVERLAPPED_WINDOW, anywhere, anywhere, w, h, 0, 0, instance, 0)
+        if id == 0 { fail Error { message: "Windows did not open a window" } }
+        // `SW_SHOW`, or `SW_SHOWNOACTIVATE`.
+        let _ = User32.show_window(id, if o.takes_focus { 5 } else { 4 })
+        let r = WindowRect {}
+        let _ = User32.client_rect(id, mut r)
+        return Window { kind: .Win32, id, instance, width: (r.right - r.left).to_u32(), height: (r.bottom - r.top).to_u32() }
+    }
+    fail Error { message: "this is not Windows" }
+}
+
+fn close_win32(id: u64) needs { User32 } { if std.os.target() is std.os.Os.Windows { let _ = User32.destroy_window(id) } }
+
+fn set_win32_title(id: u64, title: str) needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let text = ended(title)
+        let _ = User32.set_window_text(id, text)
+    }
+}
+
+fn resize_win32(id: u64, width: u32, height: u32) needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let (w, h) = outer_size(width, height)
+        // It stays where it is, and does not come forward.
+        let _ = User32.set_window_pos(id, 0, 0, 0, w, h, 0x16)
+    }
+}
+
+/// Raw mouse registration belongs to the whole process. Leave other libraries' registrations alone.
+/// A previous window may still have to process its loss of focus.
+priv fn raw_owner() -> Option<u64> needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let size = std.mem.size_of<RawDevice>().to_u32()
+        let count = 8u32
+        let devices = Vec.filled(count.to_u64(), RawDevice {})
+        let n = User32.registrations(mut devices, mut count, size)
+        if n == u32.MAX && count.to_u64() > devices.len() {
+            devices = Vec.filled(count.to_u64(), RawDevice {})
+            n = User32.registrations(mut devices, mut count, size)
+        }
+        if n == u32.MAX { return .None }
+        return .Some(mouse_registration(devices[..n.to_u64()]))
+    }
+    .None
+}
+
+/// A null target is a real registration too. Use a distinct value for an unused mouse.
+priv fn mouse_registration(devices: [RawDevice]) -> u64 {
+    for d in devices {
+        if d.page == 1 && (d.usage == 2 || d.usage == 0) { return d.hwnd }
+    }
+    u64.MAX
+}
+
+priv fn release_win32_mouse(id: u64, mut m: Mouse) -> bool needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        if m.is_held {
+            let _ = User32.show_cursor(1)
+            m.is_held = false
+        }
+        if !m.clipped && !m.registered { return true }
+        let current = raw_owner()
+        // After we unregister, another window can acquire its own clip before we retry ours.
+        // On the first attempt always release our clip, even if a library replaced the raw registration.
+        if !m.registered && current is .Some(owner) && owner != id && owner != u64.MAX {
+            m.clipped = false
+            return true
+        }
+        if m.clipped && User32.clip_cursor(.None) != 0 { m.clipped = false }
+        // RIDEV_REMOVE takes no window. Retry failures independently of the clip.
+        if m.registered && current is .Some(owner) {
+            if owner != id || User32.register_raw(RawDevice { flags: 1 }, 1, std.mem.size_of<RawDevice>().to_u32()) != 0 {
+                m.registered = false
+            }
+        }
+    }
+    !m.needs_release()
+}
+
+/// Keep clicks in the client area even after the window moves. Hide only after both registration and clipping succeed.
+fn settle_win32_mouse(id: u64, mut m: Mouse) -> bool needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        if !m.is_wanted || User32.foreground_window() != id || User32.focus() != id {
+            return release_win32_mouse(id, mut m)
+        }
+        let r = WindowRect {}
+        if User32.client_rect(id, mut r) == 0 || r.right <= 0 || r.bottom <= 0 {
+            let _ = release_win32_mouse(id, mut m)
+            return false
+        }
+        let p = ScreenPoint { x: r.right / 2, y: r.bottom / 2 }
+        if User32.to_screen(id, mut p) == 0 {
+            let _ = release_win32_mouse(id, mut m)
+            return false
+        }
+        if !m.registered {
+            if raw_owner() != .Some(u64.MAX) { return false }
+            if User32.register_raw(RawDevice { hwnd: id }, 1, std.mem.size_of<RawDevice>().to_u32()) == 0 { return false }
+            m.registered = true
+        }
+        if User32.clip_cursor(.Some([p.x, p.y, p.x + 1, p.y + 1])) == 0 {
+            let _ = release_win32_mouse(id, mut m)
+            return false
+        }
+        m.clipped = true
+        if !m.is_held {
+            if User32.show_cursor(0) >= 0 {
+                let _ = User32.show_cursor(1)
+                let _ = release_win32_mouse(id, mut m)
+                return false
+            }
+            m.is_held = true
+        }
+        return true
+    }
+    false
+}
+
+/// `None` if it did not move, or if it is a pen or a remote desktop, which tell of places.
+priv fn raw_motion(handle: u64) -> Option<Event> needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let data = RawMouse {}
+        let size = std.mem.size_of<RawMouse>().to_u32()
+        // `RID_INPUT`. The header is what comes before the flags.
+        let got = User32.raw_input(handle, 0x1000_0003, mut data, mut size, 24)
+        return data.motion(got)
+    }
+    .None
+}
+
+priv fn RawMouse.motion(data: RawMouse, got: u32) -> Option<Event> {
+    if got != std.mem.size_of<RawMouse>().to_u32() || data.size != got || data.kind != 0 || data.flags & 1 != 0 || (data.dx == 0 && data.dy == 0) { return .None }
+    .Some(.MouseMotion { dx: data.dx.to_f32(), dy: data.dy.to_f32() })
+}
+
+test "what Windows writes of a mouse has its size" {
+    assert(std.mem.size_of<RawMouse>() == 48)
+    assert(std.mem.size_of<RawDevice>() == 16)
+}
+
+fn next_win32_event(id: u64, is_mouse_held: bool) -> Option<Event> needs { User32 } {
+    if std.os.target() is std.os.Os.Windows {
+        let m = Message {}
+        while User32.peek_message(mut m, id, 0, 0, 1) != 0 {
+            // `WM_INPUT`, which Windows frees when it gets it back, and the place of a pointer that is held.
+            let found: Option<Event> = if m.message == 0xFF && is_mouse_held { raw_motion(m.l) } else if m.message == 0x200 && is_mouse_held { .None } else { event_of(m) }
+            if found is .Some(e) {
+                // Windows does with the rest what it does with every window.
+                if m.message < CLOSE_ASKED { let _ = User32.dispatch_message(m) }
+                return .Some(e)
+            }
+            let _ = User32.dispatch_message(m)
+        }
+    }
+    .None
+}
+
+/// The two halves of a number, which may be negative.
+priv fn low(x: u64) -> i32 { (x & 0xFFFF).to_u16().to_i16().to_i32() }
+priv fn high(x: u64) -> i32 { ((x >> 16) & 0xFFFF).to_u16().to_i16().to_i32() }
+
+fn event_of(m: Message) -> Option<Event> {
+    match m.message {
+        0x8001 => .Some(.CloseRequested),
+        0x8002 => .Some(.Resized { width: (m.l & 0xFFFF).to_u32(), height: ((m.l >> 16) & 0xFFFF).to_u32() }),
+        0x100 | 0x104 => .Some(.Key { key: win32_key(m.w), pressed: true }),
+        0x101 | 0x105 => .Some(.Key { key: win32_key(m.w), pressed: false }),
+        0x200 => .Some(.MouseMoved { x: low(m.l).to_f32(), y: high(m.l).to_f32() }),
+        0x201 => .Some(.MouseButton { button: .Left, pressed: true }),
+        0x202 => .Some(.MouseButton { button: .Left, pressed: false }),
+        0x204 => .Some(.MouseButton { button: .Right, pressed: true }),
+        0x205 => .Some(.MouseButton { button: .Right, pressed: false }),
+        0x207 => .Some(.MouseButton { button: .Middle, pressed: true }),
+        0x208 => .Some(.MouseButton { button: .Middle, pressed: false }),
+        0x20A => .Some(.Scrolled(high(m.w).to_f32() / 120.0)),
+        _ => .None,
+    }
+}
+
+priv fn win32_key(code: u64) -> Key {
+    let c = code.to_u32()
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) { return .Char(c.to_u8()) }
+    match c {
+        0x1B => .Escape,
+        0x0D => .Enter,
+        0x20 => .Space,
+        0x09 => .Tab,
+        0x08 => .Backspace,
+        0x25 => .Left,
+        0x26 => .Up,
+        0x27 => .Right,
+        0x28 => .Down,
+        0x10 => .Shift,
+        0x11 => .Control,
+        0x12 => .Alt,
+        _ => .Other(c),
+    }
+}
+
+test "raw motion requires a complete relative mouse packet" {
+    let packet = RawMouse { size: 48, dx: -9, dy: 2 }
+    assert(packet.motion(48) == .Some(.MouseMotion { dx: -9.0, dy: 2.0 }))
+    assert(packet.motion(u32.MAX) is .None)
+    assert(packet.motion(47) is .None)
+    packet.flags = 1
+    assert(packet.motion(48) is .None)
+    packet.flags = 0
+    packet.kind = 1
+    assert(packet.motion(48) is .None)
+    assert(RawMouse { size: 48 }.motion(48) is .None)
+}
+
+test "mouse registration includes foreground and whole page registrations" {
+    let keyboard = RawDevice { usage: 6 }
+    assert(mouse_registration([keyboard]) == u64.MAX)
+    assert(mouse_registration([keyboard, RawDevice {}]) == 0)
+    assert(mouse_registration([RawDevice { usage: 0, hwnd: 91 }]) == 91)
+    assert(mouse_registration([RawDevice { hwnd: 42 }]) == 42)
+}
+
+test "Windows can inspect raw devices without registering one" {
+    provide { std.Unsafe } { provide { User32 } {
+        let windows = std.os.target() is std.os.Os.Windows
+        assert((raw_owner() is .Some) == windows)
+    } }
+}

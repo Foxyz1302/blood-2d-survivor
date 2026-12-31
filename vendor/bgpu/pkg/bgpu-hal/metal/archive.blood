@@ -1,0 +1,48 @@
+/// Metal binary archives are files rather than blobs with a bgpu header.
+namespace bgpu_hal.metal
+
+priv fn file_url(o: bgpu_metal.Objc, path: str) -> bgpu_metal.NSURL needs { bgpu_hal.Gpu } fails { bgpu_hal.PipelineCacheError } {
+    if path.is_empty() || path.contains("\0") { fail bgpu_hal.PipelineCacheError.Archive("Invalid archive path") }
+    let s = bgpu_metal.NSString.of(o, path)
+    let url = bgpu_metal.NSURL.file_url_with_path(o, s)
+    o.release(s.raw)
+    if url.is_null() { fail bgpu_hal.PipelineCacheError.Archive("Invalid archive URL") }
+    url
+}
+
+fn Device.create_pipeline_cache(d: Device, desc: bgpu_hal.PipelineCacheDescriptor) -> bgpu_hal.PipelineCache needs { bgpu_hal.Gpu } fails { bgpu_hal.PipelineCacheError } {
+    let o = d.c.objc.clone()
+    if !o.responds(d.c.device.raw, c"newBinaryArchiveWithDescriptor:error:") { fail bgpu_hal.PipelineCacheError.Archive("Binary archives unavailable") }
+    if desc.data.is_some() { fail bgpu_hal.PipelineCacheError.Archive("Metal requires a file path") }
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let p = bgpu_metal.MTLBinaryArchiveDescriptor.new(o)
+    defer o.release(p.raw)
+    if desc.path is .Some(path) { p.set_url(o, file_url(o, path)?) }
+    let error = bgpu_metal.NSError {}
+    let archive = d.c.device.new_binary_archive(o, p, mut error)
+    if archive.is_null() && desc.fallback && desc.path.is_some() {
+        p.set_url(o, bgpu_metal.NSURL {})
+        archive = d.c.device.new_binary_archive(o, p, mut error)
+    }
+    if archive.is_null() { fail bgpu_hal.PipelineCacheError.Archive(error.text(o)) }
+    bgpu_hal.PipelineCache { raw: archive.raw }
+}
+
+fn Device.serialize_pipeline_cache(d: Device, cache: bgpu_hal.PipelineCache, path: str) needs { bgpu_hal.Gpu } fails { bgpu_hal.PipelineCacheError } {
+    let o = d.c.objc.clone()
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let error = bgpu_metal.NSError {}
+    let archive = bgpu_metal.MTLBinaryArchive { raw: cache.raw }
+    if !archive.serialize(o, file_url(o, path)?, mut error) { fail bgpu_hal.PipelineCacheError.Archive(error.text(o)) }
+}
+
+fn archive_options(strict: bool) -> bgpu_metal.MTLPipelineOption {
+    if strict { bgpu_metal.MTLPipelineOption.FailOnBinaryArchiveMiss } else { bgpu_metal.MTLPipelineOption.None }
+}
+
+fn pipeline_error(strict: bool, label: Option<view str>, stages: u64, why: str) -> bgpu_hal.PipelineError {
+    if strict { return .BinaryArchiveMiss { label: if label is .Some(s) { s.to_owned() } else { "" }, why: why.clone() } }
+    .Linkage { stages, why: why.clone() }
+}

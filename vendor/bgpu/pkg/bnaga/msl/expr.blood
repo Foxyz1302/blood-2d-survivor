@@ -1,0 +1,269 @@
+/// Expressions.
+namespace bnaga.msl
+
+/// `e`, or the variable that holds it. `scoped` means that nothing around it can bind tighter than
+/// its operators.
+priv fn put_expr(mut w: Writer, c: Ctx, e: bnaga.ExprId, scoped: bool) fails { Error } {
+    match w.held[e.ix.to_u64()] {
+        .No => {}
+        .Number => {
+            w.out.push("_e")
+            return number(mut w.out, e.ix)
+        }
+        .Named(i) => return w.out.push(w.held_names[i.to_u64()])
+    }
+    match c.f.exprs.items[e.ix.to_u64()] {
+        .Literal(l) => put_literal(mut w.out, l)?
+        .GlobalVariable(g) => w.out.push(w.names.global(g))
+        .LocalVariable(l) => w.out.push(w.names.of(c.owner).locals[l.ix.to_u64()])
+        .Load { pointer } => put_load(mut w, c, pointer, scoped)?
+        .Access { base, .. } | .AccessIndex { base, .. } => put_access(mut w, c, e, base, scoped)?
+        .Binary { op, left, right } => put_binary(mut w, c, e, op, left, right, scoped)?
+        .Swizzle { size, vector, pattern } => put_swizzle(mut w, c, size, vector, pattern)?
+        .Unary { op, expr } => put_unary(mut w, c, op, expr)?
+        _ => put_other(mut w, c, e, scoped)?
+    }
+}
+
+/// The rest of [[put_expr]], apart because calls to it nest deeply and most need little of this.
+@inline(never)
+priv fn put_other(mut w: Writer, c: Ctx, e: bnaga.ExprId, scoped: bool) fails { Error } {
+    match c.f.exprs.get(e) {
+        .Literal(_) | .Constant(_) | .ZeroValue(_) | .Compose { .. } | .Splat { .. } => put_value(mut w, c, e, false)?
+        .Override(_) => fail .Override
+        .Access { base, .. } | .AccessIndex { base, .. } => put_access(mut w, c, e, base, scoped)?
+        .Swizzle { size, vector, pattern } => put_swizzle(mut w, c, size, vector, pattern)?
+        .FunctionArgument(i) => w.out.push(w.names.of(c.owner).arguments[i.to_u64()])
+        .GlobalVariable(g) => w.out.push(w.names.global(g))
+        .LocalVariable(l) => w.out.push(w.names.of(c.owner).locals[l.ix.to_u64()])
+        .Load { pointer } => put_load(mut w, c, pointer, scoped)?
+        .ImageSample { .. } => put_image_sample(mut w, c, c.f.exprs.get(e))?
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let lod: Option<Lod> = if level is .Some(l) { .Some(.Direct(l)) } else { .None }
+            put_image_load(mut w, c, e, image, Texel { coordinate, array_index, sample, level: lod })?
+        }
+        .ImageQuery { image, query } => match query {
+            .Size { level } => {
+                let lod: Option<Lod> = if level is .Some(l) { .Some(.Direct(l)) } else { .None }
+                put_image_size(mut w, c, image, lod)?
+            }
+            _ => {
+                put_expr(mut w, c, image, false)?
+                w.out.push(match query { .NumLevels => ".get_num_mip_levels()", .NumLayers => ".get_array_size()", _ => ".get_num_samples()" })
+            }
+        }
+        .Unary { op, expr } => put_unary(mut w, c, op, expr)?
+        .Binary { op, left, right } => put_binary(mut w, c, e, op, left, right, scoped)?
+        .Select { condition, accept, reject } => put_select(mut w, c, condition, accept, reject, scoped)?
+        .Derivative { axis, expr, .. } => put_call(mut w, c, match axis { .X => "metal::dfdx(", .Y => "metal::dfdy(", .Width => "metal::fwidth(" }, [expr])?
+        .Relational { fun, argument } => {
+            let name = match fun { .Any => "metal::any(", .All => "metal::all(", .IsNan => "metal::isnan(", .IsInf => "metal::isinf(" }
+            put_call(mut w, c, name, [argument])?
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => put_math(mut w, c, fun, arg, arg1, arg2, arg3)?
+        .As { expr, target } => put_conversion(mut w, c, expr, target)?
+        .Bitcast { expr, ty } => {
+            w.out.push("as_type<")
+            match c.m.types.inner(ty) {
+                .Scalar(s) => put_scalar(mut w.out, s)?
+                .Vector { size, scalar } => put_vector(mut w.out, size, scalar)?
+                other => fail .GenericValidation("Unsupported type for Bitcast: ${c.m.type_debug(other)}")
+            }
+            w.out.push(">(")
+            put_unpacked(mut w, c, expr, true)?
+            w.out.push(")")
+        }
+        .ArrayLength(pointer) => {
+            let .Some(g) = c.f.originating_global(pointer) else {
+                fail .GenericValidation("Could not find global variable for ArrayLength operand ${bnaga.rust_debug("${c.f.exprs.get(pointer)}")}")
+            }
+            w.out.push(if scoped { "1 + " } else { "(1 + " })
+            put_last_index(mut w, c, g, pointer)?
+            if !scoped { w.out.push(")") }
+        }
+        .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .SubgroupBallotResult | .SubgroupOperationResult { .. }
+        | .RayQueryProceedResult => fail unreachable("the result of a statement has no variable")
+        .RayQueryVertexPositions { .. } | .HitObjectQuery { .. } => fail unreachable("Metal has no such query")
+        .RayQueryGetCurrentTMax { query } => {
+            put_query_call(mut w, c, "ray_query_get_current_t_max(", query)?
+            w.out.push(", naga_query_tmax_tracker_for_")
+            w.out.push(query_name(w, c, query)?)
+            w.out.push(")")
+        }
+        .RayQueryGetIntersection { query, committed } => {
+            put_query_call(mut w, c, if committed { "ray_query_get_intersection_true(" } else { "ray_query_get_intersection_false(" }, query)?
+            w.out.push(")")
+        }
+        .CooperativeLoad { data, .. } => {
+            if older(c, 2, 3) { fail .UnsupportedCooperativeMatrix }
+            w.out.push("NagaCooperativeLoad(&")
+            put_chain(mut w, c, data.pointer, c.o.bounds_checks.index)?
+            w.out.push(", ")
+            put_expr(mut w, c, data.stride, true)?
+            w.out.push(if data.row_major { ", false)" } else { ", true)" })
+        }
+        .CooperativeMultiplyAdd { a, b, c: d } => {
+            if older(c, 2, 3) { fail .UnsupportedCooperativeMatrix }
+            put_call(mut w, c, "NagaCooperativeMultiplyAdd(", [a, b, d])?
+        }
+    }
+}
+
+priv fn component_name(x: bnaga.Component) -> str { match x { .X => "x", .Y => "y", .Z => "z", .W => "w" } }
+
+@inline(never)
+priv fn put_unary(mut w: Writer, c: Ctx, op: bnaga.UnaryOp, e: bnaga.ExprId) fails { Error } {
+    w.out.push(match op {
+        .Negate => if kind_at(c, e) is .Some(.Sint) { "naga_neg(" } else { "-(" }
+        .LogicalNot => "!("
+        .BitwiseNot => "~("
+    })
+    put_expr(mut w, c, e, false)?
+    w.out.push(")")
+}
+
+@inline(never)
+priv fn put_swizzle(mut w: Writer, c: Ctx, size: bnaga.VectorSize, vector: bnaga.ExprId, pattern: bnaga.Pattern) fails { Error } {
+    put_unpacked(mut w, c, vector, false)?
+    w.out.push(".")
+    let parts: [bnaga.Component; 4] = [pattern.x, pattern.y, pattern.z, pattern.w]
+    for i in 0..size.count().to_u64() { w.out.push(component_name(parts[i])) }
+}
+
+/// The kind of scalar `e` is made of.
+priv fn kind_at(c: Ctx, e: bnaga.ExprId) -> Option<bnaga.ScalarKind> { if type_at(c, e).scalar() is .Some(s) { .Some(s.kind) } else { .None } }
+
+/// `open`, which ends in a parenthesis, then the arguments and the other parenthesis.
+priv fn put_call(mut w: Writer, c: Ctx, open: str, args: [bnaga.ExprId]) fails { Error } {
+    w.out.push(open)
+    for i in 0..args.len() {
+        if i > 0 { w.out.push(", ") }
+        put_expr(mut w, c, args[i], true)?
+    }
+    w.out.push(")")
+}
+
+/// The member of a struct that `e` is, if it is stored as a `packed_` vector.
+priv fn packed_member(c: Ctx, e: bnaga.ExprId) -> Option<bnaga.Scalar> {
+    let .AccessIndex { base, index } = c.f.exprs.get(e) else { return .None }
+    let inner = type_at(c, base)
+    if inner is .Pointer { base: b, .. } { inner = c.m.types.inner(b) }
+    let .Struct { members, span } = inner else { return .None }
+    packed_scalar(c.m, members, span, index)
+}
+
+/// `e`, as a vector that has every operator even if it is stored packed.
+priv fn put_unpacked(mut w: Writer, c: Ctx, e: bnaga.ExprId, scoped: bool) fails { Error } {
+    let packed = packed_member(c, e)
+    if packed is .Some(s) {
+        put_vector(mut w.out, .Tri, s)?
+        w.out.push("(")
+    }
+    put_expr(mut w, c, e, scoped)?
+    if packed.is_some() { w.out.push(")") }
+}
+
+@inline(never)
+priv fn put_binary(mut w: Writer, c: Ctx, e: bnaga.ExprId, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId, scoped: bool) fails { Error } {
+    let .Some(kind) = kind_at(c, left) else { fail .UnsupportedBinaryOp(op) }
+    let whole = kind is .Sint | .Uint
+    if op is .Divide && whole && c.o.emit_int_div_checks { return put_call(mut w, c, "naga_div(", [left, right])? }
+    if op is .Modulo && whole && c.o.emit_int_div_checks { return put_call(mut w, c, "naga_mod(", [left, right])? }
+    if op is .Modulo && kind is .Float { return put_call(mut w, c, "metal::fmod(", [left, right])? }
+    if op is .Add | .Subtract | .Multiply && kind is .Sint {
+        // Signed overflow is undefined in C++, so the arithmetic is unsigned.
+        let narrow = open_bitcast(mut w, c, type_at(c, e))?
+        put_operator(mut w, c, op, left, right, true, true)?
+        w.out.push(if narrow { "))" } else { ")" })
+        return
+    }
+    put_operator(mut w, c, op, left, right, scoped, false)?
+}
+
+/// `as_type<i>(`, and `static_cast<unsigned i>(` too if `i` is narrow: arithmetic would have made
+/// the value an `int`. Answers whether it did.
+priv fn open_bitcast(mut w: Writer, c: Ctx, i: bnaga.TypeInner) -> bool fails { Error } {
+    let (size, scalar) = match i {
+        .Scalar(s) => (Option<bnaga.VectorSize>.None, s)
+        .Vector { size: n, scalar: s } => (Option<bnaga.VectorSize>.Some(n), s)
+        _ => fail .UnsupportedBitCast(c.m.type_debug(i))
+    }
+    w.out.push("as_type<")
+    put_numeric(mut w.out, size, scalar)?
+    w.out.push(">(")
+    if scalar.width >= 4 { return false }
+    w.out.push("static_cast<")
+    put_numeric(mut w.out, size, bnaga.Scalar { kind: .Uint, width: scalar.width })?
+    w.out.push(">(")
+    true
+}
+
+/// An operand, as an unsigned number if `unsigned`.
+priv fn put_operand(mut w: Writer, c: Ctx, e: bnaga.ExprId, unsigned: bool) fails { Error } {
+    if !unsigned { return put_expr(mut w, c, e, false)? }
+    let to: bnaga.TypeInner = match type_at(c, e) {
+        .Scalar(s) => .Scalar(bnaga.Scalar { kind: .Uint, width: s.width })
+        .Vector { size, scalar } => .Vector { size, scalar: bnaga.Scalar { kind: .Uint, width: scalar.width } }
+        other => fail .UnsupportedBitCast(c.m.type_debug(other))
+    }
+    let narrow = open_bitcast(mut w, c, to)?
+    put_unpacked(mut w, c, e, true)?
+    w.out.push(if narrow { "))" } else { ")" })
+}
+
+priv fn put_operator(mut w: Writer, c: Ctx, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId, scoped: bool, unsigned: bool) fails { Error } {
+    if !scoped { w.out.push("(") }
+    // Packed vectors cannot be multiplied by matrices.
+    if op is .Multiply && type_at(c, right) is .Matrix { .. } { put_unpacked(mut w, c, left, false)? } else { put_operand(mut w, c, left, unsigned)? }
+    w.out.push(" ")
+    w.out.push(bnaga.back.binary_text(op))
+    w.out.push(" ")
+    if op is .Multiply && type_at(c, left) is .Matrix { .. } { put_unpacked(mut w, c, right, false)? } else { put_operand(mut w, c, right, unsigned)? }
+    if !scoped { w.out.push(")") }
+}
+
+@inline(never)
+priv fn put_select(mut w: Writer, c: Ctx, condition: bnaga.ExprId, accept: bnaga.ExprId, reject: bnaga.ExprId, scoped: bool) fails { Error } {
+    match type_at(c, condition) {
+        .Scalar(s) if s.kind is .Bool => {
+            if !scoped { w.out.push("(") }
+            put_expr(mut w, c, condition, false)?
+            w.out.push(" ? ")
+            put_expr(mut w, c, accept, false)?
+            w.out.push(" : ")
+            put_expr(mut w, c, reject, false)?
+            if !scoped { w.out.push(")") }
+        }
+        .Vector { scalar, .. } if scalar.kind is .Bool => put_call(mut w, c, "metal::select(", [reject, accept, condition])?
+        other => fail .GenericValidation("Expected select condition to be a non-bool type, got ${c.m.type_debug(other)}")
+    }
+}
+
+@inline(never)
+priv fn put_conversion(mut w: Writer, c: Ctx, e: bnaga.ExprId, to: bnaga.Scalar) fails { Error } {
+    let (size, from) = match type_at(c, e) {
+        .Scalar(s) => (Option<bnaga.VectorSize>.None, s)
+        .Vector { size: n, scalar } => (Option<bnaga.VectorSize>.Some(n), scalar)
+        .Matrix { columns, rows, .. } => {
+            put_matrix(mut w.out, columns, rows, to)?
+            return put_call(mut w, c, "(", [e])?
+        }
+        other => fail .GenericValidation("Unsupported type for As: ${c.m.type_debug(other)}")
+    }
+    if from.kind is .Float && to.kind is .Sint | .Uint { w.out.push(float_to_int_name(to)?) } else {
+        w.out.push("static_cast<")
+        put_numeric(mut w.out, size, to)?
+        w.out.push(">")
+    }
+    put_call(mut w, c, "(", [e])?
+}
+
+/// The helper that converts floats to `to`.
+priv fn float_to_int_name(to: bnaga.Scalar) -> str fails { Error } {
+    let signed = to.kind is .Sint
+    match to.width {
+        4 => if signed { "naga_f2i32" } else { "naga_f2u32" }
+        8 => if signed { "naga_f2i64" } else { "naga_f2u64" }
+        _ => fail unreachable("floats are not converted to 16-bit integers")
+    }
+}

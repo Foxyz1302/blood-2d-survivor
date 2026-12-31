@@ -1,0 +1,154 @@
+/// What `bnaga.glsl_in` needs of the module builder and constant evaluator, which are `priv` to
+/// this namespace. The GLSL front end reads and writes `b.m` and `b.f` itself.
+namespace bnaga
+
+pub struct Shaper {
+    pub b: Builder = Builder {}
+}
+
+/// The function being built, set aside while another one is built.
+pub struct SetAside {
+    f: Function
+    local: Facts
+    mode: Mode
+    emit_from: Option<u32>
+}
+
+/// Starts a new function, for code or for a constant expression.
+pub fn Shaper.enter(mut s: Shaper, is_const: bool) -> SetAside {
+    let mode: Mode = if is_const { .Global } else { .Runtime }
+    let saved = SetAside {
+        f: std.mem.replace(mut s.b.f, Function {})
+        local: std.mem.replace(mut s.b.local, Facts {})
+        mode: std.mem.replace(mut s.b.mode, mode)
+        emit_from: std.mem.replace(mut s.b.emit_from, .None)
+    }
+    saved
+}
+
+/// Gives back the function built since [[Shaper.enter]] and goes back to the one before it.
+pub fn Shaper.leave(mut s: Shaper, move saved: SetAside) -> Function {
+    let SetAside { f, local, mode, emit_from } = saved
+    s.b.local = local
+    s.b.mode = mode
+    s.b.emit_from = emit_from
+    std.mem.replace(mut s.b.f, f)
+}
+
+/// Whether expressions go to module scope as constant ones.
+pub fn Shaper.set_const(mut s: Shaper, is_const: bool) {
+    s.b.mode = if is_const { .Global } else { .Runtime }
+}
+
+/// Adds `x`, or its value if that is known already.
+pub fn Shaper.add(mut s: Shaper, x: Expr, span: Span) -> ExprId fails { EvalError } { evaluate(mut s.b, x, span)? }
+
+/// Adds `x` to the function as it is, whatever the emitter is doing.
+pub fn Shaper.add_raw(mut s: Shaper, x: Expr, span: Span) -> ExprId {
+    let k = known_from(s.b.local.known, s.b.f.exprs.lists, x)
+    s.b.local.known.push(k)
+    s.b.f.exprs.push(x, span)
+}
+
+/// Adds `x`, a constant expression, to module scope as it is.
+pub fn Shaper.add_global_const(mut s: Shaper, x: Expr, span: Span) -> ExprId {
+    s.b.global.known.push(.Const)
+    s.b.m.global_exprs.push(x, span)
+}
+
+/// Whether the value of a function expression is known while compiling.
+pub fn Shaper.is_const(s: Shaper, id: ExprId) -> bool { s.b.local.known[id.ix.to_u64()] is .Const }
+
+pub fn Shaper.stmt(mut s: Shaper, stmt: Stmt, span: Span) { push_stmt(mut s.b, stmt, span) }
+
+/// Takes the statements past `base` off the ones under construction.
+pub fn Shaper.drain(mut s: Shaper, base: u64) -> Vec<u32> {
+    let out = s.b.scratch[base..].to_vec()
+    s.b.scratch.truncate(base)
+    out
+}
+
+pub fn Shaper.mark(s: Shaper) -> u64 { s.b.scratch.len() }
+
+pub fn Shaper.restore(mut s: Shaper, statements: Vec<u32>) { s.b.scratch.append_copy(statements) }
+
+pub fn Shaper.close(mut s: Shaper, base: u64) -> Run { close_block(mut s.b, base) }
+
+/// The module built.
+pub fn Shaper.finish(move s: Shaper) -> Module {
+    let Shaper { b } = s
+    let Builder { m, .. } = b
+    m
+}
+
+/// Ends every path through `block` that does not leave it with a `return`.
+pub fn Shaper.returns(mut s: Shaper, block: Run) -> Run { ensure_returns(mut s.b.f.body, block) }
+
+pub fn Shaper.emit_start(mut s: Shaper) { start_emit(mut s.b) }
+
+pub fn Shaper.emit_end(mut s: Shaper) { finish_emit(mut s.b) }
+
+pub fn Shaper.emitting(s: Shaper) -> bool { s.b.emit_from.is_some() }
+
+/// The type of `id` in the function, or at module scope, working out those before it as needed.
+pub fn Shaper.resolve(mut s: Shaper, id: ExprId, global: bool) -> Resolution fails { ResolveError } {
+    let i = id.ix.to_u64()
+    if global {
+        if i >= s.b.m.global_exprs.items.len() { fail ResolveError { text: "Expression out of range" } }
+        if s.b.global.types.len() <= i {
+            let none = Function {}
+            for k in s.b.global.types.len()..i + 1 {
+                let r = resolve_expr(s.b.m, none, s.b.global.types, s.b.m.global_exprs.items[k])?
+                s.b.global.types.push(r)
+            }
+        }
+        return s.b.global.types[i]
+    }
+    if i >= s.b.f.exprs.items.len() { fail ResolveError { text: "Expression out of range" } }
+    if s.b.local.types.len() <= i {
+        for k in s.b.local.types.len()..i + 1 {
+            let r = resolve_expr(s.b.m, s.b.f, s.b.local.types, s.b.f.exprs.items[k])?
+            s.b.local.types.push(r)
+        }
+    }
+    s.b.local.types[i]
+}
+
+/// Works out the type of `id` again, after what it depends on changed.
+pub fn Shaper.invalidate(mut s: Shaper, id: ExprId, global: bool) fails { ResolveError } {
+    let i = id.ix.to_u64()
+    let cached = if global { s.b.global.types.len() } else { s.b.local.types.len() }
+    if i >= cached {
+        let _ = s.resolve(id, global)?
+        return
+    }
+    if global {
+        let none = Function {}
+        let r = resolve_expr(s.b.m, none, s.b.global.types, s.b.f.exprs.get(id))?
+        s.b.global.types[i] = r
+    } else {
+        let r = resolve_expr(s.b.m, s.b.f, s.b.local.types, s.b.f.exprs.items[i])?
+        s.b.local.types[i] = r
+    }
+}
+
+/// The alignment and size of a type, as naga's `Layouter` has them.
+pub fn Shaper.layout(mut s: Shaper, ty: TypeId) -> (u32, u32) fails { TooLarge } {
+    update_layouts(mut s.b.layouts, s.b.m)?
+    let l = s.b.layouts[ty.ix.to_u64()]
+    (l.align, l.size)
+}
+
+/// The value of a constant expression as a length or index.
+pub fn Shaper.const_u32(s: Shaper, id: ExprId, global: bool) -> Result<u32, NotU32> {
+    let i = id.ix.to_u64()
+    let found = if global {
+        if i >= s.b.m.global_exprs.items.len() { return .Err(.NotConst) }
+        constant_literal(s.b.m, s.b.m.global_exprs, id)
+    } else {
+        if i >= s.b.f.exprs.items.len() { return .Err(.NotConst) }
+        constant_literal(s.b.m, s.b.f.exprs, id)
+    }
+    let .Some(l) = found else { return .Err(.NotConst) }
+    literal_u32(l)
+}

@@ -1,0 +1,51 @@
+/// Windows of a browser, which are canvases. `web.js` makes them and keeps what happens to each until it is asked for.
+///
+/// A program that presents, or that asks for events and has none, is stopped until the next frame, so a loop like that of any
+/// other system does not keep the page from working.
+namespace bgpu_window
+
+pub extern service Page {
+    @target(os: "wasm") fn open(title: [u8], width: u32, height: u32) -> u32 = "bgpu_window_open"
+    @target(os: "wasm") fn close(id: u32) = "bgpu_window_close"
+    @target(os: "wasm") fn resize(id: u32, width: u32, height: u32) = "bgpu_window_resize"
+    /// Fills `what` with the kind of the event and two numbers. Gives 0 if nothing happened.
+    @target(os: "wasm") fn next(id: u32, mut what: [f64]) -> u32 = "bgpu_window_next"
+}
+
+fn open_canvas(options: WindowOptions) -> Window needs { Page } fails { Error } {
+    if std.os.target() is .Wasm {
+        let title = std.bytes.of_str(options.title)
+        let id = Page.open(title, options.width, options.height)
+        if id == 0 { fail Error { message: "the page gave no canvas" } }
+        return Window { kind: .Web, id: id.to_u64(), width: options.width, height: options.height }
+    }
+    fail Error { message: "only in a browser" }
+}
+
+fn close_canvas(id: u64) needs { Page } { if std.os.target() is .Wasm { Page.close(id.to_u32()) } }
+fn resize_canvas(id: u64, width: u32, height: u32) needs { Page } { if std.os.target() is .Wasm { Page.resize(id.to_u32(), width, height) } }
+
+fn next_canvas_event(id: u64) -> Option<Event> needs { Page } {
+    if std.os.target() is .Wasm {
+        let what: [f64; 3] = [0.0; 3]
+        if Page.next(id.to_u32(), mut what) == 0 { return .None }
+        let (a, b) = (what[1], what[2])
+        return match what[0].to_u32() {
+            1 => .Some(.CloseRequested),
+            2 => .Some(.Resized { width: a.to_u32(), height: b.to_u32() }),
+            3 => .Some(.Key { key: canvas_key(a.to_u32()), pressed: b != 0.0 }),
+            4 => .Some(.MouseMoved { x: a.to_f32(), y: b.to_f32() }),
+            5 => .Some(.MouseButton { button: match a.to_u32() { 0 => .Left, 1 => .Middle, _ => .Right }, pressed: b != 0.0 }),
+            _ => .Some(.Scrolled(a.to_f32())),
+        }
+    }
+    .None
+}
+
+/// The first twelve are in the order of [[Key]], letters and digits are 256 more than what they are, and the rest 1024 more.
+priv fn canvas_key(code: u32) -> Key {
+    match code {
+        0 => .Escape, 1 => .Enter, 2 => .Space, 3 => .Tab, 4 => .Backspace, 5 => .Left, 6 => .Right, 7 => .Up, 8 => .Down, 9 => .Shift, 10 => .Control, 11 => .Alt,
+        _ => if code < 1024 { .Char((code - 256).to_u8()) } else { .Other(code - 1024) },
+    }
+}

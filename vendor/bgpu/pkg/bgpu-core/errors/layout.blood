@@ -1,0 +1,138 @@
+/// Errors about bind group layouts and pipeline layouts.
+namespace bgpu_core
+
+@derive(Copy) pub enum BindGroupLayoutEntryError {
+    MultipleBindingTypesProvided,
+    NoBindingTypesProvided,
+    StorageTextureCube,
+    StorageTextureAtomic,
+    ArrayUnsupported,
+    SampleTypeFloatFilterableBindingMultisampled,
+    Non2DMultisampled(bgpu_types.TextureViewDimension),
+    MissingFeatures(MissingFeatures),
+    MissingDownlevelFlags(MissingDownlevelFlags),
+}
+
+pub fn BindGroupLayoutEntryError.text(e: BindGroupLayoutEntryError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn BindGroupLayoutEntryError.report(e: BindGroupLayoutEntryError, mut r: Report) {
+    match e {
+        .MultipleBindingTypesProvided => r.line("Multiple binding types provided, expected exactly one"),
+        .NoBindingTypesProvided => r.line("No binding types provided, expected exactly one"),
+        .StorageTextureCube => r.line("Cube dimension is not expected for texture storage"),
+        .StorageTextureAtomic => r.line("Atomic storage textures are not allowed by baseline webgpu, they require the native only feature TEXTURE_ATOMIC"),
+        .ArrayUnsupported => r.line("Arrays of bindings unsupported for this type of binding"),
+        .SampleTypeFloatFilterableBindingMultisampled => r.line("Multisampled binding with sample type `TextureSampleType::Float` must have filterable set to false."),
+        .Non2DMultisampled(x) => r.line("Multisampled texture binding view dimension must be 2d, got ${bnaga.rust_debug("$x")}"),
+        .MissingFeatures(x) => x.report(mut r),
+        .MissingDownlevelFlags(x) => x.report(mut r),
+    }
+}
+
+pub fn BindGroupLayoutEntryError.error_type(_: BindGroupLayoutEntryError) -> bgpu_types.ErrorType { .Validation }
+
+pub enum CreateBindGroupLayoutError {
+    Device(DeviceError),
+    ConflictBinding(u32),
+    Entry { binding: u32, error: BindGroupLayoutEntryError },
+    TooManyBindings(BindingTypeMaxCountError),
+    ContainsBothBindingArrayAndDynamicOffsetArray,
+    ContainsBothBindingArrayAndUniformBuffer,
+    InvalidBindingIndex { binding: u32, maximum: u32 },
+    InvalidVisibility(u64),
+    UnsupportedStorageTextureAccess { binding: u32, access: bgpu_types.StorageTextureAccess, format: bgpu_types.TextureFormat },
+}
+
+pub fn CreateBindGroupLayoutError.text(e: CreateBindGroupLayoutError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreateBindGroupLayoutError.report(e: CreateBindGroupLayoutError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .ConflictBinding(x) => r.line("Conflicting binding at index $x"),
+        .Entry { binding, error } => {
+            r.line("Binding $binding entry is invalid")
+            r.enter()
+            error.report(mut r)
+            r.leave()
+        }
+        .TooManyBindings(x) => x.report(mut r),
+        .ContainsBothBindingArrayAndDynamicOffsetArray => r.line("Bind groups may not contain both a binding array and a dynamically offset buffer"),
+        .ContainsBothBindingArrayAndUniformBuffer => r.line("Bind groups may not contain both a binding array and a uniform buffer"),
+        .InvalidBindingIndex { binding, maximum } => r.line("Binding index $binding is greater than the maximum number $maximum"),
+        .InvalidVisibility(x) => r.line("Invalid visibility ${rust_stages(x)}"),
+        .UnsupportedStorageTextureAccess { binding, access, format } => r.line("Binding index $binding: ${bnaga.rust_debug("$access")} access to storage textures with format ${format_debug(format)} is not supported"),
+    }
+}
+
+pub fn CreateBindGroupLayoutError.error_type(e: CreateBindGroupLayoutError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+pub enum CreatePipelineLayoutError {
+    Device(DeviceError),
+    MisalignedImmediateSize { size: u32 },
+    MissingFeatures(MissingFeatures),
+    ImmediateRangeTooLarge { size: u32, max: u32 },
+    TooManyBindings(BindingTypeMaxCountError),
+    TooManyGroups { actual: u64, max: u64 },
+    InvalidResource(InvalidResource),
+    BglHasExclusivePipeline { index: u64, pipeline: str },
+}
+
+pub fn CreatePipelineLayoutError.text(e: CreatePipelineLayoutError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreatePipelineLayoutError.report(e: CreatePipelineLayoutError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .MisalignedImmediateSize { size } => r.line("Immediate data has range bound $size which is not aligned to IMMEDIATE_DATA_ALIGNMENT (4)"),
+        .MissingFeatures(x) => x.report(mut r),
+        .ImmediateRangeTooLarge { size, max } => r.line("Immediate data has size $size which exceeds device immediate data size limit 0..$max"),
+        .TooManyBindings(x) => x.report(mut r),
+        .TooManyGroups { actual, max } => r.line("Bind group layout count $actual exceeds device bind group limit $max"),
+        .InvalidResource(x) => x.report(mut r),
+        .BglHasExclusivePipeline { index, pipeline } => r.line("Bind group layout at index $index has an exclusive pipeline: $pipeline"),
+    }
+}
+
+pub fn CreatePipelineLayoutError.error_type(e: CreatePipelineLayoutError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .TooManyBindings(_) => .Validation,
+        _ => .Validation,
+    }
+}
+
+pub enum GetBindGroupLayoutError {
+    IndexOutOfRange { index: u32, max: u32 },
+    InvalidResource(InvalidResource),
+}
+
+pub fn GetBindGroupLayoutError.text(e: GetBindGroupLayoutError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn GetBindGroupLayoutError.report(e: GetBindGroupLayoutError, mut r: Report) {
+    match e {
+        .IndexOutOfRange { index, max } => r.line("Bind group layout index $index is greater than the device's configured `max_bind_groups` limit $max"),
+        .InvalidResource(x) => x.report(mut r),
+    }
+}
+
+pub fn GetBindGroupLayoutError.error_type(_: GetBindGroupLayoutError) -> bgpu_types.ErrorType { .Validation }

@@ -1,0 +1,165 @@
+/// Errors of copies and clears.
+namespace bgpu_core
+
+pub enum ClearError {
+    DestroyedResource(DestroyedResource),
+    MissingFeatures(MissingFeatures),
+    NoValidTextureClearMode(ResourceIdent),
+    UnalignedFillSize(u64),
+    UnalignedBufferOffset(u64),
+    OffsetPlusSizeExceeds64BitBounds { start_offset: u64, requested_size: u64 },
+    BufferOverrun { start_offset: u64, end_offset: u64, buffer_size: u64 },
+    MissingBufferUsage(MissingBufferUsage),
+    MissingTextureAspect { texture_format: bgpu_types.TextureFormat, subresource_range_aspects: bgpu_types.TextureAspect },
+    InvalidClearAspect { format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect },
+    InvalidTextureLevelRange { texture_level_range: bgpu_hal.IndexRange, subresource_base_mip_level: u32, subresource_mip_level_count: Option<u32> },
+    InvalidTextureLayerRange { texture_layer_range: bgpu_hal.IndexRange, subresource_base_array_layer: u32, subresource_array_layer_count: Option<u32> },
+    Device(DeviceError),
+    EncoderState(EncoderStateError),
+    InvalidResource(InvalidResource),
+}
+
+pub fn ClearError.text(e: ClearError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn ClearError.report(e: ClearError, mut r: Report) {
+    match e {
+        .DestroyedResource(x) => x.report(mut r),
+        .MissingFeatures(x) => x.report(mut r),
+        .NoValidTextureClearMode(x) => r.line("${x.text()} can not be cleared"),
+        .UnalignedFillSize(x) => r.line("Buffer clear size $x is not a multiple of `COPY_BUFFER_ALIGNMENT`"),
+        .UnalignedBufferOffset(x) => r.line("Buffer offset $x is not a multiple of `COPY_BUFFER_ALIGNMENT`"),
+        .OffsetPlusSizeExceeds64BitBounds { start_offset, requested_size } => r.line("Clear starts at offset $start_offset with size of $requested_size, but these added together exceed `u64::MAX`"),
+        .BufferOverrun { start_offset, end_offset, buffer_size } => r.line("Clear of $start_offset..$end_offset would end up overrunning the bounds of the buffer of size $buffer_size"),
+        .MissingBufferUsage(x) => x.report(mut r),
+        .MissingTextureAspect { texture_format, subresource_range_aspects } => r.line("Texture lacks the aspects that were specified in the image subresource range. Texture with format ${format_debug(texture_format)}, specified was ${bnaga.rust_debug("$subresource_range_aspects")}"),
+        .InvalidClearAspect { format, aspect } => r.line("Unable to selectively clear aspect ${bnaga.rust_debug("$aspect")} of format ${format_debug(format)}. All aspects must be cleared."),
+        .InvalidTextureLevelRange { texture_level_range, subresource_base_mip_level, subresource_mip_level_count } => r.line("Image subresource level range is outside of the texture's level range. texture range is ${texture_level_range.start}..${texture_level_range.end},  whereas subesource range specified start $subresource_base_mip_level and count ${rust_option_u32(subresource_mip_level_count)}"),
+        .InvalidTextureLayerRange { texture_layer_range, subresource_base_array_layer, subresource_array_layer_count } => r.line("Image subresource layer range is outside of the texture's layer range. texture range is ${texture_layer_range.start}..${texture_layer_range.end},  whereas subesource range specified start $subresource_base_array_layer and count ${rust_option_u32(subresource_array_layer_count)}"),
+        .Device(x) => x.report(mut r),
+        .EncoderState(x) => x.report(mut r),
+        .InvalidResource(x) => x.report(mut r),
+    }
+}
+
+pub fn ClearError.error_type(e: ClearError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .EncoderState(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+pub enum TransferError {
+    SameSourceDestinationBuffer,
+    MissingBufferUsage(MissingBufferUsage),
+    MissingTextureUsage(MissingTextureUsage),
+    BufferStartOffsetOverrun { start_offset: u64, buffer_size: u64, side: CopySide },
+    BufferEndOffsetOverrun { start_offset: u64, size: u64, buffer_size: u64, side: CopySide },
+    TextureOverrun { start_offset: u32, end_offset: u32, texture_size: u32, dimension: TextureErrorDimension, side: CopySide, plane: Option<u32> },
+    UnsupportedPartialTransfer { format: bgpu_types.TextureFormat, sample_count: u32, start_offset: u32, end_offset: u32, texture_size: u32, dimension: TextureErrorDimension, side: CopySide },
+    InvalidCopyWithinSameTexture { src_aspects: bgpu_types.TextureAspect, dst_aspects: bgpu_types.TextureAspect, src_origin_z: u32, dst_origin_z: u32, array_layer_count: u32 },
+    InvalidTextureAspect { format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect },
+    InvalidTextureMipLevel { level: u32, total: u32 },
+    InvalidDimensionExternal,
+    UnalignedBufferOffset(u64),
+    UnalignedCopySize(u64),
+    UnalignedCopyWidth,
+    UnalignedCopyHeight,
+    UnalignedCopyOriginX,
+    UnalignedCopyOriginY,
+    UnalignedBytesPerRow { bytes_per_row: u32, alignment: u32 },
+    UnspecifiedBytesPerRow,
+    UnspecifiedRowsPerImage,
+    InvalidBytesPerRow,
+    InvalidRowsPerImage,
+    SizeOverflow,
+    CopySrcMissingAspects,
+    CopyDstMissingAspects,
+    CopyAspectNotOne,
+    CopyFromForbiddenTextureFormat(bgpu_types.TextureFormat),
+    CopyFromForbiddenTextureFormatAspect { format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect },
+    CopyToForbiddenTextureFormat(bgpu_types.TextureFormat),
+    CopyToForbiddenTextureFormatAspect { format: bgpu_types.TextureFormat, aspect: bgpu_types.TextureAspect },
+    ExternalCopyToForbiddenTextureFormat(bgpu_types.TextureFormat),
+    TextureFormatsNotCopyCompatible { src_format: bgpu_types.TextureFormat, src_multi_planar: Option<(bgpu_types.TextureFormat, u32)>, dst_format: bgpu_types.TextureFormat, dst_multi_planar: Option<(bgpu_types.TextureFormat, u32)> },
+    MemoryInitFailure(ClearError),
+    MissingDownlevelFlags(MissingDownlevelFlags),
+    InvalidSampleCount { sample_count: u32 },
+    SampleCountNotEqual { src_sample_count: u32, dst_sample_count: u32 },
+    InvalidMipLevel { requested: u32, count: u32 },
+    BufferNotAvailable,
+}
+
+pub fn TransferError.text(e: TransferError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn TransferError.report(e: TransferError, mut r: Report) {
+    match e {
+        .SameSourceDestinationBuffer => r.line("Source and destination cannot be the same buffer"),
+        .MissingBufferUsage(x) => x.report(mut r),
+        .MissingTextureUsage(x) => x.report(mut r),
+        .BufferStartOffsetOverrun { start_offset, buffer_size, side } => r.line("Copy at offset $start_offset bytes would end up overrunning the bounds of the ${bnaga.rust_debug("$side")} buffer of size $buffer_size"),
+        .BufferEndOffsetOverrun { start_offset, size, buffer_size, side } => r.line("Copy at offset $start_offset for $size bytes would end up overrunning the bounds of the ${bnaga.rust_debug("$side")} buffer of size $buffer_size"),
+        .TextureOverrun { start_offset, end_offset, texture_size, dimension, side, plane } => r.line("Copy of ${bnaga.rust_debug("$dimension")} $start_offset..$end_offset would end up overrunning the bounds${of_plane(plane)} of the ${bnaga.rust_debug("$side")} texture of ${bnaga.rust_debug("$dimension")} size $texture_size"),
+        .UnsupportedPartialTransfer { format, sample_count, start_offset, end_offset, texture_size, dimension, side } => r.line("Partial copy of $start_offset..$end_offset on ${bnaga.rust_debug("$dimension")} dimension with size $texture_size is not supported for the ${bnaga.rust_debug("$side")} texture format ${format_debug(format)} with $sample_count samples"),
+        .InvalidCopyWithinSameTexture { src_aspects, dst_aspects, src_origin_z, dst_origin_z, array_layer_count } => r.line("Copying${aspect_word(src_aspects)} layers $src_origin_z..${src_origin_z + array_layer_count} to${aspect_word(dst_aspects)} layers $dst_origin_z..${dst_origin_z + array_layer_count} of the same texture is not allowed"),
+        .InvalidTextureAspect { format, aspect } => r.line("Unable to select texture aspect ${bnaga.rust_debug("$aspect")} from format ${format_debug(format)}"),
+        .InvalidTextureMipLevel { level, total } => r.line("Unable to select texture mip level $level out of $total"),
+        .InvalidDimensionExternal => r.line("Texture dimension must be 2D when copying from an external texture"),
+        .UnalignedBufferOffset(x) => r.line("Buffer offset $x is not aligned to block size or `COPY_BUFFER_ALIGNMENT`"),
+        .UnalignedCopySize(x) => r.line("Copy size $x does not respect `COPY_BUFFER_ALIGNMENT`"),
+        .UnalignedCopyWidth => r.line("Copy width is not a multiple of the required alignment"),
+        .UnalignedCopyHeight => r.line("Copy height is not a multiple of the required alignment"),
+        .UnalignedCopyOriginX => r.line("Copy origin's x component is not a multiple of the required alignment"),
+        .UnalignedCopyOriginY => r.line("Copy origin's y component is not a multiple of the required alignment"),
+        .UnalignedBytesPerRow { bytes_per_row, alignment } => r.line("Bytes per row ($bytes_per_row) is not a multiple of $alignment"),
+        .UnspecifiedBytesPerRow => r.line("Number of bytes per row needs to be specified since more than one row is copied"),
+        .UnspecifiedRowsPerImage => r.line("Number of rows per image needs to be specified since more than one image is copied"),
+        .InvalidBytesPerRow => r.line("Number of bytes per row is less than the number of bytes in a complete row"),
+        .InvalidRowsPerImage => r.line("Number of rows per image is invalid"),
+        .SizeOverflow => r.line("Overflow while computing the size of the copy"),
+        .CopySrcMissingAspects => r.line("Copy source aspects must refer to all aspects of the source texture format"),
+        .CopyDstMissingAspects => r.line("Copy destination aspects must refer to all aspects of the destination texture format"),
+        .CopyAspectNotOne => r.line("Copy aspect must refer to a single aspect of texture format"),
+        .CopyFromForbiddenTextureFormat(x) => r.line("Copying from textures with format ${format_debug(x)} is forbidden"),
+        .CopyFromForbiddenTextureFormatAspect { format, aspect } => r.line("Copying from textures with format ${format_debug(format)} and aspect ${bnaga.rust_debug("$aspect")} is forbidden"),
+        .CopyToForbiddenTextureFormat(x) => r.line("Copying to textures with format ${format_debug(x)} is forbidden"),
+        .CopyToForbiddenTextureFormatAspect { format, aspect } => r.line("Copying to textures with format ${format_debug(format)} and aspect ${bnaga.rust_debug("$aspect")} is forbidden"),
+        .ExternalCopyToForbiddenTextureFormat(x) => r.line("Copying to textures with format ${format_debug(x)} is forbidden when copying from external texture"),
+        .TextureFormatsNotCopyCompatible { src_format, src_multi_planar, dst_format, dst_multi_planar } => r.line("Source format (${format_debug(src_format)}${in_plane(src_multi_planar)}) and destination format (${format_debug(dst_format)}${in_plane(dst_multi_planar)}) are not copy-compatible (they may only differ in srgb-ness)"),
+        .MemoryInitFailure(x) => x.report(mut r),
+        .MissingDownlevelFlags(x) => {
+            r.line("Cannot encode this copy because of a missing downelevel flag")
+            r.enter()
+            x.report(mut r)
+            r.leave()
+        }
+        .InvalidSampleCount { sample_count } => r.line("Source texture sample count must be 1, got $sample_count"),
+        .SampleCountNotEqual { src_sample_count, dst_sample_count } => r.line("Source sample count ($src_sample_count) and destination sample count ($dst_sample_count) are not equal"),
+        .InvalidMipLevel { requested, count } => r.line("Requested mip level $requested does not exist (count: $count)"),
+        .BufferNotAvailable => r.line("Buffer is expected to be unmapped, but was not"),
+    }
+}
+
+pub fn TransferError.error_type(e: TransferError) -> bgpu_types.ErrorType {
+    match e {
+        .MemoryInitFailure(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+@derive(Copy, Eq, Show) pub enum CopySide { Source, Destination }
+
+priv fn of_plane(plane: Option<u32>) -> str { if plane is .Some(p) { " of plane $p" } else { "" } }
+priv fn aspect_word(a: bgpu_types.TextureAspect) -> str { if a is .All { "" } else { " ${bnaga.rust_debug("$a")}" } }
+priv fn in_plane(of: Option<(bgpu_types.TextureFormat, u32)>) -> str {
+    let .Some(both) = of else { return "" }
+    ", in plane ${both.1} of ${format_debug(both.0)}"
+}

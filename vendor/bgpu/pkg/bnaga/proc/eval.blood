@@ -1,0 +1,647 @@
+/// The constant evaluator: https://www.w3.org/TR/WGSL/#const-expressions
+///
+/// Adding an expression whose operands are constant adds its value instead.
+namespace bnaga
+
+/// The later of two times.
+priv fn later(a: Known, b: Known) -> Known {
+    if a is .Runtime || b is .Const { a } else { b }
+}
+
+priv fn known_of(b: Builder, x: Expr) -> Known {
+    if in_function(b) { known_from(b.local.known, b.f.exprs.lists, x) } else { known_from(b.global.known, b.m.global_exprs.lists, x) }
+}
+
+/// When `x` is known, given when each expression of its arena is. `lists` holds the components.
+priv fn known_from(k: Vec<Known>, lists: Vec<ExprId>, x: Expr) -> Known {
+    match x {
+        .Literal(_) | .ZeroValue(_) | .Constant(_) => .Const
+        .Override(_) => .Override
+        .Compose { components, .. } => {
+            let all: Known = .Const
+            for i in components.start.to_u64()..(components.start + components.len).to_u64() { all = later(all, k[lists[i].ix.to_u64()]) }
+            all
+        }
+        .Splat { value, .. } => k[value.ix.to_u64()]
+        .AccessIndex { base, .. } => k[base.ix.to_u64()]
+        .Access { base, index } => later(k[base.ix.to_u64()], k[index.ix.to_u64()])
+        .Swizzle { vector, .. } => k[vector.ix.to_u64()]
+        .Unary { expr, .. } => k[expr.ix.to_u64()]
+        .Binary { left, right, .. } => later(k[left.ix.to_u64()], k[right.ix.to_u64()])
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            let all = k[arg.ix.to_u64()]
+            if arg1 is .Some(a) { all = later(all, k[a.ix.to_u64()]) }
+            if arg2 is .Some(a) { all = later(all, k[a.ix.to_u64()]) }
+            if arg3 is .Some(a) { all = later(all, k[a.ix.to_u64()]) }
+            all
+        }
+        .As { expr, .. } => k[expr.ix.to_u64()]
+        .Bitcast { expr, .. } => k[expr.ix.to_u64()]
+        .Select { condition, accept, reject } => later(k[condition.ix.to_u64()], later(k[accept.ix.to_u64()], k[reject.ix.to_u64()]))
+        .Relational { argument, .. } => k[argument.ix.to_u64()]
+        .ArrayLength(e) => k[e.ix.to_u64()]
+        _ => .Runtime
+    }
+}
+
+/// Adds `x`, or its value if that is known already.
+priv fn evaluate(mut b: Builder, x: Expr, span: Span) -> ExprId fails { EvalError } {
+    match known_of(b, x) {
+        .Const => {
+            if !(b.mode is .Runtime) { return constant(mut b, x, span)? }
+            // What this evaluator cannot do, the shader still can.
+            try { constant(mut b, x, span)? } catch {
+                e => {
+                    if !(e.fault is .NotImplemented | .BinaryOperands) { fail e }
+                    append(mut b, x, span, .Runtime)
+                }
+            }
+        }
+        .Override => {
+            if b.mode is .Const | .Global {
+                fail EvalError { fault: .Override, text: "Unexpected override-expression" }
+            }
+            append(mut b, x, span, .Override)
+        }
+        .Runtime => {
+            if !(b.mode is .Runtime) { fail eval_error("Unexpected runtime-expression") }
+            append(mut b, x, span, .Runtime)
+        }
+    }
+}
+
+/// Adds the value of `x`, whose operands are all constant.
+priv fn constant(mut b: Builder, x: Expr, span: Span) -> ExprId fails { EvalError } {
+    match x {
+        .Constant(c) if !in_function(b) => b.m.constants[c.ix.to_u64()].init
+        .Literal(_) | .ZeroValue(_) | .Constant(_) => value(mut b, x, span)?
+        .Compose { ty, components } => {
+            let items = parts(b, components)
+            for i in 0..items.len() { items[i] = operand(mut b, items[i])? }
+            let whole = compose(mut b, ty, items)
+            value(mut b, whole, span)?
+        }
+        .Splat { size, value: v } => {
+            let e = operand(mut b, v)?
+            value(mut b, .Splat { size, value: e }, span)?
+        }
+        .AccessIndex { base, index } => {
+            let e = operand(mut b, base)?
+            access(mut b, e, index, span)?
+        }
+        .Access { base, index } => {
+            let e = operand(mut b, base)?
+            let i = operand(mut b, index)?
+            let n = literal_u32(scalar_value(b, i) ?? Literal.Bool(false))
+            let .Ok(k) = n else { fail eval_error("Cannot access with index of type") }
+            access(mut b, e, k, span)?
+        }
+        .Swizzle { size, vector, pattern } => {
+            let v = operand(mut b, vector)?
+            swizzle(mut b, size, v, pattern, span)?
+        }
+        .Unary { op, expr } => {
+            let e = operand(mut b, expr)?
+            unary(mut b, op, e, span)?
+        }
+        .Binary { op, left, right } => {
+            let l = operand(mut b, left)?
+            let r = operand(mut b, right)?
+            binary(mut b, op, l, r, span)?
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            let args: Vec<ExprId> = [operand(mut b, arg)?]
+            if arg1 is .Some(a) { args.push(operand(mut b, a)?) }
+            if arg2 is .Some(a) { args.push(operand(mut b, a)?) }
+            if arg3 is .Some(a) { args.push(operand(mut b, a)?) }
+            math(mut b, fun, args, span)?
+        }
+        .As { expr, target } => {
+            let e = operand(mut b, expr)?
+            cast(mut b, e, target, span)?
+        }
+        .Bitcast { .. } => fail not_implemented("bitcast built-in function")
+        .Select { condition, accept, reject } => {
+            let r = operand(mut b, reject)?
+            let a = operand(mut b, accept)?
+            let c = operand(mut b, condition)?
+            select(mut b, r, a, c, span)?
+        }
+        .Relational { fun, argument } => {
+            let e = operand(mut b, argument)?
+            relational(mut b, fun, e, span)?
+        }
+        .ArrayLength(array) => {
+            let e = operand(mut b, array)?
+            let n = constant_length(b, e)?
+            value(mut b, .Literal(.U32(n)), span)?
+        }
+        _ => fail eval_error("Subexpression(s) are not constant")
+    }
+}
+
+/// Only GLSL gets here: `arrayLength` of WGSL takes a pointer, which is no constant.
+priv fn constant_length(b: Builder, array: ExprId) -> u32 fails { EvalError } {
+    let ty: Option<TypeId> = match expr_at(b, array) {
+        .ZeroValue(t) => .Some(t)
+        .Compose { ty: t, .. } => .Some(t)
+        _ => .None
+    }
+    if ty is .Some(t) && b.m.types.inner(t) is .Array { size, .. } {
+        match size {
+            .Constant(n) => return n
+            .Pending(_) => fail eval_error("Cannot call arrayLength on array sized by override-expression")
+            .Dynamic => fail eval_error("Constants cannot get the array length of a dynamically sized array")
+        }
+    }
+    fail eval_error("Cannot get the array length of a non array type")
+}
+
+@cold
+priv fn not_implemented(what: str) -> EvalError {
+    EvalError { fault: .NotImplemented, text: "Not implemented as constant expression: $what" }
+}
+
+@cold priv fn bad_math() -> EvalError { eval_error("Cannot apply math function to type") }
+
+/// The scalar literal `id` amounts to.
+priv fn scalar_value(b: Builder, id: ExprId) -> Option<Literal> {
+    // Choosing between the two lists with an `if` would copy one.
+    if in_function(b) { constant_literal(b.m, b.f.exprs, id) } else { constant_literal(b.m, b.m.global_exprs, id) }
+}
+
+/// An operand's value, with a named constant replaced by what it stands for.
+priv fn operand(mut b: Builder, id: ExprId) -> ExprId fails { EvalError } {
+    if expr_at(b, id) is .Constant(c) {
+        let init = b.m.constants[c.ix.to_u64()].init
+        if in_function(b) { return copy_global(mut b, init)? }
+        return init
+    }
+    if !(known(b, id) is .Const) { fail eval_error("Subexpression(s) are not constant") }
+    id
+}
+
+/// Copies a constant from module scope into the function.
+priv fn copy_global(mut b: Builder, id: ExprId) -> ExprId fails { EvalError } {
+    let span = b.m.global_exprs.span(id)
+    match b.m.global_exprs.get(id) {
+        .Compose { ty, components } => {
+            let items: Vec<ExprId> = []
+            for i in 0..components.len {
+                let part = b.m.global_exprs.item(components, i)
+                items.push(copy_global(mut b, part)?)
+            }
+            let whole = compose(mut b, ty, items)
+            value(mut b, whole, span)?
+        }
+        .Splat { size, value: v } => {
+            let e = copy_global(mut b, v)?
+            value(mut b, .Splat { size, value: e }, span)?
+        }
+        x => {
+            if !(x is .Literal(_) | .Constant(_) | .ZeroValue(_)) { fail eval_error("Subexpression(s) are not constant") }
+            value(mut b, x, span)?
+        }
+    }
+}
+
+/// Adds an evaluated expression, after checking that it is a value WGSL can have.
+priv fn value(mut b: Builder, x: Expr, span: Span) -> ExprId fails { EvalError } {
+    if x is .Literal(l) && l is .F64(_) | .F32(_) {
+        let v = literal_float(l) ?? 0.0
+        if v.is_nan() { fail eval_error("Float literal is NaN") }
+        if v.is_infinite() { fail eval_error("Float literal is infinite") }
+    }
+    if x is .Compose { ty, components } && b.m.types.inner(ty) is .Vector { size, .. } {
+        let actual: u32 = 0
+        for c in parts(b, components) { actual += vector_length(b, c)? }
+        if actual != size.count() { fail eval_error("Constructor expects ${size.count()} components, found $actual") }
+    }
+    append(mut b, x, span, .Const)
+}
+
+/// How many components `id` adds to a vector.
+priv fn vector_length(b: Builder, id: ExprId) -> u32 fails { EvalError } {
+    match b.m.types.resolve(value_type(b, id)?) {
+        .Scalar(_) => 1
+        .Vector { size, .. } => size.count()
+        _ => fail eval_error("Constructor must only contain vector or scalar arguments")
+    }
+}
+
+/// The type of an evaluated expression.
+priv fn value_type(b: Builder, id: ExprId) -> Resolution fails { EvalError } {
+    match expr_at(b, id) {
+        .Literal(l) => scalar_type(l.scalar())
+        .Constant(c) => .Stored(b.m.constants[c.ix.to_u64()].ty)
+        .ZeroValue(ty) => .Stored(ty)
+        .Compose { ty, .. } => .Stored(ty)
+        .Splat { size, value: v } => {
+            let .Value(.Scalar(s)) = value_type(b, v)? else { fail eval_error("Splat is defined only on scalar values") }
+            vector_type(size, s)
+        }
+        _ => fail eval_error("Subexpression(s) are not constant")
+    }
+}
+
+// ---------------------------------------------------------------- shapes
+
+/// The components of a `Compose`, where a vector built from vectors lists each scalar.
+priv fn flatten(b: Builder, ty: TypeId, components: Run) -> Vec<ExprId> {
+    let items = parts(b, components)
+    let .Vector { size, .. } = b.m.types.inner(ty) else { return items }
+    for _ in 0..2 {
+        let next: Vec<ExprId> = []
+        for c in items {
+            if expr_at(b, c) is .Compose { components: inner, .. } { next.append_copy(parts(b, inner)) } else { next.push(c) }
+        }
+        items = next
+    }
+    let out: Vec<ExprId> = []
+    for c in items {
+        if expr_at(b, c) is .Splat { size: n, value: v } {
+            for _ in 0..n.count() { out.push(v) }
+        } else {
+            out.push(c)
+        }
+    }
+    out.truncate(size.count().to_u64())
+    out
+}
+
+/// `id` written out as literals and `Compose`s of them.
+priv fn expand(mut b: Builder, id: ExprId, span: Span) -> ExprId fails { EvalError } {
+    let e = id
+    if expr_at(b, e) is .Compose { ty, components } {
+        let items: Vec<ExprId> = []
+        for c in parts(b, components) { items.push(expand(mut b, c, span)?) }
+        let whole = compose(mut b, ty, items)
+        e = value(mut b, whole, span)?
+    }
+    if expr_at(b, e) is .Splat { size, value: v } { e = splat(mut b, v, size, span)? }
+    if expr_at(b, e) is .ZeroValue(ty) { e = zero(mut b, ty, span)? }
+    e
+}
+
+/// Every component of a zero value of type `ty`.
+priv fn zero(mut b: Builder, ty: TypeId, span: Span) -> ExprId fails { EvalError } {
+    match b.m.types.inner(ty) {
+        .Scalar(s) => {
+            let .Some(l) = small_literal(0, s) else { fail eval_error("Type is not constructible") }
+            value(mut b, .Literal(l), span)?
+        }
+        .Vector { size, scalar } => {
+            let part = intern_type(mut b, .Scalar(scalar), span)
+            repeated_zero(mut b, ty, part, size.count(), span)?
+        }
+        .Matrix { columns, rows, scalar } => {
+            let part = intern_type(mut b, .Vector { size: rows, scalar }, span)
+            repeated_zero(mut b, ty, part, columns.count(), span)?
+        }
+        .Array { base, size: .Constant(n), .. } => repeated_zero(mut b, ty, base, n, span)?
+        .Struct { members, .. } => {
+            let items: Vec<ExprId> = []
+            for i in 0..members.len {
+                let member = b.m.types.member(members, i).ty
+                items.push(zero(mut b, member, span)?)
+            }
+            let whole = compose(mut b, ty, items)
+            value(mut b, whole, span)?
+        }
+        _ => fail eval_error("Type is not constructible")
+    }
+}
+
+priv fn repeated_zero(mut b: Builder, ty: TypeId, part: TypeId, n: u32, span: Span) -> ExprId fails { EvalError } {
+    let e = zero(mut b, part, span)?
+    let whole = compose(mut b, ty, Vec.filled(n.to_u64(), e))
+    value(mut b, whole, span)?
+}
+
+priv fn splat(mut b: Builder, v: ExprId, size: VectorSize, span: Span) -> ExprId fails { EvalError } {
+    match expr_at(b, v) {
+        .Literal(l) => {
+            let ty = intern_type(mut b, .Vector { size, scalar: l.scalar() }, span)
+            let whole = compose(mut b, ty, Vec.filled(size.count().to_u64(), v))
+            value(mut b, whole, span)?
+        }
+        .ZeroValue(ty) => {
+            let .Scalar(scalar) = b.m.types.inner(ty) else { fail eval_error("Splat is defined only on scalar values") }
+            let wide = intern_type(mut b, .Vector { size, scalar }, span)
+            value(mut b, .ZeroValue(wide), span)?
+        }
+        _ => fail eval_error("Splat is defined only on scalar values")
+    }
+}
+
+priv fn access(mut b: Builder, base: ExprId, index: u32, span: Span) -> ExprId fails { EvalError } {
+    match expr_at(b, base) {
+        .ZeroValue(ty) => {
+            let inner = b.m.types.inner(ty)
+            let .Some(n) = component_count(inner) else { fail eval_error("Cannot access the type") }
+            if index >= n { fail eval_error("Cannot access the type") }
+            let .Some(r) = component_type(b.m.types, inner, index) else { fail eval_error("Cannot access at the index") }
+            let part = match r {
+                .Stored(id) => id
+                .Value(i) => intern_type(mut b, i, span)
+            }
+            value(mut b, .ZeroValue(part), span)?
+        }
+        .Splat { size, value: v } => if index < size.count() { v } else { fail eval_error("Cannot access the type") }
+        .Compose { ty, components } => {
+            if component_count(b.m.types.inner(ty)).is_none() { fail eval_error("Cannot access the type") }
+            let items = flatten(b, ty, components)
+            if index >= items.len() { fail eval_error("Cannot access at the index") }
+            items[index.to_u64()]
+        }
+        _ => fail eval_error("Cannot access the type")
+    }
+}
+
+priv fn swizzle(mut b: Builder, size: VectorSize, v: ExprId, p: Pattern, span: Span) -> ExprId fails { EvalError } {
+    if expr_at(b, v) is .Splat { value: s, .. } { return value(mut b, .Splat { size, value: s }, span)? }
+    let source: Option<TypeId> = match expr_at(b, v) {
+        .ZeroValue(ty) => .Some(ty)
+        .Compose { ty, .. } => .Some(ty)
+        _ => .None
+    }
+    let .Some(from) = source else { fail eval_error("Can only swizzle vector constants") }
+    let .Vector { scalar, .. } = b.m.types.inner(from) else { fail eval_error("Can only swizzle vector constants") }
+    let ty = intern_type(mut b, .Vector { size, scalar }, span)
+    let .Compose { components, .. } = expr_at(b, v) else { return value(mut b, .ZeroValue(ty), span)? }
+    let items = flatten(b, from, components)
+    let picks: [Component; 4] = [p.x, p.y, p.z, p.w]
+    let out: Vec<ExprId> = []
+    for i in 0..size.count() {
+        let k = picks[i.to_u64()].index()
+        if k >= items.len() { fail eval_error("swizzle component not present in source expression") }
+        out.push(items[k.to_u64()])
+    }
+    let whole = compose(mut b, ty, out)
+    value(mut b, whole, span)?
+}
+
+// ---------------------------------------------------------------- conversions
+
+priv fn cast(mut b: Builder, id: ExprId, target: Scalar, span: Span) -> ExprId fails { EvalError } {
+    let e = id
+    if expr_at(b, e) is .ZeroValue(ty) { e = zero(mut b, ty, span)? }
+    let x: Expr = match expr_at(b, e) {
+        .Literal(l) => .Literal(convert_literal(l, target)?)
+        .Compose { ty, components } => {
+            let inner: TypeInner = match b.m.types.inner(ty) {
+                .Vector { size, .. } => .Vector { size, scalar: target }
+                .Matrix { columns, rows, .. } => .Matrix { columns, rows, scalar: target }
+                _ => fail eval_error("Cannot cast scalar components of expression to type `${scalar_name(target)}`")
+            }
+            let items: Vec<ExprId> = []
+            for c in parts(b, components) { items.push(cast(mut b, c, target, span)?) }
+            let to = intern_type(mut b, inner, span)
+            compose(mut b, to, items)
+        }
+        .Splat { size, value: v } => {
+            let at = expr_span(b, v)
+            .Splat { size, value: cast(mut b, v, target, at)? }
+        }
+        _ => fail eval_error("Cannot cast scalar components of expression to type `${scalar_name(target)}`")
+    }
+    value(mut b, x, span)?
+}
+
+/// [[cast]], reaching into arrays.
+priv fn cast_array(mut b: Builder, id: ExprId, target: Scalar, span: Span) -> ExprId fails { EvalError } {
+    let e = operand(mut b, id)?
+    let .Compose { ty, components } = expr_at(b, e) else { return cast(mut b, e, target, span)? }
+    let .Array { size, .. } = b.m.types.inner(ty) else { return cast(mut b, e, target, span)? }
+    let items: Vec<ExprId> = []
+    for c in parts(b, components) { items.push(cast_array(mut b, c, target, span)?) }
+    let base = match value_type(b, items[0])? {
+        .Stored(t) => t
+        .Value(inner) => intern_type(mut b, inner, span)
+    }
+    try { update_layouts(mut b.layouts, b.m)? } catch {
+        TooLarge { ty: big } => fail EvalError { fault: .TooLarge(big), text: "Type is too large" }
+    }
+    let stride = b.layouts[base.ix.to_u64()].stride()
+    let to = intern_type(mut b, .Array { base, size, stride }, span)
+    let whole = compose(mut b, to, items)
+    value(mut b, whole, span)?
+}
+
+// ---------------------------------------------------------------- operators
+
+priv fn unary(mut b: Builder, op: UnaryOp, id: ExprId, span: Span) -> ExprId fails { EvalError } {
+    let e = expand(mut b, id, span)?
+    let x: Expr = match expr_at(b, e) {
+        .Literal(l) => .Literal(unary_literal(op, l)?)
+        .Compose { ty, components } if b.m.types.inner(ty) is .Vector { .. } => {
+            let items: Vec<ExprId> = []
+            for c in parts(b, components) { items.push(unary(mut b, op, c, span)?) }
+            compose(mut b, ty, items)
+        }
+        _ => fail eval_error("Cannot apply the unary op to the argument")
+    }
+    value(mut b, x, span)?
+}
+
+/// Whether `op` may pair every component of an `inner` with one scalar.
+priv fn spreads(inner: TypeInner, op: BinaryOp) -> bool {
+    match inner {
+        .Vector { scalar, .. } => !(scalar.kind is .Bool) && op is .Add | .Subtract | .Multiply | .Divide | .Modulo
+        .Matrix { .. } => op is .Multiply
+        _ => false
+    }
+}
+
+priv fn binary(mut b: Builder, op: BinaryOp, a: ExprId, c: ExprId, span: Span) -> ExprId fails { EvalError } {
+    let left = expand(mut b, a, span)?
+    let right = expand(mut b, c, span)?
+    let x = expr_at(b, left)
+    let y = expr_at(b, right)
+    if x is .Literal(l) && y is .Literal(r) { return value(mut b, .Literal(binary_literal(op, l, r)?), span)? }
+    if x is .Compose { ty, components } && y is .Literal(_) {
+        if !spreads(b.m.types.inner(ty), op) { fail bad_operands() }
+        let items: Vec<ExprId> = []
+        for p in parts(b, components) { items.push(binary(mut b, op, p, right, span)?) }
+        let whole = compose(mut b, ty, items)
+        return value(mut b, whole, span)?
+    }
+    if x is .Literal(_) && y is .Compose { ty, components } {
+        if !spreads(b.m.types.inner(ty), op) { fail bad_operands() }
+        let items: Vec<ExprId> = []
+        for p in parts(b, components) { items.push(binary(mut b, op, left, p, span)?) }
+        let whole = compose(mut b, ty, items)
+        return value(mut b, whole, span)?
+    }
+    if x is .Compose { ty: lt, components: lc } && y is .Compose { ty: rt, components: rc } {
+        let ls = flatten(b, lt, lc)
+        let rs = flatten(b, rt, rc)
+        let whole = binary_compose(mut b, op, lt, ls, rt, rs, span)?
+        return value(mut b, whole, span)?
+    }
+    fail bad_operands()
+}
+
+priv fn pairwise(mut b: Builder, op: BinaryOp, ls: Vec<ExprId>, rs: Vec<ExprId>, span: Span) -> Vec<ExprId> fails { EvalError } {
+    let out: Vec<ExprId> = []
+    for i in 0..std.num.min(ls.len(), rs.len()) { out.push(binary(mut b, op, ls[i], rs[i], span)?) }
+    out
+}
+
+/// Two vectors or matrices, given by type and components.
+priv fn binary_compose(mut b: Builder, op: BinaryOp, lt: TypeId, ls: Vec<ExprId>, rt: TypeId, rs: Vec<ExprId>, span: Span) -> Expr fails { EvalError } {
+    let l = b.m.types.inner(lt)
+    let r = b.m.types.inner(rt)
+    if l is .Vector { size, .. } && r is .Vector { size: other, .. } && size == other {
+        let ty = match op {
+            .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => intern_type(mut b, .Vector { size, scalar: BOOL }, span)
+            .LogicalAnd | .LogicalOr => fail bad_operands()
+            _ => lt
+        }
+        let items = pairwise(mut b, op, ls, rs, span)?
+        return compose(mut b, ty, items)
+    }
+    if l is .Vector { size, .. } && r is .Matrix { columns, rows, scalar } && op is .Multiply && size == rows {
+        let ty = intern_type(mut b, .Vector { size: columns, scalar }, span)
+        let items: Vec<ExprId> = []
+        for c in rs {
+            let column = matrix_scalars(b, [c])
+            items.push(dot_product(mut b, ls, column, span)?)
+        }
+        return compose(mut b, ty, items)
+    }
+    if l is .Matrix { columns, rows, scalar } && r is .Vector { size, .. } && op is .Multiply && size == columns {
+        let ty = intern_type(mut b, .Vector { size: rows, scalar }, span)
+        let all = matrix_scalars(b, ls)
+        let items: Vec<ExprId> = []
+        for i in 0..rows.count() {
+            let row = row_of(all, i, rows.count())
+            items.push(dot_product(mut b, row, rs, span)?)
+        }
+        return compose(mut b, ty, items)
+    }
+    if l is .Matrix { columns: lc, rows: lr, scalar } && r is .Matrix { columns: rc, rows: rr, .. } {
+        if op is .Add | .Subtract && lc == rc && lr == rr {
+            let items = pairwise(mut b, op, ls, rs, span)?
+            return compose(mut b, lt, items)
+        }
+        if op is .Multiply && lc == rr {
+            let ty = intern_type(mut b, .Matrix { columns: rc, rows: lr, scalar }, span)
+            let column_ty = intern_type(mut b, .Vector { size: lr, scalar }, span)
+            let all = matrix_scalars(b, ls)
+            let columns: Vec<ExprId> = []
+            for c in rs {
+                let column = matrix_scalars(b, [c])
+                let items: Vec<ExprId> = []
+                for i in 0..lr.count() {
+                    let row = row_of(all, i, lr.count())
+                    items.push(dot_product(mut b, row, column, span)?)
+                }
+                let whole = compose(mut b, column_ty, items)
+                columns.push(value(mut b, whole, span)?)
+            }
+            return compose(mut b, ty, columns)
+        }
+    }
+    fail bad_operands()
+}
+
+/// The scalars of a matrix's columns, end to end.
+priv fn matrix_scalars(b: Builder, columns: Vec<ExprId>) -> Vec<ExprId> {
+    let out: Vec<ExprId> = []
+    for c in columns {
+        if expr_at(b, c) is .Compose { components, .. } { out.append_copy(parts(b, components)) }
+    }
+    out
+}
+
+/// Every `rows`th scalar from `i`.
+priv fn row_of(all: Vec<ExprId>, i: u32, rows: u32) -> Vec<ExprId> {
+    let out: Vec<ExprId> = []
+    let k = i
+    while k < all.len() {
+        out.push(all[k.to_u64()])
+        k += rows
+    }
+    out
+}
+
+priv fn dot_product(mut b: Builder, ls: Vec<ExprId>, rs: Vec<ExprId>, span: Span) -> ExprId fails { EvalError } {
+    let sum = binary(mut b, .Multiply, ls[0], rs[0], span)?
+    for i in 1..std.num.min(ls.len(), rs.len()) {
+        let next = binary(mut b, .Multiply, ls[i], rs[i], span)?
+        sum = binary(mut b, .Add, sum, next, span)?
+    }
+    sum
+}
+
+priv fn relational(mut b: Builder, fun: RelationalFunction, id: ExprId, span: Span) -> ExprId fails { EvalError } {
+    let e = expand(mut b, id, span)?
+    if !(fun is .All | .Any) { fail not_implemented("${bare_name("$fun")} built-in function") }
+    let x = expr_at(b, e)
+    if x is .Literal(.Bool(_)) { return e }
+    if x is .Compose { ty, components } && b.m.types.inner(ty) is .Vector { .. } {
+        let all = true
+        let any = false
+        for c in flatten(b, ty, components) {
+            let .Literal(.Bool(v)) = expr_at(b, c) else { fail eval_error("Cannot apply relational function to type") }
+            all = all && v
+            any = any || v
+        }
+        return value(mut b, .Literal(.Bool(if fun is .All { all } else { any })), span)?
+    }
+    fail eval_error("Cannot apply relational function to type")
+}
+
+priv fn select(mut b: Builder, r: ExprId, a: ExprId, c: ExprId, span: Span) -> ExprId fails { EvalError } {
+    let reject = expand(mut b, r, span)?
+    let accept = expand(mut b, a, span)?
+    let condition = expand(mut b, c, span)?
+    if expr_at(b, reject) is .Literal(l) && expr_at(b, accept) is .Literal(_) {
+        let .Literal(.Bool(pick)) = expr_at(b, condition) else {
+            fail eval_error("Expected boolean expression for condition argument of `select`, got something else")
+        }
+        return select_one(mut b, l, reject, accept, pick, span)?
+    }
+    let .Compose { ty, components: rc } = expr_at(b, reject) else { fail mixed_select() }
+    let .Compose { ty: at, components: ac } = expr_at(b, accept) else { fail mixed_select() }
+    let .Vector { size, .. } = b.m.types.inner(ty) else { fail mixed_select() }
+    let .Vector { size: other, .. } = b.m.types.inner(at) else { fail mixed_select() }
+    if size != other {
+        fail eval_error("Expected vectors of the same size for reject and accept args., got $size and $other")
+    }
+    let picks: Vec<bool> = match expr_at(b, condition) {
+        .Literal(.Bool(p)) => Vec.filled(size.count().to_u64(), p)
+        .Compose { ty: ct, components: cc } => {
+            let .Vector { size: n, scalar } = b.m.types.inner(ct) else { fail eval_error("Expected boolean vector for condition arg., got something else") }
+            if !(scalar.kind is .Bool) { fail eval_error("Expected boolean vector for condition arg., got something else") }
+            if n != size {
+                fail eval_error("Expected same number of vector components between condition, accept, and reject args., got something else")
+            }
+            let out: Vec<bool> = []
+            for p in parts(b, cc) { out.push(expr_at(b, p) == Expr.Literal(.Bool(true))) }
+            out
+        }
+        _ => fail eval_error("Expected boolean vector for condition arg., got something else")
+    }
+    let rs = parts(b, rc)
+    let xs = parts(b, ac)
+    let items: Vec<ExprId> = []
+    for i in 0..picks.len() {
+        let .Literal(l) = expr_at(b, rs[i]) else { fail mixed_select() }
+        items.push(select_one(mut b, l, rs[i], xs[i], picks[i], span)?)
+    }
+    let whole = compose(mut b, ty, items)
+    value(mut b, whole, span)?
+}
+
+@cold
+priv fn mixed_select() -> EvalError {
+    eval_error("Expected reject and accept args. to be scalars of vectors of the same type, got something else")
+}
+
+/// One component; both sides end up with `reject`'s type.
+priv fn select_one(mut b: Builder, l: Literal, reject: ExprId, accept: ExprId, pick: bool, span: Span) -> ExprId fails { EvalError } {
+    let converted = cast(mut b, accept, l.scalar(), span)?
+    if pick { converted } else { reject }
+}

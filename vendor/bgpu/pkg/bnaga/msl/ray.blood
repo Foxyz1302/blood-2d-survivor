@@ -1,0 +1,171 @@
+/// Ray queries.
+///
+/// Metal's behavior is undefined when a query is used out of order, so each has a variable beside it
+/// with what has been done, `QUERY_*` bits, and another with the length of its ray.
+namespace bnaga.msl
+
+priv const QUERY_TYPE: str = "metal::raytracing::intersection_query<metal::raytracing::instancing, metal::raytracing::triangle_data>"
+
+/// The condition for `value` to have all of `flags`. Writes `value` twice at most, as is.
+priv fn has_flags(value: str, flags: u32) -> str { "(($value & $flags) == $flags)" }
+
+/// The name of the variable that `query` is.
+priv fn query_name(w: Writer, c: Ctx, query: bnaga.ExprId) -> str fails { Error } {
+    let .LocalVariable(l) = c.f.exprs.get(query) else { fail unreachable("a ray query is a variable") }
+    w.names.of(c.owner).locals[l.ix.to_u64()].clone()
+}
+
+/// `open` and the first arguments of a helper that asks about `query`.
+priv fn put_query_call(mut w: Writer, c: Ctx, open: str, query: bnaga.ExprId) fails { Error } {
+    if older(c, 2, 4) { fail .UnsupportedRayTracing }
+    let name = query_name(w, c, query)?
+    w.out.push(open)
+    put_expr(mut w, c, query, true)?
+    if c.o.ray_query_initialization_tracking { w.out.push(", naga_query_init_tracker_for_$name") }
+}
+
+priv fn put_ray_query(mut w: Writer, c: Ctx, query: bnaga.ExprId, fun: bnaga.RayQueryFunction, level: u32) fails { Error } {
+    if older(c, 2, 4) { fail .UnsupportedRayTracing }
+    let q = query_name(w, c, query)?
+    let tracker = "naga_query_init_tracker_for_$q"
+    let tracking = c.o.ray_query_initialization_tracking
+    let tab = std.text.repeat("    ", level.to_u64())
+    let going = "${tab}if (${has_flags(tracker, bnaga.back.QUERY_PROCEEDED)} && !${has_flags(tracker, bnaga.back.QUERY_FINISHED)}"
+    match fun {
+        .Initialize { acceleration_structure, descriptor } => put_initialize(mut w, c, q, acceleration_structure, descriptor, tab)?
+        .Proceed { result } => {
+            w.out.push(tab)
+            put_result(mut w, c, result)?
+            w.out.push("false;\n")
+            if tracking {
+                w.out.push("${tab}if (${has_flags(tracker, bnaga.back.QUERY_INITIALIZED)} && !${has_flags(tracker, bnaga.back.QUERY_FINISHED)}) {\n    ")
+            }
+            w.out.push(tab)
+            put_held(mut w, result, w.held[result.ix.to_u64()])
+            w.out.push(" = $q.next();\n")
+            if tracking {
+                let both = bnaga.back.QUERY_PROCEEDED | bnaga.back.QUERY_FINISHED
+                w.out.push("$tab    $tracker = $tracker | (")
+                put_held(mut w, result, w.held[result.ix.to_u64()])
+                w.out.push(" ? ${bnaga.back.QUERY_PROCEEDED}: $both);\n$tab}\n")
+            }
+        }
+        .GenerateIntersection { hit_t } => {
+            w.out.push(if tracking { "$going)" } else { tab })
+            put_around(mut w, c, "{\n$tab    float t = ", hit_t, ";\n")?
+            if tracking {
+                w.out.push("$tab    float current_max_t = naga_query_tmax_tracker_for_$q;\n")
+                w.out.push("$tab    if ($q.get_committed_intersection_type() != metal::raytracing::intersection_type::none) {\n")
+                w.out.push("$tab        current_max_t = $q.get_committed_distance();\n$tab    }\n")
+                w.out.push("$tab    if ($q.get_candidate_intersection_type() == metal::raytracing::intersection_type::bounding_box")
+                w.out.push(" && ($q.get_ray_min_distance() <= t) && (t <= current_max_t)) {\n    ")
+            }
+            w.out.push("$tab    $q.commit_bounding_box_intersection(t);\n")
+            if tracking { w.out.push("$tab    }\n") }
+            w.out.push("$tab}\n")
+        }
+        .ConfirmIntersection => {
+            if tracking {
+                w.out.push("$going) {\n$tab    if ($q.get_candidate_intersection_type() == metal::raytracing::intersection_type::triangle) {\n")
+            }
+            w.out.push("$tab$q.commit_triangle_intersection();\n")
+            if tracking { w.out.push("$tab    }\n$tab}\n") }
+        }
+        .Terminate => {
+            if tracking { w.out.push("$going) {\n    ") }
+            w.out.push("$tab$q.abort();\n")
+            if tracking { w.out.push("$tab}\n") }
+        }
+        .Begin => if tracking { w.out.push("$tab$tracker = 0u;\n") }
+    }
+}
+
+/// Gives query `q` its ray, unless Metal's behavior would be undefined.
+priv fn put_initialize(mut w: Writer, c: Ctx, q: str, structure: bnaga.ExprId, descriptor: bnaga.ExprId, tab: str) fails { Error } {
+    let .Some(ty) = c.m.special.ray_desc else { fail unreachable("a ray query without the type of rays") }
+    let tracking = c.o.ray_query_initialization_tracking
+    let rt = "metal::raytracing"
+    // A block, so that these names cannot clash with the shader's.
+    w.out.push("$tab{\n$tab    ")
+    put_type(mut w.out, w.names, c.m, ty)?
+    w.out.push(" desc = ")
+    put_expr(mut w, c, descriptor, false)?
+    w.out.push(";\n$tab    $rt::intersection_params params;\n")
+    // naga leaves a space at the end of the first line.
+    w.out.push("$tab    $rt::opacity_cull_mode cull_mode = \n")
+    w.out.push("$tab        (desc.flags & ${bnaga.back.RAY_CULL_OPAQUE}) != 0 ? $rt::opacity_cull_mode::opaque : (\n")
+    w.out.push("$tab            (desc.flags & ${bnaga.back.RAY_CULL_NO_OPAQUE}) != 0 ? $rt::opacity_cull_mode::non_opaque : $rt::opacity_cull_mode::none\n")
+    w.out.push("$tab        );\n$tab    params.set_opacity_cull_mode(cull_mode);\n")
+    let deep = if tracking { "$tab        " } else { "$tab    " }
+    if tracking {
+        // An opacity is only forced when none is culled.
+        w.out.push("$tab    bool force_opacity = cull_mode == $rt::opacity_cull_mode::none;\n$tab    if (force_opacity) {\n")
+    }
+    w.out.push("${deep}params.force_opacity(\n")
+    w.out.push("$deep    (desc.flags & ${bnaga.back.RAY_OPAQUE}) != 0 ? $rt::forced_opacity::opaque : (\n")
+    w.out.push("$deep        (desc.flags & ${bnaga.back.RAY_NO_OPAQUE}) != 0 ? $rt::forced_opacity::non_opaque : $rt::forced_opacity::none\n")
+    w.out.push("$deep    )\n$deep);\n")
+    if tracking { w.out.push("$tab    }\n") }
+    w.out.push("$tab    params.accept_any_intersection((desc.flags & ${bnaga.back.RAY_TERMINATE_ON_FIRST_HIT}) != 0);\n")
+    w.out.push("$tab    $rt::ray ray = $rt::ray(desc.origin, desc.dir, desc.tmin, desc.tmax);\n")
+    if tracking {
+        // Neither infinite nor NaN, except for `tmax`, which may be infinite.
+        w.out.push("$tab    bool invalid_nan_infs = ")
+        for field in ["origin.x", "origin.y", "origin.z", "dir.x", "dir.y", "dir.z", "tmin"] {
+            w.out.push(has_flags("as_type<uint>(desc.$field)", 0x7F80_0000))
+            w.out.push(" || ")
+        }
+        w.out.push("(${has_flags("as_type<uint>(desc.tmax)", 0x7F80_0000)} && ((as_type<uint>(desc.tmax) & 0x7fffff) != 0));\n")
+        w.out.push("$tab    bool invalid_t = (desc.tmin > desc.tmax) || (desc.tmin < 0.0);\n")
+        w.out.push("$tab    bool invalid_dir = metal::all(metal::abs(desc.dir) == 0.0);\n")
+        w.out.push("$tab    if (!(invalid_dir || invalid_t || invalid_nan_infs)) {\n")
+    }
+    w.out.push("$deep$q.reset(ray,")
+    put_around(mut w, c, "", structure, ", desc.cull_mask, params);\n")?
+    if tracking { w.out.push("${deep}naga_query_init_tracker_for_$q = ${bnaga.back.QUERY_INITIALIZED};\n") }
+    if tracking || w.reads_t_max { w.out.push("${deep}naga_query_tmax_tracker_for_$q = desc.tmax;\n") }
+    w.out.push(if tracking { "$tab    }\n$tab}\n" } else { "$tab}\n" })
+}
+
+/// The helper that answers how far a new hit may be.
+priv fn put_t_max_helper(mut w: Writer, c: Ctx) {
+    if !new_helper(mut w, .RayQueryTMax) { return }
+    let tracking = c.o.ray_query_initialization_tracking
+    w.out.push("float ray_query_get_current_t_max($QUERY_TYPE intersector${if tracking { ", uint intersector_tracker" } else { "" }}, float t_max) {\n")
+    if tracking { w.out.push("    if (!${has_flags("intersector_tracker", bnaga.back.QUERY_INITIALIZED)}) {\n        return 0.0;\n    }\n") }
+    w.out.push("    if (intersector.get_committed_intersection_type() != metal::raytracing::intersection_type::none) {\n")
+    w.out.push("        return intersector.get_committed_distance();\n    }\n    return t_max;\n}\n\n")
+}
+
+/// The helper that gathers what is known about a hit. What does not apply to it stays zero.
+priv fn put_intersection_helper(mut w: Writer, c: Ctx, committed: bool) fails { Error } {
+    if !new_helper(mut w, .RayQueryIntersection { committed }) { return }
+    let .Some(ty) = c.m.special.ray_intersection else { fail unreachable("a ray query without the type of hits") }
+    let name = ""
+    put_type(mut name, w.names, c.m, ty)?
+    let which = if committed { "committed" } else { "candidate" }
+    let tracking = c.o.ray_query_initialization_tracking
+    let tab = if tracking { "        " } else { "    " }
+    w.out.push("$name ray_query_get_intersection_$committed($QUERY_TYPE intersector\n${if tracking { ", uint intersector_tracker\n" } else { "" }}) {\n")
+    w.out.push("    $name intersection = $name {};\n")
+    if tracking {
+        let done = has_flags("intersector_tracker", bnaga.back.QUERY_FINISHED)
+        let ready = if committed { done } else { "${has_flags("intersector_tracker", bnaga.back.QUERY_PROCEEDED)} && !$done" }
+        w.out.push("    if ($ready) {\n")
+    }
+    w.out.push("${tab}metal::raytracing::intersection_type ty = intersector.get_${which}_intersection_type();\n")
+    w.out.push("${tab}if (ty == metal::raytracing::intersection_type::triangle) {\n$tab    intersection.kind = ${bnaga.back.HIT_TRIANGLE};\n")
+    if !committed { w.out.push("$tab    intersection.t = intersector.get_candidate_triangle_distance();\n") }
+    w.out.push("$tab    intersection.barycentrics = intersector.get_${which}_triangle_barycentric_coord();\n")
+    w.out.push("$tab    intersection.front_face = intersector.is_${which}_triangle_front_facing();\n")
+    w.out.push("$tab} else if (ty == metal::raytracing::intersection_type::bounding_box) {\n")
+    w.out.push("$tab    intersection.kind = ${if committed { bnaga.back.HIT_GENERATED } else { bnaga.back.HIT_AABB }};\n$tab}\n")
+    w.out.push("${tab}if (ty != metal::raytracing::intersection_type::none) {\n")
+    if committed { w.out.push("$tab    intersection.t = intersector.get_committed_distance();\n") }
+    let parts: [(str, str); 6] = [
+        ("instance_custom_data", "user_instance_id"), ("instance_index", "instance_id"), ("geometry_index", "geometry_id"),
+        ("primitive_index", "primitive_id"), ("object_to_world", "object_to_world_transform"), ("world_to_object", "world_to_object_transform"),
+    ]
+    for p in parts { w.out.push("$tab    intersection.${p.0} = intersector.get_${which}_${p.1}();\n") }
+    w.out.push("$tab}\n${if tracking { "    }\n" } else { "" }}    return intersection;\n}\n")
+}

@@ -1,0 +1,409 @@
+/// A function's statements, and the function itself.
+namespace bnaga.txt
+
+fn Printer.span(mut p: Printer, s: bnaga.Span) {
+    p.record("Span")
+    p.field("start")
+    p.number(s.start.to_u64())
+    p.field("end")
+    p.number(s.end.to_u64())
+    p.end()
+}
+
+fn Printer.block(mut p: Printer, f: bnaga.Function, run: bnaga.Run) {
+    let first = run.start.to_u64()
+    let past = first + run.len.to_u64()
+    p.record("Block")
+    p.field("body")
+    p.list()
+    for k in first..past {
+        p.item()
+        p.statement(f, f.body.stmts[f.body.lists[k].to_u64()])
+    }
+    p.end()
+    p.field("span_info")
+    p.list()
+    for k in first..past {
+        p.item()
+        p.span(f.body.spans[f.body.lists[k].to_u64()])
+    }
+    p.end()
+    p.end()
+}
+
+fn Printer.atomic_function(mut p: Printer, fun: bnaga.AtomicFunction) {
+    if fun is .Exchange { compare } {
+        p.record("Exchange")
+        p.field("compare")
+        p.optional_expr(compare)
+        p.end()
+    } else {
+        p.variant("$fun")
+    }
+}
+
+/// The arguments of a `Call` or a `DebugPrintf`, which are in the body's lists.
+fn Printer.arguments(mut p: Printer, f: bnaga.Function, run: bnaga.Run) {
+    p.list()
+    for k in 0..run.len {
+        p.item()
+        p.handle(f.body.lists[(run.start + k).to_u64()])
+    }
+    p.end()
+}
+
+fn Printer.statement(mut p: Printer, f: bnaga.Function, s: bnaga.Stmt) {
+    match s {
+        .Emit { start, end } => p.value("Emit", "[$start..$end]")
+        .Block(b) => {
+            p.tuple("Block")
+            p.item()
+            p.block(f, b)
+            p.end()
+        }
+        .If { condition, accept, reject } => {
+            p.record("If")
+            p.expr_field("condition", condition)
+            p.field("accept")
+            p.block(f, accept)
+            p.field("reject")
+            p.block(f, reject)
+            p.end()
+        }
+        .Switch { selector, cases } => {
+            p.record("Switch")
+            p.expr_field("selector", selector)
+            p.field("cases")
+            p.list()
+            for k in cases.start.to_u64()..cases.start.to_u64() + cases.len.to_u64() {
+                p.item()
+                p.switch_case(f, f.body.cases[k])
+            }
+            p.end()
+            p.end()
+        }
+        .Loop { body, continuing, break_if } => {
+            p.record("Loop")
+            p.field("body")
+            p.block(f, body)
+            p.field("continuing")
+            p.block(f, continuing)
+            p.field("break_if")
+            p.optional_expr(break_if)
+            p.end()
+        }
+        .Break => p.atom("Break")
+        .Continue => p.atom("Continue")
+        .Return { value } => {
+            p.record("Return")
+            p.field("value")
+            p.optional_expr(value)
+            p.end()
+        }
+        .Kill => p.atom("Kill")
+        .ControlBarrier(flags) => p.barrier("ControlBarrier", flags)
+        .MemoryBarrier(flags) => p.barrier("MemoryBarrier", flags)
+        .Store { pointer, value } => {
+            p.record("Store")
+            p.expr_field("pointer", pointer)
+            p.expr_field("value", value)
+            p.end()
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            p.record("ImageStore")
+            p.expr_field("image", image)
+            p.expr_field("coordinate", coordinate)
+            p.field("array_index")
+            p.optional_expr(array_index)
+            p.expr_field("value", value)
+            p.end()
+        }
+        .Atomic { pointer, fun, value, result } => {
+            p.record("Atomic")
+            p.expr_field("pointer", pointer)
+            p.field("fun")
+            p.atomic_function(fun)
+            p.expr_field("value", value)
+            p.field("result")
+            p.optional_expr(result)
+            p.end()
+        }
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            p.record("ImageAtomic")
+            p.expr_field("image", image)
+            p.expr_field("coordinate", coordinate)
+            p.field("array_index")
+            p.optional_expr(array_index)
+            p.field("fun")
+            p.atomic_function(fun)
+            p.expr_field("value", value)
+            p.end()
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            p.record("WorkGroupUniformLoad")
+            p.expr_field("pointer", pointer)
+            p.expr_field("result", result)
+            p.end()
+        }
+        .Call { function, arguments, result } => {
+            p.record("Call")
+            p.field("function")
+            p.handle(function.ix)
+            p.field("arguments")
+            p.arguments(f, arguments)
+            p.field("result")
+            p.optional_expr(result)
+            p.end()
+        }
+        .RayQuery { query, fun } => {
+            p.record("RayQuery")
+            p.expr_field("query", query)
+            p.field("fun")
+            p.ray_query_function(fun)
+            p.end()
+        }
+        .RayPipeline(fun) => {
+            p.tuple("RayPipelineFunction")
+            p.item()
+            p.ray_pipeline_function(fun)
+            p.end()
+        }
+        .HitObject { hit_object, fun } => {
+            p.record("HitObject")
+            p.expr_field("hit_object", hit_object)
+            p.field("fun")
+            p.hit_object_function(fun)
+            p.end()
+        }
+        .SubgroupBallot { result, predicate } => {
+            p.record("SubgroupBallot")
+            p.expr_field("result", result)
+            p.expr_field("predicate", predicate)
+            p.end()
+        }
+        .SubgroupGather { mode, argument, result } => {
+            p.record("SubgroupGather")
+            p.field("mode")
+            p.gather_mode(mode)
+            p.expr_field("argument", argument)
+            p.expr_field("result", result)
+            p.end()
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            p.record("SubgroupCollectiveOperation")
+            p.field("op")
+            p.variant("$op")
+            p.field("collective_op")
+            p.variant("$collective_op")
+            p.expr_field("argument", argument)
+            p.expr_field("result", result)
+            p.end()
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            p.record("SubgroupBallotFindBit")
+            p.field("order")
+            p.variant("$order")
+            p.expr_field("argument", argument)
+            p.expr_field("result", result)
+            p.end()
+        }
+        .CooperativeStore { target, data } => {
+            p.record("CooperativeStore")
+            p.expr_field("target", target)
+            p.field("data")
+            p.cooperative_data(data)
+            p.end()
+        }
+        .DebugPrintf { format, arguments } => {
+            p.record("DebugPrintf")
+            p.field("format")
+            p.string(f.body.formats[format.to_u64()])
+            p.field("arguments")
+            p.arguments(f, arguments)
+            p.end()
+        }
+    }
+}
+
+fn Printer.barrier(mut p: Printer, name: str, bits: u32) {
+    p.tuple(name)
+    p.item()
+    p.flags("Barrier", bits.to_u64(), ["STORAGE", "WORK_GROUP", "SUB_GROUP", "TEXTURE"])
+    p.end()
+}
+
+fn Printer.switch_case(mut p: Printer, f: bnaga.Function, c: bnaga.SwitchCase) {
+    p.record("SwitchCase")
+    p.field("value")
+    match c.value {
+        .I32(v) => p.value("I32", "$v")
+        .U32(v) => p.value("U32", "$v")
+        .Default => p.atom("Default")
+    }
+    p.field("body")
+    p.block(f, c.body)
+    p.field("fall_through")
+    p.boolean(c.fall_through)
+    p.end()
+}
+
+fn Printer.gather_mode(mut p: Printer, m: bnaga.GatherMode) {
+    match m {
+        .BroadcastFirst => p.atom("BroadcastFirst")
+        .Broadcast(x) => p.expr_tuple("Broadcast", x.ix)
+        .Shuffle(x) => p.expr_tuple("Shuffle", x.ix)
+        .ShuffleDown(x) => p.expr_tuple("ShuffleDown", x.ix)
+        .ShuffleUp(x) => p.expr_tuple("ShuffleUp", x.ix)
+        .ShuffleXor(x) => p.expr_tuple("ShuffleXor", x.ix)
+        .QuadBroadcast(x) => p.expr_tuple("QuadBroadcast", x.ix)
+        .QuadSwap(d) => {
+            p.tuple("QuadSwap")
+            p.item()
+            p.variant("$d")
+            p.end()
+        }
+    }
+}
+
+fn Printer.ray_query_function(mut p: Printer, fun: bnaga.RayQueryFunction) {
+    match fun {
+        .Initialize { acceleration_structure, descriptor } => {
+            p.record("Initialize")
+            p.expr_field("acceleration_structure", acceleration_structure)
+            p.expr_field("descriptor", descriptor)
+            p.end()
+        }
+        .Proceed { result } => {
+            p.record("Proceed")
+            p.expr_field("result", result)
+            p.end()
+        }
+        .GenerateIntersection { hit_t } => {
+            p.record("GenerateIntersection")
+            p.expr_field("hit_t", hit_t)
+            p.end()
+        }
+        .ConfirmIntersection => p.atom("ConfirmIntersection")
+        .Terminate => p.atom("Terminate")
+        .Begin => p.atom("Begin")
+    }
+}
+
+fn Printer.trace_ray(mut p: Printer, structure: bnaga.ExprId, descriptor: bnaga.ExprId, payload: bnaga.ExprId) {
+    p.record("TraceRay")
+    p.expr_field("acceleration_structure", structure)
+    p.expr_field("descriptor", descriptor)
+    p.expr_field("payload", payload)
+    p.end()
+}
+
+fn Printer.ray_pipeline_function(mut p: Printer, fun: bnaga.RayPipelineFunction) {
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => p.trace_ray(acceleration_structure, descriptor, payload)
+        .ReorderThread { hint, bits } => {
+            p.record("ReorderThread")
+            p.expr_field("hint", hint)
+            p.expr_field("bits", bits)
+            p.end()
+        }
+    }
+}
+
+fn Printer.hit_object_function(mut p: Printer, fun: bnaga.HitObjectFunction) {
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => p.trace_ray(acceleration_structure, descriptor, payload)
+        .RecordMiss { descriptor } => {
+            p.record("RecordMiss")
+            p.expr_field("descriptor", descriptor)
+            p.end()
+        }
+        .RecordFromQuery { query } => {
+            p.record("RecordFromQuery")
+            p.expr_field("query", query)
+            p.end()
+        }
+        .RecordEmpty => p.atom("RecordEmpty")
+        .ExecuteShader { payload } => {
+            p.record("ExecuteShader")
+            p.expr_field("payload", payload)
+            p.end()
+        }
+        .Reorder { hint } => {
+            p.record("Reorder")
+            p.field("hint")
+            if hint is .Some(h) {
+                p.some()
+                p.record("ReorderHint")
+                p.expr_field("hint", h.hint)
+                p.expr_field("bits", h.bits)
+                p.end()
+                p.end()
+            } else {
+                p.atom("None")
+            }
+            p.end()
+        }
+    }
+}
+
+fn Printer.function(mut p: Printer, f: bnaga.Function) {
+    p.record("Function")
+    p.field("name")
+    p.optional_string(f.name)
+    p.field("arguments")
+    p.list()
+    for a in f.arguments {
+        p.item()
+        p.record("FunctionArgument")
+        p.field("name")
+        p.optional_string(a.name)
+        p.type_field("ty", a.ty)
+        p.field("binding")
+        p.binding(a.binding)
+        p.end()
+    }
+    p.end()
+    p.field("result")
+    if f.result is .Some(r) {
+        p.some()
+        p.record("FunctionResult")
+        p.type_field("ty", r.ty)
+        p.field("binding")
+        p.binding(r.binding)
+        p.end()
+        p.end()
+    } else {
+        p.atom("None")
+    }
+    p.field("local_variables")
+    p.map()
+    for i in 0..f.locals.len() {
+        p.item()
+        p.handle(i.to_u32())
+        p.to()
+        p.record("LocalVariable")
+        p.field("name")
+        p.optional_string(f.locals[i].name.clone())
+        p.type_field("ty", f.locals[i].ty)
+        p.field("init")
+        p.optional_expr(f.locals[i].init)
+        p.end()
+    }
+    p.end()
+    p.field("expressions")
+    p.expressions(f.exprs)
+    p.field("named_expressions")
+    p.map()
+    for n in f.named {
+        p.item()
+        p.handle(n.expr.ix)
+        p.to()
+        p.string(n.name)
+    }
+    p.end()
+    p.field("body")
+    p.block(f, f.body.root)
+    p.field("diagnostic_filter_leaf")
+    p.optional_handle(f.filter)
+    p.end()
+}

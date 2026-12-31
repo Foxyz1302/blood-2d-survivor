@@ -1,0 +1,104 @@
+/// wgpu-core's tests of its initialization trackers, and what the comparison with them does not reach.
+namespace bgpu_core
+
+priv fn bytes(start: u64, end: u64) -> bgpu_hal.MemoryRange { bgpu_hal.MemoryRange { start, end } }
+
+priv fn checked(t: BufferInitTracker, start: u64, end: u64) -> str {
+    if t.check(bytes(start, end)) is .Some(r) { "${r.start}..${r.end}" } else { "" }
+}
+
+priv fn drained(mut t: BufferInitTracker, start: u64, end: u64) -> str {
+    let out: Vec<bgpu_hal.MemoryRange> = []
+    t.drain(mut out, bytes(start, end))
+    let parts: Vec<str> = ["${r.start}..${r.end}" for r in out]
+    std.text.join(parts, " ")
+}
+
+test "a new buffer is not written" {
+    let t = BufferInitTracker.new(10)
+    assert checked(t, 0, 10) == "0..10" && checked(t, 0, 3) == "0..3" && checked(t, 3, 4) == "3..4" && checked(t, 4, 10) == "4..10"
+    assert drained(mut t, 0, 10) == "0..10"
+    assert checked(t, 0, 10) == "" && checked(t, 0, 3) == "" && checked(t, 3, 4) == "" && checked(t, 4, 10) == ""
+}
+
+test "a buffer written in parts" {
+    let t = BufferInitTracker.new(25)
+    let _ = drained(mut t, 0, 5)
+    let _ = drained(mut t, 10, 15)
+    let _ = drained(mut t, 20, 25)
+    assert checked(t, 0, 25) == "5..25" && checked(t, 0, 5) == "" && checked(t, 3, 8) == "5..8" && checked(t, 3, 17) == "5..17"
+    assert checked(t, 8, 22) == "8..22" && checked(t, 17, 22) == "17..20" && checked(t, 20, 25) == ""
+}
+
+test "a range is only cleared once" {
+    let t = BufferInitTracker.new(30)
+    let _ = drained(mut t, 10, 20)
+    let _ = drained(mut t, 5, 15)
+    let _ = drained(mut t, 15, 25)
+    let _ = drained(mut t, 0, 30)
+    assert drained(mut t, 0, 30) == "" && checked(t, 0, 30) == ""
+    let u = BufferInitTracker.new(17)
+    assert drained(mut u, 5, 8) == "5..8" && drained(mut u, 5, 8) == ""
+    assert drained(mut u, 1, 3) == "1..3" && drained(mut u, 1, 3) == ""
+    assert drained(mut u, 7, 13) == "8..13" && drained(mut u, 7, 13) == ""
+}
+
+test "ranges are split as they are cleared" {
+    let t = BufferInitTracker.new(1337)
+    assert drained(mut t, 21, 42) == "21..42" && drained(mut t, 900, 1000) == "900..1000"
+    assert drained(mut t, 5, 1003) == "5..21 42..900 1000..1003" && drained(mut t, 0, 1337) == "0..5 1003..1337"
+    let u = BufferInitTracker.new(2)
+    assert drained(mut u, 1, 1) == "" && checked(u, 0, 2) == "0..2"
+}
+
+priv fn unwritten(t: TextureInitTracker) -> str {
+    let copy = t.clone()
+    let out: Vec<bgpu_hal.IndexRange> = []
+    copy.drain(mut out, 0, bgpu_hal.IndexRange { start: 0, end: 1000 })
+    let parts: Vec<str> = ["${r.start}..${r.end}" for r in out]
+    std.text.join(parts, " ")
+}
+
+priv fn write_layers(mut t: TextureInitTracker, start: u32, end: u32) {
+    let out: Vec<bgpu_hal.IndexRange> = []
+    t.drain(mut out, 0, bgpu_hal.IndexRange { start, end })
+}
+
+test "layers thrown away" {
+    for layers in [10u32, 100] {
+        let t = TextureInitTracker.new(1, layers)
+        for l in [0u32, 5, 9] { t.discard(0, l) }
+        assert unwritten(t) == "0..$layers"
+        write_layers(mut t, 0, layers)
+        for l in [9u32, 5, 0] { t.discard(0, l) }
+        assert unwritten(t) == "0..1 5..6 9..10"
+        let u = TextureInitTracker.new(1, layers)
+        write_layers(mut u, 3, 7)
+        u.discard(0, 2)
+        u.discard(0, 7)
+        assert unwritten(u) == "0..3 7..$layers"
+        for l in 3u32..7 { u.discard(0, l) }
+        assert unwritten(u) == "0..$layers"
+    }
+}
+
+test "clears of buffers are joined" {
+    let clears: Vec<BufferClear> = []
+    let status = BufferInitTracker.new(64)
+    for r in [bytes(8, 14), bytes(32, 40), bytes(0, 8)] {
+        plan_buffer_init(mut clears, mut status, BufferInitAction { index: 7, range: r, kind: .NeedsInitializedMemory })
+    }
+    plan_buffer_init(mut clears, mut status, BufferInitAction { index: 7, range: bytes(40, 64), kind: .ImplicitlyInitialized })
+    let other = BufferInitTracker.new(4)
+    plan_buffer_init(mut clears, mut other, BufferInitAction { index: 2, range: bytes(0, 4), kind: .NeedsInitializedMemory })
+    join_buffer_clears(mut clears)
+    assert clears == [BufferClear { index: 2, start: 0, end: 4 }, BufferClear { index: 7, start: 0, end: 16 }, BufferClear { index: 7, start: 32, end: 40 }]
+    assert checked(status, 0, 64) == "16..32"
+}
+
+test "runs of queries" {
+    let written = IndexSet {}
+    for i in [2u32, 3, 6] { written.insert(i) }
+    assert query_runs(written, 1, 6) == [QueryRun { start: 1, end: 2, written: false }, QueryRun { start: 2, end: 4, written: true }, QueryRun { start: 4, end: 6, written: false }]
+    assert query_runs(written, 4, 4).is_empty()
+}

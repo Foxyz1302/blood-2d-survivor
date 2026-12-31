@@ -1,0 +1,139 @@
+/// Samplers and query sets.
+namespace bgpu_core
+
+struct Sampler {
+    raw: bgpu_hal.Sampler = bgpu_hal.Sampler {}
+    label: str = ""
+    comparison: bool = false
+    filtering: bool = false
+}
+
+struct QuerySet {
+    raw: bgpu_hal.QuerySet = bgpu_hal.QuerySet {}
+    label: str = ""
+    ty: bgpu_types.QueryType = .Occlusion
+    count: u32 = 0
+    /// The queries that some submission wrote. The others have no result to copy.
+    written: IndexSet = IndexSet {}
+}
+
+fn State.sampler_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .Sampler, label: s.samplers.items[i.to_u64()].label.clone() } }
+fn State.query_set_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .QuerySet, label: s.query_sets.items[i.to_u64()].label.clone() } }
+
+pub fn Device.create_sampler(d: Device, desc: bgpu_types.SamplerDescriptor) -> SamplerId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> SamplerId {
+        let i = add_sampler(mut l.state[0], l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_sampler(i, desc) }
+        SamplerId { at: l.state[0].samplers.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_sampler(mut s: State, g: Gear, desc: bgpu_types.SamplerDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    let filtering = desc.min_filter is .Linear || desc.mag_filter is .Linear || desc.mipmap_filter is .Linear
+    let made = Sampler { label: desc.label.clone(), comparison: desc.compare.is_some(), filtering }
+    let valid = true
+    try { made.raw = make_sampler(mut s, g, desc)? } catch { e => {
+        valid = false
+        s.handle_error(ErrorSource.CreateSampler(move e), desc.label, "Device::create_sampler")
+    } }
+    s.samplers.insert(move made, valid)
+}
+
+priv fn make_sampler(mut s: State, g: Gear, desc: bgpu_types.SamplerDescriptor) -> bgpu_hal.Sampler needs { bgpu_hal.Gpu, std.Log } fails { CreateSamplerError } {
+    if !s.valid { fail CreateSamplerError.Device(.Lost) }
+    let modes: [bgpu_types.AddressMode; 3] = [desc.address_mode_u, desc.address_mode_v, desc.address_mode_w]
+    if modes[0] is .ClampToBorder || modes[1] is .ClampToBorder || modes[2] is .ClampToBorder {
+        if s.lacks(bgpu_types.Features.ADDRESS_MODE_CLAMP_TO_BORDER) is .Some(m) { fail CreateSamplerError.MissingFeatures(m) }
+    }
+    if desc.border_color is .Some(.Zero) {
+        if s.lacks(bgpu_types.Features.ADDRESS_MODE_CLAMP_TO_ZERO) is .Some(m) { fail CreateSamplerError.MissingFeatures(m) }
+    }
+    if desc.lod_min_clamp < 0.0 { fail CreateSamplerError.InvalidLodMinClamp(desc.lod_min_clamp) }
+    if desc.lod_max_clamp < desc.lod_min_clamp { fail CreateSamplerError.InvalidLodMaxClamp { lod_min_clamp: desc.lod_min_clamp, lod_max_clamp: desc.lod_max_clamp } }
+    let anisotropy = desc.anisotropy_clamp
+    if anisotropy < 1 { fail CreateSamplerError.InvalidAnisotropy(anisotropy) }
+    if anisotropy != 1 {
+        if !(desc.min_filter is .Linear) { fail CreateSamplerError.InvalidFilterModeWithAnisotropy { filter_type: .MinFilter, filter_mode: desc.min_filter, anisotropic_clamp: anisotropy } }
+        if !(desc.mag_filter is .Linear) { fail CreateSamplerError.InvalidFilterModeWithAnisotropy { filter_type: .MagFilter, filter_mode: desc.mag_filter, anisotropic_clamp: anisotropy } }
+        if !(desc.mipmap_filter is .Linear) { fail CreateSamplerError.InvalidMipmapFilterModeWithAnisotropy { filter_type: .MipmapFilter, filter_mode: desc.mipmap_filter, anisotropic_clamp: anisotropy } }
+    }
+    let can = s.facts.downlevel & bgpu_types.DownlevelFlags.ANISOTROPIC_FILTERING != 0
+    let hal_desc = bgpu_hal.SamplerDescriptor {
+        label: s.label(desc.label),
+        address_modes: modes,
+        mag_filter: desc.mag_filter,
+        min_filter: desc.min_filter,
+        mipmap_filter: desc.mipmap_filter,
+        lod_min_clamp: desc.lod_min_clamp,
+        lod_max_clamp: desc.lod_max_clamp,
+        compare: desc.compare,
+        anisotropy_clamp: if can { std.num.min(anisotropy, bgpu_hal.MAX_ANISOTROPY.to_u16()) } else { 1 },
+        border_color: desc.border_color,
+    }
+    try { g.hal.create_sampler(hal_desc)? } catch { e => fail CreateSamplerError.Device(s.hal_error_unless_oom(e)) }
+}
+
+pub fn Device.drop_sampler(d: Device, id: SamplerId) needs { bgpu_hal.Gpu } { d.drop_resource(.Sampler, id.at) }
+
+fn free_sampler(mut s: State, g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if s.samplers.is_usable(i) { g.hal.destroy_sampler(s.samplers.items[i.to_u64()].raw) }
+    let _ = s.samplers.remove(i, Sampler {})
+}
+
+pub fn Device.create_query_set(d: Device, desc: bgpu_types.QuerySetDescriptor) -> QuerySetId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> QuerySetId {
+        let i = add_query_set(mut l.state[0], l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_query_set(i, desc) }
+        QuerySetId { at: l.state[0].query_sets.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_query_set(mut s: State, g: Gear, desc: bgpu_types.QuerySetDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    let made = QuerySet { label: desc.label.clone(), ty: desc.ty, count: desc.count }
+    let valid = true
+    try { made.raw = make_query_set(mut s, g, desc)? } catch { e => {
+        valid = false
+        s.handle_error(ErrorSource.CreateQuerySet(move e), desc.label, "Device::create_query_set")
+    } }
+    s.query_sets.insert(move made, valid)
+}
+
+priv fn make_query_set(mut s: State, g: Gear, desc: bgpu_types.QuerySetDescriptor) -> bgpu_hal.QuerySet needs { bgpu_hal.Gpu, std.Log } fails { CreateQuerySetError } {
+    if !s.valid { fail CreateQuerySetError.Device(.Lost) }
+    let needed = match desc.ty {
+        .Occlusion => bgpu_types.Features {},
+        .Timestamp => bgpu_types.Features.TIMESTAMP_QUERY,
+        .PipelineStatistics(_) => bgpu_types.Features.PIPELINE_STATISTICS_QUERY,
+    }
+    if s.lacks(needed) is .Some(m) { fail CreateQuerySetError.MissingFeatures(m) }
+    if desc.count == 0 { fail CreateQuerySetError.ZeroCount }
+    if desc.count > bgpu_types.QUERY_SET_MAX_QUERIES { fail CreateQuerySetError.TooManyQueries { count: desc.count, maximum: bgpu_types.QUERY_SET_MAX_QUERIES } }
+    try { g.hal.create_query_set(desc)? } catch { e => fail CreateQuerySetError.Device(s.hal_error_unless_oom(e)) }
+}
+
+fn State.query_set_at(s: State, id: QuerySetId) -> Option<u32> { s.query_sets.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_query_set(d: Device, id: QuerySetId) needs { bgpu_hal.Gpu } { d.drop_resource(.QuerySet, id.at) }
+
+/// Takes a query set away at once, whoever needs it.
+pub fn Device.destroy_query_set(d: Device, id: QuerySetId) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].query_set_at(id) else {
+            l.state[0].report_bad_id(l.gear[0], .QuerySet, id.at, "QuerySet::destroy")
+            return
+        }
+        if l.state[0].trace.is_on { l.state[0].trace_one("DestroyQuerySet", id.at) }
+        discard_query_set(mut l.state[0], mut l.gear[0], i)
+    })
+}
+
+priv fn discard_query_set(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if !s.query_sets.is_usable(i) { return }
+    s.query_sets.slots[i.to_u64()].destroyed = true
+    s.destroy_after(mut g, s.query_sets.slots[i.to_u64()].last_use, Temp.QuerySet(s.query_sets.items[i.to_u64()].raw))
+}
+
+fn free_query_set(mut s: State, g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if s.query_sets.is_usable(i) { g.hal.destroy_query_set(s.query_sets.items[i.to_u64()].raw) }
+    let _ = s.query_sets.remove(i, QuerySet {})
+}

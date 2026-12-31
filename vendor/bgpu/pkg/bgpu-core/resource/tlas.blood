@@ -1,0 +1,94 @@
+/// Top level acceleration structures: instances of bottom level ones, which is what shaders trace rays in.
+namespace bgpu_core
+
+struct Tlas {
+    raw: bgpu_hal.AccelerationStructure = bgpu_hal.AccelerationStructure {}
+    /// Where its instances are written for the GPU to build it from.
+    instance_buffer: bgpu_hal.Buffer = bgpu_hal.Buffer {}
+    label: str = ""
+    build_sizes: bgpu_hal.AccelerationStructureBuildSizes = bgpu_hal.AccelerationStructureBuildSizes {}
+    max_instances: u32 = 0
+    /// `AccelerationStructureFlags` bits.
+    flags: u8 = 0
+    content: TlasContent = TlasContent {}
+    /// When it was last found good to read, and good to trace in with a pipeline, by [[State.ray_check]].
+    bound_at: u64 = 0
+    traced_at: u64 = 0
+    traced_with: u32 = 0
+}
+
+/// What the last build that was submitted put in it.
+struct TlasContent {
+    /// The number of that build, or 0 if there was none.
+    built: u64 = 0
+    /// The bottom level structures it has, each once. They are held.
+    blases: Vec<u32> = []
+    hits: HitNeeds = HitNeeds {}
+}
+
+/// What the instances ask of the hit groups of a pipeline.
+struct HitNeeds {
+    /// The highest group of any instance. `.None` if there are no instances.
+    highest: Option<u32> = .None
+    /// The kinds of geometry that go with each group.
+    kinds: Vec<(u32, RayTracingIntersectionType)> = []
+}
+
+fn State.tlas_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .Tlas, label: s.tlases.items[i.to_u64()].label.clone() } }
+
+/// It has nothing in it until it is built.
+pub fn Device.create_tlas(d: Device, desc: bgpu_types.CreateTlasDescriptor) -> TlasId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> TlasId {
+        let i = add_tlas(mut l.state[0], l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_tlas(i, desc) }
+        TlasId { at: l.state[0].tlases.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_tlas(mut s: State, g: Gear, desc: bgpu_types.CreateTlasDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    match move try { make_tlas(mut s, g, desc)? } {
+        .Ok(t) => s.tlases.insert(move t, true),
+        .Err(e) => {
+            s.handle_error(ErrorSource.CreateTlas(move e), desc.label, "Device::create_tlas")
+            s.tlases.insert(Tlas { label: desc.label.clone(), flags: desc.flags }, false)
+        }
+    }
+}
+
+priv fn make_tlas(mut s: State, g: Gear, desc: bgpu_types.CreateTlasDescriptor) -> Tlas needs { bgpu_hal.Gpu, std.Log } fails { CreateTlasError } {
+    if !s.valid { fail CreateTlasError.Device(.Lost) }
+    if s.lacks_acceleration_structures() is .Some(m) { fail CreateTlasError.MissingFeatures(m) }
+    let limit = s.facts.limits.max_tlas_instance_count
+    if desc.max_instances > limit { fail CreateTlasError.TooManyInstances { limit, given: desc.max_instances } }
+    let transform = bgpu_types.AccelerationStructureFlags.USE_TRANSFORM
+    if desc.flags & transform != 0 { fail CreateTlasError.DisallowedFlag(transform) }
+    if desc.flags & bgpu_types.AccelerationStructureFlags.ALLOW_RAY_HIT_VERTEX_RETURN != 0 {
+        if s.lacks(bgpu_types.Features.EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) is .Some(m) { fail CreateTlasError.MissingFeatures(m) }
+    }
+    let entries = bgpu_hal.AccelerationStructureEntries.Instances(bgpu_hal.AccelerationStructureInstances { buffer: .Some(s.internals.zero_buffer), count: desc.max_instances })
+    let build_sizes = g.hal.get_acceleration_structure_build_sizes(bgpu_hal.GetAccelerationStructureBuildSizesDescriptor { entries, flags: desc.flags })
+    let hal_desc = bgpu_hal.AccelerationStructureDescriptor { label: s.label(desc.label), size: build_sizes.acceleration_structure_size, format: .TopLevel }
+    let raw = try { g.hal.create_acceleration_structure(hal_desc)? } catch { e => fail CreateTlasError.Device(s.hal_error_unless_oom(e)) }
+    let buffer = bgpu_hal.BufferDescriptor {
+        label: s.label("(wgpu-core) instances_buffer"), size: s.facts.alignments.raw_tlas_instance_size.to_u64() * std.num.max(desc.max_instances, 1).to_u64(),
+        usage: bgpu_types.BufferUses.COPY_DST | bgpu_types.BufferUses.TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT, memory_flags: bgpu_hal.MemoryFlags.PREFER_COHERENT,
+    }
+    let (instance_buffer, _) = try { g.hal.create_buffer(buffer)? } catch { e => {
+        g.hal.destroy_acceleration_structure(raw)
+        fail CreateTlasError.Device(s.hal_error_unless_oom(e))
+    } }
+    Tlas { raw, instance_buffer, label: desc.label.clone(), build_sizes, max_instances: desc.max_instances, flags: desc.flags }
+}
+
+fn State.tlas_at(s: State, id: TlasId) -> Option<u32> { s.tlases.find(id.at, s.facts.tag, s.clock.now) }
+
+pub fn Device.drop_tlas(d: Device, id: TlasId) needs { bgpu_hal.Gpu } { d.drop_resource(.Tlas, id.at) }
+
+fn free_tlas(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.tlases.is_valid(i)
+    let t = s.tlases.remove(i, Tlas {})
+    if !was_valid { return }
+    g.hal.destroy_acceleration_structure(t.raw)
+    g.hal.destroy_buffer(t.instance_buffer)
+    release_blases(mut s, mut g, t.content.blases)
+}

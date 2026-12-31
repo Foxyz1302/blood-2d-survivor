@@ -1,0 +1,250 @@
+/// Ray queries. A variable next to each query keeps track of what it has done, so that using it at the
+/// wrong time does nothing.
+namespace bnaga.hlsl
+
+priv const RAY_DESC: str = """
+     arg0) {
+        RayDesc ret = (RayDesc)0;
+        ret.Origin = arg0.origin;
+        ret.TMin = arg0.tmin;
+        ret.Direction = arg0.dir;
+        ret.TMax = arg0.tmax;
+        return ret;
+    }
+
+
+    """
+
+/// Writes the query of a function, and the variable that keeps track of it.
+priv fn put_query_and_tracker(mut w: Writer, c: Ctx, query: bnaga.ExprId) fails { Error } {
+    let .LocalVariable(l) = c.f.exprs.get(query) else { fail unsupported("A ray query that is not a variable") }
+    put_expr(mut w, c, query)?
+    fill(mut w, ", #@)", [local_name(c, l), TRACKER])
+}
+
+/// Writes whether `value` has the bits `flags`.
+priv fn put_has(mut w: Writer, value: str, flags: u32) {
+    let bits = "$flags"
+    fill(mut w, "((@ & #) == #)", [value, bits])
+}
+
+priv fn put_nan(mut w: Writer, value: str) {
+    put(mut w, "(")
+    // The exponent of an infinity or a NaN.
+    put_has(mut w, "asuint($value)", 0x7F80_0000)
+    fill(mut w, " && ((asuint(@) & 0x7fffff) != 0))", [value])
+}
+
+/// Writes whether the query has a candidate.
+priv fn put_has_candidate(mut w: Writer, tracker: str) {
+    put(mut w, "if (")
+    put_has(mut w, tracker, bnaga.back.QUERY_PROCEEDED)
+    put(mut w, " && !")
+    put_has(mut w, tracker, bnaga.back.QUERY_FINISHED)
+    put(mut w, ") {\n")
+}
+
+priv fn put_t_max_helper(mut w: Writer, c: Ctx) {
+    put(mut w, "float GetCurrentTMax(RayQuery<RAY_FLAG_NONE> rq, uint rq_tracker) {\n")
+    if c.o.ray_query_initialization_tracking {
+        put(mut w, "    if (!")
+        put_has(mut w, "rq_tracker", bnaga.back.QUERY_INITIALIZED)
+        put(mut w, ") { return 0.0; }\n")
+    }
+    put(mut w, "    return rq.CommittedRayT();\n}\n\n")
+}
+
+/// Writes the function that describes what a query hit, or may have.
+priv fn put_intersection_helper(mut w: Writer, c: Ctx, committed: bool) fails { Error } {
+    let .Some(ty) = c.m.special.ray_intersection else { fail unsupported("A ray query without an intersection") }
+    let name: view str = c.names.ty(ty)
+    fill(mut w, "@ #(RayQuery<RAY_FLAG_NONE> rq, uint rq_tracker) {\n    @ ret = (@)0;\n", [name, if committed { "GetCommittedIntersection" } else { "GetCandidateIntersection" }])
+    let track = c.o.ray_query_initialization_tracking
+    if track {
+        indent(mut w, 1)
+        if committed {
+            put(mut w, "if (")
+            put_has(mut w, "rq_tracker", bnaga.back.QUERY_FINISHED)
+            put(mut w, ") {\n")
+        } else { put_has_candidate(mut w, "rq_tracker") }
+    }
+    lines(mut w, if track { 2 } else { 1 }, if committed { COMMITTED } else { CANDIDATE })
+    if track { put(mut w, "    }\n") }
+    put(mut w, "    return ret;\n}\n\n")
+}
+
+priv const COMMITTED: str = """
+    ret.kind = rq.CommittedStatus();
+    if( rq.CommittedStatus() == COMMITTED_NOTHING) {} else {
+        ret.t = rq.CommittedRayT();
+        ret.instance_custom_data = rq.CommittedInstanceID();
+        ret.instance_index = rq.CommittedInstanceIndex();
+        ret.sbt_record_offset = rq.CommittedInstanceContributionToHitGroupIndex();
+        ret.geometry_index = rq.CommittedGeometryIndex();
+        ret.primitive_index = rq.CommittedPrimitiveIndex();
+        if( rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT ) {
+            ret.barycentrics = rq.CommittedTriangleBarycentrics();
+            ret.front_face = rq.CommittedTriangleFrontFace();
+        }
+        ret.object_to_world = rq.CommittedObjectToWorld4x3();
+        ret.world_to_object = rq.CommittedWorldToObject4x3();
+    }
+
+    """
+
+/// The kinds are [[bnaga.back.HIT_TRIANGLE]] and [[bnaga.back.HIT_AABB]].
+priv const CANDIDATE: str = """
+    CANDIDATE_TYPE kind = rq.CandidateType();
+    if (kind == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+        ret.kind = 1;
+        ret.t = rq.CandidateTriangleRayT();
+        ret.barycentrics = rq.CandidateTriangleBarycentrics();
+        ret.front_face = rq.CandidateTriangleFrontFace();
+    } else {
+        ret.kind = 3;
+    }
+    ret.instance_custom_data = rq.CandidateInstanceID();
+    ret.instance_index = rq.CandidateInstanceIndex();
+    ret.sbt_record_offset = rq.CandidateInstanceContributionToHitGroupIndex();
+    ret.geometry_index = rq.CandidateGeometryIndex();
+    ret.primitive_index = rq.CandidatePrimitiveIndex();
+    ret.object_to_world = rq.CandidateObjectToWorld4x3();
+    ret.world_to_object = rq.CandidateWorldToObject4x3();
+
+    """
+
+priv fn put_ray_query(mut w: Writer, c: Ctx, query: bnaga.ExprId, fun: bnaga.RayQueryFunction, level: u32) fails { Error } {
+    let .LocalVariable(l) = c.f.exprs.get(query) else { fail unsupported("A ray query that is not a variable") }
+    let tracker = "$TRACKER${local_name(c, l)}"
+    let track = c.o.ray_query_initialization_tracking
+    match fun {
+        .Initialize { acceleration_structure, descriptor } => put_initialize(mut w, c, query, acceleration_structure, descriptor, tracker, level)?
+        .Proceed { result } => {
+            put_at(mut w, level, "bool ")
+            put_name(mut w, result, BAKED)
+            put(mut w, " = false;\n")
+            if track {
+                put_at(mut w, level, "{\n")
+                put_at(mut w, level + 1, "bool naga_has_initialized = ")
+                put_has(mut w, tracker, bnaga.back.QUERY_INITIALIZED)
+                put(mut w, ";\n")
+                put_at(mut w, level + 1, "bool naga_has_finished = ")
+                put_has(mut w, tracker, bnaga.back.QUERY_FINISHED)
+                put(mut w, ";\n")
+                put_at(mut w, level + 1, "if (naga_has_initialized && !naga_has_finished) {\n")
+            }
+            indent(mut w, if track { level + 2 } else { level })
+            put_name(mut w, result, BAKED)
+            put_with(mut w, c, " = @.Proceed();\n", query)?
+            if track {
+                indent(mut w, level + 2)
+                let proceeded = "${bnaga.back.QUERY_PROCEEDED}"
+                fill(mut w, "@ = @ | #;\n", [tracker, proceeded])
+                put_at(mut w, level + 2, "if (!")
+                put_name(mut w, result, BAKED)
+                let finished = "${bnaga.back.QUERY_FINISHED}"
+                fill(mut w, ") { @ = @ | #; }\n", [tracker, finished])
+                put_at(mut w, level, "}}\n")
+            }
+            name_value(mut w, result, BAKED)
+        }
+        .GenerateIntersection { hit_t } => {
+            if track {
+                indent(mut w, level)
+                put_has_candidate(mut w, tracker)
+                indent(mut w, level + 1)
+                put_with(mut w, c, "CANDIDATE_TYPE naga_kind = @.CandidateType();\n", query)?
+                indent(mut w, level + 1)
+                put_with(mut w, c, "float naga_tmin = @.RayTMin();\n", query)?
+                indent(mut w, level + 1)
+                put_with(mut w, c, "float naga_tcurrentmax = @.CommittedRayT();\n", query)?
+                indent(mut w, level + 1)
+                put_with(mut w, c, "if ((naga_kind == CANDIDATE_PROCEDURAL_PRIMITIVE) && (naga_tmin <=@) && (@ <= naga_tcurrentmax)) {\n", hit_t)?
+            }
+            indent(mut w, if track { level + 2 } else { level })
+            put_two(mut w, c, "@.CommitProceduralPrimitiveHit(#);\n", query, hit_t)?
+            if track { put_at(mut w, level, "}}\n") }
+        }
+        .ConfirmIntersection => {
+            if track {
+                indent(mut w, level)
+                put_has_candidate(mut w, tracker)
+                indent(mut w, level + 1)
+                put_with(mut w, c, "CANDIDATE_TYPE naga_kind = @.CandidateType();\n", query)?
+                put_at(mut w, level + 1, "if (naga_kind == CANDIDATE_NON_OPAQUE_TRIANGLE) {\n")
+            }
+            indent(mut w, if track { level + 2 } else { level })
+            put_with(mut w, c, "@.CommitNonOpaqueTriangleHit();\n", query)?
+            if track { put_at(mut w, level, "}}\n") }
+        }
+        .Terminate => {
+            if track {
+                put_at(mut w, level, "if (")
+                put_has(mut w, tracker, bnaga.back.QUERY_INITIALIZED)
+                put(mut w, ") {\n")
+            }
+            indent(mut w, if track { level + 1 } else { level })
+            put_with(mut w, c, "@.Abort();\n", query)?
+            if track { put_at(mut w, level, "}\n") }
+        }
+        .Begin => if track {
+            indent(mut w, level)
+            fill(mut w, "@ = 0u;\n", [tracker])
+        }
+    }
+}
+
+/// The checks on a ray descriptor that name a flag.
+priv const FLAG_CHECKS: [(str, u32); 8] = [
+    ("bool naga_contains_opaque = ", 0x1), ("bool naga_contains_no_opaque = ", 0x2), ("bool naga_contains_cull_opaque = ", 0x40),
+    ("bool naga_contains_cull_no_opaque = ", 0x80), ("bool naga_contains_cull_front = ", 0x20), ("bool naga_contains_cull_back = ", 0x10),
+    ("bool naga_contains_skip_triangles = ", 0x100), ("bool naga_contains_skip_aabbs = ", 0x200),
+]
+
+/// Flags that exclude each other.
+priv const CONFLICTS: str = """
+    bool naga_contains_skip_triangles_aabbs =  (naga_contains_skip_aabbs && naga_contains_skip_triangles) ;
+    bool naga_contains_skip_triangles_cull =  (naga_contains_cull_front && naga_contains_skip_triangles) || (naga_contains_cull_front && naga_contains_cull_back) || (naga_contains_cull_back && naga_contains_skip_triangles) ;
+    bool naga_contains_multiple_opaque =  (naga_contains_cull_no_opaque && naga_contains_opaque) || (naga_contains_cull_no_opaque && naga_contains_no_opaque) || (naga_contains_cull_no_opaque && naga_contains_cull_opaque) || (naga_contains_cull_opaque && naga_contains_opaque) || (naga_contains_cull_opaque && naga_contains_no_opaque) || (naga_contains_no_opaque && naga_contains_opaque) ;
+    if (naga_tmin_valid && naga_tmax_valid && naga_origin_valid && naga_dir_valid && !(naga_contains_skip_triangles_aabbs || naga_contains_skip_triangles_cull || naga_contains_multiple_opaque)) {
+
+    """
+
+priv fn put_initialize(
+    mut w: Writer, c: Ctx, query: bnaga.ExprId, structure: bnaga.ExprId, descriptor: bnaga.ExprId, tracker: str, level: u32,
+) fails { Error } {
+    let .Some(ty) = c.m.special.ray_desc else { fail unsupported("A ray query without a descriptor") }
+    put_at(mut w, level, "{\n")
+    indent(mut w, level + 1)
+    put_type(mut w, c, ty)?
+    put_with(mut w, c, " naga_desc = @;\n", descriptor)?
+    let track = c.o.ray_query_initialization_tracking
+    if track {
+        lines(mut w, level + 1, "float naga_tmin = naga_desc.tmin;\nfloat naga_tmax = naga_desc.tmax;\nfloat3 naga_origin = naga_desc.origin;\nfloat3 naga_dir = naga_desc.dir;\nuint naga_flags = naga_desc.flags;\n")
+        put_at(mut w, level + 1, "bool naga_tmin_valid = (naga_tmin >= 0.0) && (naga_tmin <= naga_tmax) && !")
+        put_nan(mut w, "naga_tmin")
+        put(mut w, ";\n")
+        put_at(mut w, level + 1, "bool naga_tmax_valid = !")
+        put_nan(mut w, "naga_tmax")
+        put(mut w, ";\n")
+        put_at(mut w, level + 1, "bool naga_origin_valid = !any(")
+        put_nan(mut w, "naga_origin")
+        put(mut w, ");\n")
+        put_at(mut w, level + 1, "bool naga_dir_valid = !any(")
+        put_nan(mut w, "naga_dir")
+        put(mut w, ");\n")
+        for k in FLAG_CHECKS {
+            put_at(mut w, level + 1, k.0)
+            put_has(mut w, "naga_flags", k.1)
+            put(mut w, ";\n")
+        }
+        lines(mut w, level + 1, CONFLICTS)
+        indent(mut w, level + 2)
+        let initialized = "${bnaga.back.QUERY_INITIALIZED}"
+        fill(mut w, "@ = #;\n", [tracker, initialized])
+    }
+    indent(mut w, if track { level + 2 } else { level + 1 })
+    put_two(mut w, c, "@.TraceRayInline(#, naga_desc.flags, naga_desc.cull_mask, RayDescFromRayDesc_(naga_desc));\n", query, structure)?
+    if track { put_at(mut w, level + 1, "}\n") }
+    put_at(mut w, level, "}\n")
+}

@@ -1,0 +1,74 @@
+/// What `#version`, `#extension` and `#pragma` mean, naga's `handle_directive`.
+namespace bnaga.glsl_in
+
+priv fn directive_error(mut p: Front, value: PpValue, at: Location) {
+    let text = "UnexpectedToken(${pp_value_debug(p.q.p.names, value)})"
+    push_error(mut p, error_of(.PreprocessorError, move text, location_span(at)))
+}
+
+priv fn missing_token(mut p: Front, meta: bnaga.Span) {
+    push_error(mut p, error_of(.PreprocessorError, "UnexpectedNewLine", meta))
+}
+
+priv fn handle_directive(mut p: Front, kind: DirectiveKind, tokens: Vec<PpToken>, first: bool, meta: bnaga.Span) {
+    match kind {
+        .Version => version_directive(mut p, tokens, first, meta)
+        .Extension => extension_directive(mut p, tokens, meta)
+        .Pragma => {}
+    }
+}
+
+priv fn version_directive(mut p: Front, tokens: Vec<PpToken>, first: bool, meta: bnaga.Span) {
+    if !first { push_error(mut p, semantic_str("#version must occur first in shader", meta)) }
+    if tokens.len() == 0 {
+        missing_token(mut p, meta)
+    } else if tokens[0].value is .Integer { value, .. } {
+        if value == 440 || value == 450 || value == 460 {
+            p.meta.version = value.to_u16()
+        } else {
+            push_error(mut p, error_of(.InvalidVersion, "Invalid version: $value", location_span(tokens[0].at)))
+        }
+    } else {
+        directive_error(mut p, tokens[0].value, tokens[0].at)
+    }
+    if tokens.len() > 1 {
+        if tokens[1].value is .Ident(id) {
+            let name = name_of(p, id)
+            if name != "core" {
+                push_error(mut p, error_of(.InvalidProfile, "Invalid profile: $name", location_span(tokens[1].at)))
+            }
+        } else {
+            directive_error(mut p, tokens[1].value, tokens[1].at)
+        }
+    }
+    if tokens.len() > 2 { directive_error(mut p, tokens[2].value, tokens[2].at) }
+}
+
+priv fn extension_directive(mut p: Front, tokens: Vec<PpToken>, meta: bnaga.Span) {
+    let name: Option<str> = .None
+    if tokens.len() == 0 {
+        missing_token(mut p, meta)
+    } else if tokens[0].value is .Ident(id) {
+        name = .Some(name_of(p, id))
+    } else {
+        directive_error(mut p, tokens[0].value, tokens[0].at)
+    }
+    if tokens.len() <= 1 {
+        missing_token(mut p, meta)
+    } else if !(tokens[1].value is .Punct(.Colon)) {
+        directive_error(mut p, tokens[1].value, tokens[1].at)
+    }
+    if tokens.len() <= 2 {
+        missing_token(mut p, meta)
+    } else if tokens[2].value is .Ident(id) {
+        let behavior = name_of(p, id)
+        if behavior == "require" || behavior == "enable" || behavior == "warn" || behavior == "disable" {
+            if name is .Some(n) && !p.meta.extensions.contains(n) { p.meta.extensions.push(n) }
+        } else {
+            directive_error(mut p, tokens[2].value, tokens[2].at)
+        }
+    } else {
+        directive_error(mut p, tokens[2].value, tokens[2].at)
+    }
+    if tokens.len() > 3 { directive_error(mut p, tokens[3].value, tokens[3].at) }
+}

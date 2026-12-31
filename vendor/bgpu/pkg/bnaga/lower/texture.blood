@@ -1,0 +1,172 @@
+/// Texture builtins: https://www.w3.org/TR/WGSL/#texture-builtin-functions
+namespace bnaga
+
+@derive(Copy)
+priv enum Sampler { Gather, GatherCompare, Sample, Bias, Compare, CompareLevel, Grad, Level, ClampToEdge }
+
+priv fn sampling_function(word: str) -> Option<Sampler> {
+    match word {
+        "textureGather" => .Some(.Gather)
+        "textureGatherCompare" => .Some(.GatherCompare)
+        "textureSample" => .Some(.Sample)
+        "textureSampleBias" => .Some(.Bias)
+        "textureSampleCompare" => .Some(.Compare)
+        "textureSampleCompareLevel" => .Some(.CompareLevel)
+        "textureSampleGrad" => .Some(.Grad)
+        "textureSampleLevel" => .Some(.Level)
+        "textureSampleBaseClampToEdge" => .Some(.ClampToEdge)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct ImageKind { class: ImageClass, arrayed: bool }
+
+priv fn image_kind(mut l: Lower, image: ExprId, span: Span) -> ImageKind fails { bnaga.wgsl.Error } {
+    let .Image { class, arrayed, .. } = inner(mut l, image)? else {
+        fail quoting(l, span, "expected an image, but found ", " which is not an image", "not an image")
+    }
+    ImageKind { class, arrayed }
+}
+
+/// The array index an `arrayed` image needs.
+priv fn array_index(mut l: Lower, mut a: CallArgs, arrayed: bool) -> Option<ExprId> fails { bnaga.wgsl.Error } {
+    if !arrayed { return .None }
+    a.least += 1
+    .Some(arg(mut l, mut a)?)
+}
+
+/// `None` if `word` is no texture builtin.
+priv fn call_texture(mut l: Lower, word: str, move a: CallArgs) -> Option<Called> fails { bnaga.wgsl.Error } {
+    let at = a.span
+    if sampling_function(word) is .Some(how) {
+        let x = call_sample(mut l, how, a)?
+        return .Some(Called { value: .Some(add(mut l, x, at)?), must_use: true })
+    }
+    let x: Expr = match word {
+        "textureLoad" => {
+            a.least = 2
+            let e = next_arg(l, mut a)?
+            let image = expression(mut l, e)?
+            let coordinate = arg(mut l, mut a)?
+            let k = image_kind(mut l, image, ast_span(l, e))?
+            let layer = array_index(mut l, mut a, k.arrayed)?
+            let level: Option<ExprId> = .None
+            let sample: Option<ExprId> = .None
+            if k.class is .Sampled { multi: false, .. } | .Depth { multi: false } {
+                a.least += 1
+                level = .Some(arg(mut l, mut a)?)
+            }
+            if k.class is .Sampled { multi: true, .. } | .Depth { multi: true } { sample = .Some(arg(mut l, mut a)?) }
+            end_args(a)?
+            .ImageLoad { image, coordinate, array_index: layer, sample, level }
+        }
+        "textureDimensions" => {
+            a.least = 1
+            let image = arg(mut l, mut a)?
+            let level: Option<ExprId> = if a.used < a.args.len { .Some(arg(mut l, mut a)?) } else { .None }
+            end_args(a)?
+            .ImageQuery { image, query: .Size { level } }
+        }
+        "textureNumLevels" => .ImageQuery { image: only_arg(mut l, a.args, at)?, query: .NumLevels }
+        "textureNumLayers" => .ImageQuery { image: only_arg(mut l, a.args, at)?, query: .NumLayers }
+        "textureNumSamples" => .ImageQuery { image: only_arg(mut l, a.args, at)?, query: .NumSamples }
+        "textureStore" => {
+            a.least = 3
+            let e = next_arg(l, mut a)?
+            let image = expression(mut l, e)?
+            let coordinate = arg(mut l, mut a)?
+            let k = image_kind(mut l, image, ast_span(l, e))?
+            let layer = array_index(mut l, mut a, k.arrayed)?
+            let .Storage { format, .. } = k.class else {
+                fail refusal(ast_span(l, e), "textureStore can only be applied to storage textures", "not a storage texture")
+            }
+            let value = arg_of(mut l, mut a, format_scalar(format))?
+            end_args(a)?
+            effect(mut l, .ImageStore { image, coordinate, array_index: layer, value }, at)?
+            return .Some(Called {})
+        }
+        _ => {
+            let fun: AtomicFunction = match word {
+                "textureAtomicMin" => .Min
+                "textureAtomicMax" => .Max
+                "textureAtomicAdd" => .Add
+                "textureAtomicAnd" => .And
+                "textureAtomicOr" => .InclusiveOr
+                "textureAtomicXor" => .ExclusiveOr
+                _ => return .None
+            }
+            a.least = 3
+            let e = next_arg(l, mut a)?
+            let image = expression(mut l, e)?
+            let coordinate = arg(mut l, mut a)?
+            let k = image_kind(mut l, image, ast_span(l, e))?
+            let layer = array_index(mut l, mut a, k.arrayed)?
+            let value = arg(mut l, mut a)?
+            end_args(a)?
+            effect(mut l, .ImageAtomic { image, coordinate, array_index: layer, fun, value }, at)?
+            return .Some(Called {})
+        }
+    }
+    .Some(Called { value: .Some(add(mut l, x, at)?), must_use: true })
+}
+
+priv fn call_sample(mut l: Lower, how: Sampler, move a: CallArgs) -> Expr fails { bnaga.wgsl.Error } {
+    a.least = match how {
+        .Sample | .Gather | .ClampToEdge => 3
+        .GatherCompare => 4
+        .Bias | .Compare | .CompareLevel | .Level => 5
+        .Grad => 6
+    }
+    let gather: Option<Component> = if how is .GatherCompare { .Some(.X) } else { .None }
+    let e = next_arg(l, mut a)?
+    let image = if how is .Gather { expression(mut l, e)? } else { abstract_expression(mut l, e)? }
+    if how is .Gather {
+        if inner(mut l, image)? is .Image { class: .Depth { .. }, .. } { gather = .Some(.X) } else {
+            // The first argument picks the component, so the texture comes next.
+            let component = image
+            let at = ast_span(l, e)
+            e = next_arg(l, mut a)?
+            image = abstract_expression(mut l, e)?
+            gather = .Some(gather_component(l, component, at, a.span)?)
+        }
+    }
+    let s = next_arg(l, mut a)?
+    let sampler = abstract_expression(mut l, s)?
+    let coordinate = arg_of(mut l, mut a, F32)?
+    let k = image_kind(mut l, image, ast_span(l, e))?
+    let layer: Option<ExprId> = if k.arrayed { .Some(arg(mut l, mut a)?) } else { .None }
+    let depth_ref: Option<ExprId> = if how is .GatherCompare | .Compare | .CompareLevel { .Some(arg_of(mut l, mut a, F32)?) } else { .None }
+    let level: SampleLevel = match how {
+        .Sample | .Compare => .Auto
+        .Gather | .GatherCompare | .CompareLevel | .ClampToEdge => .Zero
+        .Bias => .Bias(arg_of(mut l, mut a, F32)?)
+        .Grad => {
+            let x = arg_of(mut l, mut a, F32)?
+            .Gradient { x, y: arg_of(mut l, mut a, F32)? }
+        }
+        .Level => .Exact(if k.class is .Sampled { .. } { arg_of(mut l, mut a, F32)? } else { arg(mut l, mut a)? })
+    }
+    let offset: Option<ExprId> = .None
+    if a.used < a.args.len {
+        let old = enter_mode(mut l, const_mode(l.b.mode))
+        offset = .Some(arg_of(mut l, mut a, I32)?)
+        l.b.mode = old
+    }
+    end_args(a)?
+    .ImageSample { image, sampler, gather, coordinate, array_index: layer, offset, level, depth_ref, clamp_to_edge: how is .ClampToEdge }
+}
+
+/// Which component a `textureGather` gathers.
+priv fn gather_component(l: Lower, id: ExprId, at: Span, span: Span) -> Component fails { bnaga.wgsl.Error } {
+    running(l, span)?
+    match const_value(l, id) {
+        .Ok(0) => .X
+        .Ok(1) => .Y
+        .Ok(2) => .Z
+        .Ok(3) => .W
+        .Ok(_) => fail quoting(l, at, "textureGather component ", " doesn't exist, must be 0, 1, 2, or 3", "invalid component")
+        .Err(.Negative) => fail refusal(at, "must be non-negative (>= 0)", "must be non-negative")
+        .Err(_) => fail not_a_const_integer(at)
+    }
+}

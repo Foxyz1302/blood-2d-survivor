@@ -1,0 +1,193 @@
+/// Value constructors: https://www.w3.org/TR/WGSL/#value-constructor-builtin-function
+namespace bnaga
+
+/// What is being built. A generator without template arguments gets its scalar from the components.
+@derive(Copy)
+priv enum Constructor {
+    Vector(VectorSize)
+    Matrix { columns: VectorSize, rows: VectorSize }
+    Array
+    Type(TypeId)
+}
+
+priv fn construct(mut l: Lower, c: Constructor, args: Run, span: Span, ty_span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    let array = if c is .Type(ty) { l.b.m.types.inner(ty) is .Array { .. } } else { c is .Array }
+    if array && args.len > 2047 {
+        fail refusal(ast_span(l, ast_arg(l, args, 2047)), "array constructor exceeds the maximum of 2047 elements", "exceeded array constructor maximum of 2047 elements")
+    }
+    let ids: Vec<ExprId> = []
+    for i in 0..args.len { ids.push(abstract_expression(mut l, ast_arg(l, args, i))?) }
+    for id in ids { let _ = resolution(mut l, id)? }
+    let x: Expr = if args.len == 0 {
+        construct_zero(mut l, c, span, ty_span)?
+    } else if array {
+        construct_array(mut l, c, ids, ty_span)?
+    } else if c is .Type(ty) && l.b.m.types.inner(ty) is .Struct { members, .. } {
+        if !l.b.m.types.is_constructible(l.b.m.types.inner(ty)) { fail not_constructible(l, ty_span) }
+        let at = l.b.m.types.spans[ty.ix.to_u64()]
+        for i in 0..std.num.min(ids.len(), members.len.to_u64()) {
+            let want = l.b.m.types.member(members, i.to_u32()).ty
+            ids[i] = convert_to(mut l, ids[i], .Stored(want), at)?
+        }
+        compose(mut l.b, ty, ids)
+    } else if args.len == 1 {
+        match convert_one(mut l, c, ids[0], ast_span(l, ast_arg(l, args, 0)), ty_span)? {
+            .Some(x) => x
+            .None => return ids[0]
+        }
+    } else {
+        construct_many(mut l, c, ids, args, ty_span)?
+    }
+    add(mut l, x, span)?
+}
+
+priv fn construct_zero(mut l: Lower, c: Constructor, span: Span, ty_span: Span) -> Expr fails { bnaga.wgsl.Error } {
+    match c {
+        .Type(ty) => {
+            if !l.b.m.types.is_constructible(l.b.m.types.inner(ty)) { fail not_constructible(l, ty_span) }
+            .ZeroValue(ty)
+        }
+        .Vector(size) => .ZeroValue(intern_type(mut l.b, .Vector { size, scalar: ABSTRACT_INT }, span))
+        _ => fail refusal(ty_span, "type can't be inferred", "type can't be inferred")
+    }
+}
+
+/// A conversion, or a scalar spread over a vector. `None` means the value is already right.
+priv fn convert_one(mut l: Lower, c: Constructor, id: ExprId, at: Span, ty_span: Span) -> Option<Expr> fails { bnaga.wgsl.Error } {
+    let have = inner(mut l, id)?
+    let want: TypeInner = match c {
+        .Type(ty) => l.b.m.types.inner(ty)
+        // The scalar here is never looked at.
+        .Vector(size) => .Vector { size, scalar: have.scalar() ?? F32 }
+        .Matrix { columns, rows } => .Matrix { columns, rows, scalar: have.scalar() ?? F32 }
+        .Array => have
+    }
+    let same_shape = match want {
+        .Scalar(_) => have is .Scalar(_)
+        .Vector { size, .. } => have is .Vector { size: s, .. } && s == size
+        .Matrix { columns, rows, .. } => have is .Matrix { columns: k, rows: r, .. } && k == columns && r == rows
+        _ => fail not_constructible(l, ty_span)
+    }
+    if same_shape {
+        if !(c is .Type(_)) { return .None }
+        return .Some(.As { expr: id, target: want.scalar() ?? F32 })
+    }
+    if want is .Vector { size, scalar } && have is .Scalar(from) {
+        if !(c is .Type(_)) { return .Some(.Splat { size, value: id }) }
+        if !converts_to(from, scalar) {
+            let fun = inner_name(l.b.m, want)
+            let e = bnaga.wgsl.Error { message: "wrong type passed as argument #1 to `$fun`" }
+            e.labels.push(bnaga.wgsl.Label { span: ty_span, text: "" })
+            e.labels.push(bnaga.wgsl.Label { span: at, text: "argument #1 has type `${scalar_name(from)}`" })
+            e.notes.push("`$fun` accepts the following types for argument #1:")
+            e.notes.push("allowed type: ${scalar_name(scalar)}")
+            fail e
+        }
+        return .Some(.Splat { size, value: force_scalars(mut l, id, scalar)? })
+    }
+    if c is .Type(ty) {
+        let what = "cannot cast a ${resolution_name(l.b.m, resolution(mut l, id)?)} to a ${type_name_of(l.b.m, ty)}"
+        fail refusal(at, what, what)
+    }
+    fail not_constructible(l, ty_span)
+}
+
+/// The scalar all components agree on.
+priv fn common_scalar(mut l: Lower, base: Option<Scalar>, ids: Vec<ExprId>, args: Run) -> Scalar fails { bnaga.wgsl.Error } {
+    match consensus(mut l, base, ids)? {
+        .Ok(s) => s
+        .Err(i) => fail bad_component(ast_span(l, ast_arg(l, args, i.to_u32())), i)
+    }
+}
+
+@cold
+priv fn bad_component(span: Span, i: u64) -> bnaga.wgsl.Error {
+    refusal(span, "invalid type for constructor component at index [$i]", "invalid component type")
+}
+
+priv fn force_all(mut l: Lower, mut ids: Vec<ExprId>, s: Scalar) fails { bnaga.wgsl.Error } {
+    for i in 0..ids.len() { ids[i] = force_scalars(mut l, ids[i], s)? }
+}
+
+priv fn convert_all(mut l: Lower, mut ids: Vec<ExprId>, goal: Resolution, span: Span) fails { bnaga.wgsl.Error } {
+    for i in 0..ids.len() { ids[i] = convert_to(mut l, ids[i], goal, span)? }
+}
+
+priv fn construct_many(mut l: Lower, c: Constructor, move ids: Vec<ExprId>, args: Run, ty_span: Span) -> Expr fails { bnaga.wgsl.Error } {
+    if c is .Vector(size) {
+        let s = common_scalar(mut l, .None, ids, args)?
+        force_all(mut l, mut ids, s)?
+        let ty = intern_type(mut l.b, .Vector { size, scalar: s }, Span {})
+        return compose(mut l.b, ty, ids)
+    }
+    if c is .Matrix { columns, rows } {
+        let by_scalar = ids.len() == (columns.count() * rows.count()).to_u64()
+        if !by_scalar && ids.len() != columns.count() { fail not_constructible(l, ty_span) }
+        let s = common_scalar(mut l, .Some(ABSTRACT_FLOAT), ids, args)?
+        if by_scalar {
+            force_all(mut l, mut ids, s)?
+            return matrix_from_scalars(mut l, ids, columns, rows, s)?
+        }
+        convert_all(mut l, mut ids, vector_type(rows, s), ty_span)?
+        let ty = intern_type(mut l.b, .Matrix { columns, rows, scalar: s }, Span {})
+        return compose(mut l.b, ty, ids)
+    }
+    let .Type(ty) = c else { fail not_constructible(l, ty_span) }
+    match l.b.m.types.inner(ty) {
+        .Vector { scalar, .. } => {
+            for i in 0..ids.len() {
+                let goal = match inner(mut l, ids[i])? {
+                    .Scalar(_) => scalar_type(scalar)
+                    .Vector { size, .. } => vector_type(size, scalar)
+                    _ => fail bad_component(expr_span(l.b, ids[i]), i)
+                }
+                ids[i] = convert_to(mut l, ids[i], goal, ty_span)?
+            }
+            compose(mut l.b, ty, ids)
+        }
+        .Matrix { columns, rows, scalar } => {
+            if ids.len() == (columns.count() * rows.count()).to_u64() {
+                convert_all(mut l, mut ids, scalar_type(scalar), ty_span)?
+                return matrix_from_scalars(mut l, ids, columns, rows, scalar)?
+            }
+            if ids.len() != columns.count() { fail not_constructible(l, ty_span) }
+            convert_all(mut l, mut ids, vector_type(rows, scalar), ty_span)?
+            compose(mut l.b, ty, ids)
+        }
+        .Scalar(_) => {
+            let first = ast_span(l, ast_arg(l, args, 1))
+            let last = ast_span(l, ast_arg(l, args, args.len - 1))
+            fail refusal(Span { start: first.start, end: last.end }, "unexpected components", "unexpected components")
+        }
+        _ => fail not_constructible(l, ty_span)
+    }
+}
+
+/// Groups scalars into columns, then columns into a matrix.
+priv fn matrix_from_scalars(mut l: Lower, ids: Vec<ExprId>, columns: VectorSize, rows: VectorSize, s: Scalar) -> Expr fails { bnaga.wgsl.Error } {
+    let column_ty = intern_type(mut l.b, .Vector { size: rows, scalar: s }, Span {})
+    let out: Vec<ExprId> = []
+    let n = rows.count().to_u64()
+    for k in 0..columns.count().to_u64() {
+        let column = compose(mut l.b, column_ty, ids.slice(k * n, (k + 1) * n))
+        out.push(add(mut l, column, Span {})?)
+    }
+    let ty = intern_type(mut l.b, .Matrix { columns, rows, scalar: s }, Span {})
+    compose(mut l.b, ty, out)
+}
+
+priv fn construct_array(mut l: Lower, c: Constructor, move ids: Vec<ExprId>, ty_span: Span) -> Expr fails { bnaga.wgsl.Error } {
+    if c is .Type(ty) {
+        let i = l.b.m.types.inner(ty)
+        let .Array { base, .. } = i else { fail not_constructible(l, ty_span) }
+        if !l.b.m.types.is_constructible(i) { fail not_constructible(l, ty_span) }
+        convert_all(mut l, mut ids, .Stored(base), ty_span)?
+        return compose(mut l.b, ty, ids)
+    }
+    if consensus(mut l, .None, ids)? is .Ok(s) { force_all(mut l, mut ids, s)? }
+    let base = register_type(mut l, ids[0])?
+    layouts(mut l)?
+    let stride = l.b.layouts[base.ix.to_u64()].stride()
+    let ty = intern_type(mut l.b, .Array { base, size: .Constant(ids.len().to_u32()), stride }, Span {})
+    compose(mut l.b, ty, ids)
+}

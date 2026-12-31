@@ -1,0 +1,197 @@
+/// Which accesses need a bounds check, and how each is written.
+///
+/// `Restrict` clamps the index where it is used. `ReadZeroSkipWrite` puts a condition ahead of the
+/// whole access: `cond ? value : DefaultConstructible()`, whose other branch is zero in any type.
+namespace bnaga.msl
+
+@derive(Copy, Eq)
+priv enum Index { Known(u32), Value(bnaga.ExprId) }
+
+@derive(Copy, Eq)
+priv enum Length {
+    Known(u32)
+    /// Only the size of the buffer tells.
+    Runtime
+}
+
+/// An index that may be out of bounds.
+@derive(Copy)
+priv struct Check { base: bnaga.ExprId, index: Index, length: Length }
+
+/// What to do when an access through `base` is out of bounds.
+priv fn policy_of(c: Ctx, base: bnaga.ExprId) -> bnaga.back.BoundsCheck {
+    if c.trusting { return .Unchecked }
+    let b = c.o.bounds_checks
+    match type_at(c, base) {
+        .BindingArray { .. } => b.binding_array
+        .Pointer { space: .Storage { .. } | .Uniform, .. } => b.buffer
+        .ValuePointer { space: .Storage { .. } | .Uniform, .. } => b.buffer
+        _ => b.index
+    }
+}
+
+/// How many elements `i`, or what it points at, has.
+priv fn length_of(m: bnaga.Module, i: bnaga.TypeInner) -> Length {
+    match i {
+        .Vector { size, .. } => .Known(size.count())
+        .Matrix { columns, .. } => .Known(columns.count())
+        .Array { size, .. } | .BindingArray { size, .. } => if m.array_length(size) is .Some(n) { .Known(n) } else { .Runtime }
+        .ValuePointer { size: .Some(size), .. } => .Known(size.count())
+        .Pointer { base, .. } => length_of(m, m.types.inner(base))
+        _ => .Runtime
+    }
+}
+
+/// The length of `base`, unless `index` is certainly less.
+priv fn needed_check(c: Ctx, base: bnaga.ExprId, index: Index) -> Option<Length> {
+    let length = length_of(c.m, type_at(c, base))
+    let .Known(n) = length else { return .Some(length) }
+    let known: Option<u32> = match index {
+        .Known(i) => .Some(i)
+        .Value(e) => c.m.const_u32(c.f.exprs, e)
+    }
+    if known is .Some(i) && i < n { .None } else { .Some(length) }
+}
+
+/// The next access that needs a check from `at` towards the variable. `at` moves past it.
+priv fn next_check(mut at: bnaga.ExprId, c: Ctx) -> Option<Check> {
+    loop {
+        let (base, index) = match c.f.exprs.get(at) {
+            .Access { base: b, index: i } => (b, Index.Value(i))
+            .AccessIndex { base: b, index: i } => (b, Index.Known(i))
+            _ => return .None
+        }
+        at = base
+        let inner = type_at(c, base)
+        if inner is .Pointer { base: b, .. } { inner = c.m.types.inner(b) }
+        // Validation has checked the members of structs.
+        if inner is .Struct { .. } { continue }
+        if needed_check(c, base, index) is .Some(length) { return .Some(Check { base, index, length }) }
+    }
+}
+
+priv fn put_index(mut w: Writer, c: Ctx, i: Index) fails { Error } {
+    match i {
+        .Known(n) => number(mut w.out, n)
+        .Value(e) => put_expr(mut w, c, e, true)?
+    }
+}
+
+/// The condition for every index of `chain` to be in bounds, after `level` and `prefix`. Answers
+/// whether there is any.
+@inline(never)
+priv fn put_checks(mut w: Writer, c: Ctx, chain: bnaga.ExprId, level: u32, prefix: str) -> bool fails { Error } {
+    let written = false
+    let at = chain
+    while next_check(mut at, c) is .Some(k) {
+        if written { w.out.push(" && ") } else {
+            indent(mut w.out, level)
+            w.out.push(prefix)
+            written = true
+        }
+        w.out.push("uint(")
+        put_index(mut w, c, k.index)?
+        w.out.push(") < ")
+        match k.length {
+            .Known(n) => number(mut w.out, n)
+            .Runtime => {
+                let .Some(g) = c.f.originating_global(k.base) else { fail not_valid("Could not find originating global") }
+                if c.m.types.inner(c.m.globals[g.ix.to_u64()].ty) is .BindingArray { .. } {
+                    number(mut w.out, binding_array_length(c, g.ix.to_u64()))
+                    w.out.push(" && _buffer_sizes.size")
+                    number(mut w.out, g.ix)
+                    w.out.push("[")
+                    put_size_index(mut w, c, k.index)?
+                    w.out.push("] != 0u")
+                } else {
+                    w.out.push("1 + ")
+                    put_last_index(mut w, c, g, k.base)?
+                }
+            }
+        }
+    }
+    written
+}
+
+/// An index into a member of `_mslBufferSizes`.
+priv fn put_size_index(mut w: Writer, c: Ctx, i: Index) fails { Error } {
+    if i is .Value(_) { w.out.push("unsigned(") }
+    put_index(mut w, c, i)?
+    w.out.push(if i is .Value(_) { ")" } else { "u" })
+}
+
+/// Which buffer of the `binding_array` `g` the pointer `at` leads into.
+priv fn buffer_index(c: Ctx, g: bnaga.GlobalId, at: bnaga.ExprId) -> Option<Index> {
+    let e = at
+    loop {
+        let (base, index) = match c.f.exprs.get(e) {
+            .Load { pointer } => {
+                e = pointer
+                continue
+            }
+            .Access { base: b, index: i } => (b, Index.Value(i))
+            .AccessIndex { base: b, index: i } => (b, Index.Known(i))
+            _ => return .None
+        }
+        if c.f.exprs.get(base) == bnaga.Expr.GlobalVariable(g) { return .Some(index) }
+        e = base
+    }
+}
+
+/// The index of the last element of the runtime array at the end of variable `g`. `at` points into it.
+@inline(never)
+priv fn put_last_index(mut w: Writer, c: Ctx, g: bnaga.GlobalId, at: bnaga.ExprId) fails { Error } {
+    let t = c.m.types
+    let ty = c.m.globals[g.ix.to_u64()].ty
+    let outer = t.inner(ty)
+    let holder = outer
+    if outer is .BindingArray { base, .. } {
+        holder = t.inner(base)
+        if !(holder is .Struct { .. }) { fail not_valid("binding_array element must be a struct with a runtime-sized array field") }
+    }
+    let offset: u32 = 0
+    let list = ty
+    match holder {
+        .Struct { members, .. } => {
+            if members.len == 0 { fail not_valid("Struct has no members") }
+            let last = t.member(members, members.len - 1)
+            offset = last.offset
+            list = last.ty
+        }
+        .Array { size: .Dynamic, .. } => {}
+        _ => fail .GenericValidation("Expected type with dynamic array, got ${c.m.type_debug(holder)}")
+    }
+    let .Array { base, stride, .. } = t.inner(list) else { fail .GenericValidation("Expected array type, got ${c.m.type_debug(t.inner(list))}") }
+    w.out.push("(_buffer_sizes.size")
+    number(mut w.out, g.ix)
+    if outer is .BindingArray { .. } {
+        let .Some(i) = buffer_index(c, g, at) else { fail not_valid("Could not find binding_array index for buffer size") }
+        w.out.push("[")
+        put_size_index(mut w, c, i)?
+        w.out.push("]")
+    }
+    w.out.push(" - ")
+    number(mut w.out, offset)
+    w.out.push(" - ")
+    number(mut w.out, c.m.type_size(t.inner(base)))
+    w.out.push(") / ")
+    number(mut w.out, stride)
+}
+
+/// Marks the indices that a check and an access both need, so that each is evaluated once.
+priv fn mark_checked_indices(mut bakes: Vec<bool>, c: Ctx) {
+    let b = c.o.bounds_checks
+    if !(b.index is .ReadZeroSkipWrite || b.buffer is .ReadZeroSkipWrite || b.image_load is .ReadZeroSkipWrite) { return }
+    for x in c.f.exprs.items {
+        match x {
+            .Access { base, index } => {
+                if policy_of(c, base) is .ReadZeroSkipWrite && needed_check(c, base, .Value(index)).is_some() { bakes[index.ix.to_u64()] = true }
+            }
+            .ImageLoad { coordinate, array_index, sample, level, .. } if b.image_load is .ReadZeroSkipWrite => {
+                bakes[coordinate.ix.to_u64()] = true
+                for part in [array_index, sample, level] { if part is .Some(e) { bakes[e.ix.to_u64()] = true } }
+            }
+            _ => {}
+        }
+    }
+}

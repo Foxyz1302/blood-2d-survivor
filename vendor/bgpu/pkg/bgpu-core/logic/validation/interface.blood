@@ -1,0 +1,210 @@
+/// What each entry point of a shader module takes, gives and uses.
+namespace bgpu_core
+
+/// A value that a stage takes or gives.
+@derive(Copy, Eq) pub enum Varying {
+    UserDefined { location: u32, var: InterfaceVar },
+    BuiltIn(bnaga.BuiltIn),
+    ClipDistances { array_size: u32 },
+}
+
+@derive(Copy, Eq) pub enum ResourceType {
+    /// The least size in bytes. An array without a length counts as one element.
+    Buffer { minimum_binding_size: u64 },
+    Texture { dim: bnaga.ImageDimension, arrayed: bool, class: bnaga.ImageClass },
+    Sampler { comparison: bool },
+    AccelerationStructure { vertex_return: bool },
+}
+
+/// A global variable with a binding.
+@derive(Copy, Eq) pub struct ShaderResource { pub bind: bnaga.ResourceBinding, pub ty: ResourceType, pub space: bnaga.AddressSpace }
+
+/// A texture and a sampler that an entry point uses together, as indices in the module's resources.
+@derive(Copy, Eq) pub struct SamplingPair { pub texture: u32, pub sampler: u32 }
+
+@derive(Copy, Eq) pub struct MeshInfo { pub max_vertices: u32, pub max_primitives: u32, pub topology: bgpu_types.PrimitiveTopology }
+
+pub struct EntryInterface {
+    pub stage: bnaga.ShaderStage
+    pub name: str
+    /// Those in structs are here one by one.
+    pub inputs: Vec<Varying> = []
+    /// For a mesh shader, those of its vertices and primitives too.
+    pub outputs: Vec<Varying> = []
+    /// Indices in the module's resources, in order.
+    pub resources: Vec<u32> = []
+    pub sampling_pairs: Vec<SamplingPair> = []
+    /// All 0 in stages that have none.
+    pub workgroup_size: [u32; 3] = [0, 0, 0]
+    /// The bytes its `workgroup` variables take.
+    pub workgroup_storage_size: u64 = 0
+    pub dual_source_blending: bool = false
+    pub task_payload_size: Option<u32> = .None
+    pub mesh_info: Option<MeshInfo> = .None
+    pub immediate_usage: ImmediateUsage = ImmediateUsage {}
+    /// See [[payload_shape]].
+    pub ray_tracing_payload: Option<Vec<u32>> = .None
+}
+
+/// What [[ShaderInterface.check_stage]] needs of a module.
+pub struct ShaderInterface { pub resources: Vec<ShaderResource> = [], pub entry_points: Vec<EntryInterface> = [] }
+
+/// `m` must be valid, with its overrides replaced, and `info` what validation answered.
+pub fn ShaderInterface.new(m: bnaga.Module, info: bnaga.ModuleInfo) -> ShaderInterface {
+    let out = ShaderInterface {}
+    // A valid module has no type that is too large.
+    let layouts = m.type_layouts() ?? []
+    let resource_of: Vec<u32> = []
+    for g in m.globals {
+        resource_of.push(out.resources.len().to_u32())
+        let .Some(bind) = g.binding else { continue }
+        let ty = g.ty
+        if m.types.inner(ty) is .BindingArray { base, .. } { ty = base }
+        let kind = match m.types.inner(ty) {
+            .Image { dim, arrayed, class } => ResourceType.Texture { dim, arrayed, class },
+            .Sampler { comparison } => ResourceType.Sampler { comparison },
+            .AccelerationStructure { vertex_return } => ResourceType.AccelerationStructure { vertex_return },
+            _ => ResourceType.Buffer { minimum_binding_size: layouts[ty.ix.to_u64()].size.to_u64() },
+        }
+        out.resources.push(ShaderResource { bind, ty: kind, space: g.space })
+    }
+    for i in 0..m.entry_points.len() {
+        out.entry_points.push(entry_interface(m, info.entry_points[i], layouts, resource_of, i))
+    }
+    out
+}
+
+priv fn entry_interface(m: bnaga.Module, info: bnaga.FunctionInfo, layouts: Vec<bnaga.Layout>, resource_of: Vec<u32>, i: u64) -> EntryInterface {
+    let e = m.entry_points[i]
+    let w = e.workgroup_size
+    let out = EntryInterface { stage: e.stage, name: e.name.clone(), workgroup_size: [w.x, w.y, w.z], dual_source_blending: info.dual_source_blending }
+    for a in e.function.arguments { add_varyings(mut out.inputs, m, a.binding, a.ty) }
+    if e.function.result is .Some(r) { add_varyings(mut out.outputs, m, r.binding, r.ty) }
+    for g in 0..m.globals.len() {
+        if info.global_uses[g] == 0 { continue }
+        let v = m.globals[g]
+        if v.binding.is_some() { out.resources.push(resource_of[g]) }
+        match v.space {
+            .WorkGroup => out.workgroup_storage_size = out.workgroup_storage_size.saturating_add((layouts[v.ty.ix.to_u64()].size.to_u64() + 15) / 16 * 16),
+            // There is one at most.
+            .Immediate => out.immediate_usage = ImmediateUsage.from_type(m, layouts, v.ty),
+            .RayPayload => if e.stage is .RayGeneration { out.ray_tracing_payload = .Some(payload_shape(m, v.ty)) },
+            _ => {}
+        }
+    }
+    for k in info.sampling_set {
+        out.sampling_pairs.push(SamplingPair { texture: resource_of[k.image.ix.to_u64()], sampler: resource_of[k.sampler.ix.to_u64()] })
+    }
+    if e.task_payload is .Some(g) { out.task_payload_size = .Some(layouts[m.globals[g.ix.to_u64()].ty.ix.to_u64()].size) }
+    if e.mesh_info is .Some(mesh) {
+        let topology: bgpu_types.PrimitiveTopology = match mesh.topology { .Triangles => .TriangleList, .Lines => .LineList, .Points => .PointList }
+        out.mesh_info = .Some(MeshInfo { max_vertices: mesh.max_vertices, max_primitives: mesh.max_primitives, topology })
+        add_varyings(mut out.outputs, m, .None, mesh.vertex_output_type)
+        add_varyings(mut out.outputs, m, .None, mesh.primitive_output_type)
+    }
+    if e.stage is .ClosestHit | .AnyHit | .Miss {
+        if e.incoming_ray_payload is .Some(g) { out.ray_tracing_payload = .Some(payload_shape(m, m.globals[g.ix.to_u64()].ty)) }
+    }
+    out
+}
+
+/// Adds the value of type `ty` or, if it is a struct, each of its members.
+priv fn add_varyings(mut list: Vec<Varying>, m: bnaga.Module, binding: Option<bnaga.Binding>, ty: bnaga.TypeId) {
+    let numeric_type = match m.types.inner(ty) {
+        .Struct { members, .. } => {
+            for k in 0..members.len {
+                let member = m.types.member(members, k)
+                add_varyings(mut list, m, member.binding, member.ty)
+            }
+            return
+        }
+        .Array { size, .. } => {
+            if binding is .Some(.BuiltIn(.ClipDistances)) && size is .Constant(n) { list.push(.ClipDistances { array_size: n }) }
+            return
+        }
+        i => numeric_of(i),
+    }
+    // naga allows nothing else, except in a mesh shader's output, whose other members have no type of this kind.
+    let .Some(t) = numeric_type else { return }
+    match binding {
+        .Some(.Location { location, interpolation, sampling, per_primitive, .. }) => {
+            list.push(.UserDefined { location, var: InterfaceVar { ty: t, interpolation, sampling, per_primitive } })
+        }
+        .Some(.BuiltIn(b)) => list.push(.BuiltIn(b)),
+        .None => {}
+    }
+}
+
+priv fn numeric_of(i: bnaga.TypeInner) -> Option<NumericType> {
+    match i {
+        .Scalar(scalar) => .Some(NumericType { dim: .Scalar, scalar }),
+        .Vector { size, scalar } => .Some(NumericType { dim: .Vector(size), scalar }),
+        .Matrix { columns, rows, scalar } => .Some(NumericType { dim: .Matrix { columns, rows }, scalar }),
+        _ => .None,
+    }
+}
+
+/// A type written as numbers, without names: two payloads match exactly if these are equal.
+priv fn payload_shape(m: bnaga.Module, ty: bnaga.TypeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_shape(mut out, m, ty)
+    out
+}
+
+priv fn push_shape(mut out: Vec<u32>, m: bnaga.Module, ty: bnaga.TypeId) {
+    match m.types.inner(ty) {
+        .Struct { members, span } => {
+            for n in [1u32, members.len, span] { out.push(n) }
+            for k in 0..members.len {
+                let member = m.types.member(members, k)
+                out.push(member.offset)
+                push_shape(mut out, m, member.ty)
+            }
+        }
+        .Array { base, size: .Constant(n), stride } => {
+            for x in [2u32, n, stride] { out.push(x) }
+            push_shape(mut out, m, base)
+        }
+        i => {
+            // Validation allows no other type.
+            let .Some(t) = numeric_of(i) else { return }
+            let kind: u32 = match t.scalar.kind { .Sint => 0, .Uint => 1, .Float => 2, .Bool => 3, .AbstractInt => 4, .AbstractFloat => 5 }
+            let dim: u32 = match t.dim { .Scalar => 1, .Vector(n) => n.count(), .Matrix { columns, rows } => columns.count() * 16 + rows.count() }
+            for x in [3u32, kind, t.scalar.width.to_u32(), dim] { out.push(x) }
+        }
+    }
+}
+
+/// The place of an entry point in `entry_points`.
+pub fn ShaderInterface.find(s: ShaderInterface, stage: bnaga.ShaderStage, name: str) -> Option<u64> {
+    for i in 0..s.entry_points.len() { if s.entry_points[i].stage == stage && s.entry_points[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The name of the entry point a pipeline means: the one it says, or the only one for the stage.
+pub fn entry_point_name(m: bnaga.Module, stage: bnaga.ShaderStage, name: Option<str>) -> str fails { StageError } {
+    let found: Option<str> = .None
+    for e in m.entry_points {
+        if e.stage != stage { continue }
+        if name is .Some(n) {
+            if e.name == n { return e.name.clone() }
+            continue
+        }
+        if found.is_some() { fail .AmbiguousEntryPointForStage(stage) }
+        found = .Some(e.name.clone())
+    }
+    if name is .Some(n) { fail .NoEntryPointWithNameForStage { name: n.clone(), stage } }
+    if found is .Some(n) { return n.clone() }
+    fail .NoEntryPointForStage(stage)
+}
+
+/// The same for a shader that came already compiled, of which only the names are known.
+pub fn passthrough_entry_point_name(names: Vec<str>, name: Option<str>) -> str fails { StageError } {
+    if name is .Some(n) {
+        for x in names { if x == n { return n.clone() } }
+        fail .NoEntryPointWithName(n.clone())
+    }
+    if names.is_empty() { fail .NoEntryPoints }
+    if names.len() > 1 { fail .AmbiguousEntryPoint }
+    names[0].clone()
+}

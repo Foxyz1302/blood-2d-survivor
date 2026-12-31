@@ -1,0 +1,161 @@
+/// Sizes of texture formats: blocks, bytes and components.
+namespace bgpu_types
+
+/// What a copy's width and height must be a multiple of.
+pub fn TextureFormat.size_multiple_requirement(f: TextureFormat) -> (u32, u32) {
+    match f {
+        .NV12 | .P010 => (2, 2),
+        _ => f.block_dimensions(),
+    }
+}
+
+/// The texels of one block, `(1, 1)` for uncompressed formats.
+pub fn TextureFormat.block_dimensions(f: TextureFormat) -> (u32, u32) {
+    match f {
+        .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc2RgbaUnorm | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb
+            | .Bc4RUnorm | .Bc4RSnorm | .Bc5RgUnorm | .Bc5RgSnorm | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Bc7RgbaUnorm
+            | .Bc7RgbaUnormSrgb | .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb
+            | .Etc2Rgba8Unorm | .Etc2Rgba8UnormSrgb | .EacR11Unorm | .EacR11Snorm | .EacRg11Unorm | .EacRg11Snorm => (4, 4),
+        .Astc { block, .. } => block.dimensions(),
+        _ => (1, 1),
+    }
+}
+
+pub fn AstcBlock.dimensions(b: AstcBlock) -> (u32, u32) {
+    match b {
+        .B4x4 => (4, 4),
+        .B5x4 => (5, 4),
+        .B5x5 => (5, 5),
+        .B6x5 => (6, 5),
+        .B6x6 => (6, 6),
+        .B8x5 => (8, 5),
+        .B8x6 => (8, 6),
+        .B8x8 => (8, 8),
+        .B10x5 => (10, 5),
+        .B10x6 => (10, 6),
+        .B10x8 => (10, 8),
+        .B10x10 => (10, 10),
+        .B12x10 => (12, 10),
+        .B12x12 => (12, 12),
+    }
+}
+
+pub fn TextureFormat.is_compressed(f: TextureFormat) -> bool {
+    let (w, h) = f.block_dimensions()
+    w != 1 || h != 1
+}
+
+/// The deprecated name of `block_copy_size`.
+pub fn TextureFormat.block_size(f: TextureFormat, aspect: Option<TextureAspect>) -> Option<u32> { f.block_copy_size(aspect) }
+
+/// The bytes of one block in a copy, `.None` where the aspect cannot be copied or has to be chosen.
+pub fn TextureFormat.block_copy_size(f: TextureFormat, aspect: Option<TextureAspect>) -> Option<u32> {
+    match f {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .Stencil8 => .Some(1),
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .R16Unorm | .R16Snorm | .R16Uint | .R16Sint | .R16Float
+            | .Depth16Unorm => .Some(2),
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint | .Bgra8Unorm | .Bgra8UnormSrgb
+            | .Rg16Unorm | .Rg16Snorm | .Rg16Uint | .Rg16Sint | .Rg16Float | .R32Uint | .R32Sint | .R32Float
+            | .Rgb9e5Ufloat | .Rgb10a2Uint | .Rgb10a2Unorm | .Rg11b10Ufloat | .Depth32Float => .Some(4),
+        .Rgba16Unorm | .Rgba16Snorm | .Rgba16Uint | .Rgba16Sint | .Rgba16Float | .R64Uint | .Rg32Uint | .Rg32Sint
+            | .Rg32Float => .Some(8),
+        .Rgba32Uint | .Rgba32Sint | .Rgba32Float => .Some(16),
+        .Depth24Plus => .None,
+        .Depth24PlusStencil8 => if aspect is .Some(.StencilOnly) { .Some(1) } else { .None },
+        .Depth32FloatStencil8 => match aspect {
+            .Some(.DepthOnly) => .Some(4),
+            .Some(.StencilOnly) => .Some(1),
+            _ => .None,
+        },
+        .NV12 => match aspect {
+            .Some(.Plane0) => .Some(1),
+            .Some(.Plane1) => .Some(2),
+            _ => .None,
+        },
+        .P010 => match aspect {
+            .Some(.Plane0) => .Some(2),
+            .Some(.Plane1) => .Some(4),
+            _ => .None,
+        },
+        .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc4RUnorm | .Bc4RSnorm | .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb
+            | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb | .EacR11Unorm | .EacR11Snorm => .Some(8),
+        .Bc2RgbaUnorm | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb | .Bc5RgUnorm | .Bc5RgSnorm
+            | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Bc7RgbaUnorm | .Bc7RgbaUnormSrgb | .Etc2Rgba8Unorm
+            | .Etc2Rgba8UnormSrgb | .EacRg11Unorm | .EacRg11Snorm | .Astc { .. } => .Some(16),
+    }
+}
+
+/// The most bytes per sample a render target may cost.
+pub const TextureFormat.MAX_TARGET_PIXEL_BYTE_COST: u32 = 16
+
+/// What a render target of this format costs per sample, `.None` if it cannot be one.
+pub fn TextureFormat.target_pixel_byte_cost(f: TextureFormat) -> Option<u32> {
+    match f {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint => .Some(1),
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .R16Uint | .R16Sint | .R16Unorm | .R16Snorm | .R16Float => .Some(2),
+        .Rgba8Uint | .Rgba8Sint | .Rg16Uint | .Rg16Sint | .Rg16Unorm | .Rg16Snorm | .Rg16Float | .R32Uint | .R32Sint
+            | .R32Float => .Some(4),
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgba16Uint | .Rgba16Sint
+            | .Rgba16Unorm | .Rgba16Snorm | .Rgba16Float | .R64Uint | .Rg32Uint | .Rg32Sint | .Rg32Float
+            | .Rgb10a2Uint | .Rgb10a2Unorm | .Rg11b10Ufloat => .Some(8),
+        .Rgba32Uint | .Rgba32Sint | .Rgba32Float => .Some(16),
+        _ => .None,
+    }
+}
+
+/// What the offset of a color attachment's samples is aligned to, `.None` if it cannot be one.
+pub fn TextureFormat.target_component_alignment(f: TextureFormat) -> Option<u32> {
+    match f {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .Rgba8Unorm
+            | .Rgba8UnormSrgb | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint | .Bgra8Unorm | .Bgra8UnormSrgb => .Some(1),
+        .R16Uint | .R16Sint | .R16Unorm | .R16Snorm | .R16Float | .Rg16Uint | .Rg16Sint | .Rg16Unorm | .Rg16Snorm
+            | .Rg16Float | .Rgba16Uint | .Rgba16Sint | .Rgba16Unorm | .Rgba16Snorm | .Rgba16Float => .Some(2),
+        .R32Uint | .R32Sint | .R32Float | .R64Uint | .Rg32Uint | .Rg32Sint | .Rg32Float | .Rgba32Uint | .Rgba32Sint
+            | .Rgba32Float | .Rgb10a2Uint | .Rgb10a2Unorm | .Rg11b10Ufloat => .Some(4),
+        _ => .None,
+    }
+}
+
+pub fn TextureFormat.components(f: TextureFormat) -> u8 { f.components_with_aspect(.All) }
+
+pub fn TextureFormat.components_with_aspect(f: TextureFormat, aspect: TextureAspect) -> u8 {
+    match f {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .R16Unorm | .R16Snorm | .R16Uint | .R16Sint | .R16Float | .R32Uint
+            | .R32Sint | .R32Float | .R64Uint | .Stencil8 | .Depth16Unorm | .Depth24Plus | .Depth32Float
+            | .Bc4RUnorm | .Bc4RSnorm | .EacR11Unorm | .EacR11Snorm => 1,
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .Rg16Unorm | .Rg16Snorm | .Rg16Uint | .Rg16Sint | .Rg16Float
+            | .Rg32Uint | .Rg32Sint | .Rg32Float | .Bc5RgUnorm | .Bc5RgSnorm | .EacRg11Unorm | .EacRg11Snorm => 2,
+        .Rgb9e5Ufloat | .Rg11b10Ufloat | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb => 3,
+        .Depth24PlusStencil8 | .Depth32FloatStencil8 => match aspect {
+            .DepthOnly | .StencilOnly => 1,
+            _ => 2,
+        },
+        .NV12 | .P010 => match aspect {
+            .Plane0 => 1,
+            .Plane1 => 2,
+            _ => 3,
+        },
+        _ => 4,
+    }
+}
+
+/// An estimate of the bytes a texture of this size takes, without mip levels.
+pub fn TextureFormat.theoretical_memory_footprint(f: TextureFormat, size: Extent3d) -> u64 {
+    let (block_width, block_height) = f.block_dimensions()
+    let block_size: u32 = if f.block_copy_size(.None) is .Some(n) { n } else {
+        match f {
+            .Depth24Plus | .Depth24PlusStencil8 => 4,
+            .Depth32FloatStencil8 => 8,
+            .NV12 => 3,
+            .P010 => 6,
+            _ => {
+                assert f.block_copy_size(.None).is_some()
+                0
+            },
+        }
+    }
+    let width_blocks = div_ceil_u32(size.width, block_width).to_u64()
+    let height_blocks = div_ceil_u32(size.height, block_height).to_u64()
+    let total_blocks = width_blocks * height_blocks * size.depth_or_array_layers.to_u64()
+    total_blocks * block_size.to_u64()
+}

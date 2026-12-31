@@ -1,0 +1,137 @@
+/// Structs that exist only because a builtin uses them. Each is declared the first time it is needed.
+namespace bnaga
+
+/// A member of such a struct.
+@derive(Copy)
+priv struct Field { ty: TypeId, offset: u32 }
+
+priv fn plain_type(mut m: Module, i: TypeInner) -> TypeId { m.types.insert(.None, i, Span {}) }
+
+priv fn declare_struct(mut m: Module, move name: str, names: [str], fields: Vec<Field>, span: u32) -> TypeId {
+    let start = m.types.members.len().to_u32()
+    for i in 0..fields.len() {
+        m.types.members.push(StructMember { name: .Some(names[i].clone()), ty: fields[i].ty, binding: .None, offset: fields[i].offset })
+    }
+    m.types.insert(.Some(name), .Struct { members: Run { start, len: fields.len().to_u32() }, span }, Span {})
+}
+
+priv fn declare_ray_desc(mut m: Module) -> TypeId {
+    if m.special.ray_desc is .Some(ty) { return ty }
+    let u = plain_type(mut m, .Scalar(U32))
+    let f = plain_type(mut m, .Scalar(F32))
+    let v = plain_type(mut m, .Vector { size: .Tri, scalar: F32 })
+    let ty = declare_struct(mut m, "RayDesc", ["flags", "cull_mask", "tmin", "tmax", "origin", "dir"], [
+        Field { ty: u, offset: 0 }, Field { ty: u, offset: 4 }, Field { ty: f, offset: 8 }, Field { ty: f, offset: 12 },
+        Field { ty: v, offset: 16 }, Field { ty: v, offset: 32 },
+    ], 48)
+    m.special.ray_desc = .Some(ty)
+    ty
+}
+
+priv fn declare_vertex_return(mut m: Module) {
+    if m.special.ray_vertex_return.is_some() { return }
+    let v = plain_type(mut m, .Vector { size: .Tri, scalar: F32 })
+    m.special.ray_vertex_return = .Some(plain_type(mut m, .Array { base: v, size: .Constant(3), stride: 16 }))
+}
+
+priv fn declare_ray_intersection(mut m: Module) -> TypeId {
+    if m.special.ray_intersection is .Some(ty) { return ty }
+    let u = plain_type(mut m, .Scalar(U32))
+    let f = plain_type(mut m, .Scalar(F32))
+    let v = plain_type(mut m, .Vector { size: .Bi, scalar: F32 })
+    let b = plain_type(mut m, .Scalar(BOOL))
+    let t = plain_type(mut m, .Matrix { columns: .Quad, rows: .Tri, scalar: F32 })
+    let names: [str; 11] = [
+        "kind", "t", "instance_custom_data", "instance_index", "sbt_record_offset", "geometry_index", "primitive_index",
+        "barycentrics", "front_face", "object_to_world", "world_to_object",
+    ]
+    let ty = declare_struct(mut m, "RayIntersection", names, [
+        Field { ty: u, offset: 0 }, Field { ty: f, offset: 4 }, Field { ty: u, offset: 8 }, Field { ty: u, offset: 12 },
+        Field { ty: u, offset: 16 }, Field { ty: u, offset: 20 }, Field { ty: u, offset: 24 }, Field { ty: v, offset: 28 },
+        Field { ty: b, offset: 36 }, Field { ty: t, offset: 48 }, Field { ty: t, offset: 112 },
+    ], 176)
+    m.special.ray_intersection = .Some(ty)
+    ty
+}
+
+/// The parameters a `texture_external` is sampled with. The names are naga's, which back ends rely on.
+priv fn declare_external_texture(mut m: Module) { m.generate_external_texture_types() }
+
+/// Adds the types `texture_external` is sampled with to the module, unless it has them.
+pub fn Module.generate_external_texture_types(mut m: Module) {
+    if m.special.external_texture_params.is_some() { return }
+    let f = plain_type(mut m, .Scalar(F32))
+    let u = plain_type(mut m, .Scalar(U32))
+    let vec2u = plain_type(mut m, .Vector { size: .Bi, scalar: U32 })
+    let mat3x2 = plain_type(mut m, .Matrix { columns: .Tri, rows: .Bi, scalar: F32 })
+    let mat3x3 = plain_type(mut m, .Matrix { columns: .Tri, rows: .Tri, scalar: F32 })
+    let mat4x4 = plain_type(mut m, .Matrix { columns: .Quad, rows: .Quad, scalar: F32 })
+    let transfer = declare_struct(mut m, "NagaExternalTextureTransferFn", ["a", "b", "g", "k"], [
+        Field { ty: f, offset: 0 }, Field { ty: f, offset: 4 }, Field { ty: f, offset: 8 }, Field { ty: f, offset: 12 },
+    ], 16)
+    m.special.external_texture_transfer_function = .Some(transfer)
+    let names: [str; 8] = [
+        "yuv_conversion_matrix", "gamut_conversion_matrix", "src_tf", "dst_tf", "sample_transform", "load_transform", "size", "num_planes",
+    ]
+    let ty = declare_struct(mut m, "NagaExternalTextureParams", names, [
+        Field { ty: mat4x4, offset: 0 }, Field { ty: mat3x3, offset: 64 }, Field { ty: transfer, offset: 112 },
+        Field { ty: transfer, offset: 128 }, Field { ty: mat3x2, offset: 144 }, Field { ty: mat3x2, offset: 168 },
+        Field { ty: vec2u, offset: 192 }, Field { ty: u, offset: 200 },
+    ], 208)
+    m.special.external_texture_params = .Some(ty)
+}
+
+/// The struct `kind` returns.
+priv fn declare_predeclared(mut m: Module, kind: PredeclaredType) -> TypeId {
+    for p in m.special.predeclared {
+        if p.kind == kind { return p.ty }
+    }
+    let ty = match kind {
+        .AtomicCompareExchangeWeakResult(s) => {
+            let b = plain_type(mut m, .Scalar(BOOL))
+            let v = plain_type(mut m, .Scalar(s))
+            let w = s.width.to_u32()
+            declare_struct(mut m, "__atomic_compare_exchange_result<${bare_name("${s.kind}")},$w>", ["old_value", "exchanged"], [
+                Field { ty: v, offset: 0 }, Field { ty: b, offset: w },
+            ], w * 2)
+        }
+        .ModfResult { size, scalar } => {
+            let v = scalar_or_vector(mut m, size, scalar)
+            let w = part_size(size, scalar)
+            declare_struct(mut m, result_name("modf", size, scalar), ["fract", "whole"], [
+                Field { ty: v, offset: 0 }, Field { ty: v, offset: w },
+            ], w * 2)
+        }
+        .FrexpResult { size, scalar } => {
+            let int = Scalar { kind: .Sint, width: scalar.width }
+            // Both scalars are declared even when only vectors of them are used.
+            let f = plain_type(mut m, .Scalar(scalar))
+            let i = plain_type(mut m, .Scalar(int))
+            if size is .Some(n) {
+                f = plain_type(mut m, .Vector { size: n, scalar })
+                i = plain_type(mut m, .Vector { size: n, scalar: int })
+            }
+            let w = part_size(size, scalar)
+            declare_struct(mut m, result_name("frexp", size, scalar), ["fract", "exp"], [
+                Field { ty: f, offset: 0 }, Field { ty: i, offset: w },
+            ], w * 2)
+        }
+    }
+    m.special.predeclared.push(Predeclared { kind, ty })
+    ty
+}
+
+priv fn scalar_or_vector(mut m: Module, size: Option<VectorSize>, scalar: Scalar) -> TypeId {
+    let ty = plain_type(mut m, .Scalar(scalar))
+    if size is .Some(n) { plain_type(mut m, .Vector { size: n, scalar }) } else { ty }
+}
+
+priv fn part_size(size: Option<VectorSize>, scalar: Scalar) -> u32 {
+    let n: u32 = if size is .Some(s) { s.count() } else { 1 }
+    n * scalar.width.to_u32()
+}
+
+priv fn result_name(fun: str, size: Option<VectorSize>, scalar: Scalar) -> str {
+    let bits = scalar.width.to_u32() * 8
+    if size is .Some(n) { "__${fun}_result_vec${n.count()}_f$bits" } else { "__${fun}_result_f$bits" }
+}

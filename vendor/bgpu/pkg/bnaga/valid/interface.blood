@@ -1,0 +1,489 @@
+/// Module-scope variables, and what entry points exchange with the pipeline.
+namespace bnaga
+
+priv const MAX_WORKGROUP_SIZE: u32 = 0x4000
+
+/// `have` without the capabilities it may be missing.
+@cold priv fn unsupported(caps: u64) -> ValidationError { invalid("Capability ${caps_debug(caps)} is not supported") }
+
+priv fn allow(c: Checker, cap: u64) fails { ValidationError } { if c.o.capabilities & cap != cap { fail unsupported(cap) } }
+
+/// What a binding array of `inner` in `space` needs, and whether it can exist at all.
+priv fn check_binding_array(c: Checker, inner: TypeInner, space: AddressSpace) fails { ValidationError } {
+    match space {
+        .Storage { .. } => allow(c, CAP_STORAGE_BUFFER_BINDING_ARRAY)?
+        .Uniform => allow(c, CAP_BUFFER_BINDING_ARRAY)?
+        .Handle => match inner {
+            .Image { class: .Storage { .. }, .. } => allow(c, CAP_STORAGE_TEXTURE_BINDING_ARRAY)?
+            .Image { .. } | .Sampler { .. } => allow(c, CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY)?
+            .AccelerationStructure { .. } => allow(c, CAP_ACCELERATION_STRUCTURE_BINDING_ARRAY)?
+            _ => {}
+        }
+        _ => fail invalid("Usage isn't compatible with address space ${debug("$space")}")
+    }
+}
+
+priv fn check_fit(c: Checker, fit: Fit, space: AddressSpace) fails { ValidationError } {
+    if fit is .Bad { ty, why } && c.o.flags & CHECK_STRUCT_LAYOUTS != 0 {
+        fail because(
+            invalid("Alignment requirements for address space ${debug("$space")} are not met by [${ty.ix}]"), invalid(disalignment_text(why)),
+        )
+    }
+}
+
+@cold priv fn bad_space(v: GlobalVariable) -> ValidationError { invalid("Type isn't compatible with address space ${debug("${v.space}")}") }
+
+priv fn check_global(c: Checker, m: Module, v: GlobalVariable) fails { ValidationError } {
+    let t = m.types
+    let ty = v.ty
+    if t.inner(ty) is .BindingArray { base, .. } {
+        check_binding_array(c, t.inner(base), v.space)?
+        ty = base
+    }
+    let k = c.types[ty.ix.to_u64()]
+    let inner_ = t.inner(ty)
+    if inner_ is .HitObject { fail bad_space(v) }
+    let resource = v.space is .Storage { .. } | .Uniform | .Handle
+    let wanted: u8 = match v.space {
+        .Function => fail invalid("Usage isn't compatible with address space Function")
+        .Storage { access } => {
+            check_fit(c, k.storage, v.space)?
+            if access == ACCESS_STORE { fail invalid("Storage address space doesn't support write-only access") }
+            TYPE_DATA | TYPE_HOST_SHAREABLE | TYPE_CREATION_RESOLVED
+        }
+        .Uniform => {
+            check_fit(c, k.uniform, v.space)?
+            TYPE_DATA | TYPE_COPY | TYPE_SIZED | TYPE_HOST_SHAREABLE | TYPE_CREATION_RESOLVED
+        }
+        .Handle => {
+            match inner_ {
+                .Image { class: .Storage { format, .. }, .. } => {
+                    if format is .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm | .Rgba16Unorm | .Rgba16Snorm {
+                        allow(c, CAP_STORAGE_TEXTURE_16BIT_NORM_FORMATS)?
+                    }
+                }
+                .Image { .. } | .Sampler { .. } | .AccelerationStructure { .. } => {}
+                .RayQuery { .. } => fail bad_binding()
+                _ => fail bad_space(v)
+            }
+            0
+        }
+        .Private => TYPE_CONSTRUCTIBLE | TYPE_CREATION_RESOLVED
+        .WorkGroup => TYPE_DATA | TYPE_SIZED
+        .TaskPayload => {
+            allow(c, CAP_MESH_SHADER)?
+            TYPE_DATA | TYPE_SIZED
+        }
+        .Immediate => {
+            allow(c, CAP_IMMEDIATES)?
+            let why = match k.immediate {
+                .Fits => ""
+                .BadScalar(s) => "The scalar type ${debug("$s")} is not supported in immediates"
+                .HasArray => "Arrays are not supported in the immediate address space"
+            }
+            if why != "" { fail because(invalid("Type is not valid for use as a immediate data"), invalid(why)) }
+            TYPE_DATA | TYPE_COPY | TYPE_HOST_SHAREABLE | TYPE_SIZED
+        }
+        .RayPayload | .IncomingRayPayload => {
+            allow(c, CAP_RAY_TRACING_PIPELINE)?
+            TYPE_DATA | TYPE_SIZED
+        }
+    }
+    if k.flags & wanted != wanted {
+        fail invalid("Type flags ${type_flags_debug(k.flags)} do not meet the required ${type_flags_debug(wanted)}")
+    }
+    if resource != v.binding.is_some() && c.o.flags & CHECK_BINDINGS != 0 { fail bad_binding() }
+    if v.space is .TaskPayload && c.layouts[v.ty.ix.to_u64()].size == 0 { fail invalid("Task payload must not be zero-sized") }
+    if v.memory != 0 && !(v.space is .Storage { .. }) {
+        fail invalid("Memory decorations (`@coherent`, `@volatile`) are only valid for variables in the `storage` address space")
+    }
+    if v.memory & MEMORY_COHERENT != 0 && c.o.capabilities & CAP_MEMORY_DECORATION_COHERENT == 0 {
+        fail invalid("`@coherent` requires the MEMORY_DECORATION_COHERENT capability")
+    }
+    if v.memory & MEMORY_VOLATILE != 0 && c.o.capabilities & CAP_MEMORY_DECORATION_VOLATILE == 0 {
+        fail invalid("`@volatile` requires the MEMORY_DECORATION_VOLATILE capability")
+    }
+    if v.init is .Some(e) {
+        if !(v.space is .Private) { fail invalid("Initializer can't be used with address space ${debug("${v.space}")}") }
+        if c.global_known[e.ix.to_u64()] is .Runtime { fail invalid("Initializer must be an override-expression") }
+        if !same_type(t, .Stored(v.ty), c.info.global_types[e.ix.to_u64()]) { fail invalid("Initializer doesn't match the variable type") }
+    }
+}
+
+@cold priv fn bad_binding() -> ValidationError { invalid("Binding decoration is missing or not applicable") }
+
+// ---------------------------------------------------------------- inputs and outputs
+
+/// Whether a mesh shader's output is being checked.
+@derive(Copy, Eq)
+priv enum MeshOutput { No, Vertex, Primitive }
+
+/// The inputs or the outputs of an entry point, as they are checked one by one.
+priv struct Varyings {
+    stage: ShaderStage
+    output: bool
+    mesh: MeshOutput = .No
+    locations: Set<u32> = Set.new()
+    built_ins: Vec<BuiltIn> = []
+    dual_source: bool = false
+}
+
+/// A builtin without its options.
+priv fn plain_builtin(b: BuiltIn) -> BuiltIn {
+    match b {
+        .Position { .. } => .Position { invariant: false }
+        .Barycentric { .. } => .Barycentric { perspective: false }
+        _ => b
+    }
+}
+
+/// The type a builtin has, but for clip and cull distances.
+priv fn builtin_type(b: BuiltIn) -> TypeInner {
+    match b {
+        .FrontFacing | .CullPrimitive => .Scalar(BOOL)
+        .PointSize | .FragDepth | .RayTmin | .RayTCurrentMax => .Scalar(F32)
+        .PointCoord | .HitBarycentrics => .Vector { size: .Bi, scalar: F32 }
+        .Barycentric { .. } | .WorldRayOrigin | .WorldRayDirection | .ObjectRayOrigin | .ObjectRayDirection => .Vector { size: .Tri, scalar: F32 }
+        .Position { .. } => .Vector { size: .Quad, scalar: F32 }
+        .LineIndices => .Vector { size: .Bi, scalar: U32 }
+        .GlobalInvocationId | .LocalInvocationId | .WorkGroupId | .WorkGroupSize | .NumWorkGroups => .Vector { size: .Tri, scalar: U32 }
+        .TriangleIndices | .MeshTaskSize | .RayInvocationId | .NumRayInvocations => .Vector { size: .Tri, scalar: U32 }
+        .ObjectToWorld | .WorldToObject => .Matrix { columns: .Quad, rows: .Tri, scalar: F32 }
+        _ => .Scalar(U32)
+    }
+}
+
+/// Whether `b` exists where `v` is checking.
+priv fn builtin_visible(v: Varyings, e: EntryPoint, b: BuiltIn) -> bool {
+    let s = v.stage
+    let input = !v.output
+    match b {
+        .BaseInstance | .BaseVertex | .VertexIndex => s is .Vertex && input
+        .InstanceIndex => s is .Vertex | .AnyHit | .ClosestHit && input
+        .DrawIndex => (s is .Vertex | .Task || s is .Mesh && e.task_payload.is_none()) && input
+        .ClipDistances | .CullDistance | .PointSize => s is .Vertex | .Mesh && v.output
+        .PointCoord | .FrontFacing | .Barycentric { .. } | .SampleIndex => s is .Fragment && input
+        .Position { .. } => if v.output { s is .Vertex | .Mesh } else { s is .Fragment }
+        .ViewIndex => s is .Vertex | .Fragment | .Task | .Mesh && input
+        .FragDepth => s is .Fragment && v.output
+        .PrimitiveIndex => s is .Fragment | .AnyHit | .ClosestHit && input || s is .Mesh && v.output && v.mesh is .Primitive
+        .SampleMask => s is .Fragment
+        .LocalInvocationIndex | .GlobalInvocationId | .LocalInvocationId | .WorkGroupId | .WorkGroupSize | .NumWorkGroups => s.compute_like() && input
+        .NumSubgroups | .SubgroupId => s.compute_like() && input
+        .SubgroupSize | .SubgroupInvocationId => !(s is .Vertex) && input
+        .CullPrimitive | .PointIndex | .LineIndices | .TriangleIndices => v.mesh is .Primitive
+        .MeshTaskSize => s is .Task && v.output
+        .RayInvocationId | .NumRayInvocations => s is .RayGeneration | .AnyHit | .ClosestHit | .Miss
+        .WorldRayOrigin | .WorldRayDirection | .RayTmin | .RayTCurrentMax => s is .AnyHit | .ClosestHit | .Miss
+        .HitBarycentrics => s is .AnyHit | .ClosestHit && input
+        .InstanceCustomData | .GeometryIndex | .ObjectRayOrigin | .ObjectRayDirection | .ObjectToWorld | .WorldToObject | .HitKind => s is .AnyHit | .ClosestHit
+        .VertexCount | .PrimitiveCount | .Vertices | .Primitives => false
+    }
+}
+
+priv fn check_builtin(c: Checker, m: Module, mut v: Varyings, e: EntryPoint, ty: TypeId, b: BuiltIn) fails { ValidationError } {
+    let plain = plain_builtin(b)
+    if v.built_ins.contains(plain) { fail invalid("Built-in ${debug("$b")} is present more than once") }
+    v.built_ins.push(plain)
+    allow(c, match b {
+        .ClipDistances => CAP_CLIP_DISTANCES
+        .CullDistance => CAP_CULL_DISTANCE
+        .PrimitiveIndex => if e.stage is .AnyHit | .ClosestHit { 0 } else { CAP_PRIMITIVE_INDEX }
+        .Barycentric { .. } => CAP_SHADER_BARYCENTRICS
+        .ViewIndex => CAP_MULTIVIEW
+        .SampleIndex => CAP_MULTISAMPLED_SHADING
+        .NumSubgroups | .SubgroupId | .SubgroupSize | .SubgroupInvocationId => CAP_SUBGROUP
+        .DrawIndex => CAP_DRAW_INDEX
+        _ => 0
+    })?
+    if b is .SubgroupId | .SubgroupInvocationId && (e.workgroup_size.y > 1 || e.workgroup_size.z > 1) {
+        fail invalid("Workgroup size is multi dimensional, `@builtin(subgroup_id)` and `@builtin(subgroup_invocation_id)` are not supported.")
+    }
+    if b is .CullPrimitive | .PointIndex | .LineIndices | .TriangleIndices | .MeshTaskSize | .VertexCount | .PrimitiveCount | .Vertices | .Primitives {
+        allow(c, CAP_MESH_SHADER)?
+    }
+    if !builtin_visible(v, e, b) { fail invalid("Built-in ${debug("$b")} is not available at this stage") }
+    let i = m.types.inner(ty)
+    let ok = if b is .ClipDistances | .CullDistance {
+        i is .Array { base, size: .Constant(n), .. } && n <= 8 && m.types.inner(base) == TypeInner.Scalar(F32)
+    } else { i == builtin_type(b) }
+    if !ok { fail invalid("Built-in type for ${debug("$b")} is invalid. Found ${debug_inner(m, i)}") }
+}
+
+priv fn check_location(c: Checker, m: Module, mut v: Varyings, ty: TypeId, b: Binding) fails { ValidationError } {
+    let .Location { location, interpolation, sampling, blend_src, per_primitive } = b else { return }
+    if per_primitive { allow(c, CAP_MESH_SHADER)? }
+    let per_vertex = interpolation is .Some(.PerVertex)
+    let at = ty
+    if per_vertex {
+        if !(v.stage is .Fragment) { fail invalid("Interpolation PerVertex is only valid for stage Fragment") }
+        allow(c, CAP_PER_VERTEX)?
+        if sampling is .Some(s) && !(s is .Center) { fail invalid("Per vertex can only have Center sampling or no sampling modifier") }
+        let .Array { base, size: .Constant(3), .. } = m.types.inner(ty) else { fail invalid("Per vertex fragment inputs must be an array of length 3.") }
+        at = base
+    }
+    if c.types[at.ix.to_u64()].flags & TYPE_IO_SHAREABLE == 0 { fail invalid(not_io_shareable(at)) }
+    if v.mesh is .Primitive {
+        if !per_primitive { fail invalid("Non-builtin members of a mesh primitive output struct must be decorated with `@per_primitive`") }
+    } else if per_primitive && (!(v.stage is .Fragment) || v.output) {
+        fail invalid("The `@per_primitive` attribute can only be used in fragment shader inputs or mesh shader primitive outputs")
+    }
+    if blend_src.is_some() { fail invalid("`@blend_src` can only be used on struct members, not directly on entry point I/O") }
+    if !v.locations.insert(location) && c.o.flags & CHECK_BINDINGS != 0 { fail bad_location(location) }
+    if interpolation is .Some(how) && sampling is .Some(s) {
+        let ok = match how {
+            .Perspective | .Linear => s is .Center | .Centroid | .Sample
+            .Flat => s is .First | .Either
+            .PerVertex => false
+        }
+        if !ok { fail invalid("Cannot combine ${debug("$how")} interpolation with the ${debug("$s")} sample type") }
+    }
+    let needs = (if sampling is .Some(.Sample) { CAP_MULTISAMPLED_SHADING } else { 0 }) | (if interpolation is .Some(.Linear) { CAP_LINEAR_INTERPOLATION } else { 0 })
+    if c.o.capabilities & needs != needs { fail unsupported(needs & ~c.o.capabilities) }
+    if per_vertex { return }
+    let interpolated = match v.stage {
+        .Vertex | .Mesh => v.output
+        .Fragment => !v.output && !per_primitive
+        _ => false
+    }
+    let kind: Option<Scalar> = m.types.inner(at).scalar()
+    if kind is .Some(k) && k.kind is .Float {
+        if interpolated && interpolation.is_none() {
+            fail invalid("Interpolation must be specified on vertex shader outputs and fragment shader inputs")
+        }
+    } else if kind is .Some(k) && is_int(k) {
+        if interpolated && !(interpolation is .Some(.Flat)) { fail invalid("`@interpolate(flat)` must be explicitly specified for integer I/O") }
+    } else {
+        fail invalid("The type [${at.ix}] does not match the varying")
+    }
+}
+
+@cold priv fn bad_location(location: u32) -> ValidationError { invalid("Multiple bindings at location $location are present") }
+
+priv fn check_binding(c: Checker, m: Module, mut v: Varyings, e: EntryPoint, ty: TypeId, b: Binding) fails { ValidationError } {
+    if b is .BuiltIn(x) { check_builtin(c, m, mut v, e, ty, x)? } else { check_location(c, m, mut v, ty, b)? }
+}
+
+/// Checks a parameter or result: one value with a binding, or a struct whose members have them.
+priv fn check_varying(c: Checker, m: Module, mut v: Varyings, e: EntryPoint, ty: TypeId, binding: Option<Binding>) fails { ValidationError } {
+    if binding is .Some(b) {
+        try { check_binding(c, m, mut v, e, ty, b)? } catch { why => fail label_type(m, ty, why) }
+        return
+    }
+    let strict = c.o.flags & CHECK_BINDINGS != 0
+    let .Struct { members, .. } = m.types.inner(ty) else {
+        if strict { fail invalid("Entry point arguments and return values must all have bindings") }
+        return
+    }
+    // Only a struct of blend sources is shareable.
+    if c.types[ty.ix.to_u64()].flags & TYPE_IO_SHAREABLE != 0 {
+        if !(v.stage is .Fragment) { fail invalid("The attribute \"blend_src\" is not valid for stage ${debug("${v.stage}")}") }
+        if !v.output { fail invalid("The attribute \"blend_src\" is only valid as an output for stage ${debug("${v.stage}")}") }
+        if !v.locations.insert(0) && strict { fail bad_location(0) }
+        v.dual_source = true
+        return
+    }
+    for i in 0..members.len {
+        let f = m.types.member(members, i)
+        if f.binding is .Some(b) {
+            try { check_binding(c, m, mut v, e, f.ty, b)? } catch { why => fail label_type(m, ty, why) }
+        } else if strict {
+            fail label_type(m, ty, invalid("Struct member $i is missing a binding"))
+        }
+    }
+}
+
+/// `e`, pointing at type `ty` as well.
+@cold
+priv fn label_type(m: Module, ty: TypeId, move e: ValidationError) -> ValidationError {
+    e.labels.push(bnaga.wgsl.Label { span: m.types.spans[ty.ix.to_u64()], text: "Type [${ty.ix}]" })
+    e
+}
+
+// ---------------------------------------------------------------- entry points
+
+priv fn check_entry_point(mut c: Checker, m: Module, e: EntryPoint) -> FunctionInfo fails { ValidationError } {
+    let stage = e.stage
+    if stage is .Task | .Mesh { allow(c, CAP_MESH_SHADER)? }
+    if stage is .RayGeneration | .AnyHit | .ClosestHit | .Miss { allow(c, CAP_RAY_TRACING_PIPELINE)? }
+    if e.early_depth_test.is_some() {
+        allow(c, CAP_EARLY_DEPTH_TEST)?
+        if !(stage is .Fragment) { fail invalid("Early depth test is not applicable") }
+    }
+    let w = e.workgroup_size
+    if stage.compute_like() {
+        for n in [w.x, w.y, w.z] { if n == 0 || n > MAX_WORKGROUP_SIZE { fail invalid("Workgroup size is out of range") } }
+    } else if w != (WorkgroupSize {}) {
+        fail invalid("Workgroup size is not applicable")
+    }
+    if stage is .Mesh {
+        if e.mesh_info.is_none() { fail invalid("mesh shader entry point missing mesh shader attributes") }
+    } else if e.mesh_info.is_some() {
+        fail invalid("Non mesh shader entry point cannot have mesh shader attributes")
+    }
+    let info = check_function(mut c, m, e.function, true)?
+    if stage is .Task && e.task_payload.is_none() { fail invalid("Task shaders must declare a task payload output") }
+    if e.task_payload is .Some(g) {
+        if !(stage is .Task | .Mesh) { fail invalid_global(m, g, "Non mesh/task shader entry point cannot have task payload attribute") }
+        if !(m.globals[g.ix.to_u64()].space is .TaskPayload) { fail invalid_global(m, g, "Task payload must be declared with `var<task_payload>`") }
+        info.global_uses[g.ix.to_u64()] |= if stage is .Task { USE_READ | USE_WRITE } else { USE_READ }
+    }
+    if e.mesh_info is .Some(mesh) { info.global_uses[mesh.output_variable.ix.to_u64()] |= USE_READ }
+    if info.available_stages & stage.bit() == 0 { fail invalid("Uses operations forbidden at this stage") }
+
+    let v = Varyings { stage, output: false }
+    for i in 0..e.function.arguments.len() {
+        let a = e.function.arguments[i]
+        try { check_varying(c, m, mut v, e, a.ty, a.binding)? } catch { why => fail because(invalid("Argument $i varying error"), why) }
+        if stage.compute_like() && has_location(m, a) {
+            fail because(invalid("Argument $i varying error"), invalid("The attribute \"location\" is not valid for stage ${debug("$stage")}"))
+        }
+    }
+    let out = Varyings { stage, output: true }
+    if e.function.result is .Some(r) {
+        check_varying(c, m, mut out, e, r.ty, r.binding)?
+        match stage {
+            .Mesh => fail invalid("Mesh shader entry point cannot have a return type")
+            .Compute => fail invalid("Compute shader entry point cannot have a return type")
+            .Task => if m.types.inner(r.ty) != (TypeInner.Vector { size: .Tri, scalar: U32 }) { fail bad_task_result() }
+            _ => {}
+        }
+    } else if stage is .Task { fail bad_task_result() }
+    if stage is .Vertex && !out.built_ins.contains(.Position { invariant: false }) {
+        fail invalid("Vertex shaders must return a `@builtin(position)` output value")
+    }
+    info.dual_source_blending = v.dual_source || out.dual_source
+    check_uses(c, m, e, info)?
+    if e.mesh_info is .Some(mesh) { check_mesh(c, m, e, mesh)? }
+    info
+}
+
+@cold priv fn bad_task_result() -> ValidationError { invalid("Task shader entry point must return @builtin(mesh_task_size) vec3<u32>") }
+
+priv fn has_location(m: Module, a: FunctionArgument) -> bool {
+    if a.binding is .Some(.Location { .. }) { return true }
+    let .Struct { members, .. } = m.types.inner(a.ty) else { return false }
+    for i in 0..members.len {
+        if m.types.member(members, i).binding is .Some(.Location { .. }) { return true }
+    }
+    false
+}
+
+priv fn storage_uses(access: u32) -> u8 {
+    USE_QUERY | (if access & ACCESS_LOAD != 0 { USE_READ } else { 0 }) | (if access & ACCESS_STORE != 0 { USE_WRITE } else { 0 })
+        | (if access & ACCESS_ATOMIC != 0 { USE_ATOMIC } else { 0 })
+}
+
+/// Checks that the entry point uses each variable as its address space allows.
+priv fn check_uses(c: Checker, m: Module, e: EntryPoint, info: FunctionInfo) fails { ValidationError } {
+    let immediates: u32 = 0
+    for i in 0..m.globals.len() {
+        if !(m.globals[i].space is .Immediate) || info.global_uses[i] == 0 { continue }
+        immediates += 1
+        if immediates > 1 { fail invalid_global(m, GlobalId { ix: i.to_u32() }, "More than 1 immediate data variable is used") }
+    }
+    let bindings: Set<u64> = Set.new()
+    for i in 0..m.globals.len() {
+        let uses = info.global_uses[i]
+        if uses == 0 { continue }
+        let g = m.globals[i]
+        let id = GlobalId { ix: i.to_u32() }
+        if g.space is .TaskPayload {
+            if e.task_payload != Option<GlobalId>.Some(id) { fail invalid_global(m, id, "For a task payload to be used, it must be declared with @payload") }
+            let size = c.layouts[g.ty.ix.to_u64()].size
+            if size < 4 { fail invalid_global(m, id, "Task payload must be at least 4 bytes, but is $size bytes") }
+        }
+        let allowed: u8 = match g.space {
+            .Uniform => USE_READ | USE_QUERY
+            .Storage { access } => storage_uses(access)
+            .Handle => {
+                let inner_ = m.types.inner(g.ty)
+                if inner_ is .BindingArray { base, .. } { inner_ = m.types.inner(base) }
+                if inner_ is .Image { class: .Storage { access, .. }, .. } { storage_uses(access) } else { USE_READ | USE_QUERY }
+            }
+            .TaskPayload => USE_READ | USE_QUERY | (if e.stage is .Task { USE_WRITE } else { 0 })
+            .Immediate => USE_READ
+            .RayPayload => {
+                if !(e.stage is .RayGeneration | .ClosestHit | .Miss) {
+                    fail invalid_global(
+                        m, id,
+                        "Only the `ray_generation`, `closest_hit`, and `any_hit` shader stages can access a global variable in the `ray_payload` address space",
+                    )
+                }
+                USE_READ | USE_WRITE | USE_QUERY
+            }
+            .IncomingRayPayload => {
+                if !(e.stage is .AnyHit | .ClosestHit | .Miss) {
+                    fail invalid_global(
+                        m, id,
+                        "Only the `closest_hit`, `any_hit`, and `miss` shader stages can access a global variable in the `incoming_ray_payload` address space",
+                    )
+                }
+                USE_READ | USE_WRITE | USE_QUERY
+            }
+            .Function | .Private | .WorkGroup => USE_READ | USE_WRITE | USE_QUERY
+        }
+        if uses & ~allowed != 0 { fail invalid_global(m, id, "Global variable [$i] is used incorrectly as ${uses_debug(uses)}") }
+        if g.binding is .Some(b) {
+            let key = (b.group.to_u64() << 32) | b.binding.to_u64()
+            if !bindings.insert(key) && c.o.flags & CHECK_BINDINGS != 0 { fail invalid_global(m, id, "Bindings for [$i] conflict with other resource") }
+        }
+    }
+}
+
+priv fn check_mesh(c: Checker, m: Module, e: EntryPoint, mesh: MeshStageInfo) fails { ValidationError } {
+    let g = m.globals[mesh.output_variable.ix.to_u64()]
+    if !(g.space is .WorkGroup) { fail invalid("Mesh output global variable must live in the workgroup address space") }
+    let bad = "Mesh shader output variable must be a struct with fields that are all allowed builtins"
+    let bad_field = "Mesh shader output variable fields must have types that are in accordance with the mesh shader spec"
+    let .Struct { members, .. } = m.types.inner(g.ty) else { fail invalid(bad) }
+    let seen: Vec<BuiltIn> = []
+    let late: [Option<OverrideId>; 2] = [.None, .None]
+    for i in 0..members.len {
+        let f = m.types.member(members, i)
+        let .Some(.BuiltIn(b)) = f.binding else { fail invalid(bad) }
+        match b {
+            .VertexCount | .PrimitiveCount => if m.types.inner(f.ty).scalar() != Option<Scalar>.Some(U32) { fail invalid(bad_field) }
+            .Vertices | .Primitives => {
+                let .Array { size, .. } = m.types.inner(f.ty) else { fail invalid(bad_field) }
+                if size is .Dynamic { fail invalid(bad_field) }
+                if size is .Pending(o) { late[if b is .Vertices { 0u64 } else { 1 }] = .Some(o) }
+            }
+            _ => fail invalid(bad)
+        }
+        if seen.contains(b) { fail invalid(bad) }
+        seen.push(b)
+    }
+    let given = [mesh.max_vertices_override, mesh.max_primitives_override]
+    for i in 0..2u64 {
+        if given[i] is .Some(x) && m.global_exprs.get(x) is .Override(o) && late[i] != Option<OverrideId>.Some(o) { fail invalid(bad) }
+    }
+    // Lowering found these the same way, but the module may have been built by hand.
+    let implied = mesh_stage_info(m, mesh.output_variable)
+    implied.max_vertices_override = mesh.max_vertices_override
+    implied.max_primitives_override = mesh.max_primitives_override
+    if implied != mesh { fail invalid(bad) }
+    if mesh.topology is .Points { allow(c, CAP_MESH_SHADER_POINT_TOPOLOGY)? }
+    check_mesh_output(c, m, e, mesh.vertex_output_type, .Vertex)?
+    check_mesh_output(c, m, e, mesh.primitive_output_type, .Primitive)?
+}
+
+priv fn check_mesh_output(c: Checker, m: Module, e: EntryPoint, ty: TypeId, what: MeshOutput) fails { ValidationError } {
+    if !(m.types.inner(ty) is .Struct { .. }) {
+        fail invalid_type(m, ty, "Mesh output type must be a user-defined struct with fields in alignment with the mesh shader spec")
+    }
+    let v = Varyings { stage: e.stage, output: true, mesh: what }
+    check_varying(c, m, mut v, e, ty, .None)?
+    if what is .Vertex {
+        if !v.built_ins.contains(.Position { invariant: false }) { fail invalid_type(m, ty, "Vertex shaders must return a `@builtin(position)` output value") }
+        return
+    }
+    let n: u32 = 0
+    for b in v.built_ins { if b is .PointIndex | .LineIndices | .TriangleIndices { n += 1 } }
+    if n != 1 {
+        fail invalid_type(
+            m, ty,
+            "Mesh primitive outputs must have exactly one of `@builtin(triangle_indices)`, `@builtin(line_indices)`, or `@builtin(point_index)`",
+        )
+    }
+}

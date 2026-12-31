@@ -1,0 +1,378 @@
+/// What the parser knows, by id.
+namespace bnaga.spv_in
+
+/// In place of an index: there is none.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// The most expressions a function may have. Taking a huge array apart would use up the memory.
+priv const MAX_EXPRS: u64 = 4_194_304
+
+/// The most expressions that all functions together may start with. They repeat every constant.
+priv const MAX_REPEATED: u64 = 33_554_432
+
+@derive(Copy)
+pub struct Options {
+    /// Whether vertex positions have their Y flipped, from Vulkan's coordinates to WebGPU's.
+    pub adjust_coordinate_space: bool = true
+    /// Whether to refuse capabilities naga does not know how to handle.
+    pub strict_capabilities: bool = true
+}
+
+/// What an id stands for outside of functions. Fields are indices into the [[Parser]]'s lists.
+@derive(Copy)
+priv struct Item {
+    /// Its decorations, until what they decorate takes them.
+    decoration: u32 = NONE
+    /// The first and last of the decorations of its members.
+    first_member: u32 = NONE
+    last_member: u32 = NONE
+    ty: u32 = NONE
+    /// The id of the type it is made of, for a type.
+    base: Option<u32> = .None
+    constant: u32 = NONE
+    variable: u32 = NONE
+    function_type: u32 = NONE
+    function: u32 = NONE
+    entry_point: u32 = NONE
+    text: u32 = NONE
+}
+
+/// What an id stands for in the current function, if `epoch` is that function's.
+@derive(Copy)
+priv struct Value {
+    epoch: u32 = 0
+    expr: bnaga.ExprId = bnaga.ExprId { ix: 0 }
+    type_id: u32 = 0
+    /// The label of the block it is defined in, or 0.
+    block: u32 = 0
+}
+
+/// The value to load in place of what a pointer into a row-major matrix points at.
+@derive(Copy)
+priv enum Override {
+    /// The pointer has not reached the matrix yet.
+    Pending
+    Loaded(bnaga.ExprId)
+}
+
+@derive(Copy)
+priv struct LoadOverride { epoch: u32 = 0, value: Override = .Pending }
+
+@derive(Copy)
+priv struct SampledImage {
+    epoch: u32 = 0
+    image: bnaga.ExprId = bnaga.ExprId { ix: 0 }
+    sampler: bnaga.ExprId = bnaga.ExprId { ix: 0 }
+}
+
+/// Where a branch to a block leads, when it leaves a construct.
+@derive(Copy)
+priv enum Merger { LoopMerge, LoopContinue, SelectionMerge, SwitchMerge }
+
+@derive(Copy)
+priv struct Label {
+    epoch: u32 = 0
+    /// The body the block goes to, and its statements once it has been read.
+    body: u32 = NONE
+    block: u32 = NONE
+    merger: Option<Merger> = .None
+}
+
+/// A member of a struct type, by type.
+@derive(Copy)
+priv struct Member { type_id: u32, row_major: bool }
+
+/// More about a type of the module.
+@derive(Copy)
+priv struct TypeFacts {
+    /// Where its members begin in `members`.
+    members: u32 = NONE
+    /// The access a `BufferBlock` struct allows.
+    storage: Option<u32> = .None
+}
+
+/// A constant or override, as an expression.
+@derive(Copy)
+priv struct Constant { id: u32, expr: bnaga.Expr, type_id: u32 }
+
+/// The id of an expression, and that of its type.
+@derive(Copy)
+priv struct Named { id: u32, type_id: u32 }
+
+priv enum Role {
+    Global
+    Input(bnaga.FunctionArgument)
+    Output(bnaga.FunctionResult)
+}
+
+priv struct Variable { id: u32, role: Role, handle: bnaga.GlobalId, type_id: u32 }
+
+/// `parameters` lie in [[Parser]]`.parameters`.
+@derive(Copy)
+priv struct FunctionType { parameters: bnaga.Run, result: u32 }
+
+priv const REGULAR: u8 = 1
+priv const COMPARISON: u8 = 2
+
+/// A function that has been read, and how it samples each of its parameters.
+priv struct KnownFunction { handle: bnaga.FnId, sampling: Vec<u8> }
+
+priv struct EntryPoint {
+    stage: bnaga.ShaderStage
+    name: str
+    early_depth_test: Option<bnaga.EarlyDepthTest> = .None
+    workgroup_size: bnaga.WorkgroupSize = bnaga.WorkgroupSize {}
+    variables: Vec<u32> = []
+}
+
+/// A step in building the call graph: a node, or an edge from `from` to `to`.
+@derive(Copy)
+priv struct Call { from: u32, to: Option<u32> }
+
+priv struct Parser {
+    words: Vec<u32>
+    at: u64 = 0
+    o: Options
+    state: u32 = 0
+    m: bnaga.Module = bnaga.Module {}
+    layouts: Vec<bnaga.Layout> = []
+    /// Bytes of the string being read, and indices of the shuffle.
+    bytes: Vec<u8> = []
+
+    /// Ids below this are their own index in the lists below. The others get one from `sparse`. What
+    /// lies at `dense` stands for every unknown id, and stays empty.
+    dense: u32
+    sparse: Map<u32, u32> = Map.new()
+    items: Vec<Item>
+    values: Vec<Value>
+    load_overrides: Vec<LoadOverride>
+    sampled_images: Vec<SampledImage>
+    labels: Vec<Label>
+
+    glsl: Option<u32> = .None
+    non_semantic: Option<u32> = .None
+    debug_printf: Option<u32> = .None
+    void_type: Option<u32> = .None
+    decorations: Vec<Decoration> = []
+    member_decorations: Vec<MemberDecoration> = []
+    names: Vec<Option<str>> = []
+    texts: Vec<str> = []
+    /// By type.
+    types: Vec<TypeFacts> = []
+    members: Vec<Member> = []
+    constants: Vec<Constant> = []
+    variables: Vec<Variable> = []
+    function_types: Vec<FunctionType> = []
+    parameters: Vec<u32> = []
+    functions: Vec<KnownFunction> = []
+    entry_points: Vec<Option<EntryPoint>> = []
+    /// Entry points and their functions, in the order those functions come.
+    ready: Vec<(u32, u32)> = []
+    /// By global variable: how it is sampled, or `None` if it cannot be.
+    sampling: Vec<Option<u8>> = []
+    /// Until every function is known, a call names its place in this list instead.
+    calls: Vec<u32> = []
+    graph: Vec<Call> = []
+    atomics: bnaga.AtomicUses = bnaga.AtomicUses {}
+    /// The builtins that functions access as members of a struct.
+    accessed_built_ins: Vec<bnaga.BuiltIn> = []
+    /// What every function starts with: global variables, then constants. See [[hash_order]].
+    preamble: bnaga.Exprs = bnaga.Exprs {}
+    preamble_ids: Vec<Named> = []
+    has_preamble: bool = false
+
+    // The current function.
+    epoch: u32 = 0
+    function_id: u32 = 0
+    f: bnaga.Function = bnaga.Function {}
+    parameter_sampling: Vec<u8> = []
+    bodies: Vec<Body> = []
+    fragments: Vec<Fragment> = []
+    cases: Vec<Case> = []
+    blocks: Vec<Block> = []
+    phis: Vec<Phi> = []
+    sources: Vec<Source> = []
+
+    // The current block.
+    label: u32 = 0
+    body: u32 = 0
+    first_stmt: u32 = 0
+    selection_merge: Option<u32> = .None
+    /// The first expression that no `Emit` covers yet.
+    emit_from: u32 = 0
+    /// Whether the expressions being added are to be evaluated: see [[flush]].
+    emitting: bool = false
+    /// Of the current instruction.
+    span: bnaga.Span = bnaga.Span {}
+}
+
+/// An instruction: its opcode and its length in words.
+@derive(Copy)
+priv struct Inst { op: u32, len: u32 }
+
+// ---------------------------------------------------------------- words
+
+@inline
+priv fn next(mut p: Parser) -> u32 fails { Error } {
+    if p.at >= p.words.len() { fail .IncompleteData }
+    let w = p.words[p.at]
+    p.at += 1
+    w
+}
+
+/// Up to `n` words. There may be fewer.
+priv fn take_words(mut p: Parser, n: u32) -> Vec<u32> {
+    let end = std.num.min(p.at + n.to_u64(), p.words.len())
+    let out = p.words[p.at..end].to_vec()
+    p.at = end
+    out
+}
+
+priv fn skip(mut p: Parser, n: u32) fails { Error } {
+    if p.words.len() - p.at < n {
+        p.at = p.words.len()
+        fail .IncompleteData
+    }
+    p.at += n.to_u64()
+}
+
+/// Reads the first word of an instruction.
+@inline
+priv fn next_inst(mut p: Parser) -> Inst fails { Error } {
+    let start = p.at
+    let w = next(mut p)?
+    let i = Inst { op: w & 0xFFFF, len: w >> 16 }
+    if i.len == 0 { fail .InvalidWordCount }
+    p.span = bnaga.Span { start: (start * 4).to_u32(), end: ((start + i.len.to_u64()) * 4).to_u32() }
+    i
+}
+
+@inline
+priv fn expect(i: Inst, len: u32) fails { Error } {
+    if i.len != len { fail wrong_length(i) }
+}
+
+/// How many words `i` has beyond `len`.
+@inline
+priv fn at_least(i: Inst, len: u32) -> u32 fails { Error } {
+    if i.len < len { fail wrong_length(i) }
+    i.len - len
+}
+
+@cold priv fn wrong_length(i: Inst) -> Error { Error.InvalidOperandCount { op: i.op, count: i.len } }
+
+/// The error for an opcode that has no place here.
+@cold
+priv fn unsupported(p: Parser, op: u32) -> Error {
+    for known in OPS { if known == op { return Error.UnsupportedInstruction { state: p.state, op } } }
+    Error.UnknownInstruction(op)
+}
+
+/// Goes on to the part `state` of the module, unless a later one has begun.
+priv fn enter(mut p: Parser, state: u32, i: Inst) fails { Error } {
+    if state < p.state { fail Error.UnsupportedInstruction { state: p.state, op: i.op } }
+    p.state = state
+}
+
+/// Reads a string of at most `count` words. Answers it, and how many of those words are left.
+priv fn next_string(mut p: Parser, count: u32) -> (str, u32) fails { Error } {
+    p.bytes.clear()
+    let left = count
+    loop {
+        if left == 0 { fail .BadString }
+        left -= 1
+        let w = next(mut p)?
+        let ended = for _ in 0..4u32 {
+            if w & 0xFF == 0 { break true }
+            p.bytes.push(w.to_u8())
+            w >>= 8
+        } else { false }
+        if ended { break }
+    }
+    let text = try { std.bytes.to_str(p.bytes)? } catch { std.Malformed { .. } => fail .BadString }
+    (text, left)
+}
+
+/// [[next_string]], which must take every word.
+priv fn whole_string(mut p: Parser, count: u32) -> str fails { Error } {
+    let (text, left) = next_string(mut p, count)?
+    if left != 0 { fail .InvalidOperand }
+    text
+}
+
+// ---------------------------------------------------------------- ids
+
+/// Where what is known of `id` lies.
+@inline
+priv fn at(p: Parser, id: u32) -> u64 {
+    if id < p.dense { id.to_u64() } else { sparse_at(p, id) }
+}
+
+@cold priv fn sparse_at(p: Parser, id: u32) -> u64 { (p.sparse.lookup(id) ?? p.dense).to_u64() }
+
+/// [[at]], for writing.
+@inline
+priv fn slot(mut p: Parser, id: u32) -> u64 {
+    if id < p.dense { id.to_u64() } else { sparse_slot(mut p, id) }
+}
+
+@cold
+priv fn sparse_slot(mut p: Parser, id: u32) -> u64 {
+    if p.sparse.lookup(id) is .Some(i) { return i.to_u64() }
+    let i = p.items.len()
+    let _ = p.sparse.insert(id, i.to_u32())
+    p.items.push(Item {})
+    p.values.push(Value {})
+    p.load_overrides.push(LoadOverride {})
+    p.sampled_images.push(SampledImage {})
+    p.labels.push(Label {})
+    i
+}
+
+priv fn type_of(p: Parser, id: u32) -> bnaga.TypeId fails { Error } {
+    let ty = p.items[at(p, id)].ty
+    if ty == NONE { fail .InvalidId(id) }
+    bnaga.TypeId { ix: ty }
+}
+
+priv fn inner_of(p: Parser, id: u32) -> bnaga.TypeInner fails { Error } { p.m.types.inner(type_of(p, id)?) }
+
+/// The id of the type that type `id` is made of.
+priv fn base_of(p: Parser, id: u32) -> u32 fails { Error } {
+    let .Some(base) = p.items[at(p, id)].base else { fail .InvalidAccessType(id) }
+    base
+}
+
+priv fn define_type(mut p: Parser, id: u32, ty: bnaga.TypeId, base: Option<u32>) {
+    let i = slot(mut p, id)
+    p.items[i].ty = ty.ix
+    p.items[i].base = base
+}
+
+priv fn constant_of(p: Parser, id: u32) -> Constant fails { Error } {
+    let i = p.items[at(p, id)].constant
+    if i == NONE { fail .InvalidId(id) }
+    p.constants[i.to_u64()]
+}
+
+/// The value of a constant with a 32-bit integer.
+priv fn known_u32(p: Parser, c: Constant) -> Option<u32> {
+    let .Constant(k) = c.expr else { return .None }
+    match p.m.global_exprs.get(p.m.constants[k.ix.to_u64()].init) {
+        .Literal(.U32(n)) => .Some(n)
+        .Literal(.I32(n)) => .Some(n.to_u32())
+        _ => .None
+    }
+}
+
+/// The scalar that a type is made of. naga takes for granted that it has one.
+priv fn scalar_of(p: Parser, ty: bnaga.TypeId) -> bnaga.Scalar fails { Error } {
+    let .Some(s) = p.m.types.inner(ty).scalar() else { fail malformed("a number type is expected") }
+    s
+}
+
+priv fn update_layouts(mut p: Parser) fails { Error } {
+    if !p.m.extend_layouts(mut p.layouts) { fail malformed("a type is too large, or has an odd width") }
+}
+
+priv fn layout(p: Parser, ty: bnaga.TypeId) -> bnaga.Layout { p.layouts[ty.ix.to_u64()] }

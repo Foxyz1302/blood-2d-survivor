@@ -1,0 +1,132 @@
+/// Traces: all that a device was asked for, in the format of wgpu, so that its player can ask for it again, and ours too.
+///
+/// A trace is a list in RON (https://github.com/ron-rs/ron) of the actions that `wgpu-core/src/device/trace.rs` has, and
+/// files with what was written and with shaders. It is written the way the `ron` crate does, down to the spaces.
+///
+/// What is asked for is written down once it was done, so that its id is known, except for writes and submissions. The
+/// commands of an encoder are when it is finished: see [[State.trace_tape]]. When nobody wants a trace all that this costs
+/// is a look at [[TraceLog.is_on]].
+namespace bgpu_core
+
+struct TraceLog {
+    is_on: bool = false
+    /// Where to write. Without it, all is in `kept`.
+    file: Option<bgpu_vk.OutputFile> = .None
+    directory: str = ""
+    kept: MemoryTrace = MemoryTrace {}
+    /// How many files there are beside the list.
+    data_count: u64 = 0
+}
+
+/// What [[Device.take_trace]] gives. To play it, write each file with its name in a folder, and `actions` as `trace.ron`.
+@derive(std.Default) pub struct MemoryTrace { pub actions: str = "", pub files: Vec<(str, Vec<u8>)> = [] }
+
+/// Lines of RON.
+struct Ron { text: str = "", depth: u64 = 0 }
+
+priv fn Ron.indent(mut r: Ron) { for _ in 0..r.depth { r.text.push("    ") } }
+
+/// A value, or a field with its value.
+fn Ron.line(mut r: Ron, s: str) {
+    r.indent()
+    r.text.push(s)
+    r.text.push(",\n")
+}
+
+/// The start of a value that takes several lines, such as `size: (`.
+fn Ron.open(mut r: Ron, s: str) {
+    r.indent()
+    r.text.push(s)
+    r.text.push("\n")
+    r.depth += 1
+}
+
+/// Its end, such as `)`.
+fn Ron.close(mut r: Ron, s: str) {
+    r.depth -= 1
+    r.line(s)
+}
+
+/// The start of a list, unless it is empty: then all of it. The answer is whether there is something to put in.
+fn Ron.open_list(mut r: Ron, name: str, count: u64) -> bool {
+    if count == 0 { r.line("$name[]") } else { r.open("$name[") }
+    count > 0
+}
+
+@cold
+fn State.start_trace(mut s: State, desc: bgpu_types.DeviceDescriptor) needs { bgpu_hal.Gpu, std.Log } {
+    match desc.trace {
+        .Off => return,
+        .Directory(directory) => {
+            s.trace.file = bgpu_vk.OutputFile.create("$directory/trace.ron")
+            if s.trace.file is .None {
+                std.Log.error("Unable to start a trace in '$directory'")
+                return
+            }
+            s.trace.directory = directory.clone()
+        }
+        .Memory => (),
+    }
+    s.trace.is_on = true
+    s.trace.write("[\n")
+    let r = Ron {}
+    r.open("Init(")
+    r.open("desc: (")
+    r.line("label: ${ron_label(desc.label)}")
+    r.line("required_features: \"${s.facts.features.text()}\"")
+    r.open("required_limits: (")
+    s.facts.limits.for_each(|name: str, value: u64| { r.line("$name: $value") })
+    r.close(")")
+    r.open("default_queue: (")
+    r.line("label: ${ron_label(desc.default_queue.label)}")
+    r.close(")")
+    match desc.memory_hints {
+        .Performance => r.line("memory_hints: Performance"),
+        .MemoryUsage => r.line("memory_hints: MemoryUsage"),
+        .Manual { suballocated_device_memory_block_size: size } => {
+            r.open("memory_hints: Manual(")
+            r.open("suballocated_device_memory_block_size: (")
+            r.line("start: ${size.start}")
+            r.line("end: ${size.end}")
+            r.close(")")
+            r.close(")")
+        }
+    }
+    r.line("trace: Off")
+    r.close(")")
+    r.line("backend: ${bnaga.rust_debug("${s.facts.info.backend}")}")
+    r.close(")")
+    s.trace.write(r.text)
+}
+
+fn TraceLog.write(mut t: TraceLog, text: str) needs { bgpu_hal.Gpu } {
+    if t.file is .Some(f) { let _ = f.write(text) } else { t.kept.actions.push(text) }
+}
+
+/// Puts `data` in a file of its own, and gives the RON that stands for it.
+fn TraceLog.add_file(mut t: TraceLog, kind: str, data: [u8]) -> str needs { bgpu_hal.Gpu } {
+    t.data_count += 1
+    let name = "data${t.data_count}.$kind"
+    if t.file.is_none() { t.kept.files.push((name.clone(), data.to_vec())) } else if bgpu_vk.OutputFile.create("${t.directory}/$name") is .Some(f) {
+        let _ = f.write(data)
+        f.close()
+    }
+    "File(\"$name\")"
+}
+
+/// To be done when the device goes, after all that it has.
+fn TraceLog.finish(mut t: TraceLog) needs { bgpu_hal.Gpu } {
+    if !t.is_on { return }
+    t.is_on = false
+    t.write("]")
+    if t.file is .Some(f) { f.close() }
+}
+
+/// Ends the trace, and gives it if it is one of those that are kept.
+pub fn Device.take_trace(d: Device) -> Option<MemoryTrace> needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<MemoryTrace> {
+        let is_kept = l.state[0].trace.is_on && l.state[0].trace.file.is_none()
+        l.state[0].trace.finish()
+        if is_kept { .Some(std.mem.take(mut l.state[0].trace.kept)) } else { .None }
+    })
+}

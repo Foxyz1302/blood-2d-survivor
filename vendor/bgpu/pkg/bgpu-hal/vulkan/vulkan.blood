@@ -1,0 +1,90 @@
+/// The Vulkan back end, ported from wgpu-hal's.
+namespace bgpu_hal.vulkan
+
+/// The most attachments a render pass can have: each color one, what it resolves to, and depth.
+const MAX_TOTAL_ATTACHMENTS: u64 = 17
+
+/// What a call that can only run out of memory failed with. Anything else is the driver's fault.
+@cold fn oom_error(e: bgpu_vk.Error) -> bgpu_hal.DeviceError needs { std.Log } {
+    let r = e.result
+    if r == bgpu_vk.VkResult.ERROR_OUT_OF_HOST_MEMORY || r == bgpu_vk.VkResult.ERROR_OUT_OF_DEVICE_MEMORY { return .OutOfMemory }
+    let name = r.name()
+    std.Log.error("Unexpected Vulkan error: $name (${r.raw})")
+    .Unexpected
+}
+
+/// The same for a call that can also find the device lost.
+@cold fn lost_error(e: bgpu_vk.Error) -> bgpu_hal.DeviceError needs { std.Log } {
+    if e.result == bgpu_vk.VkResult.ERROR_DEVICE_LOST { .Lost } else { oom_error(e) }
+}
+
+/// Stops the program: the caller broke a rule of the interface.
+@cold fn usage_error(what: str) needs { std.Log } {
+    std.Log.error("bgpu-hal invariant was violated (usage error): $what")
+    assert false
+}
+
+/// Whether `f` has every feature of `wanted`.
+@inline fn has(f: bgpu_types.Features, wanted: bgpu_types.Features) -> bool {
+    f.features_wgpu & wanted.features_wgpu == wanted.features_wgpu && f.features_webgpu & wanted.features_webgpu == wanted.features_webgpu
+}
+
+/// Whether `f` has some feature of `wanted`.
+@inline fn has_any(f: bgpu_types.Features, wanted: bgpu_types.Features) -> bool {
+    f.features_wgpu & wanted.features_wgpu != 0 || f.features_webgpu & wanted.features_webgpu != 0
+}
+
+/// `VkBool32`.
+@inline fn bool32(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+/// What an adapter can do that the interface has no name for.
+@derive(Copy) struct PrivateCapabilities {
+    /// An image view can be given fewer uses than its image.
+    image_view_usage: bool = false
+    timeline_semaphores: bool = false
+    texture_d24: bool = false
+    texture_d24_s8: bool = false
+    texture_s8: bool = false
+    can_present: bool = true
+    /// What DXGI knows the adapter by.
+    device_luid: Option<[u8; 8]> = .None
+    /// The bits of an address that a flush of mapped memory rounds away.
+    non_coherent_map_mask: u64 = 0
+    multi_draw_indirect: bool = false
+    max_draw_indirect_count: u32 = 1
+    robust_buffer_access: bool = false
+    robust_image_access: bool = false
+    robust_buffer_access2: bool = false
+    robust_image_access2: bool = false
+    zero_initialize_workgroup_memory: bool = false
+    image_format_list: bool = false
+    maximum_samplers: u32 = 0
+    shader_integer_dot_product: bool = false
+    shader_int8: bool = false
+    /// Draws with multiview may have no more instances than this.
+    multiview_instance_index_limit: u32 = 0
+    scratch_buffer_alignment: u32 = 0
+    /// Depth can be read with a swizzle that puts ones in other components.
+    depth_stencil_swizzle_one_support: bool = false
+    ray_tracing_pipeline_group_data_size: u32 = 0
+    shader_binding_table_alignment: u32 = 0
+    /// A pass can say that it does not write an attachment.
+    store_op_none: bool = false
+    incremental_present: bool = false
+}
+
+/// What some drivers need done differently.
+@derive(Copy) struct Workarounds {
+    /// Each entry point becomes a SPIR-V module of its own.
+    separate_entry_points: bool = true
+    /// Qualcomm's runs out of memory when a pass has no color attachments and still points at a list of what they resolve
+    /// to. So that pointer is null then.
+    empty_resolve_attachment_lists: bool = false
+    /// NVIDIA's fills the wrong bytes with `vkCmdFillBuffer` for more than 4096 bytes, a multiple of 16, from an offset
+    /// that is not. So a fill of 4096 bytes or more is split to start at a multiple of 16.
+    force_fill_buffer_with_size_greater_4096_aligned_offset_16: bool = false
+    /// AMD's own driver fails on mesh and task shaders whose workgroup memory SPIR-V zeroes.
+    polyfill_mesh_task_workgroup_zero_init: bool = false
+    /// Older ones of Arm's leak timeline semaphores.
+    disable_timeline_semaphores: bool = false
+}

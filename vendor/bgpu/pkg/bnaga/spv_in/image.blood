@@ -1,0 +1,353 @@
+/// Images and samplers.
+namespace bnaga.spv_in
+
+/// What the coordinates have beyond those of the image.
+@derive(Copy)
+priv enum Extra { ArrayLayer, Projection, Garbage }
+
+@derive(Copy)
+priv struct Coordinates { base: bnaga.ExprId, array_index: Option<bnaga.ExprId> }
+
+@derive(Copy)
+priv struct SamplingOptions { project: bool = false, compare: bool = false, gather: bool = false }
+
+priv fn parse_image(mut p: Parser, i: Inst) fails { Error } {
+    match i.op {
+        OP_SAMPLED_IMAGE => {
+            expect(i, 5)?
+            skip(mut p, 1)?
+            let id = next(mut p)?
+            let image_id = next(mut p)?
+            let sampler_id = next(mut p)?
+            let image = value_of(p, image_id)?.expr
+            let sampler = value_of(p, sampler_id)?.expr
+            let k = slot(mut p, id)
+            p.sampled_images[k] = SampledImage { epoch: p.epoch, image, sampler }
+        }
+        OP_IMAGE => {
+            expect(i, 4)?
+            let type_id = next(mut p)?
+            let id = next(mut p)?
+            let sampled = next(mut p)?
+            let image = sampled_image(p, sampled)?.image
+            define(mut p, id, image, type_id)
+        }
+        OP_IMAGE_WRITE => parse_image_write(mut p, i)?
+        OP_IMAGE_FETCH | OP_IMAGE_READ => parse_image_load(mut p, i)?
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD => parse_image_sample(mut p, i, SamplingOptions {})?
+        OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => parse_image_sample(mut p, i, SamplingOptions { project: true })?
+        OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD => parse_image_sample(mut p, i, SamplingOptions { compare: true })?
+        OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD =>
+            parse_image_sample(mut p, i, SamplingOptions { project: true, compare: true })?
+        OP_IMAGE_GATHER => parse_image_sample(mut p, i, SamplingOptions { gather: true })?
+        OP_IMAGE_DREF_GATHER => parse_image_sample(mut p, i, SamplingOptions { compare: true, gather: true })?
+        _ => parse_image_query(mut p, i)?
+    }
+}
+
+priv fn sampled_image(p: Parser, id: u32) -> SampledImage fails { Error } {
+    let s = p.sampled_images[at(p, id)]
+    if s.epoch != p.epoch { fail .InvalidId(id) }
+    s
+}
+
+/// The type of an image or sampler expression.
+priv fn image_type(p: Parser, image: bnaga.ExprId) -> bnaga.TypeId fails { Error } {
+    let x = image
+    loop {
+        match p.f.exprs.get(x) {
+            .GlobalVariable(g) => return p.m.globals[g.ix.to_u64()].ty
+            .FunctionArgument(k) => return p.f.arguments[k.to_u64()].ty
+            .Access { base, .. } => x = base
+            _ => fail .InvalidImageExpression(p.f.exprs.describe(x))
+        }
+    }
+}
+
+/// Splits coordinates of type `ty` into those of the image and what `extra` says.
+priv fn split_coordinates(mut p: Parser, dim: bnaga.ImageDimension, extra: Extra, base: bnaga.ExprId, ty: bnaga.TypeId) -> Coordinates fails { Error } {
+    let given: Option<bnaga.VectorSize> = .None
+    let kind: bnaga.ScalarKind = .Float
+    match p.m.types.inner(ty) {
+        .Scalar(s) => kind = s.kind
+        .Vector { size, scalar } => {
+            given = .Some(size)
+            kind = scalar.kind
+        }
+        _ => fail malformed("coordinates are neither a number nor a vector")
+    }
+    let required = coordinate_size(dim)
+    let required_type = ty
+    if required is .Some(size) {
+        let .Some(found) = p.m.types.find(.Vector { size, scalar: bnaga.Scalar { kind, width: 4 } }) else {
+            fail malformed("the type of an image's coordinates is not declared")
+        }
+        required_type = found
+    }
+    let n: u32 = if required is .Some(size) { size.count() } else { 1 }
+    match extra {
+        .ArrayLayer => {
+            let whole = take_coordinates(mut p, base, required, required_type, .None)
+            let layer = add(mut p, .AccessIndex { base, index: n })
+            let index = add(mut p, .As { expr: layer, target: bnaga.I32 })
+            Coordinates { base: whole, array_index: .Some(index) }
+        }
+        .Projection => {
+            let divisor = add(mut p, .AccessIndex { base, index: n })
+            Coordinates { base: take_coordinates(mut p, base, required, required_type, .Some(divisor)), array_index: .None }
+        }
+        .Garbage => {
+            if given == required { return Coordinates { base, array_index: .None } }
+            let x = add(mut p, if required is .Some(size) {
+                .Swizzle { size, vector: base, pattern: bnaga.Pattern { x: .X, y: .Y, z: .Z, w: .W } }
+            } else {
+                .AccessIndex { base, index: 0 }
+            })
+            Coordinates { base: x, array_index: .None }
+        }
+    }
+}
+
+/// The first components of `base`, each divided by `divisor` if there is one.
+priv fn take_coordinates(mut p: Parser, base: bnaga.ExprId, size: Option<bnaga.VectorSize>, ty: bnaga.TypeId, divisor: Option<bnaga.ExprId>) -> bnaga.ExprId {
+    let n: u32 = if size is .Some(s) { s.count() } else { 1 }
+    let parts: Vec<bnaga.ExprId> = []
+    for index in 0..n {
+        let part = add(mut p, .AccessIndex { base, index })
+        if divisor is .Some(right) { part = add(mut p, .Binary { op: .Divide, left: part, right }) }
+        parts.push(part)
+    }
+    if size.is_none() { return parts[0] }
+    let components = p.f.exprs.list(parts)
+    add(mut p, .Compose { ty, components })
+}
+
+/// Reads the operands of an image instruction that naga ignores. Its count of words may wrap around.
+priv fn skip_operands(mut p: Parser, left: u32) fails { Error } { skip(mut p, left & 0xFFFF)? }
+
+priv fn parse_image_write(mut p: Parser, i: Inst) fails { Error } {
+    let left = at_least(i, 4)?
+    let image_id = next(mut p)?
+    let coordinate_id = next(mut p)?
+    let value_id = next(mut p)?
+    if left != 0 && next(mut p)? != 0 { skip(mut p, left - 1)? }
+    let image = value_of(p, image_id)?.expr
+    let ty = image_type(p, image)?
+    let c = value_of(p, coordinate_id)?
+    let coordinate = reach(mut p, coordinate_id, c)?
+    let coordinate_type = type_of(p, c.type_id)?
+    let .Image { dim, arrayed, .. } = p.m.types.inner(ty) else { fail .InvalidImage(ty) }
+    let at_ = split_coordinates(mut p, dim, if arrayed { .ArrayLayer } else { .Garbage }, coordinate, coordinate_type)?
+    let v = value_of(p, value_id)?
+    let value = reach(mut p, value_id, v)?
+    let value_type_ = type_of(p, v.type_id)?
+    // Four components are written, whatever the shader gives.
+    match p.m.types.inner(value_type_) {
+        .Scalar(_) => value = add_unplaced(mut p, .Splat { size: .Quad, value })
+        .Vector { size: .Bi, .. } => value = add_unplaced(mut p, .Swizzle { size: .Quad, vector: value, pattern: bnaga.Pattern { x: .X, y: .Y, z: .Y, w: .Y } })
+        .Vector { size: .Tri, .. } => value = add_unplaced(mut p, .Swizzle { size: .Quad, vector: value, pattern: bnaga.Pattern { x: .X, y: .Y, z: .Z, w: .Z } })
+        .Vector { .. } => {}
+        _ => fail .InvalidVectorType(value_type_)
+    }
+    effect(mut p, .ImageStore { image, coordinate: at_.base, array_index: at_.array_index, value })
+}
+
+priv fn lowest_bit(n: u32) -> u32 { n & (0u32).wrapping_sub(n) }
+
+priv fn parse_image_load(mut p: Parser, i: Inst) fails { Error } {
+    let left = at_least(i, 5)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let image_id = next(mut p)?
+    let coordinate_id = next(mut p)?
+    let operands: u32 = 0
+    if left != 0 {
+        left -= 1
+        operands = next(mut p)?
+    }
+    let sample: Option<bnaga.ExprId> = .None
+    let level: Option<bnaga.ExprId> = .None
+    while operands != 0 {
+        let bit = lowest_bit(operands)
+        match bit {
+            IMAGE_LOD => level = .Some(next_operand(mut p)?)
+            IMAGE_SAMPLE => {
+                let sample_id = next(mut p)?
+                sample = .Some(value_of(p, sample_id)?.expr)
+            }
+            _ => {
+                skip_operands(mut p, left)?
+                break
+            }
+        }
+        left = left.wrapping_sub(1)
+        operands ^= bit
+    }
+    let image = value_of(p, image_id)?.expr
+    let ty = image_type(p, image)?
+    let c = value_of(p, coordinate_id)?
+    let coordinate = reach(mut p, coordinate_id, c)?
+    let coordinate_type = type_of(p, c.type_id)?
+    let .Image { dim, arrayed, class } = p.m.types.inner(ty) else { fail .InvalidImage(ty) }
+    let at_ = split_coordinates(mut p, dim, if arrayed { .ArrayLayer } else { .Garbage }, coordinate, coordinate_type)?
+    let x = add(mut p, .ImageLoad { image, coordinate: at_.base, array_index: at_.array_index, sample, level })
+    // SPIR-V reads a vector from depth images too.
+    if class is .Depth { .. } && inner_of(p, type_id)? is .Vector { size, .. } { x = add(mut p, .Splat { size, value: x }) }
+    define(mut p, id, x, type_id)
+}
+
+/// Remembers how a variable is sampled.
+priv fn mark_global(mut p: Parser, g: bnaga.GlobalId, bit: u8) -> bool {
+    let .Some(old) = p.sampling[g.ix.to_u64()] else { return false }
+    p.sampling[g.ix.to_u64()] = .Some(old | bit)
+    true
+}
+
+@cold priv fn bad_global(p: Parser, x: bnaga.ExprId) -> Error { Error.InvalidGlobalVar(p.f.exprs.describe(x)) }
+
+/// Remembers how the image `x` is sampled, and answers its type.
+priv fn mark_image(mut p: Parser, x: bnaga.ExprId, bit: u8) -> bnaga.TypeId fails { Error } {
+    match p.f.exprs.get(x) {
+        .GlobalVariable(g) => {
+            let _ = mark_global(mut p, g, bit)
+            p.m.globals[g.ix.to_u64()].ty
+        }
+        .FunctionArgument(k) => {
+            p.parameter_sampling[k.to_u64()] |= bit
+            p.f.arguments[k.to_u64()].ty
+        }
+        .Access { base, .. } => {
+            let .GlobalVariable(g) = p.f.exprs.get(base) else { fail bad_global(p, base) }
+            let _ = mark_global(mut p, g, bit)
+            let .BindingArray { base: ty, .. } = p.m.types.inner(p.m.globals[g.ix.to_u64()].ty) else { fail bad_global(p, base) }
+            ty
+        }
+        _ => fail bad_global(p, x)
+    }
+}
+
+/// [[mark_image]] for a sampler.
+priv fn mark_sampler(mut p: Parser, x: bnaga.ExprId, bit: u8) fails { Error } {
+    let g = match p.f.exprs.get(x) {
+        .GlobalVariable(g) => g
+        .FunctionArgument(k) => {
+            p.parameter_sampling[k.to_u64()] |= bit
+            return
+        }
+        .Access { base, .. } => if p.f.exprs.get(base) is .GlobalVariable(g) { g } else { fail bad_global(p, base) }
+        _ => fail bad_global(p, x)
+    }
+    if !mark_global(mut p, g, bit) { fail malformed("something other than a sampler is used as one") }
+}
+
+/// The component that a gather's constant `id` names.
+priv fn gather_component(p: Parser, id: u32) -> bnaga.Component fails { Error } {
+    let .Constant(k) = p.f.exprs.get(value_of(p, id)?.expr) else { fail .InvalidOperand }
+    let n = match p.m.global_exprs.get(p.m.constants[k.ix.to_u64()].init) {
+        .Literal(.U32(n)) => n
+        .Literal(.I32(n)) => n.to_u32()
+        _ => fail .InvalidOperand
+    }
+    match n { 0 => .X, 1 => .Y, 2 => .Z, 3 => .W, _ => fail .InvalidOperand }
+}
+
+priv fn parse_image_sample(mut p: Parser, i: Inst, o: SamplingOptions) fails { Error } {
+    let left = at_least(i, if o.compare || o.gather { 6 } else { 5 })?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let sampled_id = next(mut p)?
+    let coordinate_id = next(mut p)?
+    // The component to gather, or the depth to compare with.
+    let reference: u32 = if o.compare || o.gather { next(mut p)? } else { 0 }
+    let operands: u32 = 0
+    if left != 0 {
+        left -= 1
+        operands = next(mut p)?
+    }
+    let level: bnaga.SampleLevel = .Auto
+    let offset: Option<bnaga.ExprId> = .None
+    while operands != 0 {
+        let bit = lowest_bit(operands)
+        match bit {
+            IMAGE_BIAS => {
+                level = .Bias(next_operand(mut p)?)
+                left = left.wrapping_sub(1)
+            }
+            IMAGE_LOD => {
+                let lod = next_operand(mut p)?
+                let depth = p.m.types.inner(image_type(p, sampled_image(p, sampled_id)?.image)?) is .Image { class: .Depth { .. }, .. }
+                if o.compare {
+                    // It has to be zero.
+                    level = .Zero
+                } else {
+                    if depth { lod = add(mut p, .As { expr: lod, target: bnaga.I32 }) }
+                    level = .Exact(lod)
+                }
+                left = left.wrapping_sub(1)
+            }
+            IMAGE_GRAD => {
+                let x = next_operand(mut p)?
+                let y = next_operand(mut p)?
+                level = if o.compare { .Zero } else { .Gradient { x, y } }
+                left = left.wrapping_sub(2)
+            }
+            IMAGE_CONST_OFFSET => {
+                offset = .Some(next_operand(mut p)?)
+                left = left.wrapping_sub(1)
+            }
+            _ => {
+                skip_operands(mut p, left)?
+                break
+            }
+        }
+        operands ^= bit
+    }
+    let s = sampled_image(p, sampled_id)?
+    let c = value_of(p, coordinate_id)?
+    let coordinate = reach(mut p, coordinate_id, c)?
+    let coordinate_type = type_of(p, c.type_id)?
+    let gather: Option<bnaga.Component> = .None
+    if o.gather {
+        gather = .Some(if o.compare { .X } else { gather_component(p, reference)? })
+        level = .Zero
+    }
+    let bit: u8 = if o.compare { COMPARISON } else { REGULAR }
+    let ty = mark_image(mut p, s.image, bit)?
+    mark_sampler(mut p, s.sampler, bit)?
+    let .Image { dim, arrayed, class } = p.m.types.inner(ty) else { fail .InvalidImage(ty) }
+    let extra: Extra = if o.project { .Projection } else if arrayed { .ArrayLayer } else { .Garbage }
+    let at_ = split_coordinates(mut p, dim, extra, coordinate, coordinate_type)?
+    let depth_ref: Option<bnaga.ExprId> = .None
+    if o.compare {
+        let d = operand(mut p, reference)?
+        if o.project {
+            let n: u32 = if coordinate_size(dim) is .Some(size) { size.count() } else { 1 }
+            let right = add_unplaced(mut p, .AccessIndex { base: coordinate, index: n })
+            d = add_unplaced(mut p, .Binary { op: .Divide, left: d, right })
+        }
+        depth_ref = .Some(d)
+    }
+    let x = add(mut p, .ImageSample {
+        image: s.image, sampler: s.sampler, gather, coordinate: at_.base, array_index: at_.array_index, offset, level, depth_ref, clamp_to_edge: false,
+    })
+    if class is .Depth { .. } && depth_ref.is_none() { x = add(mut p, .Splat { size: .Quad, value: x }) }
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_image_query(mut p: Parser, i: Inst) fails { Error } {
+    let at_level = i.op == OP_IMAGE_QUERY_SIZE_LOD
+    expect(i, if at_level { 5 } else { 4 })?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let image_id = next(mut p)?
+    let query: bnaga.ImageQuery = match i.op {
+        OP_IMAGE_QUERY_LEVELS => .NumLevels
+        OP_IMAGE_QUERY_SAMPLES => .NumSamples
+        _ => .Size { level: if at_level { .Some(next_operand(mut p)?) } else { .None } }
+    }
+    let image = value_of(p, image_id)?.expr
+    let scalar = inner_of(p, type_id)?.scalar()
+    let x = add(mut p, .ImageQuery { image, query })
+    if scalar is .Some(s) && s.kind is .Sint { x = add(mut p, .As { expr: x, target: bnaga.I32 }) }
+    define(mut p, id, x, type_id)
+}

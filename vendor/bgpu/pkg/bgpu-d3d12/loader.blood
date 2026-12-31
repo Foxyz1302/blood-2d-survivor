@@ -1,0 +1,38 @@
+/// Finds Windows' libraries and their functions while the program runs, so that a machine without them is an error the
+/// program can handle.
+namespace bgpu_d3d12
+
+/// The library is not on this machine, or this is not Windows.
+@derive(Eq) pub struct LoadError { pub library: str }
+
+/// The system's own loader of libraries.
+pub shareable extern service Library {
+    @target(os: "windows") priv fn load_library(name: WStrPtr, file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    @target(os: "windows") priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "GetProcAddress"
+    @target(os: "windows") priv fn free_library(library: u64) -> i32 = "FreeLibrary"
+}
+
+/// `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: the program's folder and the system's, never the current one.
+priv const SEARCH_DEFAULT_DIRS: u32 = 0x1000
+
+priv fn open(path: str) -> u64 needs { Library, Table, At } fails { LoadError } {
+    link()
+    let library: u64 = 0
+    if std.os.target() is std.os.Os.Windows {
+        let name = WideStr.new(path)
+        library = Library.load_library(name.ptr(), 0, SEARCH_DEFAULT_DIRS)
+        keep(name)
+    }
+    if library == 0 { fail LoadError { library: path.clone() } }
+    library
+}
+
+/// Unloads a library. Nothing that came from it may be used again.
+pub fn close_library(library: u64) needs { Library } {
+    if std.os.target() is std.os.Os.Windows { let _ = Library.free_library(library) }
+}
+
+/// The address of a function, or zero.
+pub fn function(library: u64, name: std.ffi.CStr) -> u64 needs { Library } {
+    if std.os.target() is std.os.Os.Windows { Library.get_proc_address(library, CStrPtr.of(name)) } else { 0 }
+}

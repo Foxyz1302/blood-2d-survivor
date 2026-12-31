@@ -1,0 +1,144 @@
+/// naga's tests of compaction, in `src/compact/mod.rs`: modules built by hand, whose overrides are
+/// reachable only in roundabout ways, stay valid.
+namespace bnaga
+
+priv fn naga_scalar(mut m: Module, s: Scalar) -> TypeId { m.types.insert(.None, .Scalar(s), Span {}) }
+
+priv fn naga_global(mut m: Module, x: Expr) -> ExprId { m.global_exprs.push(x, Span {}) }
+
+priv fn naga_new_override(mut m: Module, move name: Option<str>, id: Option<u16>, ty: TypeId, init: Option<ExprId>) -> OverrideId {
+    m.overrides.push(Override { name: move name, id, ty, init })
+    OverrideId { ix: (m.overrides.len() - 1).to_u32() }
+}
+
+priv fn naga_sized(mut m: Module, move name: Option<str>, base: TypeId, size: OverrideId) -> TypeId {
+    m.types.insert(move name, .Array { base, size: .Pending(size), stride: 4 }, Span {})
+}
+
+/// Whether `m` is valid before and after compaction that keeps what has a name.
+priv fn naga_stays_valid(mut m: Module) -> bool fails { ValidationError } {
+    let _ = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+    bnaga.compact(mut m, true)
+    let _ = validate(m, ValidationOptions { capabilities: CAP_ALL })?
+    true
+}
+
+/// An array of an override length that is `init`.
+priv fn naga_needs_expr(mut m: Module, word: TypeId, init: ExprId) -> TypeId {
+    let o = naga_new_override(mut m, .None, .None, word, .Some(init))
+    naga_sized(mut m, .None, word, o)
+}
+
+test "compact_type_expression_interdependence" {
+    let m = Module {}
+    let word = naga_scalar(mut m, U32)
+    let zero = naga_global(mut m, .Literal(.U32(0)))
+    let expr_end = naga_needs_expr(mut m, word, zero)
+    let ty_trace = m.types.insert(.None, .Array { base: expr_end, size: .Dynamic, stride: 0 }, Span {})
+    let expr_init = naga_global(mut m, .ZeroValue(ty_trace))
+    let _ = naga_new_override(mut m, .Some("override0"), .None, word, .Some(expr_init))
+    let ty_end = naga_global(mut m, .ZeroValue(word))
+    let expr_trace = naga_global(mut m, .Load { pointer: ty_end })
+    let ty_init = naga_needs_expr(mut m, word, expr_trace)
+    let _ = m.types.insert(.Some("type0"), .Array { base: ty_init, size: .Dynamic, stride: 0 }, Span {})
+
+    let untouched = bnaga.txt.write(m, .None)
+    bnaga.compact(mut m, true)
+    assert bnaga.txt.write(m, .None) == untouched
+    let unused = naga_global(mut m, .Literal(.U32(1)))
+    let _ = naga_needs_expr(mut m, word, unused)
+    assert bnaga.txt.write(m, .None) != untouched
+    bnaga.compact(mut m, true)
+    assert bnaga.txt.write(m, .None) == untouched
+}
+
+test "compact_array_length_override" {
+    let m = Module {}
+    let flag = naga_scalar(mut m, BOOL)
+    let word = naga_scalar(mut m, U32)
+    let one = naga_global(mut m, .Literal(.U32(1)))
+    let _ = naga_new_override(mut m, .None, .Some(40), word, .None)
+    let o = naga_new_override(mut m, .None, .Some(42), word, .Some(one))
+    let _ = naga_sized(mut m, .Some("array<bool, o>"), flag, o)
+    assert naga_stays_valid(mut m)?
+}
+
+/// Mutual references between types and expressions through override lengths.
+test "compact_array_length_override_mutual" {
+    let m = Module {}
+    let word = naga_scalar(mut m, U32)
+    // Only the override's initializer refers to this type.
+    let int = naga_scalar(mut m, I32)
+    let first = naga_new_override(mut m, .None, .Some(41), int, .None)
+    let first_expr = naga_global(mut m, .Override(first))
+    let zero = naga_global(mut m, .ZeroValue(int))
+    let sum = naga_global(mut m, .Binary { op: .Add, left: first_expr, right: zero })
+    let init = naga_global(mut m, .As { expr: sum, target: U32 })
+    let second = naga_new_override(mut m, .None, .Some(42), word, .Some(init))
+    let _ = naga_sized(mut m, .Some("delicious_array"), word, second)
+    assert naga_stays_valid(mut m)?
+}
+
+test "compact_array_length_expression" {
+    let m = Module {}
+    let word = naga_scalar(mut m, U32)
+    let _ = naga_global(mut m, .Literal(.U32(0)))
+    let one = naga_global(mut m, .Literal(.U32(1)))
+    let o = naga_new_override(mut m, .None, .None, word, .Some(one))
+    let _ = naga_sized(mut m, .Some("array<u32, 1>"), word, o)
+    assert naga_stays_valid(mut m)?
+}
+
+test "compact_global_expression_override" {
+    let m = Module {}
+    let word = naga_scalar(mut m, U32)
+    let one = naga_global(mut m, .Literal(.U32(1)))
+    // Only an `Override` among the global expressions leads to this one.
+    let o = naga_new_override(mut m, .None, .Some(42), word, .Some(one))
+    let through = naga_global(mut m, .Override(o))
+    let _ = naga_new_override(mut m, .Some("p"), .None, word, .Some(through))
+    assert naga_stays_valid(mut m)?
+}
+
+test "compact_local_expression_override" {
+    let m = Module {}
+    let word = naga_scalar(mut m, U32)
+    let one = naga_global(mut m, .Literal(.U32(1)))
+    let _ = naga_new_override(mut m, .None, .Some(41), word, .None)
+    // Only an `Override` in a function leads to this one.
+    let o = naga_new_override(mut m, .None, .Some(42), word, .Some(one))
+    let f = Function { result: .Some(FunctionResult { ty: word, binding: .None }) }
+    let value = f.exprs.push(.Override(o), Span {})
+    f.body.stmts.push(.Return { value: .Some(value) })
+    f.body.spans.push(Span {})
+    f.body.lists.push(0)
+    f.body.root = Run { start: 0, len: 1 }
+    m.functions.push(move f)
+    assert naga_stays_valid(mut m)?
+}
+
+test "compact_unnamed_constant_type" {
+    let m = Module {}
+    // Only the unnamed constant uses this type.
+    let word = naga_scalar(mut m, U32)
+    let pair = m.types.insert(.None, .Vector { size: .Bi, scalar: U32 }, Span {})
+    let zero = naga_global(mut m, .Literal(.U32(0)))
+    m.constants.push(Constant { name: .None, ty: word, init: zero })
+    let unnamed = naga_global(mut m, .Constant(ConstId { ix: 0 }))
+    let init = naga_global(mut m, .Splat { size: .Bi, value: unnamed })
+    m.constants.push(Constant { name: .Some("totally_named"), ty: pair, init })
+    assert naga_stays_valid(mut m)?
+}
+
+test "compact_unnamed_override_type" {
+    let m = Module {}
+    // Only the unnamed override uses this type.
+    let word = naga_scalar(mut m, U32)
+    let int = naga_scalar(mut m, I32)
+    let zero = naga_global(mut m, .Literal(.U32(0)))
+    let o = naga_new_override(mut m, .None, .Some(42), word, .Some(zero))
+    let unnamed = naga_global(mut m, .Override(o))
+    let init = naga_global(mut m, .As { expr: unnamed, target: I32 })
+    let _ = naga_new_override(mut m, .Some("totally_named"), .None, int, .Some(init))
+    assert naga_stays_valid(mut m)?
+}

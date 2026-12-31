@@ -1,0 +1,291 @@
+/// The preprocessor's macro expansion, ported from `pp.rs` of pp-rs 0.2.1.
+///
+/// pp-rs is Copyright (c) 2020, Corentin Wallez, under the BSD 3-Clause License (see `pp_lexer.blood`).
+namespace bnaga.glsl_in
+
+/// What pp-rs can complain about.
+@derive(Copy)
+priv enum PpError {
+    IntegerOverflow
+    FloatParsingError
+    UnexpectedCharacter
+    UnexpectedToken(PpValue)
+    UnexpectedHash
+    UnexpectedNewLine
+    UnexpectedEndOfInput
+    TooFewDefineArguments
+    TooManyDefineArguments
+    ErrorDirective
+    DuplicateParameter
+    UnknownDirective
+    DefineRedefined
+    ElifOutsideOfBlock
+    ElseOutsideOfBlock
+    EndifOutsideOfBlock
+    ElifAfterElse
+    MoreThanOneElse
+    UnfinishedBlock
+    LineOverflow
+    NotSupported16BitLiteral
+    NotSupported64BitLiteral
+    MacroNotDefined
+    RecursionLimitReached
+    DivisionByZero
+    RemainderByZero
+}
+
+/// An error and where it is.
+@derive(Copy)
+priv struct PpFail { error: PpError, at: Location }
+
+priv fn pp_fail(error: PpError, at: Location) -> Step { .Failed(PpFail { error, at }) }
+
+/// What one move of the preprocessor gives. `Continue` asks for another move.
+@derive(Copy)
+priv enum Step {
+    Token(PpToken)
+    Failed(PpFail)
+    Continue
+    Finished
+}
+
+priv struct Define {
+    name: u32
+    function_like: bool = false
+    params: Vec<u32> = []
+    tokens: Vec<PpToken> = []
+}
+
+/// A directive the preprocessor leaves to its caller.
+priv struct Directive {
+    tokens: Vec<PpToken>
+    is_first_directive: bool = false
+}
+
+priv struct Invocation {
+    define: u64
+    position: u64 = 0
+    arguments: Vec<Vec<PpToken>> = []
+    /// The argument being given out, or none.
+    expanding: Option<u64> = .None
+    argument_position: u64 = 0
+}
+
+priv struct Expander {
+    invocations: Vec<Invocation> = []
+    /// The names of the macros being expanded.
+    expanding: Vec<u32> = []
+    peeked: Option<Step> = .None
+    define_line: u32 = 0
+    /// How deep in arguments of arguments this is.
+    depth: u32 = 0
+}
+
+/// Where an expander takes its tokens from.
+priv struct Source {
+    /// A list of tokens, or the source itself.
+    main: bool
+    tokens: Vec<PpToken> = []
+    position: u64 = 0
+    /// Macros that this source hides, because they are being expanded outside it.
+    hidden: Vec<u32> = []
+}
+
+/// What every source and expander shares.
+priv struct Pp {
+    names: Names = Names {}
+    scanner: Scanner
+    defines: Vec<Define> = []
+    by_name: Map<u32, u64> = Map.new()
+    directives: Vec<Directive> = []
+    /// Tokens made by expansions so far, to stop one that would never end.
+    expanded: u64 = 0
+    skipping: bool = false
+    blocks: Vec<Block> = []
+    line_offset: i64 = 0
+    had_directive: bool = false
+    had_non_directive_token: bool = false
+    exhausted: bool = false
+}
+
+/// How many tokens expansions may make, and how deep arguments may nest.
+priv const MAX_EXPANDED: u64 = 4000000
+priv const MAX_EXPANSION_DEPTH: u32 = 200
+
+priv fn Pp.define_of(p: Pp, name: u32, src: Source) -> Option<u64> {
+    if src.hidden.contains(name) { return .None }
+    p.by_name.lookup(name)
+}
+
+priv fn step_source(mut p: Pp, mut src: Source) -> Step {
+    if src.main { return step_directives(mut p) }
+    if src.position >= src.tokens.len() { return .Finished }
+    src.position += 1
+    .Token(src.tokens[src.position - 1])
+}
+
+/// Starts expanding the macro `name`, if it is one here. False means the name stands for itself.
+priv fn start_invocation(mut p: Pp, mut x: Expander, mut src: Source, name: u32, at: Location) -> bool fails { PpFail } {
+    if x.expanding.contains(name) { return false }
+    let .Some(define) = p.define_of(name, src) else { return false }
+    let invocation = Invocation { define }
+    if x.invocations.is_empty() { x.define_line = at.line }
+    if p.defines[define].function_like {
+        let paren = step_no_continue(mut p, mut x, mut src)
+        let lparen: Location = if paren is .Token(t) && t.value is .Punct(.LeftParen) {
+            t.at
+        } else {
+            x.peeked = .Some(paren)
+            return false
+        }
+        let (arguments, closing) = call_arguments(mut p, mut x, mut src, lparen)?
+        if x.invocations.is_empty() { x.define_line = closing.line }
+        let wanted = p.defines[define].params.len()
+        if arguments.len() > wanted && !(arguments.len() == 1 && arguments[0].is_empty() && wanted == 0) {
+            fail PpFail { error: .TooManyDefineArguments, at: lparen }
+        }
+        if arguments.len() < wanted { fail PpFail { error: .TooFewDefineArguments, at: lparen } }
+        for i in 0..arguments.len() {
+            let tokens = expand_argument(mut p, x, src, arguments[i].clone(), at)?
+            invocation.arguments.push(tokens)
+        }
+    }
+    x.expanding.push(p.defines[define].name)
+    x.invocations.push(move invocation)
+    true
+}
+
+/// The arguments of a call, after its `(`, and where its `)` is.
+priv fn call_arguments(mut p: Pp, mut x: Expander, mut src: Source, from: Location) -> (Vec<Vec<PpToken>>, Location) fails { PpFail } {
+    let current = from
+    let nesting: u64 = 0
+    let done: Vec<Vec<PpToken>> = []
+    let argument: Vec<PpToken> = []
+    loop {
+        let token: PpToken = match step_expander(mut p, mut x, mut src) {
+            .Continue => continue
+            .Finished => fail PpFail { error: .UnexpectedEndOfInput, at: current }
+            .Failed(e) => fail e
+            .Token(t) => t
+        }
+        current = token.at
+        p.expanded += 1
+        if p.expanded > MAX_EXPANDED { fail PpFail { error: .RecursionLimitReached, at: current } }
+        if token.value is .Punct(.LeftParen) {
+            nesting += 1
+        } else if token.value is .Punct(.RightParen) {
+            if nesting == 0 {
+                done.push(move argument)
+                return (done, token.at)
+            }
+            nesting -= 1
+        } else if token.value is .Punct(.Comma) && nesting == 0 {
+            done.push(move argument)
+            argument = []
+            continue
+        }
+        argument.push(token)
+    }
+}
+
+/// An argument with the macros in it expanded, on its own.
+priv fn expand_argument(mut p: Pp, x: Expander, src: Source, move tokens: Vec<PpToken>, at: Location) -> Vec<PpToken> fails { PpFail } {
+    if x.depth >= MAX_EXPANSION_DEPTH { fail PpFail { error: .RecursionLimitReached, at } }
+    let hidden = src.hidden.clone()
+    hidden.append_copy(x.expanding)
+    let inner = Source { main: false, tokens, hidden }
+    let expander = Expander { depth: x.depth + 1 }
+    let out: Vec<PpToken> = []
+    loop {
+        match step_expander(mut p, mut expander, mut inner) {
+            .Failed(e) => fail e
+            .Finished => return out
+            .Continue => continue
+            .Token(t) => {
+                if t.value is .Ident(name) && start_invocation(mut p, mut expander, mut inner, name, t.at)? { continue }
+                p.expanded += 1
+                if p.expanded > MAX_EXPANDED { fail PpFail { error: .RecursionLimitReached, at: t.at } }
+                out.push(t)
+            }
+        }
+    }
+}
+
+priv fn step_internal(mut p: Pp, mut x: Expander, mut src: Source) -> Step {
+    if x.peeked is .Some(s) {
+        x.peeked = .None
+        return s
+    }
+    if x.invocations.is_empty() { return step_source(mut p, mut src) }
+    let top = x.invocations.len() - 1
+    if x.invocations[top].expanding is .Some(a) {
+        let at = x.invocations[top].argument_position
+        if at < x.invocations[top].arguments[a].len() {
+            x.invocations[top].argument_position = at + 1
+            p.expanded += 1
+            if p.expanded > MAX_EXPANDED { return exhausted(mut p, x.invocations[top].arguments[a][at].at) }
+            return .Token(x.invocations[top].arguments[a][at])
+        }
+        x.invocations[top].expanding = .None
+        return .Continue
+    }
+    let d = x.invocations[top].define
+    let at = x.invocations[top].position
+    if at >= p.defines[d].tokens.len() {
+        let name = p.defines[d].name
+        let keep = 0u64
+        for i in 0..x.expanding.len() {
+            if x.expanding[i] != name {
+                x.expanding[keep] = x.expanding[i]
+                keep += 1
+            }
+        }
+        x.expanding.truncate(keep)
+        x.invocations.truncate(top)
+        return .Continue
+    }
+    x.invocations[top].position = at + 1
+    let token = p.defines[d].tokens[at]
+    if token.value is .Ident(name) {
+        for i in 0..p.defines[d].params.len() {
+            if p.defines[d].params[i] == name && i < x.invocations[top].arguments.len() {
+                x.invocations[top].expanding = .Some(i)
+                x.invocations[top].argument_position = 0
+                return .Continue
+            }
+        }
+    }
+    p.expanded += 1
+    if p.expanded > MAX_EXPANDED { return exhausted(mut p, token.at) }
+    .Token(token)
+}
+
+/// Ends everything once, after an expansion that would not end.
+priv fn exhausted(mut p: Pp, at: Location) -> Step {
+    if p.exhausted { return .Finished }
+    p.exhausted = true
+    pp_fail(.RecursionLimitReached, at)
+}
+
+/// The next token of an expander, with `__LINE__` replaced.
+priv fn step_expander(mut p: Pp, mut x: Expander, mut src: Source) -> Step {
+    let step = step_internal(mut p, mut x, mut src)
+    if step is .Token(token) && token.value is .Ident(name) && name == LINE_NAME {
+        let line = if x.invocations.is_empty() { token.at.line } else { x.define_line }
+        let value: u64 = line.to_u64()
+        if src.main {
+            let moved = line.to_i64() + p.line_offset
+            if moved < 0 || moved > 4294967295 { return pp_fail(.LineOverflow, token.at) }
+            value = moved.to_u64()
+        }
+        return .Token(PpToken { value: .Integer { value, signed: false, width: 32 }, at: token.at })
+    }
+    step
+}
+
+priv fn step_no_continue(mut p: Pp, mut x: Expander, mut src: Source) -> Step {
+    loop {
+        let step = step_expander(mut p, mut x, mut src)
+        if !(step is .Continue) { return step }
+    }
+}

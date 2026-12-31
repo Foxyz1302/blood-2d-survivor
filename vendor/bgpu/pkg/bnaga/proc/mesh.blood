@@ -1,0 +1,55 @@
+/// Mesh shader outputs: https://docs.rs/wgpu/latest/wgpu/struct.Features.html
+namespace bnaga
+
+/// The arrays of vertices and of primitives in a mesh shader's output variable.
+priv fn mesh_arrays(m: Module, g: GlobalId) -> [Option<TypeInner>; 2] {
+    let out: [Option<TypeInner>; 2] = [.None, .None]
+    let .Struct { members, .. } = m.types.inner(m.globals[g.ix.to_u64()].ty) else { return out }
+    for i in 0..members.len {
+        let f = m.types.member(members, i)
+        let inner = m.types.inner(f.ty)
+        if !(inner is .Array { .. }) { continue }
+        if f.binding is .Some(.BuiltIn(.Vertices)) { out[0] = .Some(inner) }
+        if f.binding is .Some(.BuiltIn(.Primitives)) { out[1] = .Some(inner) }
+    }
+    out
+}
+
+/// The overrides that give the lengths of those arrays.
+priv fn mesh_overrides(m: Module, g: GlobalId) -> [Option<OverrideId>; 2] {
+    let out: [Option<OverrideId>; 2] = [.None, .None]
+    let arrays = mesh_arrays(m, g)
+    for i in 0..2u64 {
+        if arrays[i] is .Some(.Array { size: .Pending(o), .. }) { out[i] = .Some(o) }
+    }
+    out
+}
+
+/// What the output variable `g` says about the meshes a shader makes, without its overrides.
+/// Validation reports a malformed one.
+priv fn mesh_stage_info(m: Module, g: GlobalId) -> MeshStageInfo {
+    let none = TypeId { ix: 0 }
+    let info = MeshStageInfo {
+        topology: .Triangles, max_vertices: 0, max_vertices_override: .None, max_primitives: 0, max_primitives_override: .None,
+        vertex_output_type: none, primitive_output_type: none, output_variable: g,
+    }
+    let arrays = mesh_arrays(m, g)
+    if arrays[0] is .Some(.Array { base, size, .. }) {
+        info.vertex_output_type = base
+        info.max_vertices = if size is .Constant(n) { n } else { 0 }
+    }
+    if arrays[1] is .Some(.Array { base, size, .. }) {
+        info.primitive_output_type = base
+        info.max_primitives = if size is .Constant(n) { n } else { 0 }
+        let .Struct { members, .. } = m.types.inner(base) else { return info }
+        for k in 0..members.len {
+            match m.types.member(members, k).binding {
+                .Some(.BuiltIn(.PointIndex)) => info.topology = .Points
+                .Some(.BuiltIn(.LineIndices)) => info.topology = .Lines
+                .Some(.BuiltIn(.TriangleIndices)) => info.topology = .Triangles
+                _ => {}
+            }
+        }
+    }
+    info
+}

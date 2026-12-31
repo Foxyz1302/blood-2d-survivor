@@ -1,0 +1,228 @@
+/// Vertices read from buffers instead of by Metal, which allows bounds checks.
+namespace bnaga.msl
+
+/// How each component of an attribute is stored.
+@derive(Copy, Eq)
+priv enum Stored { U8, S8, Unorm8, Snorm8, U16, S16, Unorm16, Snorm16, F16, F32, U32, S32, Unorm10, Snorm10, Bgra }
+
+/// The function that puts the bytes of an attribute together.
+priv struct Unpacker { format: VertexFormat, name: str, bytes: u32, value: Shape }
+
+/// How `f` is stored, and in how many components.
+priv fn stored_as(f: VertexFormat) -> (Stored, u32) fails { Error } {
+    match f {
+        .Uint8 => (.U8, 1)
+        .Uint8x2 => (.U8, 2)
+        .Uint8x4 => (.U8, 4)
+        .Sint8 => (.S8, 1)
+        .Sint8x2 => (.S8, 2)
+        .Sint8x4 => (.S8, 4)
+        .Unorm8 => (.Unorm8, 1)
+        .Unorm8x2 => (.Unorm8, 2)
+        .Unorm8x4 => (.Unorm8, 4)
+        .Snorm8 => (.Snorm8, 1)
+        .Snorm8x2 => (.Snorm8, 2)
+        .Snorm8x4 => (.Snorm8, 4)
+        .Uint16 => (.U16, 1)
+        .Uint16x2 => (.U16, 2)
+        .Uint16x4 => (.U16, 4)
+        .Sint16 => (.S16, 1)
+        .Sint16x2 => (.S16, 2)
+        .Sint16x4 => (.S16, 4)
+        .Unorm16 => (.Unorm16, 1)
+        .Unorm16x2 => (.Unorm16, 2)
+        .Unorm16x4 => (.Unorm16, 4)
+        .Snorm16 => (.Snorm16, 1)
+        .Snorm16x2 => (.Snorm16, 2)
+        .Snorm16x4 => (.Snorm16, 4)
+        .Float16 => (.F16, 1)
+        .Float16x2 => (.F16, 2)
+        .Float16x4 => (.F16, 4)
+        .Float32 => (.F32, 1)
+        .Float32x2 => (.F32, 2)
+        .Float32x3 => (.F32, 3)
+        .Float32x4 => (.F32, 4)
+        .Uint32 => (.U32, 1)
+        .Uint32x2 => (.U32, 2)
+        .Uint32x3 => (.U32, 3)
+        .Uint32x4 => (.U32, 4)
+        .Sint32 => (.S32, 1)
+        .Sint32x2 => (.S32, 2)
+        .Sint32x3 => (.S32, 3)
+        .Sint32x4 => (.S32, 4)
+        .Unorm10_10_10_2 => (.Unorm10, 4)
+        .Snorm10_10_10_2 => (.Snorm10, 4)
+        .Unorm8x4Bgra => (.Bgra, 4)
+        .Float64 | .Float64x2 | .Float64x3 | .Float64x4 => fail unreachable("Metal has no 64-bit floats")
+    }
+}
+
+/// Bytes `i` to `i + n`, the first one lowest: `b1 << 8 | b0`.
+priv fn joined(i: u32, n: u32) -> str {
+    let out = ""
+    let k = n
+    while k > 0 {
+        k -= 1
+        out.push("b${i + k}")
+        if k > 0 { out.push(" << ${k * 8} | ") }
+    }
+    out
+}
+
+/// Component `i` of an attribute.
+priv fn component_text(s: Stored, i: u32) -> str {
+    match s {
+        .U8 => "b$i"
+        .S8 => "as_type<char>(b$i)"
+        .Unorm8 => "float(b$i) / 255.0f"
+        .Bgra => "float(b${if i == 3 { 3 } else { 2 - i }}) / 255.0f"
+        .Snorm8 => "metal::max(-1.0f, as_type<char>(b$i) / 127.0f)"
+        .U16 => joined(i * 2, 2)
+        .S16 => "as_type<short>(metal::ushort(${joined(i * 2, 2)}))"
+        .Unorm16 => "float(${joined(i * 2, 2)}) / 65535.0f"
+        .F16 => "as_type<half>(metal::ushort(${joined(i * 2, 2)}))"
+        .F32 => "as_type<float>(${joined(i * 4, 4)})"
+        .U32 => "(${joined(i * 4, 4)})"
+        .S32 => "as_type<int>(${joined(i * 4, 4)})"
+        // Two components at a time.
+        .Snorm16 => "metal::unpack_snorm2x16_to_float(${joined(i * 4, 4)})"
+        .Unorm10 | .Snorm10 => ""
+    }
+}
+
+priv fn put_unpacker(mut w: Writer, f: VertexFormat) -> Unpacker fails { Error } {
+    let (s, count) = stored_as(f)?
+    let name = w.namer.call("unpack${bnaga.rust_debug("$f")}")
+    let kind: bnaga.ScalarKind = match s {
+        .U8 | .U16 | .U32 => .Uint
+        .S8 | .S16 | .S32 => .Sint
+        _ => .Float
+    }
+    let plain = match kind { .Uint => "uint", .Sint => "int", _ => "float" }
+    // naga is not consistent about the namespace.
+    let bare = s is .U32 && count < 4 || count == 1 && !(s is .U16)
+    let ty = "${if bare { "" } else { "metal::" }}$plain${if count == 1 { "" } else { size_digit(count) }}"
+    let (byte, bytes) = match s {
+        .U8 | .S8 | .Unorm8 | .Snorm8 | .Bgra => ("metal::uchar", count)
+        .U16 => ("metal::uint", count * 2)
+        .S16 | .Unorm16 | .F16 => ("metal::ushort", count * 2)
+        .Snorm16 => (if count == 1 { "metal::ushort" } else { "uint" }, count * 2)
+        .F32 | .U32 | .S32 => ("uint", count * 4)
+        .Unorm10 | .Snorm10 => ("uint", 4u32)
+    }
+    w.out.push("$ty $name(")
+    for i in 0..bytes { w.out.push("${if i > 0 { ", " } else { "" }}$byte b$i") }
+    w.out.push(") {\n    ")
+    match s {
+        .Unorm10 => w.out.push("return metal::unpack_unorm10a2_to_float(${joined(0, 4)})")
+        .Snorm10 => {
+            w.out.push("uint v = (${joined(0, 4)}); return metal::max(metal::float4(float(as_type<int>(v << 22) >> 22) / 511.0f, ")
+            w.out.push("float(as_type<int>(v << 12) >> 22) / 511.0f, float(as_type<int>(v << 2) >> 22) / 511.0f, ")
+            w.out.push("float(as_type<int>(v) >> 30)), metal::float4(-1.0f))")
+        }
+        .Snorm16 if count == 1 => w.out.push("return metal::unpack_snorm2x16_to_float(${joined(0, 2)}).x")
+        _ => {
+            let parts_ = if s is .Snorm16 { count / 2 } else { count }
+            // A single value of the right type needs no constructor.
+            let whole = parts_ == 1 && s is .F32 | .U32 | .S32 | .Snorm16
+            w.out.push(if whole { "return " } else { "return $ty(" })
+            for i in 0..parts_ {
+                if i > 0 { w.out.push(", ") }
+                w.out.push(component_text(s, i))
+            }
+            if !whole { w.out.push(")") }
+        }
+    }
+    w.out.push(";\n}\n")
+    let size: Option<bnaga.VectorSize> = if count == 1 { .None } else { .Some(bnaga.VectorSize.from_count(count)) }
+    Unpacker { format: f, name, bytes, value: Shape { size, scalar: bnaga.Scalar { kind, width: 4 } } }
+}
+
+/// A vertex attribute as the shader wants it.
+priv struct Wanted { location: u32, ty: str, value: Shape, name: str }
+
+/// The names that a vertex buffer goes by.
+priv struct PulledBuffer { ty: str, parameter: str, element: str }
+
+priv struct Pulling {
+    buffers: Vec<PulledBuffer> = []
+    unpackers: Vec<Unpacker> = []
+    /// What the vertex shaders written so far want. The last one to use a location decides.
+    wanted: Vec<Wanted> = []
+    vertex_id: str
+    instance_id: str
+    needs_vertex_id: bool = false
+    needs_instance_id: bool = false
+}
+
+/// Names everything, and writes the functions that attributes are read with.
+priv fn start_pulling(mut w: Writer, c: Ctx) -> Pulling fails { Error } {
+    let vertex_id = w.namer.call("v_id")
+    let p = Pulling { vertex_id, instance_id: w.namer.call("i_id") }
+    if !c.p.vertex_pulling_transform { return p }
+    for b in c.p.vertex_buffer_mappings {
+        if b.stride == 0 { fail unreachable("a vertex buffer without a stride") }
+        match b.step_mode {
+            .Constant => {}
+            .ByVertex => p.needs_vertex_id = true
+            .ByInstance => p.needs_instance_id = true
+        }
+        let ty = w.namer.call("vb_${b.id}_type")
+        let parameter = w.namer.call("vb_${b.id}_in")
+        p.buffers.push(PulledBuffer { ty, parameter, element: w.namer.call("vb_${b.id}_elem") })
+        for a in b.attributes {
+            let known = false
+            for u in p.unpackers { if u.format == a.format { known = true } }
+            if !known {
+                let made = put_unpacker(mut w, a.format)?
+                p.unpackers.push(made)
+            }
+        }
+    }
+    p
+}
+
+/// Reads every attribute, at the top of a vertex shader. What lies past the end of a buffer is zero.
+priv fn put_pulls(mut w: Writer, c: Ctx, p: Pulling, vertex_id: str, instance_id: str) fails { Error } {
+    for k in 0..p.buffers.len() {
+        let b = c.p.vertex_buffer_mappings[k]
+        let names = p.buffers[k]
+        for a in b.attributes {
+            for want in p.wanted { if want.location == a.shader_location { w.out.push("    ${want.ty} ${want.name} = {};\n") } }
+        }
+        let index: view str = match b.step_mode { .Constant => "0", .ByVertex => vertex_id, .ByInstance => instance_id }
+        w.out.push("    if ($index < (_buffer_sizes.buffer_size${b.id} / ${b.stride})) {\n")
+        w.out.push("        const ${names.ty} ${names.element} = ${names.parameter}[$index];\n")
+        for a in b.attributes {
+            for want in p.wanted {
+                if want.location != a.shader_location { continue }
+                for u in p.unpackers { if u.format == a.format { put_pull(mut w, want, u, names.element, a.offset)? } }
+            }
+        }
+        w.out.push("    }\n")
+    }
+}
+
+/// Reads one attribute. Missing components are 0, or 1 for the fourth, and extra ones are dropped.
+priv fn put_pull(mut w: Writer, want: Wanted, u: Unpacker, element: str, offset: u32) fails { Error } {
+    let have: u32 = if u.value.size is .Some(n) { n.count() } else { 1 }
+    let need: u32 = if want.value.size is .Some(n) { n.count() } else { 1 }
+    if have != need { w.out.push("        // ${want.ty} <- ${bnaga.rust_debug("${u.format}")}\n") }
+    w.out.push("        ${want.name} = ")
+    if need > have { w.out.push("${want.ty}(") }
+    let converts = want.value.scalar != u.value.scalar
+    if converts {
+        put_numeric(mut w.out, u.value.size, want.value.scalar)?
+        w.out.push("(")
+    }
+    w.out.push("${u.name}(")
+    for i in offset..offset + u.bytes { w.out.push("${if i > offset { ", " } else { "" }}$element.data[$i]") }
+    w.out.push(if converts { "))" } else { ")" })
+    if need > have {
+        let float = want.value.scalar.kind is .Float
+        for i in have..need { w.out.push(if i == 3 { if float { ", 1.0" } else { ", 1" } } else if float { ", 0.0" } else { ", 0" }) }
+        w.out.push(")")
+    }
+    if need < have { w.out.push(match need { 1 => ".x", 2 => ".xy", _ => ".xyz" }) }
+    w.out.push(";\n")
+}

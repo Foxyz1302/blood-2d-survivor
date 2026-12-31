@@ -1,0 +1,132 @@
+/// Error texts. naga prints values as Rust's `Debug` does, and these follow it.
+namespace bnaga
+
+@cold priv fn invalid(text: str) -> ValidationError { ValidationError { chain: [text.clone()] } }
+
+@cold
+priv fn invalid_at(span: Span, label: str, text: str) -> ValidationError {
+    let e = invalid(text)
+    e.labels.push(bnaga.wgsl.Label { span, text: label.clone() })
+    e
+}
+
+/// An error about expression `id` of `e`.
+@cold
+priv fn invalid_expr(e: Exprs, id: ExprId, text: str) -> ValidationError { invalid_at(e.span(id), "Expression [${id.ix}]", text) }
+
+@cold
+priv fn invalid_type(m: Module, id: TypeId, text: str) -> ValidationError { invalid_at(m.types.spans[id.ix.to_u64()], "Type [${id.ix}]", text) }
+
+@cold
+priv fn invalid_global(m: Module, id: GlobalId, text: str) -> ValidationError {
+    invalid_at(m.globals[id.ix.to_u64()].span, "GlobalVariable [${id.ix}]", text)
+}
+
+/// `outer`, caused by `inner`.
+@cold
+priv fn because(move outer: ValidationError, inner: ValidationError) -> ValidationError {
+    for t in inner.chain { outer.chain.push(t.clone()) }
+    for l in inner.labels { outer.labels.push(l.clone()) }
+    outer
+}
+
+/// Turns `shown`, a value as Blood shows it, into what Rust would print.
+@cold
+priv fn debug(shown: str) -> str {
+    let b: [u8] = shown
+    let out = ""
+    // Whether each open brace belongs to a tuple.
+    let tuples: Vec<bool> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        while i < b.len() && (is_letter(b[i]) || b[i] >= '0' && b[i] <= '9' || b[i] == '_') { i += 1 }
+        if i > start {
+            // `Kind.Name`: Rust leaves out the kind.
+            if i + 1 < b.len() && b[i] == '.' && b[i + 1] >= 'A' && b[i + 1] <= 'Z' {
+                i += 1
+                continue
+            }
+            let word: view str = shown[start..i]
+            if word.ends_with("Id") && shown[i..].starts_with(" { ix: ") {
+                i += 7
+                let from = i
+                while b[i] != ' ' { i += 1 }
+                out.push("[")
+                out.push(shown[from..i])
+                out.push("]")
+                i += 2
+                continue
+            }
+            out.push(word)
+            if word == "access" && shown[i..].starts_with(": ") {
+                let bits: u64 = 0
+                i += 2
+                while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+                    bits = bits * 10 + (b[i] - '0').to_u64()
+                    i += 1
+                }
+                out.push(": ${access_debug(bits.to_u32())}")
+            }
+            let option = word == "Some" && shown[i..].starts_with(" { value: ")
+            if option || shown[i..].starts_with(" { 0: ") {
+                out.push("(")
+                tuples.push(true)
+                i += if option { 10 } else { 6 }
+            } else if shown[i..].starts_with(" { ") {
+                out.push(" { ")
+                tuples.push(false)
+                i += 3
+            }
+            continue
+        }
+        if shown[i..].starts_with(" }") {
+            let tuple = tuples.len() > 0 && tuples[tuples.len() - 1]
+            tuples.truncate(std.num.max(tuples.len(), 1) - 1)
+            out.push(if tuple { ")" } else { " }" })
+            i += 2
+            continue
+        }
+        out.push(shown[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+@cold
+priv fn debug_inner(m: Module, i: TypeInner) -> str {
+    let .Struct { members, span } = i else { return debug("$i") }
+    let parts_: Vec<str> = []
+    for k in 0..members.len {
+        let f = m.types.member(members, k)
+        let name = if f.name is .Some(n) { "Some(\"$n\")" } else { "None" }
+        parts_.push("StructMember { name: $name, ty: [${f.ty.ix}], binding: ${debug("${f.binding}")}, offset: ${f.offset} }")
+    }
+    "Struct { members: [${std.text.join(parts_, ", ")}], span: $span }"
+}
+
+/// Flag names as Rust's `bitflags` prints them.
+@cold
+priv fn flags_debug(kind: str, names: [str], bits: u64) -> str {
+    let on: Vec<str> = []
+    for i in 0..names.len() {
+        if (bits >> i) & 1 == 1 && names[i] != "" { on.push(names[i].clone()) }
+    }
+    if on.is_empty() { "$kind(0x0)" } else { "$kind(${std.text.join(on, " | ")})" }
+}
+
+@cold priv fn caps_debug(bits: u64) -> str { flags_debug("Capabilities", CAPABILITY_NAMES, bits) }
+@cold priv fn access_debug(bits: u32) -> str { flags_debug("StorageAccess", ["LOAD", "STORE", "ATOMIC"], bits.to_u64()) }
+@cold priv fn uses_debug(bits: u8) -> str { flags_debug("GlobalUse", ["READ", "WRITE", "QUERY", "ATOMIC"], bits.to_u64()) }
+@cold priv fn subgroup_debug(bits: u8) -> str {
+    flags_debug("SubgroupOperationSet", ["BASIC", "VOTE", "ARITHMETIC", "BALLOT", "SHUFFLE", "SHUFFLE_RELATIVE", "", "QUAD_FRAGMENT_COMPUTE"], bits.to_u64())
+}
+@cold priv fn type_flags_debug(bits: u8) -> str {
+    let names: [str; 8] = ["DATA", "SIZED", "COPY", "IO_SHAREABLE", "HOST_SHAREABLE", "CREATION_RESOLVED", "ARGUMENT", "CONSTRUCTIBLE"]
+    flags_debug("TypeFlags", names, bits.to_u64())
+}
+@cold priv fn requirements_debug(bits: u8) -> str {
+    flags_debug("UniformityRequirements", ["WORK_GROUP_BARRIER", "", "", "COOP_OPS"], bits.to_u64())
+}

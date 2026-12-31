@@ -1,0 +1,328 @@
+/// Textures.
+namespace bnaga.spv
+
+/// The texture or sampler that `e` stands for.
+priv fn handle_id(w: Writer, f: bnaga.Function, c: Code, e: bnaga.ExprId) -> u32 {
+    match f.exprs.get(e) {
+        .GlobalVariable(g) => w.globals[g.ix.to_u64()].handle
+        .FunctionArgument(a) => c.params[c.offsets[a.to_u64()].to_u64()].handle
+        _ => value_id(w, e)
+    }
+}
+
+/// Coordinates of a texel or sample, with any array layer as the last component.
+@derive(Copy)
+priv struct Coordinates {
+    id: u32
+    ty: u32
+    /// `None` for a single number.
+    size: Option<bnaga.VectorSize>
+}
+
+priv fn coordinates_of(mut w: Writer, m: bnaga.Module, i: bnaga.FunctionInfo, mut b: Block, e: bnaga.ExprId, layer: Option<bnaga.ExprId>) -> Coordinates fails { Error } {
+    let v = value_id(w, e)
+    let .Some(n) = numeric_of(inner_of(m, i, e)) else { fail bad_module("coordinate type") }
+    let size: Option<bnaga.VectorSize> = if n is .Vector { size: s, .. } { .Some(s) } else { .None }
+    let .Some(l) = layer else { return Coordinates { id: v, ty: value_type(mut w, i.types[e.ix.to_u64()]), size } }
+    let whole: bnaga.VectorSize = match size {
+        .None => .Bi
+        .Some(.Bi) => .Tri
+        .Some(.Tri) => .Quad
+        .Some(.Quad) => fail bad_module("extending vec4 coordinate")
+    }
+    let s = numeric_scalar(n)
+    let at = value_id(w, l)
+    if inner_of(m, i, l) is .Scalar(from) && from.kind != s.kind {
+        let one = scalar_type(mut w, s)
+        let cast = new_id(mut w)
+        put(mut b.body, if s.kind is .Float { if from.kind is .Sint { OP_CONVERT_S_TO_F } else { OP_CONVERT_U_TO_F } } else { OP_BITCAST }, [one, cast, at])
+        at = cast
+    }
+    let ty = vector_type(mut w, whole, s)
+    let id = new_id(mut w)
+    put(mut b.body, OP_COMPOSITE_CONSTRUCT, [ty, id, v, at])
+    Coordinates { id, ty, size: .Some(whole) }
+}
+
+/// Clamps `index` to less than `size`.
+priv fn clamp_below(mut w: Writer, mut b: Block, ty: u32, index: u32, size: u32) -> u32 {
+    let one = scalar_constant(mut w, .I32(1))
+    let limit = new_id(mut w)
+    put(mut b.body, OP_I_SUB, [ty, limit, size, one])
+    let id = new_id(mut w)
+    put(mut b.body, OP_EXT_INST, [ty, id, w.gl, GL_U_MIN, index, limit])
+    id
+}
+
+/// The size of `image` at mip `level`, or of an image without mips if that is 0.
+priv fn image_size(mut w: Writer, mut b: Block, ty: u32, image: u32, level: u32) -> u32 {
+    let id = new_id(mut w)
+    if level != 0 { put(mut b.body, OP_IMAGE_QUERY_SIZE_LOD, [ty, id, image, level]) } else { put(mut b.body, OP_IMAGE_QUERY_SIZE, [ty, id, image]) }
+    id
+}
+
+priv fn fetch(mut w: Writer, mut b: Block, op: u32, ty: u32, image: u32, at: u32, level: u32, sample: u32) -> u32 {
+    let id = new_id(mut w)
+    if level != 0 { put(mut b.body, op, [ty, id, image, at, IMG_LOD, level]) } else if sample != 0 { put(mut b.body, op, [ty, id, image, at, IMG_SAMPLE, sample]) } else {
+        put(mut b.body, op, [ty, id, image, at])
+    }
+    id
+}
+
+priv fn write_image_load(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, ty: u32, x: bnaga.Expr) -> u32 fails { Error } {
+    let .ImageLoad { image, coordinate, array_index, sample, level } = x else { return 0 }
+    let id = handle_id(w, f, c, image)
+    let .Image { class, .. } = inner_of(m, i, image) else { fail bad_module("image type") }
+    let op = if class is .Storage { .. } { OP_IMAGE_READ } else { OP_IMAGE_FETCH }
+    // Depth textures give four components like any other.
+    let texel_ty = if class is .Depth { .. } { vector_type(mut w, .Quad, bnaga.F32) } else { ty }
+    let at = coordinates_of(mut w, m, i, mut b, coordinate, array_index)?
+    let lod: u32 = if level is .Some(e) { value_id(w, e) } else { 0 }
+    let which: u32 = if sample is .Some(e) { value_id(w, e) } else { 0 }
+    let texel = match w.o.bounds.image_load {
+        .Unchecked => fetch(mut w, mut b, op, texel_ty, id, at.id, lod, which)
+        .Restrict => {
+            require(mut w, "the `Restrict` image bounds check policy", CAP_IMAGE_QUERY)?
+            let s = scalar_type(mut w, bnaga.I32)
+            if lod != 0 {
+                let levels = new_id(mut w)
+                put(mut b.body, OP_IMAGE_QUERY_LEVELS, [s, levels, id])
+                lod = clamp_below(mut w, mut b, s, lod, levels)
+            }
+            if which != 0 {
+                let samples = new_id(mut w)
+                put(mut b.body, OP_IMAGE_QUERY_SAMPLES, [s, samples, id])
+                which = clamp_below(mut w, mut b, s, which, samples)
+            }
+            let size = image_size(mut w, mut b, at.ty, id, lod)
+            let one = scalar_constant(mut w, .I32(1))
+            if at.size is .Some(n) {
+                let ones = new_id(mut w)
+                let parts: [u32; 4] = [one, one, one, one]
+                put2(mut w.declarations, OP_CONSTANT_COMPOSITE, [at.ty, ones], parts[0..n.count().to_u64()])
+                one = ones
+            }
+            let limit = new_id(mut w)
+            put(mut b.body, OP_I_SUB, [at.ty, limit, size, one])
+            let clamped = new_id(mut w)
+            put(mut b.body, OP_EXT_INST, [at.ty, clamped, w.gl, GL_U_MIN, at.id, limit])
+            fetch(mut w, mut b, op, texel_ty, id, clamped, lod, which)
+        }
+        .ReadZeroSkipWrite => fetch_if_inside(mut w, mut c, mut b, op, texel_ty, id, at, lod, which)?
+    }
+    if texel_ty == ty { return texel }
+    let first = new_id(mut w)
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, first, texel, 0])
+    first
+}
+
+priv fn fetch_if_inside(mut w: Writer, mut c: Code, mut b: Block, op: u32, ty: u32, image: u32, at: Coordinates, level: u32, sample: u32) -> u32 fails { Error } {
+    require(mut w, "the `ReadZeroSkipWrite` image bounds check policy", CAP_IMAGE_QUERY)?
+    let boolean = bool_type(mut w)
+    let int = scalar_type(mut w, bnaga.I32)
+    let zero = null_constant(mut w, ty)
+    let s = Selection { ty }
+    for (index, query) in [(level, OP_IMAGE_QUERY_LEVELS), (sample, OP_IMAGE_QUERY_SAMPLES)] {
+        if index == 0 { continue }
+        let count = new_id(mut w)
+        put(mut b.body, query, [int, count, image])
+        let ok = new_id(mut w)
+        put(mut b.body, OP_U_LESS_THAN, [boolean, ok, index, count])
+        only_if(mut w, mut c, mut b, mut s, ok, zero)
+    }
+    let size = image_size(mut w, mut b, at.ty, image, level)
+    let bools = if at.size is .Some(n) { vector_type(mut w, n, bnaga.BOOL) } else { boolean }
+    let ok = new_id(mut w)
+    put(mut b.body, OP_U_LESS_THAN, [bools, ok, at.id, size])
+    if bools != boolean {
+        let all = new_id(mut w)
+        put(mut b.body, OP_ALL, [boolean, all, ok])
+        ok = all
+    }
+    only_if(mut w, mut c, mut b, mut s, ok, zero)
+    let texel = fetch(mut w, mut b, op, ty, image, at.id, level, sample)
+    end_selection(mut w, mut c, mut b, move s, texel)
+}
+
+priv fn write_image_sample(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut c: Code, mut b: Block, ty: u32, x: bnaga.Expr) -> u32 fails { Error } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } = x else { return 0 }
+    let id = handle_id(w, f, c, image)
+    let .Stored(image_ty) = i.types[image.ix.to_u64()] else { fail bad_module("image type") }
+    let .Image { dim, class, .. } = m.types.inner(image_ty) else { fail bad_module("image type") }
+    let depth = class is .Depth { .. }
+    let first = depth && depth_ref.is_none() && gather.is_none()
+    let sample_ty = if first { vector_type(mut w, .Quad, bnaga.F32) } else { ty }
+    let pair_ty = local_type(mut w, .SampledImage(stored_type(w, image_ty)))
+    let sampler_ = handle_id(w, f, c, sampler)
+    let at = coordinates_of(mut w, m, i, mut b, coordinate, array_index)?
+    if dim is .Cube {
+        // Some drivers hang on NaN here.
+        let bools = vector_type(mut w, at.size ?? bnaga.VectorSize.Tri, bnaga.BOOL)
+        let bad = new_id(mut w)
+        put(mut b.body, OP_IS_NAN, [bools, bad, at.id])
+        let zero = null_constant(mut w, at.ty)
+        let good = new_id(mut w)
+        put(mut b.body, OP_SELECT, [at.ty, good, bad, zero, at.id])
+        at.id = good
+    }
+    if clamp_to_edge {
+        require(mut w, "clamp sample coordinates to edge", CAP_IMAGE_QUERY)?
+        if !(level is .Zero) { fail bad_module("ImageSample::clamp_to_edge requires SampleLevel::Zero") }
+        at.id = clamp_to_half_texel(mut w, mut b, id, at.id)
+    }
+    let pair = new_id(mut w)
+    put(mut b.body, OP_SAMPLED_IMAGE, [pair_ty, pair, id, sampler_])
+    let out = new_id(mut w)
+    let words: Vec<u32> = [sample_ty, out, pair, at.id]
+    let dref = depth_ref is .Some(_)
+    if depth_ref is .Some(e) { words.push(value_id(w, e)) }
+    let mask: u32 = if offset.is_some() { IMG_CONST_OFFSET } else { 0 }
+    let op: u32 = 0
+    if gather is .Some(component) {
+        op = if dref { OP_IMAGE_DREF_GATHER } else { OP_IMAGE_GATHER }
+        let k = index_constant(mut w, component.index())
+        if !dref { words.push(k) }
+        if mask != 0 { words.push(mask) }
+    } else {
+        let explicit = level is .Zero | .Exact(_) | .Gradient { .. }
+        op = if explicit { if dref { OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD } else { OP_IMAGE_SAMPLE_EXPLICIT_LOD } } else {
+            if dref { OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD } else { OP_IMAGE_SAMPLE_IMPLICIT_LOD }
+        }
+        match level {
+            .Auto => if mask != 0 { words.push(mask) }
+            .Zero => {
+                words.push(mask | IMG_LOD)
+                words.push(scalar_constant(mut w, .F32(0.0)))
+            }
+            .Exact(e) => {
+                let lod = value_id(w, e)
+                if depth {
+                    // Depth textures take an integer level in WGSL.
+                    let float = new_id(mut w)
+                    let t = f32_type(mut w)
+                    let signed = inner_of(m, i, e) == bnaga.TypeInner.Scalar(bnaga.I32)
+                    put(mut b.body, if signed { OP_CONVERT_S_TO_F } else { OP_CONVERT_U_TO_F }, [t, float, lod])
+                    lod = float
+                }
+                words.push(mask | IMG_LOD)
+                words.push(lod)
+            }
+            .Bias(e) => {
+                words.push(mask | IMG_BIAS)
+                words.push(value_id(w, e))
+            }
+            .Gradient { x: dx, y: dy } => {
+                words.push(mask | IMG_GRAD)
+                words.push(value_id(w, dx))
+                words.push(value_id(w, dy))
+            }
+        }
+    }
+    if offset is .Some(e) { words.push(value_id(w, e)) }
+    put(mut b.body, op, words)
+    if !first { return out }
+    let one = new_id(mut w)
+    put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, one, out, 0])
+    one
+}
+
+/// Moves `at` at least half a texel away from the edges of `image`.
+priv fn clamp_to_half_texel(mut w: Writer, mut b: Block, image: u32, at: u32) -> u32 {
+    let size = new_id(mut w)
+    let vec2u = vector_type(mut w, .Bi, bnaga.U32)
+    let zero = index_constant(mut w, 0)
+    put(mut b.body, OP_IMAGE_QUERY_SIZE_LOD, [vec2u, size, image, zero])
+    let float = new_id(mut w)
+    let vec2f = vector_type(mut w, .Bi, bnaga.F32)
+    put(mut b.body, OP_CONVERT_U_TO_F, [vec2f, float, size])
+    let shape: Numeric = .Vector { size: .Bi, scalar: bnaga.F32 }
+    let half = scalar_constant(mut w, .F32(0.5))
+    half = splat_constant(mut w, shape, half)
+    let low = new_id(mut w)
+    put(mut b.body, OP_F_DIV, [vec2f, low, half, float])
+    let one = scalar_constant(mut w, .F32(1.0))
+    one = splat_constant(mut w, shape, one)
+    let high = new_id(mut w)
+    put(mut b.body, OP_F_SUB, [vec2f, high, one, low])
+    let id = new_id(mut w)
+    put(mut b.body, OP_EXT_INST, [vec2f, id, w.gl, GL_N_CLAMP, at, low, high])
+    id
+}
+
+priv fn write_image_query(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, c: Code, mut b: Block, ty: u32, image: bnaga.ExprId, query: bnaga.ImageQuery) -> u32 fails { Error } {
+    let id = handle_id(w, f, c, image)
+    let .Image { dim, arrayed, class } = inner_of(m, i, image) else { fail bad_module("image type") }
+    require(mut w, "image queries", CAP_IMAGE_QUERY)?
+    let dims: u32 = match dim { .D1 => 1, .D2 | .Cube => 2, .D3 => 3 }
+    match query {
+        .Size { level } => {
+            let n = dims + if arrayed { 1 } else { 0 }
+            let whole = if n == 1 { u32_type(mut w) } else { vector_type(mut w, bnaga.VectorSize.from_count(n), bnaga.U32) }
+            let lod: u32 = if class is .Sampled { multi: true, .. } | .Depth { multi: true } | .Storage { .. } { 0 } else if level is .Some(e) { value_id(w, e) } else { index_constant(mut w, 0) }
+            let size = image_size(mut w, mut b, whole, id, lod)
+            if whole == ty { return size }
+            // Leave out the number of layers. The faces of a cube are square.
+            let out = new_id(mut w)
+            let parts: [u32; 4] = [0, if dim is .Cube { 0 } else { 1 }, 2, 3]
+            put2(mut b.body, OP_VECTOR_SHUFFLE, [ty, out, size, size], parts[0..dims.to_u64()])
+            out
+        }
+        .NumLayers => {
+            let whole = vector_type(mut w, bnaga.VectorSize.from_count(dims + 1), bnaga.U32)
+            let size = new_id(mut w)
+            let zero = index_constant(mut w, 0)
+            put(mut b.body, OP_IMAGE_QUERY_SIZE_LOD, [whole, size, id, zero])
+            let out = new_id(mut w)
+            put(mut b.body, OP_COMPOSITE_EXTRACT, [ty, out, size, dims])
+            out
+        }
+        .NumLevels | .NumSamples => {
+            let out = new_id(mut w)
+            put(mut b.body, if query is .NumLevels { OP_IMAGE_QUERY_LEVELS } else { OP_IMAGE_QUERY_SAMPLES }, [ty, out, id])
+            out
+        }
+    }
+}
+
+priv fn write_image_store(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, c: Code, mut b: Block, image: bnaga.ExprId, coordinate: bnaga.ExprId, layer: Option<bnaga.ExprId>, value: bnaga.ExprId) fails { Error } {
+    let id = handle_id(w, f, c, image)
+    let at = coordinates_of(mut w, m, i, mut b, coordinate, layer)?
+    // SPIR-V has no name for this format.
+    if inner_of(m, i, image) is .Image { class: .Storage { format: .Bgra8Unorm, .. }, .. } {
+        require(mut w, "Bgra8Unorm storage write", CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)?
+    }
+    put(mut b.body, OP_IMAGE_WRITE, [id, at.id, value_id(w, value)])
+}
+
+priv fn write_image_atomic(mut w: Writer, m: bnaga.Module, f: bnaga.Function, i: bnaga.FunctionInfo, mut b: Block, image: bnaga.ExprId, coordinate: bnaga.ExprId, layer: Option<bnaga.ExprId>, fun: bnaga.AtomicFunction, value: bnaga.ExprId) fails { Error } {
+    let .Some(g) = f.originating_global(image) else { fail bad_module("Unexpected image type") }
+    let .Image { class: .Storage { format, .. }, .. } = inner_of(m, i, image) else { fail bad_module("Invalid image type") }
+    let s = format.scalar()
+    let one = scalar_type(mut w, s)
+    let pointer_ty = pointer_type(mut w, one, CLASS_IMAGE)
+    if s.width == 8 { require(mut w, "64 bit image atomics", CAP_INT64_ATOMICS)? }
+    let pointer = new_id(mut w)
+    let at = coordinates_of(mut w, m, i, mut b, coordinate, layer)?
+    let zero = index_constant(mut w, 0)
+    put(mut b.body, OP_IMAGE_TEXEL_POINTER, [pointer_ty, pointer, w.globals[g.ix.to_u64()].variable, at.id, zero])
+    let op = atomic_op(fun, s)?
+    let ty = value_type(mut w, i.types[value.ix.to_u64()])
+    let id = new_id(mut w)
+    let (scope, semantics) = atomic_scope(mut w, .Handle)
+    put(mut b.body, op, [ty, id, pointer, scope, semantics, value_id(w, value)])
+}
+
+/// The instruction for `fun`, but for subtracting floats and comparing.
+priv fn atomic_op(fun: bnaga.AtomicFunction, s: bnaga.Scalar) -> u32 fails { Error } {
+    let signed = s.kind is .Sint
+    match fun {
+        .Add => if s.kind is .Float { OP_ATOMIC_F_ADD_EXT } else { OP_ATOMIC_I_ADD }
+        .Subtract => OP_ATOMIC_I_SUB
+        .And => OP_ATOMIC_AND
+        .ExclusiveOr => OP_ATOMIC_XOR
+        .InclusiveOr => OP_ATOMIC_OR
+        .Min => if signed { OP_ATOMIC_S_MIN } else { OP_ATOMIC_U_MIN }
+        .Max => if signed { OP_ATOMIC_S_MAX } else { OP_ATOMIC_U_MAX }
+        .Exchange { .. } => fail bad_module("Exchange atomics are not supported yet")
+    }
+}

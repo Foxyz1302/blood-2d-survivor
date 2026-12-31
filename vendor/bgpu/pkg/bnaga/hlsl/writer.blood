@@ -1,0 +1,255 @@
+/// The state of the writer, and the ways everything else adds text to the output.
+namespace bnaga.hlsl
+
+/// What stays the same while a part of the module is written.
+priv struct Ctx {
+    m: view bnaga.Module
+    o: view Options
+    pipeline: view PipelineOptions
+    names: view bnaga.back.Names
+    /// Where each global variable is.
+    places: view Vec<Place>
+    /// What the declarations left for the functions, once all are written.
+    shared: view Shared
+    /// Whether any type is a matrix with two rows, which needs care everywhere.
+    has_split: bool
+    owner: bnaga.back.Owner
+    f: view bnaga.Function
+    info: view bnaga.FunctionInfo
+}
+
+/// Where a global variable is, if it has a binding and the options say.
+priv struct Place {
+    target: Option<BindTarget> = .None
+    external: Option<ExternalTextureBindTarget> = .None
+}
+
+/// What declarations are called that the module has no name for.
+priv struct Shared {
+    /// By entry point.
+    interfaces: Vec<Interface> = []
+    /// By group, the buffer of indices into the sampler heap.
+    sampler_arrays: Map<u32, str> = Map.new()
+    /// By variable, the constant buffer behind an immediate.
+    raw_immediates: Map<u32, str> = Map.new()
+}
+
+/// A value's place in what a pointer to storage points at.
+@derive(Copy)
+priv enum SubAccess {
+    /// The offset the pipeline gives the whole buffer.
+    BufferOffset { group: u32, offset: u32 }
+    Offset(u32)
+    Index { value: bnaga.ExprId, stride: u32 }
+}
+
+priv struct Writer {
+    out: str
+    namer: bnaga.back.Namer
+    /// The helpers written so far, by [[key]].
+    helpers: Set<u64> = Set.new()
+    /// Of the entry point whose interface is being written.
+    early_depth_test: Option<bnaga.EarlyDepthTest> = .None
+    /// By expression, what its value is called: nothing, [[BAKED]], or [[FIRST_NAME]] plus an index
+    /// into `value_names`.
+    named: Vec<u32> = []
+    /// The expressions in `named`, in the order they got there.
+    named_order: Vec<u32> = []
+    value_names: Vec<str> = []
+    /// By expression, whether it gets a variable, and its name in the source: an index plus one.
+    baked: Vec<bool> = []
+    source_names: Vec<u32> = []
+    forwarding: bnaga.back.Forwarding = bnaga.back.Forwarding.new()
+    chain: Vec<SubAccess> = []
+    /// By function, the task payload it takes as an extra argument.
+    payloads: Vec<Option<bnaga.GlobalId>>
+}
+
+priv const BAKED: u32 = 1
+priv const FIRST_NAME: u32 = 2
+
+priv const TRACKER: str = "naga_query_init_tracker_for_"
+
+// ---------------------------------------------------------------- text
+
+@inline priv fn put(mut w: Writer, text: str) { w.out.push(text) }
+@inline priv fn number(mut w: Writer, n: u32) { std.text.push_u64(mut w.out, n.to_u64()) }
+
+priv fn indent(mut w: Writer, level: u32) { for _ in 0..level { w.out.push("    ") } }
+
+priv fn put_at(mut w: Writer, level: u32, text: str) {
+    indent(mut w, level)
+    put(mut w, text)
+}
+
+/// Writes `text` with the first of `parts` for each `@`, the second for each `#` and the third for each
+/// backquote.
+priv fn fill(mut w: Writer, text: str, parts: [view str]) {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    loop {
+        let i = bytes.find_byte3(from, bytes.len(), '@', '#', '`')
+        w.out.push(text[from..i])
+        if i == bytes.len() { return }
+        let which: u64 = if bytes[i] == '@' { 0 } else if bytes[i] == '#' { 1 } else { 2 }
+        w.out.push(parts[which])
+        from = i + 1
+    }
+}
+
+/// Writes each line of `text` at `level`.
+priv fn lines(mut w: Writer, level: u32, text: str) {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = bytes.find_byte(from, bytes.len(), '\n')
+        indent(mut w, level)
+        w.out.push(text[from..end])
+        w.out.push_byte('\n')
+        from = end + 1
+    }
+}
+
+/// Writes ` : register(b0, space1)`.
+priv fn register(mut w: Writer, kind: str, target: BindTarget) {
+    fill(mut w, " : register(@", [kind])
+    number(mut w, target.register)
+    if target.space != 0 {
+        put(mut w, ", space")
+        number(mut w, target.space.to_u32())
+    }
+    put(mut w, ")")
+}
+
+// ---------------------------------------------------------------- names of values
+
+priv fn name_value(mut w: Writer, e: bnaga.ExprId, code: u32) {
+    let i = e.ix.to_u64()
+    if w.named[i] == 0 { w.named_order.push(e.ix) }
+    w.named[i] = code
+}
+
+/// Forgets the names given after the first `count`.
+priv fn forget_names(mut w: Writer, count: u64) {
+    for i in count..w.named_order.len() { w.named[w.named_order[i].to_u64()] = 0 }
+    w.named_order.truncate(count)
+}
+
+/// Keeps `name` to call values by, and answers its code.
+priv fn value_name(mut w: Writer, move name: str) -> u32 {
+    w.value_names.push(name)
+    FIRST_NAME + (w.value_names.len() - 1).to_u32()
+}
+
+priv fn put_name(mut w: Writer, e: bnaga.ExprId, code: u32) {
+    if code == BAKED {
+        put(mut w, "_e")
+        number(mut w, e.ix)
+    } else {
+        w.out.push(w.value_names[(code - FIRST_NAME).to_u64()])
+    }
+}
+
+// ---------------------------------------------------------------- questions
+
+priv fn inner(c: Ctx, e: bnaga.ExprId) -> bnaga.TypeInner { c.m.types.resolve(c.info.types[e.ix.to_u64()]) }
+
+priv fn stored(c: Ctx, e: bnaga.ExprId) -> Option<bnaga.TypeId> {
+    if c.info.types[e.ix.to_u64()] is .Stored(ty) { .Some(ty) } else { .None }
+}
+
+/// The type of `e`, or what it points at.
+priv fn target_type(c: Ctx, e: bnaga.ExprId) -> bnaga.TypeInner {
+    let i = inner(c, e)
+    if i is .Pointer { base, .. } { c.m.types.inner(base) } else { i }
+}
+
+priv fn is_atomic_pointer(c: Ctx, i: bnaga.TypeInner) -> bool { i is .Pointer { base, .. } && c.m.types.inner(base) is .Atomic(_) }
+
+priv fn in_storage(c: Ctx, pointer: bnaga.ExprId) -> bool { inner(c, pointer).space() is .Some(.Storage { .. }) }
+
+priv fn local_name(c: Ctx, id: bnaga.LocalId) -> view str from { c } {
+    match c.owner {
+        .Function(f) => c.names.functions[f.ix.to_u64()].locals[id.ix.to_u64()]
+        .Entry(i) => c.names.entry_points[i.to_u64()].locals[id.ix.to_u64()]
+    }
+}
+
+/// How many elements an array has. `None` is any number.
+priv fn array_length(c: Ctx, size: bnaga.ArraySize) -> Option<u32> fails { Error } {
+    let .Pending(o) = size else { return if size is .Constant(n) { .Some(n) } else { .None } }
+    let .Some(init) = c.m.overrides[o.ix.to_u64()].init else { fail .ArrayLengthNotResolved }
+    if c.m.const_u32(c.m.global_exprs, init) is .Some(n) && n > 0 { return .Some(n) }
+    if c.m.global_exprs.get(init) is .Literal(_) | .Constant(_) | .ZeroValue(_) { fail .ArrayLengthNotPositive }
+    fail .ArrayLengthNotResolved
+}
+
+/// The size of a type in bytes, where an array of any length has one element.
+priv fn size_of(c: Ctx, i: bnaga.TypeInner) -> u32 {
+    match i {
+        .Scalar(s) => s.width.to_u32()
+        .Atomic(s) => s.width.to_u32()
+        .Vector { size, scalar } => size.count() * scalar.width.to_u32()
+        .Matrix { columns, rows, scalar } => columns.count() * column_stride(rows, scalar)
+        .Pointer { .. } | .ValuePointer { .. } => 4
+        .Array { size, stride, .. } => (c.m.array_length(size) ?? 1) * stride
+        .Struct { span, .. } => span
+        _ => 0
+    }
+}
+
+/// How far apart the columns of a matrix are, in bytes.
+priv fn column_stride(rows: bnaga.VectorSize, s: bnaga.Scalar) -> u32 { (if rows is .Bi { 2 } else { 4 }) * s.width.to_u32() }
+
+// ---------------------------------------------------------------- helpers written once
+
+/// What a helper function is for.
+priv const HELP_ZERO: u64 = 1
+priv const HELP_ARRAY_LENGTH: u64 = 2
+priv const HELP_IMAGE_SAMPLE: u64 = 3
+priv const HELP_IMAGE_QUERY: u64 = 4
+priv const HELP_IMAGE_LOAD: u64 = 5
+priv const HELP_IMAGE_LOAD_SCALAR: u64 = 6
+priv const HELP_CONSTRUCTOR: u64 = 7
+priv const HELP_STRUCT_MATRIX: u64 = 8
+priv const HELP_MATRIX: u64 = 9
+priv const HELP_EXTRACT_BITS: u64 = 10
+priv const HELP_INSERT_BITS: u64 = 11
+priv const HELP_ABS: u64 = 12
+priv const HELP_NEGATE: u64 = 13
+priv const HELP_DIVIDE: u64 = 14
+priv const HELP_MODULO: u64 = 15
+priv const HELP_CAST: u64 = 16
+priv const HELP_BITCAST: u64 = 17
+priv const HELP_COMMITTED: u64 = 18
+priv const HELP_CANDIDATE: u64 = 19
+priv const HELP_CURRENT_T_MAX: u64 = 20
+
+/// Whether the helper `kind` for `a` and `b`, which are below 2^32 and 2^24, is yet to be written.
+/// The caller then writes it.
+priv fn is_new(mut w: Writer, kind: u64, a: u32, b: u32) -> bool { w.helpers.insert(kind << 56 | b.to_u64() << 32 | a.to_u64()) }
+
+priv fn scalar_code(s: bnaga.Scalar) -> u32 {
+    let kind: u32 = match s.kind { .Sint => 0, .Uint => 1, .Float => 2, .Bool => 3, .AbstractInt => 4, .AbstractFloat => 5 }
+    kind << 4 | s.width.to_u32()
+}
+
+/// A scalar, or a vector of `size`, as a number below 2^10.
+priv fn shape_code(s: Shape) -> u32 {
+    let count: u32 = if s.size is .Some(n) { n.count() - 1 } else { 0 }
+    count << 8 | scalar_code(s.scalar)
+}
+
+/// A scalar or vector type.
+@derive(Copy, Eq)
+priv struct Shape { size: Option<bnaga.VectorSize>, scalar: bnaga.Scalar }
+
+priv fn shape(i: bnaga.TypeInner) -> Option<Shape> {
+    match i {
+        .Scalar(scalar) => .Some(Shape { size: .None, scalar })
+        .Vector { size, scalar } => .Some(Shape { size: .Some(size), scalar })
+        _ => .None
+    }
+}
+
+priv fn shape_type(s: Shape) -> bnaga.TypeInner { if s.size is .Some(size) { .Vector { size, scalar: s.scalar } } else { .Scalar(s.scalar) } }

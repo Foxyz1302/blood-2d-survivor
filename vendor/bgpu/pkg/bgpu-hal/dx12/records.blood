@@ -1,0 +1,212 @@
+/// What a handle's `raw` leads to when one number is not enough: records in C's heap that nothing changes once they are
+/// made. So any thread may read them without a lock, and recording only copies them.
+namespace bgpu_hal.dx12
+
+/// What a root signature is made of, as far as recording needs to know.
+@derive(Copy) @repr(C) struct LayoutShared {
+    signature: u64 = 0
+    /// Signatures of indirect calls that also set the special constants. Zero if they need not.
+    draw: u64 = 0
+    draw_indexed: u64 = 0
+    dispatch: u64 = 0
+    total_root_elements: u32 = 0
+    /// Indices of root parameters, or `NO_ROOT`.
+    special_constants: u32 = 0xFFFF_FFFF
+    immediates: u32 = 0xFFFF_FFFF
+    /// In words.
+    immediates_size: u32 = 0
+    sampler_heap: u32 = 0xFFFF_FFFF
+    padding: u32 = 0
+}
+
+/// Where a bind group's root parameters are: the table of its views first, then its dynamic uniform buffers.
+@derive(Copy) @repr(C) struct GroupInfo {
+    base_root_index: u32 = 0
+    has_table: u32 = 0
+    /// The parameter with the offsets of its dynamic storage buffers, or `NO_ROOT`, and which of all the offsets it has.
+    offsets_root: u32 = 0xFFFF_FFFF
+    offsets_start: u32 = 0
+    offsets_end: u32 = 0
+}
+
+@derive(Copy) @repr(C) struct LayoutRecord { shared: LayoutShared = LayoutShared {}, groups: [GroupInfo; 8] = [GroupInfo {}; 8] }
+
+/// It has references of its own to all in `layout`, which may be destroyed before it. `strides` has `NO_ROOT` for a
+/// vertex buffer the pipeline does not read.
+@derive(Copy) @repr(C) struct PipelineRecord {
+    raw: u64 = 0
+    layout: LayoutShared = LayoutShared {}
+    topology: i32 = 0
+    strides: [u32; 16] = [0xFFFF_FFFF; 16]
+}
+
+/// The most buffers with dynamic offsets a pipeline layout can have: 8 uniform and 4 storage ones.
+const MAX_DYNAMIC_BUFFERS: u64 = 12
+
+@derive(Copy) @repr(C) struct GroupRecord {
+    /// Its descriptors: where the GPU sees them, and which of the heap they are.
+    table: u64 = 0
+    first: u32 = 0
+    count: u32 = 0
+    /// A buffer with the places of its samplers in the sampler heap.
+    sampler_buffer: u64 = 0
+    sampler_memory: u32 = 0
+    dynamic_count: u32 = 0
+    /// The address of each uniform buffer with a dynamic offset, and zero for each storage one.
+    dynamic: [u64; 12] = [0; 12]
+}
+
+/// A descriptor only the CPU sees, and which heap of its pool it is in. `ptr` is zero if there is none.
+@derive(Copy) @repr(C) struct Handle { ptr: u64 = 0, heap: u64 = 0 }
+
+@inline fn Handle.raw(h: Handle) -> bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE { bgpu_d3d12.D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.ptr } }
+
+@derive(Copy) @repr(C) struct ViewRecord {
+    texture: u64 = 0
+    srv: Handle = Handle {}
+    uav: Handle = Handle {}
+    rtv: Handle = Handle {}
+    /// Depth and stencil: both read, the first or the second only read, and both written.
+    dsv_rr: Handle = Handle {}
+    dsv_rw: Handle = Handle {}
+    dsv_wr: Handle = Handle {}
+    dsv_ww: Handle = Handle {}
+    raw_format: i32 = 0
+    /// `FormatAspects` bits.
+    aspects: u32 = 0
+    subresource_index: u32 = 0
+    mip_slice: u32 = 0
+}
+
+/// What the back end needs of the system besides Direct3D.
+pub shareable extern service System {
+    @c_symbol("bgpu_hal_dx12_exception") fn exception_handler() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<bgpu_d3d12.EXCEPTION_POINTERS>>) -> i32>
+    fn put_layout(to: bgpu_vk.Ptr, x: LayoutRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_layout(mut x: LayoutRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn put_pipeline(to: bgpu_vk.Ptr, x: PipelineRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_pipeline(mut x: PipelineRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn put_group(to: bgpu_vk.Ptr, x: GroupRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_group(mut x: GroupRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn put_view(to: bgpu_vk.Ptr, x: ViewRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_view(mut x: ViewRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    fn get_exception(mut x: bgpu_d3d12.EXCEPTION_RECORD, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    @indirect fn push_entry(fp: u64, head: bgpu_vk.Ptr, entry: bgpu_vk.Ptr) -> bgpu_vk.Ptr
+    @indirect fn flush_entries(fp: u64, head: bgpu_vk.Ptr) -> bgpu_vk.Ptr
+    // Functions of command lists, whose addresses are in `Calls`.
+    @indirect fn draw(fp: u64, list: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32)
+    @indirect fn draw_indexed(fp: u64, list: u64, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32)
+    @indirect fn dispatch(fp: u64, list: u64, x: u32, y: u32, z: u32)
+    @indirect fn set_address(fp: u64, list: u64, root: u32, address: u64)
+    @indirect fn set_constant(fp: u64, list: u64, root: u32, value: u32, offset: u32)
+    @indirect fn set_constants(fp: u64, list: u64, root: u32, count: u32, @ptr values: [u32], offset: u32)
+    @indirect fn set_vertex_buffers(fp: u64, list: u64, first: u32, count: u32, @ptr views: [bgpu_d3d12.D3D12_VERTEX_BUFFER_VIEW])
+    // Functions of user32.dll that take a struct by the first of its fields, which the bindings have as just that field.
+    @indirect fn get_monitor_info(fp: u64, monitor: bgpu_d3d12.HMONITOR, mut info: bgpu_d3d12.MONITORINFOEXW) -> i32
+    @indirect fn get_source_name(fp: u64, mut packet: bgpu_d3d12.DISPLAYCONFIG_SOURCE_DEVICE_NAME) -> i32
+    @indirect fn get_white_level(fp: u64, mut packet: bgpu_d3d12.DISPLAYCONFIG_SDR_WHITE_LEVEL) -> i32
+    @indirect fn query_display_config(fp: u64, flags: bgpu_d3d12.QUERY_DISPLAY_CONFIG_FLAGS, mut path_count: u32, @ptr mut paths: [bgpu_d3d12.DISPLAYCONFIG_PATH_INFO], mut mode_count: u32, @ptr mut modes: [bgpu_d3d12.DISPLAYCONFIG_MODE_INFO], topology: bgpu_d3d12.Ptr) -> bgpu_d3d12.WIN32_ERROR
+}
+
+/// Room for a record, or a failure if C's heap has none.
+priv fn room(bytes: u64) -> bgpu_vk.Ptr needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = bgpu_vk.Ptr.alloc_zeroed(bytes)
+    if p.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    p
+}
+
+fn LayoutRecord.keep(x: LayoutRecord) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = room(std.mem.size_of<LayoutRecord>())?
+    System.put_layout(p, x, std.mem.size_of<LayoutRecord>()).addr
+}
+@inline fn LayoutRecord.load(mut x: LayoutRecord, raw: u64) needs { bgpu_hal.Gpu } { let _ = System.get_layout(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<LayoutRecord>()) }
+
+fn PipelineRecord.keep(x: PipelineRecord) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = room(std.mem.size_of<PipelineRecord>())?
+    System.put_pipeline(p, x, std.mem.size_of<PipelineRecord>()).addr
+}
+@inline fn PipelineRecord.at(raw: u64) -> PipelineRecord needs { bgpu_hal.Gpu } {
+    let x = PipelineRecord {}
+    let _ = System.get_pipeline(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<PipelineRecord>())
+    x
+}
+
+fn GroupRecord.keep(x: GroupRecord) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = room(std.mem.size_of<GroupRecord>())?
+    System.put_group(p, x, std.mem.size_of<GroupRecord>()).addr
+}
+@inline fn GroupRecord.at(raw: u64) -> GroupRecord needs { bgpu_hal.Gpu } {
+    let x = GroupRecord {}
+    let _ = System.get_group(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<GroupRecord>())
+    x
+}
+
+fn ViewRecord.keep(x: ViewRecord) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = room(std.mem.size_of<ViewRecord>())?
+    System.put_view(p, x, std.mem.size_of<ViewRecord>()).addr
+}
+@inline fn ViewRecord.at(raw: u64) -> ViewRecord needs { bgpu_hal.Gpu } {
+    let x = ViewRecord {}
+    let _ = System.get_view(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<ViewRecord>())
+    x
+}
+
+/// Gives the record's memory back.
+@inline fn forget(raw: u64) needs { bgpu_hal.Gpu } { bgpu_vk.Ptr { addr: raw }.free_heap() }
+
+/// Counts, or gives up, a reference to everything a layout names.
+fn LayoutShared.add_refs(l: LayoutShared) needs { bgpu_hal.Gpu } {
+    add_ref(l.signature)
+    add_ref(l.draw)
+    add_ref(l.draw_indexed)
+    add_ref(l.dispatch)
+}
+fn LayoutShared.release(l: LayoutShared) needs { bgpu_hal.Gpu } {
+    bgpu_hal.dx12.release(l.draw)
+    bgpu_hal.dx12.release(l.draw_indexed)
+    bgpu_hal.dx12.release(l.dispatch)
+    bgpu_hal.dx12.release(l.signature)
+}
+
+/// Things that only making other things needs, each shared so that it can be used without holding the lock.
+linear struct SharedTable<T> { items: Vec<Option<std.sync.Shared<T>>>, free: Vec<u32> }
+
+priv fn drop_shared<T: std.Portable + std.Shareable>(move s: Option<std.sync.Shared<T>>) {
+    match move s {
+        .Some(x) => std.sync.Shared.release(move x),
+        .None => (),
+    }
+}
+
+fn SharedTable.new<T: std.Portable + std.Shareable>() -> SharedTable<T> { SharedTable { items: Vec.new_linear(), free: [] } }
+
+fn SharedTable.close<T: std.Portable + std.Shareable>(move t: SharedTable<T>) {
+    let SharedTable { items, .. } = move t
+    items.drain_with(|move x: Option<std.sync.Shared<T>>| { drop_shared(move x) })
+}
+
+/// Keeps `x`, and says where: from 1, so that 0 can mean nowhere.
+fn SharedTable.insert<T: std.Portable + std.Shareable>(mut t: SharedTable<T>, move x: T) -> u32 {
+    let shared = std.sync.Shared.new(move x)
+    if t.free.try_pop() is .Some(at) {
+        drop_shared(std.mem.replace(mut t.items[at.to_u64()], .Some(move shared)))
+        return at + 1
+    }
+    t.items.push_linear(.Some(move shared))
+    t.items.len().to_u32()
+}
+
+fn SharedTable.get<T: std.Portable + std.Shareable>(t: SharedTable<T>, entry: u32) -> std.sync.Shared<T> {
+    // The handle must name something this device made.
+    assert entry != 0
+    let .Some(s) = t.items[entry.to_u64() - 1] else {
+        assert false
+        return t.get(entry)
+    }
+    s.share()
+}
+
+fn SharedTable.remove<T: std.Portable + std.Shareable>(mut t: SharedTable<T>, entry: u32) {
+    if entry == 0 { return }
+    drop_shared(std.mem.replace(mut t.items[entry.to_u64() - 1], .None))
+    t.free.push(entry - 1)
+}

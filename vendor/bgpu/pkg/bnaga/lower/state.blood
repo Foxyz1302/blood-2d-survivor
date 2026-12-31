@@ -1,0 +1,162 @@
+/// Lowering: turns a syntax tree into IR, resolving names and types on the way.
+///
+/// It adds expressions, statements and types in the order naga does, so that both give the same IR.
+namespace bnaga
+
+/// What a module-scope name stands for once it has been lowered.
+@derive(Copy)
+priv enum Declared {
+    Nothing
+    Function { id: FnId, must_use: bool }
+    EntryPoint
+    Var(GlobalId)
+    Const(ConstId)
+    Override(OverrideId)
+    Type(TypeId)
+}
+
+/// An expression's value, or a reference to the memory that holds it.
+@derive(Copy)
+priv struct Place {
+    expr: ExprId
+    reference: bool = false
+}
+
+/// What a local name stands for.
+@derive(Copy)
+priv struct LocalValue {
+    place: Place
+    /// Declared with `const`.
+    constant: bool = false
+}
+
+priv struct Lower {
+    a: bnaga.wgsl.Ast
+    b: Builder = Builder {}
+    /// By symbol.
+    decls: Vec<Declared>
+    /// By the syntax tree's local index.
+    locals: Vec<Option<LocalValue>>
+    /// Where each of `b.f.named` was named, and its position by expression.
+    named_at: Vec<Span> = []
+    named_ix: Map<u32, u32> = Map.new()
+    /// Why the evaluator last refused an expression.
+    fault: EvalFault = .Other
+}
+
+/// Reads a WGSL module with every capability.
+pub fn parse_str(source: str) -> Module fails { bnaga.wgsl.Error } { lower(bnaga.wgsl.parse(source, bnaga.wgsl.Options {})?)? }
+
+/// The IR of a parsed module, without the types and expressions only its constants needed.
+pub fn lower(move a: bnaga.wgsl.Ast) -> Module fails { bnaga.wgsl.Error } {
+    let m = lower_all(move a)?
+    compact(mut m, true)
+    m
+}
+
+priv fn lower_all(move a: bnaga.wgsl.Ast) -> Module fails { bnaga.wgsl.Error } {
+    let order = declaration_order(a)?
+    let words = a.symbols.len()
+    let names = a.locals.len()
+    let l = Lower { a, decls: Vec.filled(words, .Nothing), locals: Vec.filled(names, .None) }
+    lower_filters(mut l)
+    if l.a.module_docs.len > 0 {
+        l.b.m.doc_comments = .Some(DocComments { module: doc_lines(l, l.a.module_docs) })
+    }
+    for i in order { lower_decl(mut l, l.a.decls[i])? }
+    l.b.m
+}
+
+priv fn lower_filters(mut l: Lower) {
+    for f in l.a.filters {
+        let rule: FilterRule = match f.rule {
+            .DerivativeUniformity => .Standard(.DerivativeUniformity)
+            .Unknown(s) => .Unknown(l.a.symbol(s))
+            .User { owner, rule } => .User { owner: l.a.symbol(owner), rule: l.a.symbol(rule) }
+        }
+        l.b.m.filters.push(DiagnosticFilter { severity: f.severity, rule, parent: f.parent })
+    }
+    l.b.m.filter = l.a.filter
+}
+
+priv fn word_text(l: Lower, w: bnaga.wgsl.Word) -> str { l.a.text(w.span).to_owned() }
+priv fn ast_span(l: Lower, e: bnaga.wgsl.ExprId) -> Span { l.a.expr_spans[e.ix.to_u64()] }
+
+/// Item `i` of an argument list.
+priv fn ast_arg(l: Lower, args: Run, i: u32) -> bnaga.wgsl.ExprId { bnaga.wgsl.ExprId { ix: l.a.item(args, i) } }
+
+// ---------------------------------------------------------------- modes
+
+/// The mode for a constant expression in the current place.
+priv fn const_mode(m: Mode) -> Mode { if m is .Runtime | .Const { .Const } else { .Global } }
+
+/// Switches to `mode` and gives back the one it replaces.
+priv fn enter_mode(mut l: Lower, mode: Mode) -> Mode {
+    let old = l.b.mode
+    l.b.mode = mode
+    old
+}
+
+// ---------------------------------------------------------------- the builder, with source errors
+
+priv fn add(mut l: Lower, x: Expr, span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    try { evaluate(mut l.b, x, span)? } catch { e => fail eval_failure(mut l, e, span) }
+}
+
+@cold
+priv fn eval_failure(mut l: Lower, e: EvalError, span: Span) -> bnaga.wgsl.Error {
+    l.fault = e.fault
+    refusal(span, e.text, "see msg")
+}
+
+/// [[add]] for an expression no `Emit` may cover, or that ends one.
+priv fn add_apart(mut l: Lower, x: Expr, span: Span) -> ExprId fails { bnaga.wgsl.Error } {
+    if !in_function(l.b) { return add(mut l, x, span)? }
+    finish_emit(mut l.b)
+    let id = add(mut l, x, span)?
+    start_emit(mut l.b)
+    id
+}
+
+priv fn resolution(mut l: Lower, id: ExprId) -> Resolution fails { bnaga.wgsl.Error } {
+    try { type_of(mut l.b, id)? } catch { e => fail bnaga.wgsl.Error { message: e.text } }
+}
+
+priv fn inner(mut l: Lower, id: ExprId) -> TypeInner fails { bnaga.wgsl.Error } {
+    let r = resolution(mut l, id)?
+    l.b.m.types.resolve(r)
+}
+
+/// The type of `id`, stored in the module.
+priv fn register_type(mut l: Lower, id: ExprId) -> TypeId fails { bnaga.wgsl.Error } {
+    let _ = resolution(mut l, id)?
+    try { stored_type(mut l.b, id)? } catch { e => fail bnaga.wgsl.Error { message: e.text } }
+}
+
+priv fn layouts(mut l: Lower) fails { bnaga.wgsl.Error } {
+    try { update_layouts(mut l.b.layouts, l.b.m)? } catch {
+        TooLarge { ty } => fail type_too_large(l.b.m.types.spans[ty.ix.to_u64()])
+    }
+}
+
+/// `id` as a constant `u32`.
+priv fn const_value(l: Lower, id: ExprId) -> Result<u32, NotU32> {
+    if l.b.mode is .Override || !(known(l.b, id) is .Const) { return .Err(.NotConst) }
+    let .Some(v) = scalar_value(l.b, id) else { return .Err(.NotConst) }
+    literal_u32(v)
+}
+
+/// Fails unless the code runs, rather than being evaluated.
+priv fn running(l: Lower, span: Span) fails { bnaga.wgsl.Error } {
+    if !(l.b.mode is .Runtime) {
+        fail refusal(span, "this operation is not supported in a const context", "operation not supported here")
+    }
+}
+
+/// Ends the current `Emit` before a statement that must come after it.
+priv fn effect(mut l: Lower, s: Stmt, span: Span) fails { bnaga.wgsl.Error } {
+    running(l, span)?
+    finish_emit(mut l.b)
+    start_emit(mut l.b)
+    push_stmt(mut l.b, s, span)
+}

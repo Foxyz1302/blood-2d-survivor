@@ -1,0 +1,48 @@
+/// Telling old ids from good ones without a lock.
+///
+/// An encoder writes ids down without looking at them. By the time it is finished, their resources may have been dropped:
+/// before the id was written down, which is a mistake, or after, which is fine. So each drop moves a clock, which an
+/// encoder reads whenever it writes something down, and it notes when the clock has moved. A resource that lost its last
+/// user stays until every encoder that was open then has finished.
+namespace bgpu_core
+
+struct Clock {
+    now: u64 = 1
+    /// When each encoder was opened, in order, or `u64.MAX` for those that were closed. The first `gone` do not count.
+    open: Vec<u64> = []
+    gone: u64 = 0
+    /// The number of the first encoder of `open`.
+    first: u64 = 0
+    /// What waits for encoders, in order of its drop.
+    parked: std.VecDeque<Parked> = std.VecDeque.new()
+}
+
+@derive(Copy) struct Parked { kind: ResourceKind, index: u32, dropped_at: u64 }
+
+/// Notes that an encoder was opened, and gives it a number.
+fn Clock.open_encoder(mut c: Clock) -> u64 {
+    c.open.push(c.now)
+    c.first + c.open.len() - 1
+}
+
+/// Notes that it takes nothing down any more.
+fn Clock.close_encoder(mut c: Clock, number: u64) {
+    c.open[number - c.first] = u64.MAX
+    while c.gone < c.open.len() && c.open[c.gone] == u64.MAX { c.gone += 1 }
+    if c.gone == c.open.len() {
+        c.first += c.gone
+        c.gone = 0
+        c.open.clear()
+    }
+}
+
+/// Whether an encoder that is open may name something that was dropped then.
+@inline
+fn Clock.is_awaited(c: Clock, dropped_at: u64) -> bool { c.gone < c.open.len() && c.open[c.gone] < dropped_at }
+
+/// The next thing that no open encoder can name.
+fn Clock.next_unparked(mut c: Clock) -> Option<Parked> {
+    let .Some(p) = c.parked.front() else { return .None }
+    if c.is_awaited(p.dropped_at) { return .None }
+    c.parked.pop_front()
+}

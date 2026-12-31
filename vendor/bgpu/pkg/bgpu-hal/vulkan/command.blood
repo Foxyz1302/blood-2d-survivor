@@ -1,0 +1,266 @@
+/// Recording: command buffers, barriers, copies and queries.
+namespace bgpu_hal.vulkan
+
+/// How many command buffers are allocated at once.
+const ALLOCATION_GRANULARITY: u64 = 16
+
+/// The layout an image must be in to be copied to.
+const DST_IMAGE_LAYOUT: bgpu_vk.ImageLayout = bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL
+
+/// One thread records with it. It has its own copy of the device's functions, so that no draw takes a lock.
+linear struct CommandEncoder {
+    c: Context = Context {}
+    /// `.None` in an encoder of another back end.
+    refs: Option<Refs> = .None
+    pool: bgpu_vk.CommandPool = bgpu_vk.CommandPool {}
+    /// The command buffer being recorded, or null.
+    active: bgpu_vk.CommandBuffer = bgpu_vk.CommandBuffer {}
+    bind_point: bgpu_vk.PipelineBindPoint = bgpu_vk.PipelineBindPoint {}
+    is_multiview: bool = false
+    pass_has_label: bool = false
+    end_of_pass_query: Option<(bgpu_vk.QueryPool, u32)> = .None
+    /// Room that is used again and again.
+    marker: bgpu_vk.CStrings
+    buffer_barriers: Vec<bgpu_vk.BufferMemoryBarrier> = []
+    image_barriers: Vec<bgpu_vk.ImageMemoryBarrier> = []
+    /// Command buffers to record on, and those that must wait for the next reset.
+    free: Vec<bgpu_vk.CommandBuffer> = []
+    discarded: Vec<bgpu_vk.CommandBuffer> = []
+    framebuffers: Map<FramebufferKey, bgpu_vk.Framebuffer>
+    slices: Map<SliceKey, IdentifiedView>
+}
+
+/// What an encoder of another back end holds.
+fn CommandEncoder.empty() -> CommandEncoder {
+    let framebuffers: Map<FramebufferKey, bgpu_vk.Framebuffer> = Map.new()
+    let slices: Map<SliceKey, IdentifiedView> = Map.new()
+    CommandEncoder { marker: bgpu_vk.CStrings.new(), framebuffers: move framebuffers, slices: move slices }
+}
+
+fn Device.create_command_encoder(d: Device, label: Option<view str>) -> CommandEncoder needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let info = bgpu_vk.CommandPoolCreateInfo { flags: bgpu_vk.CommandPoolCreateFlags.TRANSIENT, queue_family_index: d.c.family_index }
+    let pool = try { d.c.raw.create_command_pool(info)? } catch { e => fail oom_error(e) }
+    d.c.set_label(bgpu_vk.ObjectType.COMMAND_POOL, pool.raw, label)
+    let framebuffers: Map<FramebufferKey, bgpu_vk.Framebuffer> = Map.new()
+    let slices: Map<SliceKey, IdentifiedView> = Map.new()
+    CommandEncoder { c: d.c.clone(), refs: .Some(d.refs.share()), pool, marker: bgpu_vk.CStrings.new(), framebuffers: move framebuffers, slices: move slices }
+}
+
+fn CommandEncoder.close(move e: CommandEncoder) needs { bgpu_hal.Gpu } {
+    let CommandEncoder { c, refs, pool, framebuffers, slices, .. } = move e
+    let .Some(r) = move refs else { return }
+    c.raw.destroy_command_pool(pool)
+    framebuffers.for_each(|_k: FramebufferKey, f: bgpu_vk.Framebuffer| { c.raw.destroy_framebuffer(f) })
+    slices.for_each(|_k: SliceKey, v: IdentifiedView| { c.raw.destroy_image_view(v.raw) })
+    Refs.release(move r, c)
+}
+
+fn CommandEncoder.begin_encoding(mut e: CommandEncoder, label: Option<view str>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if e.free.is_empty() {
+        let info = bgpu_vk.CommandBufferAllocateInfo { command_pool: e.pool, command_buffer_count: ALLOCATION_GRANULARITY.to_u32() }
+        let made: [bgpu_vk.CommandBuffer; 16] = [bgpu_vk.CommandBuffer {}; 16]
+        try { e.c.raw.allocate_command_buffers(info, mut made)? } catch { x => fail oom_error(x) }
+        for i in 0..16 { e.free.push(made[i]) }
+    }
+    let .Some(raw) = e.free.try_pop() else { fail bgpu_hal.DeviceError.Unexpected }
+    // It may still have the name it was given when it was last used.
+    if e.c.has_debug_utils() && e.c.flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS == 0 { e.c.set_object_name(bgpu_vk.ObjectType.COMMAND_BUFFER, raw.raw, label ?? "") }
+    e.pass_has_label = false
+    e.end_of_pass_query = .None
+    try { e.c.raw.begin_command_buffer(raw, bgpu_vk.CommandBufferBeginInfo { flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT })? } catch { x => fail oom_error(x) }
+    e.active = raw
+}
+
+fn CommandEncoder.end_encoding(mut e: CommandEncoder) -> bgpu_hal.CommandBuffer needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw = e.active
+    e.active = bgpu_vk.CommandBuffer {}
+    try { e.c.raw.end_command_buffer(raw)? } catch { x => fail oom_error(x) }
+    bgpu_hal.CommandBuffer { raw: raw.raw }
+}
+
+fn CommandEncoder.discard_encoding(mut e: CommandEncoder) {
+    // Something must be being recorded.
+    assert e.active.raw != 0
+    e.discarded.push(e.active)
+    e.active = bgpu_vk.CommandBuffer {}
+}
+
+fn CommandEncoder.reset_all(mut e: CommandEncoder, command_buffers: [bgpu_hal.CommandBuffer]) needs { bgpu_hal.Gpu } {
+    for i in 0..command_buffers.len() { e.free.push(bgpu_vk.CommandBuffer { raw: command_buffers[i].raw }) }
+    e.free.append_copy(e.discarded)
+    e.discarded.clear()
+    e.framebuffers.for_each(|_k: FramebufferKey, f: bgpu_vk.Framebuffer| { e.c.raw.destroy_framebuffer(f) })
+    e.framebuffers.clear()
+    let _ = try e.c.raw.reset_command_pool(e.pool, bgpu_vk.CommandPoolResetFlags {})
+}
+
+fn CommandEncoder.transition_buffers(mut e: CommandEncoder, barriers: [bgpu_hal.BufferBarrier]) needs { bgpu_hal.Gpu } {
+    if barriers.len() == 0 { return }
+    let src = bgpu_vk.PipelineStageFlags.TOP_OF_PIPE
+    let dst = bgpu_vk.PipelineStageFlags.BOTTOM_OF_PIPE
+    e.buffer_barriers.clear()
+    for i in 0..barriers.len() {
+        let b = barriers[i]
+        let from_ = map_buffer_usage_to_barrier(b.usage.from, e.c.shaders)
+        let to = map_buffer_usage_to_barrier(b.usage.to, e.c.shaders)
+        src = src.or(from_.stages)
+        dst = dst.or(to.stages)
+        e.buffer_barriers.push(bgpu_vk.BufferMemoryBarrier {
+            src_access_mask: from_.access, dst_access_mask: to.access, buffer: bgpu_vk.Buffer { raw: b.buffer.raw }, size: bgpu_vk.WHOLE_SIZE,
+        })
+    }
+    let memory: [bgpu_vk.MemoryBarrier; 0] = []
+    let images: [bgpu_vk.ImageMemoryBarrier; 0] = []
+    e.c.raw.cmd_pipeline_barrier(e.active, src, dst, bgpu_vk.DependencyFlags {}, memory, e.buffer_barriers, images)
+}
+
+/// A texture that leaves for another API is presented in a layout that API can use.
+priv fn barrier_layout(t: bgpu_hal.Texture, usage: u32) -> bgpu_vk.ImageLayout {
+    if t.presents_externally && usage == bgpu_types.TextureUses.PRESENT { return bgpu_vk.ImageLayout.GENERAL }
+    derive_image_layout(usage, t.format)
+}
+
+/// And it changes hands when it goes to be presented, and when it comes back.
+priv fn present_transfer(b: bgpu_hal.TextureBarrier, family_index: u32) -> Option<bgpu_hal.QueueFamilyOwnershipTransfer> {
+    if !b.texture.presents_externally { return .None }
+    let mine: bgpu_hal.QueueFamily = .Explicit(family_index)
+    if b.usage.to == bgpu_types.TextureUses.PRESENT { return .Some(bgpu_hal.QueueFamilyOwnershipTransfer { src: mine, dst: .External }) }
+    if b.usage.from == bgpu_types.TextureUses.PRESENT { return .Some(bgpu_hal.QueueFamilyOwnershipTransfer { src: .External, dst: mine }) }
+    .None
+}
+
+fn CommandEncoder.transition_textures(mut e: CommandEncoder, barriers: [bgpu_hal.TextureBarrier]) needs { bgpu_hal.Gpu } {
+    if barriers.len() == 0 { return }
+    let src = bgpu_vk.PipelineStageFlags {}
+    let dst = bgpu_vk.PipelineStageFlags {}
+    e.image_barriers.clear()
+    let caps = e.c.private_caps
+    for i in 0..barriers.len() {
+        let b = barriers[i]
+        let from_ = map_texture_usage_to_barrier(b.usage.from, e.c.shaders, caps.store_op_none)
+        let to = map_texture_usage_to_barrier(b.usage.to, e.c.shaders, caps.store_op_none)
+        src = src.or(from_.stages)
+        dst = dst.or(to.stages)
+        let barrier = bgpu_vk.ImageMemoryBarrier {
+            src_access_mask: from_.access, dst_access_mask: to.access, old_layout: barrier_layout(b.texture, b.usage.from), new_layout: barrier_layout(b.texture, b.usage.to),
+            src_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED, dst_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED, image: bgpu_vk.Image { raw: b.texture.raw },
+            subresource_range: map_subresource_range_combined_aspect(b.range, b.texture.format, caps.texture_s8),
+        }
+        let transfer = if b.queue_family_ownership_transfer is .Some { b.queue_family_ownership_transfer } else { present_transfer(b, e.c.family_index) }
+        if transfer is .Some(t) {
+            barrier.src_queue_family_index = map_queue_family(t.src)
+            barrier.dst_queue_family_index = map_queue_family(t.dst)
+        }
+        e.image_barriers.push(barrier)
+    }
+    let memory: [bgpu_vk.MemoryBarrier; 0] = []
+    let buffers: [bgpu_vk.BufferMemoryBarrier; 0] = []
+    e.c.raw.cmd_pipeline_barrier(e.active, src, dst, bgpu_vk.DependencyFlags {}, memory, buffers, e.image_barriers)
+}
+
+fn CommandEncoder.clear_buffer(e: CommandEncoder, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) needs { bgpu_hal.Gpu } {
+    let size = range.end - range.start
+    let raw = bgpu_vk.Buffer { raw: buffer.raw }
+    if e.c.workarounds.force_fill_buffer_with_size_greater_4096_aligned_offset_16 && size >= 4096 && range.start % 16 != 0 {
+        let rounded = (range.start + 15) & ~15u64
+        e.c.raw.cmd_fill_buffer(e.active, raw, range.start, rounded - range.start, 0)
+        e.c.raw.cmd_fill_buffer(e.active, raw, rounded, range.end - rounded, 0)
+        return
+    }
+    e.c.raw.cmd_fill_buffer(e.active, raw, range.start, size, 0)
+}
+
+/// Copies are handed to Vulkan this many regions at a time, so that none need memory of their own.
+const REGIONS_AT_ONCE: u64 = 32
+
+fn CommandEncoder.copy_buffer_to_buffer(e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferCopy]) needs { bgpu_hal.Gpu } {
+    let out: [bgpu_vk.BufferCopy; 32] = [bgpu_vk.BufferCopy {}; 32]
+    let at: u64 = 0
+    while at < regions.len() {
+        let n = std.num.min(regions.len() - at, REGIONS_AT_ONCE)
+        for i in 0..n {
+            let r = regions[at + i]
+            out[i] = bgpu_vk.BufferCopy { src_offset: r.src_offset, dst_offset: r.dst_offset, size: r.size }
+        }
+        e.c.raw.cmd_copy_buffer(e.active, bgpu_vk.Buffer { raw: src.raw }, bgpu_vk.Buffer { raw: dst.raw }, out[0..n])
+        at += n
+    }
+}
+
+fn CommandEncoder.copy_texture_to_texture(e: CommandEncoder, src: bgpu_hal.Texture, src_usage: u32, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) needs { bgpu_hal.Gpu } {
+    let layout = derive_image_layout(src_usage, src.format)
+    let out: [bgpu_vk.ImageCopy; 32] = [bgpu_vk.ImageCopy {}; 32]
+    let at: u64 = 0
+    while at < regions.len() {
+        let n = std.num.min(regions.len() - at, REGIONS_AT_ONCE)
+        for i in 0..n {
+            let r = regions[at + i]
+            out[i] = bgpu_vk.ImageCopy {
+                src_subresource: map_subresource_layers(r.src_base), src_offset: map_origin(r.src_base.origin),
+                dst_subresource: map_subresource_layers(r.dst_base), dst_offset: map_origin(r.dst_base.origin),
+                extent: map_copy_extent(r.clamped(src.copy_size, dst.copy_size)),
+            }
+        }
+        e.c.raw.cmd_copy_image(e.active, bgpu_vk.Image { raw: src.raw }, layout, bgpu_vk.Image { raw: dst.raw }, DST_IMAGE_LAYOUT, out[0..n])
+        at += n
+    }
+}
+
+/// Vulkan counts rows and columns in texels, where the interface counts bytes and blocks.
+priv fn map_buffer_copy(t: bgpu_hal.Texture, r: bgpu_hal.BufferTextureCopy) -> bgpu_vk.BufferImageCopy {
+    let (block_width, block_height) = t.format.block_dimensions()
+    let out = bgpu_vk.BufferImageCopy {
+        buffer_offset: r.buffer_layout.offset, image_subresource: map_subresource_layers(r.texture_base), image_offset: map_origin(r.texture_base.origin),
+        image_extent: map_copy_extent(r.clamped(t.copy_size)),
+    }
+    if r.buffer_layout.bytes_per_row is .Some(bytes) {
+        let block_size = t.format.block_copy_size(.Some(bgpu_hal.FormatAspects.map(r.texture_base.aspect))) ?? 1
+        out.buffer_row_length = block_width * (bytes / block_size)
+    }
+    if r.buffer_layout.rows_per_image is .Some(rows) { out.buffer_image_height = rows * block_height }
+    out
+}
+
+fn CommandEncoder.copy_buffer_to_texture(e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) needs { bgpu_hal.Gpu } {
+    let out: [bgpu_vk.BufferImageCopy; 32] = [bgpu_vk.BufferImageCopy {}; 32]
+    let at: u64 = 0
+    while at < regions.len() {
+        let n = std.num.min(regions.len() - at, REGIONS_AT_ONCE)
+        for i in 0..n { out[i] = map_buffer_copy(dst, regions[at + i]) }
+        e.c.raw.cmd_copy_buffer_to_image(e.active, bgpu_vk.Buffer { raw: src.raw }, bgpu_vk.Image { raw: dst.raw }, DST_IMAGE_LAYOUT, out[0..n])
+        at += n
+    }
+}
+
+fn CommandEncoder.copy_texture_to_buffer(e: CommandEncoder, src: bgpu_hal.Texture, src_usage: u32, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferTextureCopy]) needs { bgpu_hal.Gpu } {
+    let layout = derive_image_layout(src_usage, src.format)
+    let out: [bgpu_vk.BufferImageCopy; 32] = [bgpu_vk.BufferImageCopy {}; 32]
+    let at: u64 = 0
+    while at < regions.len() {
+        let n = std.num.min(regions.len() - at, REGIONS_AT_ONCE)
+        for i in 0..n { out[i] = map_buffer_copy(src, regions[at + i]) }
+        e.c.raw.cmd_copy_image_to_buffer(e.active, bgpu_vk.Image { raw: src.raw }, layout, bgpu_vk.Buffer { raw: dst.raw }, out[0..n])
+        at += n
+    }
+}
+
+fn CommandEncoder.begin_query(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } {
+    e.c.raw.cmd_begin_query(e.active, bgpu_vk.QueryPool { raw: set.raw }, index, bgpu_vk.QueryControlFlags {})
+}
+
+fn CommandEncoder.end_query(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } { e.c.raw.cmd_end_query(e.active, bgpu_vk.QueryPool { raw: set.raw }, index) }
+
+fn CommandEncoder.write_timestamp(e: CommandEncoder, set: bgpu_hal.QuerySet, index: u32) needs { bgpu_hal.Gpu } {
+    e.c.raw.cmd_write_timestamp(e.active, bgpu_vk.PipelineStageFlags.BOTTOM_OF_PIPE, bgpu_vk.QueryPool { raw: set.raw }, index)
+}
+
+fn CommandEncoder.reset_queries(e: CommandEncoder, set: bgpu_hal.QuerySet, range: bgpu_hal.IndexRange) needs { bgpu_hal.Gpu } {
+    e.c.raw.cmd_reset_query_pool(e.active, bgpu_vk.QueryPool { raw: set.raw }, range.start, range.end - range.start)
+}
+
+fn CommandEncoder.copy_query_results(e: CommandEncoder, set: bgpu_hal.QuerySet, range: bgpu_hal.IndexRange, buffer: bgpu_hal.Buffer, offset: u64, stride: u64) needs { bgpu_hal.Gpu } {
+    e.c.raw.cmd_copy_query_pool_results(
+        e.active, bgpu_vk.QueryPool { raw: set.raw }, range.start, range.end - range.start, bgpu_vk.Buffer { raw: buffer.raw }, offset, stride,
+        bgpu_vk.QueryResultFlags.TYPE_64.or(bgpu_vk.QueryResultFlags.WAIT),
+    )
+}

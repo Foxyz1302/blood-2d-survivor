@@ -1,0 +1,56 @@
+/// The versions of OpenGL and of its shading language, from what drivers write.
+namespace bgpu_hal.gles
+
+/// A number of up to three digits.
+priv fn small_number(s: str) -> Option<u32> {
+    let n = std.text.parse_u64(s) ?? return .None
+    if n > 255 { .None } else { .Some(n.to_u32()) }
+}
+
+/// Reads `<major>.<minor>`, whatever follows. It is lenient. OpenGL counts the minor versions of the shading language in tens,
+/// so zeros at its end do not count.
+fn parse_full_version(text: str) -> Option<(u32, u32)> {
+    let parts = text.split(" ")[0].split(".")
+    if parts.len() < 2 { return .None }
+    let major = small_number(parts[0])?
+    let minor = parts[1].clone()
+    if minor.starts_with("0") { return .Some((major, 0)) }
+    while minor.ends_with("0") { minor = std.text.strip_suffix(minor, "0") ?? "" }
+    .Some((major, small_number(minor)?))
+}
+
+/// The same for OpenGL ES, whose versions have a few words before them. WebGL 2 is OpenGL ES 3.0.
+fn parse_es_version(text: str) -> Option<(u32, u32)> {
+    let is_webgl = text.starts_with("WebGL ")
+    let mark = if is_webgl { "WebGL " } else { " ES " }
+    let at = try { text.rfind(mark)? } catch { std.NotFound { .. } => return .None }
+    let rest = text.clone()
+    rest = rest[at + mark.len()..rest.len()].clone()
+    let is_glsl = false
+    if rest.contains("GLSL ES ") {
+        let start = rest.find("GLSL ES ") ?? 0
+        rest = rest[start + 8..rest.len()].clone()
+        is_glsl = true
+    }
+    let (major, minor) = parse_full_version(rest)?
+    .Some((if is_webgl && !is_glsl { major + 1 } else { major }, minor))
+}
+
+/// `.None` if this is not a version the back end can use: OpenGL ES 3.0, or desktop OpenGL 3.3, or later.
+fn ContextVersion.parse(text: str) -> Option<ContextVersion> {
+    if parse_full_version(text) is .Some((major, minor)) {
+        let v = ContextVersion { major, minor }
+        return if v.at_least(3, 3) { .Some(v) } else { .None }
+    }
+    let (major, minor) = parse_es_version(text)?
+    let v = ContextVersion { is_es: true, major, minor }
+    if v.at_least(3, 0) { .Some(v) } else { .None }
+}
+
+/// The version of the shading language to write.
+fn ContextVersion.shading_language(v: ContextVersion, text: str) -> Option<bnaga.glsl_out.Version> {
+    let (major, minor) = (if v.is_es { parse_es_version(text) } else { parse_full_version(text) })?
+    let number = major * 100 + minor * 10
+    // bnaga writes no more than this for desktops here, as naga.
+    if v.is_es { .Some(bnaga.glsl_out.Version.gles(number.to_u16())) } else { .Some(.Desktop(std.num.min(number, 450).to_u16())) }
+}

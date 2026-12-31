@@ -1,0 +1,119 @@
+/// Errors about buffers.
+namespace bgpu_core
+
+/// Why a buffer cannot be mapped or read.
+pub enum BufferAccessError {
+    Device(DeviceError),
+    Failed,
+    DestroyedResource(DestroyedResource),
+    AlreadyMapped,
+    MapAlreadyPending,
+    MissingBufferUsage(MissingBufferUsage),
+    NotMapped,
+    UnalignedRange,
+    UnalignedOffset { offset: u64 },
+    UnalignedRangeSize { range_size: u64 },
+    OutOfBoundsStartOffsetUnderrun { index: u64, min: u64 },
+    OutOfBoundsStartOffsetOverrun { index: u64, max: u64 },
+    OutOfBoundsEndOffsetOverrun { index: u64, size: u64, max: u64 },
+    MapAborted,
+    InvalidResource(InvalidResource),
+    MapStartOffsetOverrun { offset: u64, buffer_size: u64 },
+    MapEndOffsetOverrun { offset: u64, size: u64, buffer_size: u64 },
+    InvalidMapMode(BadMapMode),
+}
+
+pub fn BufferAccessError.text(e: BufferAccessError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn BufferAccessError.report(e: BufferAccessError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .Failed => r.line("Buffer map failed"),
+        .DestroyedResource(x) => x.report(mut r),
+        .AlreadyMapped => r.line("Buffer is already mapped"),
+        .MapAlreadyPending => r.line("Buffer map is pending"),
+        .MissingBufferUsage(x) => x.report(mut r),
+        .NotMapped => r.line("Buffer is not mapped"),
+        .UnalignedRange => r.line("Buffer map range must start aligned to `MAP_ALIGNMENT` and end to `COPY_BUFFER_ALIGNMENT`"),
+        .UnalignedOffset { offset } => r.line("Buffer offset invalid: offset $offset must be multiple of 8"),
+        .UnalignedRangeSize { range_size } => r.line("Buffer range size invalid: range_size $range_size must be multiple of 4"),
+        .OutOfBoundsStartOffsetUnderrun { index, min } => r.line("Buffer access out of bounds: index $index would underrun the buffer (limit: $min)"),
+        .OutOfBoundsStartOffsetOverrun { index, max } => r.line("Buffer access out of bounds: start offset $index would overrun the buffer (limit: $max)"),
+        .OutOfBoundsEndOffsetOverrun { index, size, max } => r.line("Buffer access out of bounds: start offset $index + size $size would overrun the buffer (limit: $max)"),
+        .MapAborted => r.line("Buffer map aborted"),
+        .InvalidResource(x) => x.report(mut r),
+        .MapStartOffsetOverrun { offset, buffer_size } => r.line("Map start offset ($offset) is out-of-bounds for buffer of size $buffer_size"),
+        .MapEndOffsetOverrun { offset, size, buffer_size } => r.line("Map end offset (start at $offset + size of $size) is out-of-bounds for buffer of size $buffer_size"),
+        .InvalidMapMode(x) => x.report(mut r),
+    }
+}
+
+pub fn BufferAccessError.error_type(e: BufferAccessError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+pub enum CreateBufferError {
+    Device(DeviceError),
+    AccessError(BufferAccessError),
+    UnalignedSize,
+    InvalidUsage(u64),
+    UsageMismatch(u64),
+    MaxBufferSize { requested: u64, maximum: u64 },
+    MissingDownlevelFlags(MissingDownlevelFlags),
+    MissingFeatures(MissingFeatures),
+    IndirectValidationBindGroup(DeviceError),
+    QueueWrite(QueueWriteError),
+}
+
+pub fn CreateBufferError.text(e: CreateBufferError) -> str {
+    let r = Report {}
+    e.report(mut r)
+    r.headline()
+}
+
+fn CreateBufferError.report(e: CreateBufferError, mut r: Report) {
+    match e {
+        .Device(x) => x.report(mut r),
+        .AccessError(x) => {
+            r.line("Failed to map buffer while creating: ${x.text()}")
+            r.enter()
+            x.report(mut r)
+            r.leave()
+        }
+        .UnalignedSize => r.line("Buffers that are mapped at creation have to be aligned to `COPY_BUFFER_ALIGNMENT`"),
+        .InvalidUsage(x) => r.line("Invalid usage flags ${rust_buffer_usages(x)}"),
+        .UsageMismatch(x) => r.line("`MAP` usage can only be combined with the opposite `COPY`, requested ${rust_buffer_usages(x)}"),
+        .MaxBufferSize { requested, maximum } => r.line("Buffer size $requested is greater than the maximum buffer size ($maximum)"),
+        .MissingDownlevelFlags(x) => x.report(mut r),
+        .MissingFeatures(x) => x.report(mut r),
+        .IndirectValidationBindGroup(x) => r.line("Failed to create bind group for indirect buffer validation: ${x.text()}"),
+        .QueueWrite(x) => {
+            r.line("Error initializing buffer: ${x.text()}")
+            r.enter()
+            x.report(mut r)
+            r.leave()
+        }
+    }
+}
+
+pub fn CreateBufferError.error_type(e: CreateBufferError) -> bgpu_types.ErrorType {
+    match e {
+        .Device(x) => x.error_type(),
+        .AccessError(x) => x.error_type(),
+        .IndirectValidationBindGroup(x) => x.error_type(),
+        .QueueWrite(x) => x.error_type(),
+        _ => .Validation,
+    }
+}
+
+/// `mode` is `MapModeFlags` bits: 1 to read, 2 to write.
+@derive(Copy, Eq) pub struct BadMapMode { pub mode: u32 }
+pub fn BadMapMode.text(e: BadMapMode) -> str { "Invalid map mode: ${rust_map_mode(e.mode)}, exactly one of READ or WRITE map mode must be set" }
+fn BadMapMode.report(e: BadMapMode, mut r: Report) { r.line(e.text()) }

@@ -1,0 +1,91 @@
+/// The queue of a device: submissions, in order.
+namespace bgpu_hal.dx12
+
+/// Several threads may submit at once.
+linear struct Queue {
+    libraries: Libraries
+    raw: bgpu_d3d12.ID3D12CommandQueue
+    idle_fence: bgpu_d3d12.ID3D12Fence
+    idle_event: bgpu_d3d12.HANDLE
+    /// The nanoseconds in one unit of a timestamp, asked for once.
+    timestamp_period: f32
+    /// Held for a whole submission, so that its commands and its signal stay together.
+    order: std.sync.Mutex<QueueOrder>
+}
+
+/// A value of a fence of another API's or of the program's own. The queue has a reference to the fence.
+@derive(Copy) struct FenceValue { fence: bgpu_d3d12.ID3D12Fence, value: u64 }
+
+/// `waits` and `signals` are what the next submission waits for and signals besides its own fence.
+struct QueueOrder { lists: Vec<bgpu_d3d12.ID3D12CommandList> = [], waits: Vec<FenceValue> = [], signals: Vec<FenceValue> = [], idle_value: u64 = 0 }
+
+fn Queue.close(move q: Queue) needs { bgpu_hal.Gpu } {
+    let Queue { libraries: l, raw, idle_fence, idle_event, order } = move q
+    let o = std.sync.Mutex.into_inner(move order)
+    for x in o.waits { release(x.fence.raw) }
+    for x in o.signals { release(x.fence.raw) }
+    l.close_handle(idle_event)
+    release(idle_fence.raw)
+    release(raw.raw)
+}
+
+fn Queue.submit(q: Queue, command_buffers: [bgpu_hal.CommandBuffer], fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| {
+        o.lists.clear()
+        for i in 0..command_buffers.len() { o.lists.push(bgpu_d3d12.ID3D12CommandList { raw: command_buffers[i].raw }) }
+        while o.waits.try_pop() is .Some(x) {
+            defer release(x.fence.raw)
+            try { q.raw.wait(x.fence, x.value)? } catch { e => fail q.libraries.failed("Wait pending fence", e) }
+        }
+        q.raw.execute_command_lists(o.lists)
+        try { q.raw.signal(bgpu_d3d12.ID3D12Fence { raw: fence.raw }, value)? } catch { e => fail q.libraries.failed("Signal fence", e) }
+        while o.signals.try_pop() is .Some(x) {
+            defer release(x.fence.raw)
+            try { q.raw.signal(x.fence, x.value)? } catch { e => fail q.libraries.failed("Signal pending fence", e) }
+        }
+    })
+}
+
+fn Queue.wait_for_idle(q: Queue) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| {
+        o.idle_value += 1
+        try { q.raw.signal(q.idle_fence, o.idle_value)? } catch { e => fail q.libraries.failed("Signal idle fence", e) }
+        try { q.idle_fence.set_event_on_completion(o.idle_value, q.idle_event)? } catch { e => fail q.libraries.failed("SetEventOnCompletion", e) }
+        let _ = q.libraries.kernel.wait_for_single_object(q.idle_event, bgpu_d3d12.INFINITE)
+    })
+}
+
+fn timestamp_period(raw: bgpu_d3d12.ID3D12CommandQueue) -> f32 needs { bgpu_hal.Gpu } {
+    let frequency = raw.get_timestamp_frequency() ?? 0
+    if frequency == 0 { 1.0 } else { (1_000_000_000.0 / frequency.to_f64()).to_f32() }
+}
+
+/// The next submission waits until `fence` reaches `value`.
+fn Queue.add_wait(q: Queue, fence: bgpu_d3d12.ID3D12Fence, value: u64) needs { bgpu_hal.Gpu } {
+    add_ref(fence.raw)
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| { o.waits.push(FenceValue { fence, value }) })
+}
+
+/// The next submission sets `fence` to `value` when it is done.
+fn Queue.add_signal(q: Queue, fence: bgpu_d3d12.ID3D12Fence, value: u64) needs { bgpu_hal.Gpu } {
+    add_ref(fence.raw)
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| { o.signals.push(FenceValue { fence, value }) })
+}
+
+/// Takes a fence out of a list. Whether it was there.
+priv fn take_fence(mut l: Vec<FenceValue>, fence: bgpu_d3d12.ID3D12Fence) -> bool needs { bgpu_hal.Gpu } {
+    for i in 0..l.len() {
+        if l[i].fence != fence { continue }
+        let _ = l.remove(i) ?? FenceValue { fence, value: 0 }
+        release(fence.raw)
+        return true
+    }
+    false
+}
+
+fn Queue.remove_wait(q: Queue, fence: bgpu_d3d12.ID3D12Fence) -> bool needs { bgpu_hal.Gpu } {
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| -> bool { take_fence(mut o.waits, fence) })
+}
+fn Queue.remove_signal(q: Queue, fence: bgpu_d3d12.ID3D12Fence) -> bool needs { bgpu_hal.Gpu } {
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| -> bool { take_fence(mut o.signals, fence) })
+}

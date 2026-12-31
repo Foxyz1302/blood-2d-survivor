@@ -1,0 +1,328 @@
+/// Images, views of them, and samplers.
+namespace bgpu_hal.vulkan
+
+/// A view must be of an image with one of these uses: `VUID-VkImageViewCreateInfo-image-04441`.
+const VIEWABLE_IMAGE_USAGES: bgpu_vk.ImageUsageFlags = bgpu_vk.ImageUsageFlags.SAMPLED.or(bgpu_vk.ImageUsageFlags.STORAGE)
+    .or(bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT).or(bgpu_vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT)
+    .or(bgpu_vk.ImageUsageFlags.INPUT_ATTACHMENT).or(bgpu_vk.ImageUsageFlags.TRANSIENT_ATTACHMENT)
+
+@derive(Copy) struct ImageWithoutMemory { raw: bgpu_vk.Image, needed: bgpu_vk.MemoryRequirements }
+
+/// The first type of memory among `type_bits` with all of `flags`.
+fn Device.find_memory_type(d: Device, type_bits: u32, flags: bgpu_vk.MemoryPropertyFlags) -> Option<u32> needs { bgpu_hal.Gpu } {
+    let m = d.instance.raw.get_physical_device_memory_properties(d.physical)
+    for i in 0..m.memory_type_count { if type_bits & (1u32 << i) != 0 && m.memory_types[i.to_u64()].property_flags.contains(flags) { return .Some(i) } }
+    .None
+}
+
+/// `external` is a chain of structs for memory from elsewhere, or null.
+fn Device.create_image(d: Device, desc: bgpu_hal.TextureDescriptor, tiling: bgpu_vk.ImageTiling, external: bgpu_vk.Ptr) -> ImageWithoutMemory needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let caps = d.c.private_caps
+    let flags = bgpu_vk.ImageCreateFlags {}
+    if desc.dimension is .D3 && desc.usage & bgpu_types.TextureUses.COLOR_TARGET != 0 { flags = flags.or(bgpu_vk.ImageCreateFlags.TYPE_2D_ARRAY_COMPATIBLE) }
+    if desc.is_cube_compatible() { flags = flags.or(bgpu_vk.ImageCreateFlags.CUBE_COMPATIBLE) }
+    let format = caps.map_texture_format(desc.format)
+    let view_formats: Vec<bgpu_vk.Format> = []
+    if desc.view_formats.len() > 0 {
+        flags = flags.or(bgpu_vk.ImageCreateFlags.MUTABLE_FORMAT)
+        if caps.image_format_list {
+            for i in 0..desc.view_formats.len() { view_formats.push(caps.map_texture_format(desc.view_formats[i])) }
+            view_formats.push(format)
+        }
+    }
+    if desc.format.is_multi_planar_format() { flags = flags.or(bgpu_vk.ImageCreateFlags.MUTABLE_FORMAT).or(bgpu_vk.ImageCreateFlags.EXTENDED_USAGE) }
+
+    // The interface allows views of what is only copied, and Vulkan does not. So such an image gets a use its format has,
+    // unless its memory is another's, whose uses must match.
+    let usage = map_texture_usage(desc.usage)
+    if !usage.intersects(VIEWABLE_IMAGE_USAGES) && external.is_null() && d.supports_tiling(format, tiling, bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE) {
+        usage = usage.or(bgpu_vk.ImageUsageFlags.SAMPLED)
+    }
+    let info = bgpu_vk.ImageCreateInfo {
+        p_next: external,
+        flags,
+        image_type: map_texture_dimension(desc.dimension),
+        format,
+        extent: map_copy_extent(desc.copy_extent()),
+        mip_levels: desc.mip_level_count,
+        array_layers: desc.array_layer_count(),
+        samples: bgpu_vk.SampleCountFlags { bits: desc.sample_count },
+        tiling,
+        usage,
+        sharing_mode: bgpu_vk.SharingMode.EXCLUSIVE,
+        initial_layout: bgpu_vk.ImageLayout.UNDEFINED,
+    }
+    let list = bgpu_vk.ImageFormatListCreateInfo {}
+    if view_formats.len() > 0 {
+        list.set_view_formats(view_formats)
+        list.p_next = info.p_next
+        info.p_next = bgpu_vk.At.image_format_list_create_info(list)
+    }
+    let raw = try { d.c.raw.create_image(info)? } catch { e => fail oom_error(e) }
+    bgpu_vk.keep(view_formats)
+
+    let needed = d.c.raw.get_image_memory_requirements(raw)
+    if desc.usage & bgpu_types.TextureUses.TRANSIENT != 0 {
+        if d.find_memory_type(needed.memory_type_bits, bgpu_vk.MemoryPropertyFlags.LAZILY_ALLOCATED) is .Some(ty) { needed.memory_type_bits = 1u32 << ty }
+    }
+    ImageWithoutMemory { raw, needed }
+}
+
+priv fn Device.supports_tiling(d: Device, format: bgpu_vk.Format, tiling: bgpu_vk.ImageTiling, wanted: bgpu_vk.FormatFeatureFlags) -> bool needs { bgpu_hal.Gpu } {
+    let p = d.instance.raw.get_physical_device_format_properties(d.physical, format)
+    if tiling == bgpu_vk.ImageTiling.OPTIMAL { return p.optimal_tiling_features.contains(wanted) }
+    if tiling == bgpu_vk.ImageTiling.LINEAR { return p.linear_tiling_features.contains(wanted) }
+    false
+}
+
+/// A handle for an image made for `desc`. `memory` is what to free with it, or zero.
+fn Device.texture_from_image(d: Device, raw: bgpu_vk.Image, desc: bgpu_hal.TextureDescriptor, memory: u32) -> bgpu_hal.Texture needs { bgpu_hal.Gpu } {
+    d.c.set_label(bgpu_vk.ObjectType.IMAGE, raw.raw, desc.label)
+    bgpu_hal.Texture { raw: raw.raw, id: std.sync.next_unique_id(), memory, format: desc.format, copy_size: desc.copy_extent() }
+}
+
+fn Device.create_texture(d: Device, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let image = d.create_image(desc, bgpu_vk.ImageTiling.OPTIMAL, bgpu_vk.Ptr {})?
+    errdefer d.c.raw.destroy_image(image.raw)
+    d.check_budget(.GpuOnly, image.needed.size, image.needed.memory_type_bits)?
+    let r = Request { size: image.needed.size, alignment: image.needed.alignment, type_bits: image.needed.memory_type_bits & d.valid_memory_types, use_: .NonLinear, location: .GpuOnly }
+    let memory = d.allocate(r, desc.memory_flags, name_or(desc.label, "Unlabeled texture"))?
+    errdefer d.release_memory(memory)
+    let a = d.allocation(memory)
+    try { d.c.raw.bind_image_memory(image.raw, a.memory, a.offset)? } catch { e => fail oom_error(e) }
+    d.texture_from_image(image.raw, desc, memory)
+}
+
+fn Device.destroy_texture(d: Device, texture: bgpu_hal.Texture) needs { bgpu_hal.Gpu } {
+    if texture.memory == BORROWED { return }
+    d.c.raw.destroy_image(bgpu_vk.Image { raw: texture.raw })
+    d.release_memory(texture.memory)
+}
+
+/// Without `depthStencilSwizzleOneSupport`, a one in the swizzle of a depth view may not be what is read; alpha is one.
+priv fn fix_swizzle(s: bgpu_types.ComponentSwizzle, replace_ones: bool) -> bgpu_vk.ComponentSwizzle {
+    if replace_ones && s == bgpu_types.ComponentSwizzle.One { bgpu_vk.ComponentSwizzle.A } else { map_component_swizzle(s) }
+}
+
+fn Device.create_texture_view(d: Device, texture: bgpu_hal.Texture, desc: bgpu_hal.TextureViewDescriptor) -> bgpu_hal.TextureView needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let replace_ones = texture.format.is_depth_stencil_format() && !d.c.private_caps.depth_stencil_swizzle_one_support
+    let range = map_subresource_range(desc.range, texture.format)
+    let format = d.c.private_caps.map_texture_format(desc.format)
+    let info = bgpu_vk.ImageViewCreateInfo {
+        image: bgpu_vk.Image { raw: texture.raw },
+        view_type: map_view_dimension(desc.dimension),
+        format,
+        components: bgpu_vk.ComponentMapping {
+            r: fix_swizzle(desc.swizzle.r, replace_ones), g: fix_swizzle(desc.swizzle.g, replace_ones),
+            b: fix_swizzle(desc.swizzle.b, replace_ones), a: fix_swizzle(desc.swizzle.a, replace_ones),
+        },
+        subresource_range: range,
+    }
+    let usage = bgpu_vk.ImageViewUsageCreateInfo { usage: map_texture_usage(desc.usage) }
+    if d.c.private_caps.image_view_usage && desc.usage != 0 { info.p_next = bgpu_vk.At.image_view_usage_create_info(usage) }
+    let raw = try { d.c.raw.create_image_view(info)? } catch { e => fail oom_error(e) }
+    d.c.set_label(bgpu_vk.ObjectType.IMAGE_VIEW, raw.raw, desc.label)
+    bgpu_hal.TextureView {
+        raw: raw.raw, id: std.sync.next_unique_id(), texture: texture.raw, texture_id: texture.id, format: desc.format, raw_format: format.raw,
+        base_mip_level: desc.range.base_mip_level, layers: range.layer_count, dimension: desc.dimension,
+    }
+}
+
+fn Device.destroy_texture_view(d: Device, view_: bgpu_hal.TextureView) needs { bgpu_hal.Gpu } { d.c.raw.destroy_image_view(bgpu_vk.ImageView { raw: view_.raw }) }
+
+/// With this many samplers allowed or more, the cache is not worth having.
+const ENABLE_SAMPLER_CACHE_CUTOFF: u32 = 1u32 << 20
+
+/// What tells samplers apart. Numbers with a fraction are kept as their bits.
+@derive(Copy, Eq, Hash) struct SamplerKey {
+    filters: [i32; 3]
+    address_modes: [i32; 3]
+    max_anisotropy: u32
+    compare_op: i32
+    compares: bool
+    min_lod: u32
+    max_lod: u32
+    border_color: i32
+}
+
+@derive(Copy) struct CachedSampler { raw: bgpu_vk.Sampler, key: SamplerKey, uses: u32 }
+
+/// Drivers allow few samplers, and programs make many alike.
+struct SamplerCache {
+    keys: Map<SamplerKey, u32>
+    samplers: bgpu_hal.Slab<CachedSampler>
+    most: u32
+}
+
+fn SamplerCache.new(most: u32) -> SamplerCache {
+    let keys: Map<SamplerKey, u32> = Map.new()
+    SamplerCache { keys: move keys, samplers: bgpu_hal.Slab.new<CachedSampler>(), most }
+}
+
+priv fn SamplerCache.create(mut s: SamplerCache, c: Context, info: bgpu_vk.SamplerCreateInfo) -> bgpu_hal.Sampler needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if s.most >= ENABLE_SAMPLER_CACHE_CUTOFF {
+        let raw = try { c.raw.create_sampler(info)? } catch { e => fail oom_error(e) }
+        return bgpu_hal.Sampler { raw: raw.raw }
+    }
+    let key = SamplerKey {
+        filters: [info.mag_filter.raw, info.min_filter.raw, info.mipmap_mode.raw],
+        address_modes: [info.address_mode_u.raw, info.address_mode_v.raw, info.address_mode_w.raw],
+        max_anisotropy: info.max_anisotropy.to_bits(),
+        compare_op: info.compare_op.raw,
+        compares: info.compare_enable != 0,
+        min_lod: info.min_lod.to_bits(),
+        max_lod: info.max_lod.to_bits(),
+        border_color: info.border_color.raw,
+    }
+    if s.keys.lookup(key) is .Some(entry) {
+        if s.samplers.items[entry.to_u64() - 1] is .Some(found) {
+            s.samplers.items[entry.to_u64() - 1] = .Some(CachedSampler { raw: found.raw, key, uses: found.uses + 1 })
+            return bgpu_hal.Sampler { raw: found.raw.raw, entry }
+        }
+    }
+    if s.samplers.len() >= s.most.to_u64() {
+        std.Log.error("There is no more room in the global sampler heap for more unique samplers. Your device supports a maximum of ${s.samplers.len()} unique samplers.")
+        fail bgpu_hal.DeviceError.OutOfMemory
+    }
+    let raw = try { c.raw.create_sampler(info)? } catch { e => fail oom_error(e) }
+    let entry = s.samplers.insert(CachedSampler { raw, key, uses: 1 })
+    s.keys.insert(key, entry)
+    bgpu_hal.Sampler { raw: raw.raw, entry }
+}
+
+priv fn SamplerCache.destroy(mut s: SamplerCache, c: Context, sampler: bgpu_hal.Sampler) needs { bgpu_hal.Gpu } {
+    if sampler.entry == 0 {
+        c.raw.destroy_sampler(bgpu_vk.Sampler { raw: sampler.raw })
+        return
+    }
+    let .Some(found) = s.samplers.items[sampler.entry.to_u64() - 1] else {
+        // The sampler does not exist.
+        assert false
+        return
+    }
+    assert found.raw.raw == sampler.raw
+    if found.uses > 1 {
+        s.samplers.items[sampler.entry.to_u64() - 1] = .Some(CachedSampler { raw: found.raw, key: found.key, uses: found.uses - 1 })
+        return
+    }
+    c.raw.destroy_sampler(found.raw)
+    let _ = s.keys.remove(found.key)
+    let _ = s.samplers.remove(sampler.entry)
+}
+
+fn Device.create_sampler(d: Device, desc: bgpu_hal.SamplerDescriptor) -> bgpu_hal.Sampler needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let info = bgpu_vk.SamplerCreateInfo {
+        mag_filter: map_filter_mode(desc.mag_filter),
+        min_filter: map_filter_mode(desc.min_filter),
+        mipmap_mode: map_mip_filter_mode(desc.mipmap_filter),
+        address_mode_u: map_address_mode(desc.address_modes[0]),
+        address_mode_v: map_address_mode(desc.address_modes[1]),
+        address_mode_w: map_address_mode(desc.address_modes[2]),
+        min_lod: desc.lod_min_clamp,
+        max_lod: desc.lod_max_clamp,
+    }
+    if desc.compare is .Some(f) {
+        info.compare_enable = 1
+        info.compare_op = map_comparison(f)
+    }
+    if desc.anisotropy_clamp != 1 {
+        info.anisotropy_enable = 1
+        info.max_anisotropy = desc.anisotropy_clamp.to_f32()
+    }
+    if desc.border_color is .Some(color) { info.border_color = map_border_color(color) }
+    let sampler = std.sync.Shared.with_mutex(d.samplers, |mut s: SamplerCache| -> bgpu_hal.Sampler { s.create(d.c, info)? })
+    d.c.set_label(bgpu_vk.ObjectType.SAMPLER, sampler.raw, desc.label)
+    sampler
+}
+
+fn Device.destroy_sampler(d: Device, sampler: bgpu_hal.Sampler) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.samplers, |mut s: SamplerCache| { s.destroy(d.c, sampler) })
+}
+
+/// A texture over memory that Direct3D made and shares through `handle`. `desc` must say what it is. The handle is the
+/// caller's to close.
+fn Device.texture_from_shared_handle(d: Device, handle: u64, ty: bgpu_vk.ExternalMemoryHandleTypeFlags, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let i = d.import_shared_image(handle, ty, desc)?
+    let entry = std.sync.Shared.with_mutex(d.general, |mut a: Allocator| -> u32 { a.adopt(i.memory, 0, i.size, true) })
+    d.texture_from_image(i.raw, desc, entry)
+}
+
+/// A texture over a DMA-buf, the memory that devices and programs share on Linux. Only those of one plane.
+///
+/// `modifier` says how its texels are laid out, `stride` how many bytes a row takes, and `offset` where they start. They
+/// and `desc` must be what it was made with. The file is closed if this fails, and is Vulkan's if it does not.
+fn Device.texture_from_dmabuf_fd(d: Device, fd: i32, desc: bgpu_hal.TextureDescriptor, modifier: u64, stride: u64, offset: u64) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let i = try { d.import_dmabuf(fd, desc, modifier, stride, offset)? } catch {
+        e => {
+            if std.os.target() is std.os.Os.Linux { let _ = System.close(fd) }
+            fail e
+        }
+    }
+    // From here on closing the file is up to Vulkan.
+    errdefer i.destroy(d.c)
+    try { d.c.raw.bind_image_memory(i.raw, i.memory, 0)? } catch { e => fail oom_error(e) }
+    let entry = std.sync.Shared.with_mutex(d.general, |mut a: Allocator| -> u32 { a.adopt(i.memory, 0, i.size, true) })
+    d.texture_from_image(i.raw, desc, entry)
+}
+
+/// The image and its memory, not bound yet. The file is still the caller's if this fails.
+priv fn Device.import_dmabuf(d: Device, fd: i32, desc: bgpu_hal.TextureDescriptor, modifier: u64, stride: u64, offset: u64) -> ImportedImage needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if !d.extensions.contains(bgpu_vk.EXT_EXTERNAL_MEMORY_DMA_BUF_NAME) || !d.extensions.contains(bgpu_vk.EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME) {
+        std.Log.error("Vulkan driver does not support VK_EXT_external_memory_dma_buf or VK_EXT_image_drm_format_modifier")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    let table = d.external_memory_fd
+    if table.get_memory_fd_properties_fp == 0 {
+        std.Log.error("VK_KHR_external_memory_fd extension not loaded")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    let ty = bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT
+    let planes: [bgpu_vk.SubresourceLayout; 1] = [bgpu_vk.SubresourceLayout { offset, row_pitch: stride }]
+    let external = bgpu_vk.ExternalMemoryImageCreateInfo { handle_types: ty }
+    let layout = bgpu_vk.ImageDrmFormatModifierExplicitCreateInfoEXT { p_next: bgpu_vk.At.external_memory_image_create_info(external), drm_format_modifier: modifier }
+    layout.set_plane_layouts(planes)
+    let image = d.create_image(desc, bgpu_vk.ImageTiling.DRM_FORMAT_MODIFIER_EXT, bgpu_vk.At.image_drm_format_modifier_explicit_create_info_ext(layout))?
+    errdefer d.c.raw.destroy_image(image.raw)
+    let p = bgpu_vk.MemoryFdPropertiesKHR {}
+    try { table.get_memory_fd_properties(ty, fd, mut p)? } catch { e => fail oom_error(e) }
+    let .Some(memory_type_index) = d.find_memory_type(image.needed.memory_type_bits & p.memory_type_bits, bgpu_vk.MemoryPropertyFlags {}) else { fail bgpu_hal.DeviceError.Unexpected }
+    let import_ = bgpu_vk.ImportMemoryFdInfoKHR { handle_type: ty, fd }
+    let dedicated = bgpu_vk.MemoryDedicatedAllocateInfo { p_next: bgpu_vk.At.import_memory_fd_info_khr(import_), image: image.raw }
+    let info = bgpu_vk.MemoryAllocateInfo { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), allocation_size: image.needed.size, memory_type_index }
+    let memory = try { d.c.raw.allocate_memory(info)? } catch { e => fail oom_error(e) }
+    ImportedImage { raw: image.raw, memory, size: image.needed.size }
+}
+
+/// An image, and the memory it alone is bound to.
+@derive(Copy) struct ImportedImage { raw: bgpu_vk.Image = bgpu_vk.Image {}, memory: bgpu_vk.DeviceMemory = bgpu_vk.DeviceMemory {}, size: u64 = 0 }
+
+fn ImportedImage.destroy(i: ImportedImage, c: Context) needs { bgpu_hal.Gpu } {
+    if i.raw.raw != 0 { c.raw.destroy_image(i.raw) }
+    if i.memory.raw != 0 { c.raw.free_memory(i.memory) }
+}
+
+fn Device.import_shared_image(d: Device, handle: u64, ty: bgpu_vk.ExternalMemoryHandleTypeFlags, desc: bgpu_hal.TextureDescriptor) -> ImportedImage needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let table = d.external_memory_win32
+    if table.get_memory_win32_handle_fp == 0 {
+        std.Log.error("Vulkan driver does not support VK_KHR_external_memory_win32")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    let type_bits = u32.MAX
+    let opaque = bgpu_vk.ExternalMemoryHandleTypeFlags.OPAQUE_WIN32.or(bgpu_vk.ExternalMemoryHandleTypeFlags.OPAQUE_WIN32_KMT)
+    if !ty.intersects(opaque) {
+        let p = bgpu_vk.MemoryWin32HandlePropertiesKHR {}
+        try { table.get_memory_win32_handle_properties(ty, handle, mut p)? } catch { e => fail oom_error(e) }
+        type_bits = p.memory_type_bits
+    }
+    let external = bgpu_vk.ExternalMemoryImageCreateInfo { handle_types: ty }
+    let image = d.create_image(desc, bgpu_vk.ImageTiling.OPTIMAL, bgpu_vk.At.external_memory_image_create_info(external))?
+    errdefer d.c.raw.destroy_image(image.raw)
+    let dedicated = bgpu_vk.MemoryDedicatedAllocateInfo { image: image.raw }
+    let import_ = bgpu_vk.ImportMemoryWin32HandleInfoKHR { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), handle_type: ty, handle }
+    let .Some(memory_type_index) = d.find_memory_type(image.needed.memory_type_bits & type_bits, bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL) else { fail bgpu_hal.DeviceError.Unexpected }
+    let info = bgpu_vk.MemoryAllocateInfo { p_next: bgpu_vk.At.import_memory_win32_handle_info_khr(import_), allocation_size: image.needed.size, memory_type_index }
+    let memory = try { d.c.raw.allocate_memory(info)? } catch { e => fail oom_error(e) }
+    errdefer d.c.raw.free_memory(memory)
+    try { d.c.raw.bind_image_memory(image.raw, memory, 0)? } catch { e => fail oom_error(e) }
+    ImportedImage { raw: image.raw, memory, size: image.needed.size }
+}

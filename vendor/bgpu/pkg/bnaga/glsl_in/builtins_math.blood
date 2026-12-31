@@ -1,0 +1,372 @@
+/// The built-in functions that are not about textures: naga's `front/glsl/builtins.rs`.
+namespace bnaga.glsl_in
+
+/// The one-argument float functions that only exist in single precision.
+priv fn single_precision_call(name: str) -> Option<MacroCall> {
+    match name {
+        "sin" => .Some(.Math(.Sin))
+        "exp" => .Some(.Math(.Exp))
+        "exp2" => .Some(.Math(.Exp2))
+        "sinh" => .Some(.Math(.Sinh))
+        "cos" => .Some(.Math(.Cos))
+        "cosh" => .Some(.Math(.Cosh))
+        "tan" => .Some(.Math(.Tan))
+        "tanh" => .Some(.Math(.Tanh))
+        "acos" => .Some(.Math(.Acos))
+        "asin" => .Some(.Math(.Asin))
+        "log" => .Some(.Math(.Log))
+        "log2" => .Some(.Math(.Log2))
+        "asinh" => .Some(.Math(.Asinh))
+        "acosh" => .Some(.Math(.Acosh))
+        "atanh" => .Some(.Math(.Atanh))
+        "radians" => .Some(.Math(.Radians))
+        "degrees" => .Some(.Math(.Degrees))
+        "floatBitsToInt" => .Some(.BitCast(.Sint))
+        "floatBitsToUint" => .Some(.BitCast(.Uint))
+        "dFdxCoarse" => .Some(.Derivate { axis: .X, ctrl: .Coarse })
+        "dFdyCoarse" => .Some(.Derivate { axis: .Y, ctrl: .Coarse })
+        "fwidthCoarse" => .Some(.Derivate { axis: .Width, ctrl: .Coarse })
+        "dFdxFine" => .Some(.Derivate { axis: .X, ctrl: .Fine })
+        "dFdyFine" => .Some(.Derivate { axis: .Y, ctrl: .Fine })
+        "fwidthFine" => .Some(.Derivate { axis: .Width, ctrl: .Fine })
+        "dFdx" => .Some(.Derivate { axis: .X, ctrl: .None })
+        "dFdy" => .Some(.Derivate { axis: .Y, ctrl: .None })
+        "fwidth" => .Some(.Derivate { axis: .Width, ctrl: .None })
+        _ => .None
+    }
+}
+
+priv fn comparison_of(name: str) -> bnaga.BinaryOp {
+    match name {
+        "lessThan" => .Less
+        "greaterThan" => .Greater
+        "lessThanEqual" => .LessEqual
+        "greaterThanEqual" => .GreaterEqual
+        "equal" => .Equal
+        _ => .NotEqual
+    }
+}
+
+/// `sampler2D(texture, sampler)` and its kin. Returns whether `name` is one.
+priv fn inject_sampler(mut p: Front, decl: u64, name: str) -> bool {
+    let kind: bnaga.ScalarKind = .Float
+    if name.starts_with("usampler") { kind = .Uint }
+    if name.starts_with("isampler") { kind = .Sint }
+    let (dim, arrayed, multi): (bnaga.ImageDimension, bool, bool) = match name {
+        "sampler1D" | "isampler1D" | "usampler1D" => (.D1, false, false)
+        "sampler1DArray" | "isampler1DArray" | "usampler1DArray" => (.D1, true, false)
+        "sampler2D" | "isampler2D" | "usampler2D" => (.D2, false, false)
+        "sampler2DArray" | "isampler2DArray" | "usampler2DArray" => (.D2, true, false)
+        "sampler2DMS" | "isampler2DMS" | "usampler2DMS" => (.D2, false, true)
+        "sampler2DMSArray" | "isampler2DMSArray" | "usampler2DMSArray" => (.D2, true, true)
+        "sampler3D" | "isampler3D" | "usampler3D" => (.D3, false, false)
+        "samplerCube" | "isamplerCube" | "usamplerCube" => (.Cube, false, false)
+        "samplerCubeArray" | "isamplerCubeArray" | "usamplerCubeArray" => (.Cube, true, false)
+        _ => return false
+    }
+    add2(mut p, decl, .Image { dim, arrayed, class: .Sampled { kind, multi } }, .Sampler { comparison: false }, .Sampler)
+    true
+}
+
+priv fn inject_shadow_sampler(mut p: Front, decl: u64, dim: bnaga.ImageDimension, arrayed: bool) {
+    for i in 0..2u32 {
+        let class: bnaga.ImageClass = if i == 0 { .Sampled { kind: .Float, multi: false } } else { .Depth { multi: false } }
+        add2(mut p, decl, .Image { dim, arrayed, class }, .Sampler { comparison: true }, .SamplerShadow)
+    }
+}
+
+priv fn inject_standard_builtins(mut p: Front, decl: u64, name: str) {
+    if inject_sampler(mut p, decl, name) { return }
+    if single_precision_call(name) is .Some(call) {
+        for i in 0..4u32 { add1(mut p, decl, shaped(bnaga.F32, size_of_index(i)), call) }
+        return
+    }
+    match name {
+        "sampler1DShadow" => inject_shadow_sampler(mut p, decl, .D1, false)
+        "sampler1DArrayShadow" => inject_shadow_sampler(mut p, decl, .D1, true)
+        "sampler2DShadow" => inject_shadow_sampler(mut p, decl, .D2, false)
+        "sampler2DArrayShadow" => inject_shadow_sampler(mut p, decl, .D2, true)
+        "samplerCubeShadow" => inject_shadow_sampler(mut p, decl, .Cube, false)
+        "samplerCubeArrayShadow" => inject_shadow_sampler(mut p, decl, .Cube, true)
+        "intBitsToFloat" | "uintBitsToFloat" => {
+            let scalar = if name == "intBitsToFloat" { bnaga.I32 } else { bnaga.U32 }
+            for i in 0..4u32 { add1(mut p, decl, shaped(scalar, size_of_index(i)), .BitCast(.Float)) }
+        }
+        "pow" => {
+            for i in 0..4u32 {
+                let ty = shaped(bnaga.F32, size_of_index(i))
+                add2(mut p, decl, ty, ty, .Math(.Pow))
+            }
+        }
+        "abs" | "sign" => {
+            let fun: bnaga.MathFunction = if name == "abs" { .Abs } else { .Sign }
+            for bits in 0..8u32 {
+                let scalar = if bits >> 2 == 0 { bnaga.F32 } else { bnaga.I32 }
+                add1(mut p, decl, shaped(scalar, size_of_index(bits & 3)), .Math(fun))
+            }
+        }
+        "bitCount" => inject_bit_function(mut p, decl, .CountOneBits)
+        "bitfieldReverse" => inject_bit_function(mut p, decl, .ReverseBits)
+        "bitfieldExtract" => inject_bit_function(mut p, decl, .ExtractBits)
+        "bitfieldInsert" => inject_bit_function(mut p, decl, .InsertBits)
+        "findLSB" => inject_bit_function(mut p, decl, .FirstTrailingBit)
+        "findMSB" => inject_bit_function(mut p, decl, .FirstLeadingBit)
+        "subgroupBallotFindLSB" => add1(mut p, decl, .Vector { size: .Quad, scalar: bnaga.U32 }, .SubgroupBallotFindLsb)
+        "subgroupBallotFindMSB" => add1(mut p, decl, .Vector { size: .Quad, scalar: bnaga.U32 }, .SubgroupBallotFindMsb)
+        "packSnorm4x8" => add1(mut p, decl, .Vector { size: .Quad, scalar: bnaga.F32 }, .Math(.Pack4x8snorm))
+        "packUnorm4x8" => add1(mut p, decl, .Vector { size: .Quad, scalar: bnaga.F32 }, .Math(.Pack4x8unorm))
+        "packSnorm2x16" => add1(mut p, decl, .Vector { size: .Bi, scalar: bnaga.F32 }, .Math(.Pack2x16snorm))
+        "packUnorm2x16" => add1(mut p, decl, .Vector { size: .Bi, scalar: bnaga.F32 }, .Math(.Pack2x16unorm))
+        "packHalf2x16" => add1(mut p, decl, .Vector { size: .Bi, scalar: bnaga.F32 }, .Math(.Pack2x16float))
+        "unpackSnorm4x8" => add1(mut p, decl, .Scalar(bnaga.U32), .Math(.Unpack4x8snorm))
+        "unpackUnorm4x8" => add1(mut p, decl, .Scalar(bnaga.U32), .Math(.Unpack4x8unorm))
+        "unpackSnorm2x16" => add1(mut p, decl, .Scalar(bnaga.U32), .Math(.Unpack2x16snorm))
+        "unpackUnorm2x16" => add1(mut p, decl, .Scalar(bnaga.U32), .Math(.Unpack2x16unorm))
+        "unpackHalf2x16" => add1(mut p, decl, .Scalar(bnaga.U32), .Math(.Unpack2x16float))
+        "atan" => {
+            for bits in 0..8u32 {
+                let ty = shaped(bnaga.F32, size_of_index(bits >> 1))
+                if bits & 1 == 0 { add1(mut p, decl, ty, .Math(.Atan)) } else { add2(mut p, decl, ty, ty, .Math(.Atan2)) }
+            }
+        }
+        "all" | "any" | "not" => {
+            let call: MacroCall = if name == "all" {
+                .Relational(.All)
+            } else if name == "any" {
+                .Relational(.Any)
+            } else {
+                .Unary(.LogicalNot)
+            }
+            for i in 0..3u32 { add1(mut p, decl, .Vector { size: vector_index(i), scalar: bnaga.BOOL }, call) }
+        }
+        "lessThan" | "greaterThan" | "lessThanEqual" | "greaterThanEqual" | "equal" | "notEqual" => {
+            let scalars: [bnaga.Scalar; 4] = [bnaga.F32, bnaga.I32, bnaga.U32, bnaga.BOOL]
+            let count: u32 = if name == "equal" || name == "notEqual" { 12 } else { 9 }
+            for bits in 0..count {
+                let ty: bnaga.TypeInner = .Vector { size: vector_index(bits % 3), scalar: scalars[(bits / 3).to_u64()] }
+                add2(mut p, decl, ty, ty, .Binary(comparison_of(name)))
+            }
+        }
+        "min" | "max" => {
+            for bits in 0..28u32 {
+                if bits & 3 == 3 { continue }
+                let scalar = if bits & 3 == 0 { bnaga.F32 } else if bits & 3 == 1 { bnaga.I32 } else { bnaga.U32 }
+                inject_min_max(mut p, decl, name, scalar, bits >> 2)
+            }
+        }
+        "mix" => {
+            for bits in 0..19u32 {
+                let size: Option<bnaga.VectorSize> = if bits & 3 == 3 { .None } else { .Some(vector_index(bits & 3)) }
+                let kind = bits >> 2
+                let scalar = if kind == 0 { bnaga.I32 } else if kind == 1 { bnaga.U32 } else { bnaga.F32 }
+                inject_mix(mut p, decl, scalar, size, kind == 4, kind < 3)
+            }
+        }
+        "clamp" => {
+            for bits in 0..27u32 {
+                if bits & 3 == 3 { continue }
+                let scalar = if bits & 3 == 0 { bnaga.F32 } else if bits & 3 == 1 { bnaga.I32 } else { bnaga.U32 }
+                let which = (bits >> 2) & 3
+                let size: Option<bnaga.VectorSize> = if which == 3 { .None } else { .Some(vector_index(which)) }
+                inject_clamp(mut p, decl, scalar, size, bits & 16 != 0)
+            }
+        }
+        "barrier" => {
+            let args: Vec<bnaga.TypeInner> = []
+            add_overload(mut p, decl, args, .Barrier, false)
+        }
+        _ => inject_common_builtin(mut p, decl, name, 4)
+    }
+}
+
+priv fn inject_bit_function(mut p: Front, decl: u64, fun: bnaga.MathFunction) {
+    for bits in 0..8u32 {
+        let unsigned = bits & 1 != 0
+        let scalar = if unsigned { bnaga.U32 } else { bnaga.I32 }
+        let ty = shaped(scalar, size_of_index(bits >> 1))
+        let int: bnaga.TypeInner = .Scalar(bnaga.I32)
+        match fun {
+            .ExtractBits => add3(mut p, decl, ty, int, int, .BitfieldExtract)
+            .InsertBits => {
+                let args: [bnaga.TypeInner; 4] = [ty, ty, int, int]
+                add_overload(mut p, decl, args, .BitfieldInsert, false)
+            }
+            .FirstTrailingBit => add1(mut p, decl, ty, if unsigned { .FindLsbUint } else { .Math(fun) })
+            .FirstLeadingBit => add1(mut p, decl, ty, if unsigned { .FindMsbUint } else { .Math(fun) })
+            _ => add1(mut p, decl, ty, .Math(fun))
+        }
+    }
+}
+
+/// `shape` runs over scalar, the three vectors with a scalar, then the three vector pairs.
+priv fn shape_pair(shape: u32) -> (Option<bnaga.VectorSize>, Option<bnaga.VectorSize>) {
+    if shape < 4 { return (size_of_index(shape), .None) }
+    (size_of_index(shape - 3), size_of_index(shape - 3))
+}
+
+priv fn inject_min_max(mut p: Front, decl: u64, name: str, scalar: bnaga.Scalar, shape: u32) {
+    let (size, second) = shape_pair(shape)
+    let fun: bnaga.MathFunction = if name == "max" { .Max } else { .Min }
+    add2(mut p, decl, shaped(scalar, size), shaped(scalar, second), .Splatted { fun, size, index: 1 })
+}
+
+priv fn inject_mix(mut p: Front, decl: u64, scalar: bnaga.Scalar, size: Option<bnaga.VectorSize>, splatted: bool,
+    boolean: bool) {
+    let ty = shaped(scalar, size)
+    let third: bnaga.TypeInner = if boolean {
+        shaped(bnaga.BOOL, size)
+    } else if !splatted {
+        .Scalar(scalar)
+    } else {
+        ty
+    }
+    let call: MacroCall = if boolean { .MixBoolean } else { .Splatted { fun: .Mix, size, index: 2 } }
+    add3(mut p, decl, ty, ty, third, call)
+}
+
+priv fn inject_clamp(mut p: Front, decl: u64, scalar: bnaga.Scalar, size: Option<bnaga.VectorSize>, splatted: bool) {
+    let base = shaped(scalar, size)
+    let limit: bnaga.TypeInner = if splatted { .Scalar(scalar) } else { base }
+    add3(mut p, decl, base, limit, limit, .Clamp { size })
+}
+
+priv fn inject_double_builtin(mut p: Front, decl: u64, name: str) {
+    match name {
+        "abs" | "sign" => {
+            let fun: bnaga.MathFunction = if name == "abs" { .Abs } else { .Sign }
+            for i in 0..4u32 { add1(mut p, decl, shaped(bnaga.F64, size_of_index(i)), .Math(fun)) }
+        }
+        "min" | "max" => {
+            for shape in 0..7u32 { inject_min_max(mut p, decl, name, bnaga.F64, shape) }
+        }
+        "mix" => {
+            for bits in 0..11u32 {
+                let which = bits & 3
+                let size: Option<bnaga.VectorSize> = if which == 0 {
+                    .Some(.Quad)
+                } else if which == 3 {
+                    .None
+                } else {
+                    .Some(vector_index(which - 1))
+                }
+                inject_mix(mut p, decl, bnaga.F64, size, bits >> 2 == 2, bits >> 2 == 1)
+            }
+        }
+        "clamp" => {
+            for bits in 0..7u32 {
+                let which = bits & 3
+                let size: Option<bnaga.VectorSize> = if which == 3 { .None } else { .Some(vector_index(which)) }
+                inject_clamp(mut p, decl, bnaga.F64, size, bits & 4 != 0)
+            }
+        }
+        "lessThan" | "greaterThan" | "lessThanEqual" | "greaterThanEqual" | "equal" | "notEqual" => {
+            for i in 0..3u32 {
+                let ty: bnaga.TypeInner = .Vector { size: vector_index(i), scalar: bnaga.F64 }
+                add2(mut p, decl, ty, ty, .Binary(comparison_of(name)))
+            }
+        }
+        _ => inject_common_builtin(mut p, decl, name, 8)
+    }
+}
+
+priv fn common_unary(name: str) -> Option<MacroCall> {
+    match name {
+        "ceil" => .Some(.Math(.Ceil))
+        "round" | "roundEven" => .Some(.Math(.Round))
+        "floor" => .Some(.Math(.Floor))
+        "fract" => .Some(.Math(.Fract))
+        "trunc" => .Some(.Math(.Trunc))
+        "sqrt" => .Some(.Math(.Sqrt))
+        "inversesqrt" => .Some(.Math(.InverseSqrt))
+        "normalize" => .Some(.Math(.Normalize))
+        "length" => .Some(.Math(.Length))
+        "isinf" => .Some(.Relational(.IsInf))
+        "isnan" => .Some(.Relational(.IsNan))
+        _ => .None
+    }
+}
+
+priv fn inject_common_builtin(mut p: Front, decl: u64, name: str, float_width: u8) {
+    let float = bnaga.Scalar { kind: .Float, width: float_width }
+    if common_unary(name) is .Some(call) {
+        for i in 0..4u32 { add1(mut p, decl, shaped(float, size_of_index(i)), call) }
+        return
+    }
+    match name {
+        "dot" | "reflect" | "distance" | "ldexp" => {
+            let fun: bnaga.MathFunction = if name == "dot" {
+                .Dot
+            } else if name == "reflect" {
+                .Reflect
+            } else if name == "distance" {
+                .Distance
+            } else {
+                .Ldexp
+            }
+            let second = if name == "ldexp" { bnaga.I32 } else { float }
+            for i in 0..4u32 {
+                let size = size_of_index(i)
+                add2(mut p, decl, shaped(float, size), shaped(second, size), .Math(fun))
+            }
+        }
+        "transpose" => {
+            for bits in 0..9u32 {
+                let rows = vector_index(bits / 3)
+                let columns = vector_index(bits % 3)
+                add1(mut p, decl, .Matrix { columns, rows, scalar: float }, .Math(.Transpose))
+            }
+        }
+        "inverse" | "determinant" => {
+            let fun: bnaga.MathFunction = if name == "inverse" { .Inverse } else { .Determinant }
+            for i in 0..3u32 {
+                let size = vector_index(i)
+                add1(mut p, decl, .Matrix { columns: size, rows: size, scalar: float }, .Math(fun))
+            }
+        }
+        "mod" | "step" => {
+            let step = name == "step"
+            for shape in 0..7u32 {
+                let (size, second) = shape_pair(shape)
+                let a = shaped(float, if step { second } else { size })
+                let b = shaped(float, if step { size } else { second })
+                let call: MacroCall = if step { .Splatted { fun: .Step, size, index: 0 } } else { .Mod { size } }
+                add2(mut p, decl, a, b, call)
+            }
+        }
+        "cross" => {
+            let ty: bnaga.TypeInner = .Vector { size: .Tri, scalar: float }
+            add2(mut p, decl, ty, ty, .Math(.Cross))
+        }
+        "outerProduct" => {
+            for bits in 0..9u32 {
+                let a: bnaga.TypeInner = .Vector { size: vector_index(bits / 3), scalar: float }
+                let b: bnaga.TypeInner = .Vector { size: vector_index(bits % 3), scalar: float }
+                add2(mut p, decl, a, b, .Math(.Outer))
+            }
+        }
+        "faceforward" | "fma" => {
+            let fun: bnaga.MathFunction = if name == "fma" { .Fma } else { .FaceForward }
+            for i in 0..4u32 {
+                let ty = shaped(float, size_of_index(i))
+                add3(mut p, decl, ty, ty, ty, .Math(fun))
+            }
+        }
+        "refract" => {
+            for i in 0..4u32 {
+                let ty = shaped(float, size_of_index(i))
+                add3(mut p, decl, ty, ty, .Scalar(bnaga.F32), .Math(.Refract))
+            }
+        }
+        "smoothstep" => {
+            for bits in 0..8u32 {
+                let splatted = bits & 1 == 1
+                let size = size_of_index(bits >> 1)
+                if splatted && size.is_none() { continue }
+                let base = shaped(float, size)
+                let edge: bnaga.TypeInner = if splatted { .Scalar(float) } else { base }
+                add3(mut p, decl, edge, edge, base, .SmoothStep { splatted: size })
+            }
+        }
+        _ => {}
+    }
+}

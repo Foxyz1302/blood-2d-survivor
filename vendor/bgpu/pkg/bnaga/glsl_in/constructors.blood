@@ -1,0 +1,207 @@
+/// Type constructors, `T(...)`: naga's `front/glsl/functions.rs`.
+namespace bnaga.glsl_in
+
+priv fn zero_of(s: bnaga.Scalar) -> Option<bnaga.Literal> {
+    match s.kind {
+        .Float => .Some(if s.width == 8 { .F64(0.0) } else if s.width == 2 { .F16(0) } else { .F32(0.0) })
+        .Sint => .Some(if s.width == 8 { .I64(0) } else if s.width == 2 { .I16(0) } else { .I32(0) })
+        .Uint => .Some(if s.width == 8 { .U64(0) } else if s.width == 2 { .U16(0) } else { .U32(0) })
+        .Bool => .Some(.Bool(false))
+        .AbstractInt => .Some(.AbstractInt(0))
+        .AbstractFloat => .Some(.AbstractFloat(0.0))
+    }
+}
+
+priv fn first_scalar(p: Front, ty: bnaga.TypeId) -> Option<bnaga.Scalar> { scalar_of(type_inner(p, ty)) }
+
+/// `inner.scalar()`: what a scalar, vector or matrix type is made of.
+priv fn made_of(t: bnaga.TypeInner) -> Option<bnaga.Scalar> {
+    match t {
+        .Scalar(s) => .Some(s)
+        .Vector { scalar, .. } => .Some(scalar)
+        .Matrix { scalar, .. } => .Some(scalar)
+        .CooperativeMatrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+}
+
+priv fn constructor_single(mut p: Front, ty: bnaga.TypeId, arg: Arg, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let value = arg.value
+    let at = arg.meta
+    let given = resolve_type(mut p, value, at)?
+    let vector_size: Option<bnaga.VectorSize> = if given is .Vector { size, .. } { .Some(size) } else { .None }
+    let is_bool = if made_of(given) is .Some(s) { s.kind is .Bool } else { false }
+    if made_of(type_inner(p, ty)) is .Some(result) && is_bool && !(result.kind is .Bool) {
+        let scalar = bnaga.Scalar { kind: result.kind, width: 4 }
+        let .Some(l0) = zero_of(scalar) else { fail impossible("No zero for a constructor", meta) }
+        let .Some(l1) = one_of(scalar) else { fail impossible("No one for a constructor", meta) }
+        let reject = literal_expr(mut p, l0, at)?
+        let accept = literal_expr(mut p, l1, at)?
+        reject = implicit_splat(mut p, reject, meta, vector_size)?
+        accept = implicit_splat(mut p, accept, meta, vector_size)?
+        return add_expression(mut p, .Select { condition: value, accept, reject }, at)?
+    }
+    match type_inner(p, ty) {
+        .Vector { size, scalar } => {
+            if vector_size.is_none() {
+                value = forced_conversion(mut p, value, at, scalar)?
+                if resolve_type(mut p, value, at)? is .Scalar(_) { return splat_expr(mut p, size, value, meta)? }
+                let one: Vec<Arg> = [Arg { value, meta: at }]
+                return vector_constructor(mut p, ty, size, scalar, one, meta)?
+            }
+            if vector_size != Option<bnaga.VectorSize>.Some(size) { value = vector_resize(mut p, size, value, at)? }
+            add_expression(mut p, .As { expr: value, target: scalar }, meta)?
+        }
+        .Scalar(scalar) => {
+            let expr = value
+            if resolve_type(mut p, value, at)? is .Vector { .. } | .Matrix { .. } { expr = access_index(mut p, expr, 0, meta)? }
+            if resolve_type(mut p, value, at)? is .Matrix { .. } { expr = access_index(mut p, expr, 0, meta)? }
+            add_expression(mut p, .As { expr, target: scalar }, meta)?
+        }
+        .Matrix { columns, rows, scalar } => matrix_one_arg(mut p, ty, MatrixShape { columns, rows, scalar }, arg, meta)?
+        .Struct { members, .. } => {
+            let first: Option<bnaga.TypeId> = if members.len > 0 { .Some(p.s.b.m.types.member(members, 0).ty) } else { .None }
+            if first is .Some(member) && first_scalar(p, member) is .Some(scalar) {
+                value = implicit_conversion(mut p, value, at, scalar)?
+            }
+            add_compose(mut p, ty, [value], meta)?
+        }
+        .Array { base, .. } => {
+            if first_scalar(p, base) is .Some(scalar) { value = implicit_conversion(mut p, value, at, scalar)? }
+            add_compose(mut p, ty, [value], meta)?
+        }
+        _ => {
+            push_error(mut p, semantic_str("Bad type constructor", meta))
+            value
+        }
+    }
+}
+
+/// A column that is 1 at `row` and 0 elsewhere, or `value` there.
+priv fn unit_column(mut p: Front, column: bnaga.TypeId, rows: u32, row: u32, value: bnaga.ExprId, zero: bnaga.ExprId,
+    meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let parts: Vec<bnaga.ExprId> = []
+    for r in 0..rows { parts.push(if r == row { value } else { zero }) }
+    add_compose(mut p, column, parts, meta)?
+}
+
+priv fn matrix_one_arg(mut p: Front, ty: bnaga.TypeId, m: MatrixShape, arg: Arg, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    let at = arg.meta
+    let columns = m.columns.count()
+    let rows = m.rows.count()
+    let components: Vec<bnaga.ExprId> = []
+    let value = forced_conversion(mut p, arg.value, at, m.scalar)?
+    match resolve_type(mut p, value, at)? {
+        .Scalar(_) => {
+            let column = insert_type(mut p, .None, .Vector { size: m.rows, scalar: m.scalar }, meta)
+            let .Some(z) = zero_of(m.scalar) else { fail impossible("No zero for a matrix", meta) }
+            let zero = literal_expr(mut p, z, meta)?
+            for i in 0..columns { components.push(unit_column(mut p, column, rows, i, value, zero, meta)?) }
+        }
+        .Matrix { rows: old_rows, columns: old_columns, .. } => {
+            let .Some(z) = zero_of(m.scalar) else { fail impossible("No zero for a matrix", meta) }
+            let .Some(o) = one_of(m.scalar) else { fail impossible("No one for a matrix", meta) }
+            let zero = literal_expr(mut p, z, meta)?
+            let one = literal_expr(mut p, o, meta)?
+            let column = insert_type(mut p, .None, .Vector { size: m.rows, scalar: m.scalar }, meta)
+            for i in 0..columns {
+                if i >= old_columns.count() {
+                    components.push(unit_column(mut p, column, rows, i, one, zero, meta)?)
+                    continue
+                }
+                let vector = access_index(mut p, value, i, meta)?
+                if old_rows.count() < rows {
+                    let parts: Vec<bnaga.ExprId> = []
+                    for r in 0..rows {
+                        if r < old_rows.count() {
+                            parts.push(access_index(mut p, vector, r, meta)?)
+                        } else {
+                            parts.push(if r == i { one } else { zero })
+                        }
+                    }
+                    components.push(add_compose(mut p, column, parts, meta)?)
+                } else if old_rows.count() == rows {
+                    components.push(vector)
+                } else {
+                    components.push(vector_resize(mut p, m.rows, vector, meta)?)
+                }
+            }
+        }
+        _ => {
+            for _ in 0..columns { components.push(value) }
+        }
+    }
+    add_compose(mut p, ty, components, meta)?
+}
+
+priv fn vector_constructor(mut p: Front, ty: bnaga.TypeId, size: bnaga.VectorSize, scalar: bnaga.Scalar, args: Vec<Arg>,
+    meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let wanted = size.count().to_u64()
+    let components: Vec<bnaga.ExprId> = []
+    for i in 0..args.len() {
+        let at = args[i].meta
+        let arg = forced_conversion(mut p, args[i].value, at, scalar)?
+        if components.len() >= wanted { break }
+        match resolve_type(mut p, arg, at)? {
+            .Matrix { rows, columns, .. } => {
+                for c in 0..columns.count() {
+                    let base = access_index(mut p, arg, c, at)?
+                    for r in 0..rows.count() { components.push(access_index(mut p, base, r, at)?) }
+                }
+            }
+            .Vector { size: n, .. } => {
+                for index in 0..n.count() { components.push(access_index(mut p, arg, index, at)?) }
+            }
+            _ => components.push(arg)
+        }
+    }
+    components.truncate(wanted)
+    add_compose(mut p, ty, components, meta)?
+}
+
+priv fn constructor_many(mut p: Front, ty: bnaga.TypeId, args: Vec<Arg>, meta: bnaga.Span) -> bnaga.ExprId fails { Error } {
+    let components: Vec<bnaga.ExprId> = []
+    match type_inner(p, ty) {
+        .Matrix { rows, scalar, .. } => {
+            let flat: Vec<bnaga.ExprId> = []
+            for i in 0..args.len() {
+                let at = args[i].meta
+                let arg = forced_conversion(mut p, args[i].value, at, scalar)?
+                if resolve_type(mut p, arg, at)? is .Vector { size, .. } {
+                    for k in 0..size.count() { flat.push(access_index(mut p, arg, k, at)?) }
+                } else {
+                    flat.push(arg)
+                }
+            }
+            let column = insert_type(mut p, .None, .Vector { size: rows, scalar }, meta)
+            let height = rows.count().to_u64()
+            let from = 0u64
+            while from < flat.len() {
+                let parts: Vec<bnaga.ExprId> = []
+                for k in from..std.num.min(from + height, flat.len()) { parts.push(flat[k]) }
+                components.push(add_compose(mut p, column, parts, meta)?)
+                from += height
+            }
+        }
+        .Vector { size, scalar } => return vector_constructor(mut p, ty, size, scalar, args, meta)?
+        .Array { base, .. } => {
+            for i in 0..args.len() {
+                let arg = args[i].value
+                if first_scalar(p, base) is .Some(scalar) { arg = implicit_conversion(mut p, arg, args[i].meta, scalar)? }
+                components.push(arg)
+            }
+        }
+        .Struct { members, .. } => {
+            let scalars: Vec<Option<bnaga.Scalar>> = []
+            for i in 0..members.len { scalars.push(first_scalar(p, p.s.b.m.types.member(members, i).ty)) }
+            for i in 0..std.num.min(args.len(), scalars.len()) {
+                let arg = args[i].value
+                if scalars[i] is .Some(scalar) { arg = implicit_conversion(mut p, arg, args[i].meta, scalar)? }
+                components.push(arg)
+            }
+        }
+        _ => fail semantic_str("Constructor: Too many arguments", meta)
+    }
+    add_compose(mut p, ty, components, meta)?
+}

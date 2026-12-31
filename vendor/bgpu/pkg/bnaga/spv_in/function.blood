@@ -1,0 +1,450 @@
+/// Functions: their blocks, the values that reach other blocks, and the structure they make.
+namespace bnaga.spv_in
+
+/// A block of the IR in the making. SPIR-V blocks and nested bodies go into it in order.
+@derive(Copy)
+priv struct Body {
+    parent: u32
+    first: u32 = NONE
+    last: u32 = NONE
+}
+
+@derive(Copy)
+priv enum Part {
+    /// The statements of the SPIR-V block with this label.
+    Block(u32)
+    If { condition: bnaga.ExprId, accept: u32, reject: u32 }
+    Loop { body: u32, continuing: u32, break_if: Option<bnaga.ExprId> }
+    /// `cases` lie in [[Parser]]`.cases`.
+    Switch { selector: bnaga.ExprId, cases: bnaga.Run, otherwise: u32 }
+    Break
+    Continue
+}
+
+/// A part of a body, and the next one.
+@derive(Copy)
+priv struct Fragment { part: Part, next: u32 = NONE }
+
+@derive(Copy)
+priv struct Case { value: i32, body: u32 }
+
+/// The statements of a SPIR-V block: a range of the function's, then those that `phi`s add at its end.
+@derive(Copy)
+priv struct Block {
+    start: u32
+    end: u32
+    added: Option<u32> = .None
+    last_added: u32 = NONE
+}
+
+/// A variable that carries a value from block to block. `sources` lie in [[Parser]]`.sources`.
+@derive(Copy)
+priv struct Phi { local: bnaga.LocalId, sources: bnaga.Run }
+
+/// The value that a `phi` takes when it is reached from the block `from`.
+@derive(Copy)
+priv struct Source { id: u32, from: u32 }
+
+priv fn add_body(mut p: Parser, parent: u32) -> u32 {
+    p.bodies.push(Body { parent })
+    (p.bodies.len() - 1).to_u32()
+}
+
+priv fn add_part(mut p: Parser, body: u32, part: Part) {
+    let new = p.fragments.len().to_u32()
+    p.fragments.push(Fragment { part })
+    let last = p.bodies[body.to_u64()].last
+    if last == NONE { p.bodies[body.to_u64()].first = new } else { p.fragments[last.to_u64()].next = new }
+    p.bodies[body.to_u64()].last = new
+}
+
+/// Whether body `child` is `parent` or lies in it.
+priv fn lies_in(p: Parser, child: u32, parent: u32) -> bool {
+    let b = child
+    while b != parent {
+        if b == 0 { return false }
+        b = p.bodies[b.to_u64()].parent
+    }
+    true
+}
+
+/// What is known of the label `id` in this function.
+priv fn label_of(mut p: Parser, id: u32) -> u64 {
+    let i = slot(mut p, id)
+    if p.labels[i].epoch != p.epoch { p.labels[i] = Label { epoch: p.epoch } }
+    i
+}
+
+/// The body that the block `id` goes to.
+@inline
+priv fn body_of(p: Parser, id: u32) -> Option<u32> {
+    let l = p.labels[at(p, id)]
+    if l.epoch != p.epoch || l.body == NONE { .None } else { .Some(l.body) }
+}
+
+/// Makes the block `id` go to `body`, unless it is known where it goes.
+priv fn claim(mut p: Parser, id: u32, body: u32) {
+    let i = label_of(mut p, id)
+    if p.labels[i].body == NONE { p.labels[i].body = body }
+}
+
+priv fn merger_of(p: Parser, id: u32) -> Option<Merger> {
+    let l = p.labels[at(p, id)]
+    if l.epoch == p.epoch { l.merger } else { .None }
+}
+
+// ---------------------------------------------------------------- expressions and statements
+
+@inline
+priv fn add(mut p: Parser, x: bnaga.Expr) -> bnaga.ExprId { p.f.exprs.push(x, p.span) }
+
+/// Adds an expression that stands for nothing in the source.
+priv fn add_unplaced(mut p: Parser, x: bnaga.Expr) -> bnaga.ExprId { p.f.exprs.push(x, bnaga.Span {}) }
+
+priv fn push_stmt(mut p: Parser, s: bnaga.Stmt, span: bnaga.Span) {
+    p.f.body.stmts.push(s)
+    p.f.body.spans.push(span)
+}
+
+/// Evaluates the expressions that no `Emit` covers yet. Those added from here to the next [[resume]]
+/// are not covered by any.
+priv fn flush(mut p: Parser) {
+    p.emitting = false
+    let end = p.f.exprs.items.len().to_u32()
+    if end == p.emit_from { return }
+    let all = bnaga.Span {}
+    for i in p.emit_from.to_u64()..end.to_u64() {
+        let s = p.f.exprs.spans[i]
+        if s == (bnaga.Span {}) { continue }
+        all = if all == (bnaga.Span {}) { s } else { bnaga.Span { start: std.num.min(all.start, s.start), end: std.num.max(all.end, s.end) } }
+    }
+    push_stmt(mut p, .Emit { start: p.emit_from, end }, all)
+    p.emit_from = end
+}
+
+@inline
+priv fn resume(mut p: Parser) {
+    p.emitting = true
+    p.emit_from = p.f.exprs.items.len().to_u32()
+}
+
+/// Adds a statement after what has been evaluated so far.
+priv fn effect(mut p: Parser, s: bnaga.Stmt) {
+    flush(mut p)
+    push_stmt(mut p, s, p.span)
+    resume(mut p)
+}
+
+priv fn value_of(p: Parser, id: u32) -> Value fails { Error } {
+    let v = p.values[at(p, id)]
+    if v.epoch != p.epoch { fail .InvalidId(id) }
+    v
+}
+
+@inline
+priv fn define_in(mut p: Parser, id: u32, expr: bnaga.ExprId, type_id: u32, block: u32) {
+    let i = slot(mut p, id)
+    p.values[i] = Value { epoch: p.epoch, expr, type_id, block }
+}
+
+@inline
+priv fn define(mut p: Parser, id: u32, expr: bnaga.ExprId, type_id: u32) { define_in(mut p, id, expr, type_id, p.label) }
+
+/// The expression for `v`, the value of `id`, here. A value from a body that does not enclose this one
+/// goes through a variable.
+@inline
+priv fn reach(mut p: Parser, id: u32, v: Value) -> bnaga.ExprId fails { Error } {
+    if lies_in(p, p.body, body_of(p, v.block) ?? 0) { v.expr } else { carry(mut p, id, v)? }
+}
+
+priv fn carry(mut p: Parser, id: u32, v: Value) -> bnaga.ExprId fails { Error } {
+    // naga stops collecting too early where it reads the argument of `OpGroupNonUniformBallotFindLSB`.
+    if !p.emitting { fail malformed("a value from another body is used where naga cannot load it") }
+    let local = add_local(mut p, .None, value_type(p, v)?)
+    flush(mut p)
+    let pointer = add_unplaced(mut p, .LocalVariable(local))
+    resume(mut p)
+    let x = add_unplaced(mut p, .Load { pointer })
+    p.phis.push(Phi { local, sources: bnaga.Run { start: p.sources.len().to_u32(), len: 1 } })
+    p.sources.push(Source { id, from: v.block })
+    x
+}
+
+/// The type of a value, which naga takes for granted is a type.
+priv fn value_type(p: Parser, v: Value) -> bnaga.TypeId fails { Error } {
+    let ty = p.items[at(p, v.type_id)].ty
+    if ty == NONE { fail malformed("a value has no type") }
+    bnaga.TypeId { ix: ty }
+}
+
+priv fn add_local(mut p: Parser, move name: Option<str>, ty: bnaga.TypeId) -> bnaga.LocalId {
+    p.f.locals.push(bnaga.LocalVariable { name, ty, init: .None, span: p.span })
+    bnaga.LocalId { ix: (p.f.locals.len() - 1).to_u32() }
+}
+
+/// [[reach]] for the value of `id`.
+@inline
+priv fn operand(mut p: Parser, id: u32) -> bnaga.ExprId fails { Error } {
+    let v = value_of(p, id)?
+    reach(mut p, id, v)?
+}
+
+/// Reads an id and answers [[operand]] of it.
+@inline
+priv fn next_operand(mut p: Parser) -> bnaga.ExprId fails { Error } {
+    let id = next(mut p)?
+    operand(mut p, id)?
+}
+
+// ---------------------------------------------------------------- functions
+
+/// Lists what every function starts with.
+priv fn list_preamble(mut p: Parser) {
+    p.has_preamble = true
+    let variables: Vec<u32> = [v.id for v in p.variables]
+    for i in hash_order(variables) {
+        let v = p.variables[i.to_u64()]
+        let _ = p.preamble.push(.GlobalVariable(v.handle), p.m.globals[v.handle.ix.to_u64()].span)
+        p.preamble_ids.push(Named { id: v.id, type_id: v.type_id })
+    }
+    let constants: Vec<u32> = [c.id for c in p.constants]
+    for i in hash_order(constants) {
+        let c = p.constants[i.to_u64()]
+        let _ = p.preamble.push(c.expr, bnaga.Span {})
+        p.preamble_ids.push(Named { id: c.id, type_id: c.type_id })
+    }
+}
+
+/// Remembers a call from one function to another, and answers what stands for the function until
+/// [[finish]].
+priv fn add_call(mut p: Parser, from: u32, to: u32) -> bnaga.FnId {
+    p.calls.push(to)
+    p.graph.push(Call { from, to: .Some(to) })
+    bnaga.FnId { ix: (p.calls.len() - 1).to_u32() }
+}
+
+priv fn parse_function(mut p: Parser) fails { Error } {
+    let span = p.span
+    if !p.has_preamble { list_preamble(mut p) }
+    p.epoch += 1
+    let result_id = next(mut p)?
+    let id = next(mut p)?
+    skip(mut p, 1)?
+    let type_id = next(mut p)?
+    let k = p.items[at(p, type_id)].function_type
+    if k == NONE { fail .InvalidId(type_id) }
+    let ty = p.function_types[k.to_u64()]
+    if ty.result != result_id { fail .WrongFunctionResultType(result_id) }
+    p.f = bnaga.Function { name: take_name(mut p, id), span }
+    if p.void_type != Option<u32>.Some(result_id) {
+        p.f.result = .Some(bnaga.FunctionResult { ty: type_of(p, result_id)?, binding: .None })
+    }
+    p.function_id = id
+    p.bodies.clear()
+    p.fragments.clear()
+    p.cases.clear()
+    p.blocks.clear()
+    p.phis.clear()
+    p.sources.clear()
+    if p.m.functions.len() * p.preamble_ids.len() > MAX_REPEATED { fail malformed("there are too many functions and constants") }
+    p.parameter_sampling = Vec.filled(ty.parameters.len.to_u64(), 0)
+    // Room for some more, so that small functions do not grow several times.
+    p.f.exprs.items.reserve(p.preamble_ids.len() + 64)
+    p.f.exprs.spans.reserve(p.preamble_ids.len() + 64)
+    p.f.exprs.items.append_copy(p.preamble.items)
+    p.f.exprs.spans.append_copy(p.preamble.spans)
+    for i in 0..p.preamble_ids.len() {
+        let x = p.preamble_ids[i]
+        define_in(mut p, x.id, bnaga.ExprId { ix: i.to_u32() }, x.type_id, 0)
+    }
+    for i in 0..ty.parameters.len {
+        let inst = next_inst(mut p)?
+        if inst.op != OP_FUNCTION_PARAMETER || inst.len != 3 {
+            if unsupported(p, inst.op) is .UnknownInstruction(op) { fail .UnknownInstruction(op) }
+            fail .InvalidParameter(inst.op)
+        }
+        let given = next(mut p)?
+        let parameter = next(mut p)?
+        let e = add(mut p, .FunctionArgument(i))
+        define_in(mut p, parameter, e, given, 0)
+        if given != p.parameters[(ty.parameters.start + i).to_u64()] { fail .WrongFunctionArgumentType(given) }
+        let argument = type_of(p, given)?
+        p.f.arguments.push(bnaga.FunctionArgument { name: take_name(mut p, parameter), ty: argument, binding: .None })
+    }
+    p.graph.push(Call { from: id, to: .None })
+    let _ = add_body(mut p, 0)
+    loop {
+        let i = next_inst(mut p)?
+        match i.op {
+            OP_LINE => {
+                expect(i, 4)?
+                skip(mut p, 3)?
+            }
+            OP_LABEL => {
+                expect(i, 2)?
+                let label = next(mut p)?
+                parse_block(mut p, label)?
+            }
+            OP_FUNCTION_END => {
+                expect(i, 1)?
+                break
+            }
+            OP_EXT_INST => skip_ext_inst(mut p, i)?
+            _ => fail unsupported(p, i.op)
+        }
+    }
+    resolve_phis(mut p)?
+    build_body(mut p)
+    p.functions.push(KnownFunction {
+        handle: bnaga.FnId { ix: p.m.functions.len().to_u32() },
+        sampling: std.mem.replace(mut p.parameter_sampling, []),
+    })
+    p.m.functions.push(std.mem.replace(mut p.f, bnaga.Function {}))
+    let slot_ = slot(mut p, id)
+    p.items[slot_].function = (p.functions.len() - 1).to_u32()
+    let entry = p.items[slot_].entry_point
+    if entry != NONE {
+        p.items[slot_].entry_point = NONE
+        p.ready.push((entry, id))
+    }
+}
+
+/// Stores in each variable of a `phi` the value it takes, at the end of each block it comes from.
+priv fn resolve_phis(mut p: Parser) fails { Error } {
+    p.span = bnaga.Span {}
+    for i in 0..p.phis.len() {
+        let phi = p.phis[i]
+        let variable = add(mut p, .LocalVariable(phi.local))
+        for k in phi.sources.start.to_u64()..(phi.sources.start + phi.sources.len).to_u64() {
+            let s = p.sources[k]
+            let v = p.values[at(p, s.id)]
+            if v.epoch != p.epoch { fail malformed("a phi takes an unknown value") }
+            let .Some(there) = body_of(p, s.from) else { fail malformed("a phi names an unknown block") }
+            let value = v.expr
+            if !lies_in(p, there, body_of(p, v.block) ?? 0) {
+                let local = add_local(mut p, .None, value_type(p, v)?)
+                let pointer = add(mut p, .LocalVariable(local))
+                value = add(mut p, .Load { pointer })
+                append_stmt(mut p, s.from, .Emit { start: value.ix, end: value.ix + 1 })?
+                append_stmt(mut p, v.block, .Store { pointer, value: v.expr })?
+            }
+            append_stmt(mut p, s.from, .Store { pointer: variable, value })?
+        }
+    }
+}
+
+/// Adds a statement at the end of the block `label`, which has been read. Those of one block are
+/// linked through `lists`: each is a statement's index, then the place of the next plus one, or 0.
+priv fn append_stmt(mut p: Parser, label: u32, s: bnaga.Stmt) fails { Error } {
+    let l = p.labels[at(p, label)]
+    if l.epoch != p.epoch || l.block == NONE { fail malformed("a phi names a block without a body") }
+    let new = p.f.body.lists.len().to_u32()
+    p.f.body.lists.push(p.f.body.stmts.len().to_u32())
+    p.f.body.lists.push(0)
+    push_stmt(mut p, s, bnaga.Span {})
+    let b = p.blocks[l.block.to_u64()]
+    if b.added.is_none() { b.added = .Some(new) } else { p.f.body.lists[(b.last_added + 1).to_u64()] = new + 1 }
+    b.last_added = new
+    p.blocks[l.block.to_u64()] = b
+}
+
+// ---------------------------------------------------------------- structure
+
+/// Nests the function's blocks as its bodies say.
+priv fn build_body(mut p: Parser) {
+    // A module may repeat a label. Only the first place that asks for the block gets it.
+    let owner: Vec<u32> = Vec.filled(p.blocks.len(), NONE)
+    let stack: Vec<u32> = [p.bodies[0].first]
+    while stack.len() > 0 {
+        let k = stack[stack.len() - 1]
+        if k == NONE {
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        let f = p.fragments[k.to_u64()]
+        stack[stack.len() - 1] = f.next
+        match f.part {
+            .Block(label) => {
+                let b = p.labels[at(p, label)].block.to_u64()
+                if owner[b] == NONE { owner[b] = k }
+            }
+            .If { accept, reject, .. } => {
+                stack.push(p.bodies[reject.to_u64()].first)
+                stack.push(p.bodies[accept.to_u64()].first)
+            }
+            .Loop { body, continuing, .. } => {
+                stack.push(p.bodies[continuing.to_u64()].first)
+                stack.push(p.bodies[body.to_u64()].first)
+            }
+            .Switch { cases, otherwise, .. } => {
+                stack.push(p.bodies[otherwise.to_u64()].first)
+                for c in cases.start..cases.start + cases.len {
+                    let last = cases.start + cases.len - 1 - (c - cases.start)
+                    stack.push(p.bodies[p.cases[last.to_u64()].body.to_u64()].first)
+                }
+            }
+            .Break | .Continue => {}
+        }
+    }
+    // Every body comes after the one it lies in, so going backwards finds the inner ones done.
+    let done: Vec<bnaga.Run> = Vec.filled(p.bodies.len(), bnaga.Run {})
+    let items: Vec<u32> = []
+    for back in 1..=p.bodies.len() {
+        let i = p.bodies.len() - back
+        items.clear()
+        let k = p.bodies[i].first
+        while k != NONE {
+            let f = p.fragments[k.to_u64()]
+            match f.part {
+                .Block(label) => {
+                    let b = p.labels[at(p, label)].block.to_u64()
+                    if owner[b] == k { list_block(p, p.blocks[b], mut items) }
+                }
+                .If { condition, accept, reject } =>
+                    add_nested(mut p, mut items, .If { condition, accept: done[accept.to_u64()], reject: done[reject.to_u64()] })
+                .Loop { body, continuing, break_if } =>
+                    add_nested(mut p, mut items, .Loop { body: done[body.to_u64()], continuing: done[continuing.to_u64()], break_if })
+                .Switch { selector, cases, otherwise } => {
+                    let start = p.f.body.cases.len().to_u32()
+                    for c in cases.start..cases.start + cases.len {
+                        let case = p.cases[c.to_u64()]
+                        let body = done[case.body.to_u64()]
+                        p.f.body.cases.push(bnaga.SwitchCase { value: .I32(case.value), body, fall_through: !ends(p.f.body, body) })
+                    }
+                    p.f.body.cases.push(bnaga.SwitchCase { value: .Default, body: done[otherwise.to_u64()], fall_through: false })
+                    add_nested(mut p, mut items, .Switch { selector, cases: bnaga.Run { start, len: cases.len + 1 } })
+                }
+                .Break => add_nested(mut p, mut items, .Break)
+                .Continue => add_nested(mut p, mut items, .Continue)
+            }
+            k = f.next
+        }
+        done[i] = bnaga.Run { start: p.f.body.lists.len().to_u32(), len: items.len().to_u32() }
+        p.f.body.lists.append_copy(items)
+    }
+    p.f.body.root = done[0]
+}
+
+priv fn add_nested(mut p: Parser, mut items: Vec<u32>, s: bnaga.Stmt) {
+    items.push(p.f.body.stmts.len().to_u32())
+    push_stmt(mut p, s, bnaga.Span {})
+}
+
+/// Adds the statements of `b` to `items`.
+priv fn list_block(p: Parser, b: Block, mut items: Vec<u32>) {
+    for s in b.start..b.end { items.push(s) }
+    let .Some(first) = b.added else { return }
+    let k = first
+    loop {
+        items.push(p.f.body.lists[k.to_u64()])
+        let next_ = p.f.body.lists[k.to_u64() + 1]
+        if next_ == 0 { return }
+        k = next_ - 1
+    }
+}
+
+/// Whether the last statement of `block` leaves it.
+priv fn ends(b: bnaga.Body, block: bnaga.Run) -> bool {
+    if block.len == 0 { return false }
+    b.stmts[b.lists[(block.start + block.len - 1).to_u64()].to_u64()] is .Break | .Continue | .Return { .. } | .Kill
+}

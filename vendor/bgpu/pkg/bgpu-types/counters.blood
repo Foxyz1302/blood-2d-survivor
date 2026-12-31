@@ -1,0 +1,170 @@
+/// Object counters and allocator reports.
+namespace bgpu_types
+
+/// How many there were, or how many bytes, when the counters were asked for. In wgpu a counter goes on counting, if it is built
+/// with its `counters` feature.
+@derive(Copy, Eq) pub struct InternalCounter { priv value: i64 = 0 }
+
+pub fn InternalCounter.of(value: u64) -> InternalCounter { InternalCounter { value: value.to_i64() } }
+
+pub fn InternalCounter.new() -> InternalCounter { InternalCounter {} }
+pub fn InternalCounter.default() -> InternalCounter { InternalCounter {} }
+pub fn InternalCounter.read(c: InternalCounter) -> i64 { c.value }
+
+@derive(Copy, Eq) pub struct HalCounters {
+    pub buffers: InternalCounter = InternalCounter {}
+    pub textures: InternalCounter = InternalCounter {}
+    pub texture_views: InternalCounter = InternalCounter {}
+    pub bind_groups: InternalCounter = InternalCounter {}
+    pub bind_group_layouts: InternalCounter = InternalCounter {}
+    pub render_pipelines: InternalCounter = InternalCounter {}
+    pub compute_pipelines: InternalCounter = InternalCounter {}
+    pub ray_tracing_pipelines: InternalCounter = InternalCounter {}
+    pub pipeline_layouts: InternalCounter = InternalCounter {}
+    pub samplers: InternalCounter = InternalCounter {}
+    pub command_encoders: InternalCounter = InternalCounter {}
+    pub shader_modules: InternalCounter = InternalCounter {}
+    pub query_sets: InternalCounter = InternalCounter {}
+    pub fences: InternalCounter = InternalCounter {}
+    pub buffer_memory: InternalCounter = InternalCounter {}
+    pub texture_memory: InternalCounter = InternalCounter {}
+    pub acceleration_structure_memory: InternalCounter = InternalCounter {}
+    pub indirect_command_buffer_memory: InternalCounter = InternalCounter {}
+    pub memory_allocations: InternalCounter = InternalCounter {}
+}
+
+@derive(Copy, Eq) pub struct CoreCounters { priv unused: u8 = 0 }
+
+@derive(Copy, Eq) pub struct InternalCounters {
+    pub core: CoreCounters = CoreCounters {}
+    pub hal: HalCounters = HalCounters {}
+}
+
+pub fn InternalCounters.default() -> InternalCounters { InternalCounters {} }
+
+@derive(Eq) pub struct AllocationReport {
+    pub name: str
+    pub offset: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq) pub struct MemoryBlockReport {
+    pub size: u64
+    /// Indices into the allocations of the report.
+    pub allocations: U64Range
+}
+
+pub struct AllocatorReport {
+    pub allocations: Vec<AllocationReport>
+    pub blocks: Vec<MemoryBlockReport>
+    pub total_allocated_bytes: u64
+    pub total_reserved_bytes: u64
+}
+
+/// What `{:?}` shows in wgpu.
+pub fn AllocationReport.text(a: AllocationReport) -> str {
+    let out = std.text.Builder.new()
+    write_allocation(mut out, a.name, a.size)
+    out.finish()
+}
+
+/// What `{:?}` shows in wgpu. The largest allocations come first.
+pub fn AllocatorReport.text(r: AllocatorReport) -> str { r.text_limited(r.allocations.len()) }
+
+/// What `{:.N?}` shows in wgpu: at most `limit` allocations.
+pub fn AllocatorReport.text_limited(r: AllocatorReport, limit: u64) -> str {
+    let order: Vec<(u64, u64)> = Vec.with_capacity(r.allocations.len())
+    for i in 0..r.allocations.len() { order.push((u64.MAX - r.allocations[i].size, i)) }
+    order.sort_by_key(|entry: (u64, u64)| -> u64 { entry.0 })
+    let out = std.text.Builder.from_str("AllocatorReport { summary: ")
+    write_bytes(mut out, r.total_allocated_bytes)
+    out.push_str(" / ")
+    write_bytes(mut out, r.total_reserved_bytes)
+    out.push_str(", blocks: ${r.blocks.len()}, allocations: ${r.allocations.len()}, largest: [")
+    let shown = std.num.min(order.len(), limit)
+    for i in 0..shown {
+        if i > 0 { out.push_str(", ") }
+        let at = order[i].1
+        write_allocation(mut out, r.allocations[at].name, r.allocations[at].size)
+    }
+    out.push_str("] }")
+    out.finish()
+}
+
+priv fn write_allocation(mut out: std.text.Builder, name: str, size: u64) {
+    write_quoted(mut out, if name.len() == 0 { "--" } else { name })
+    out.push_str(": ")
+    write_bytes(mut out, size)
+}
+
+/// Quotes like Rust's `Debug` for the characters that reach labels. Invisible characters above U+009F stay as
+/// they are.
+priv fn write_quoted(mut out: std.text.Builder, text: str) {
+    out.push_byte(34)
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        let c1 = byte == 0xC2 && i + 1 < text.len() && text.byte(i + 1) < 0xA0
+        if byte < 32 || byte == 127 || byte == 34 || byte == 92 || c1 {
+            out.push_str_range(text, plain, i - plain)
+            let code = if c1 { text.byte(i + 1).to_u32() } else { byte.to_u32() }
+            write_escape(mut out, code)
+            i += if c1 { 2 } else { 1 }
+            plain = i
+        } else {
+            i += 1
+        }
+    }
+    out.push_str_range(text, plain, text.len() - plain)
+    out.push_byte(34)
+}
+
+priv fn write_escape(mut out: std.text.Builder, code: u32) {
+    if code == 34 { out.push_str("\\\"") }
+    else if code == 92 { out.push_str("\\\\") }
+    else if code == 10 { out.push_str("\\n") }
+    else if code == 13 { out.push_str("\\r") }
+    else if code == 9 { out.push_str("\\t") }
+    else if code == 0 { out.push_str("\\0") }
+    else {
+        out.push_str("\\u{")
+        out.push_hex(code.to_u64(), 1, std.enc.Case.Lower)
+        out.push_str("}")
+    }
+}
+
+/// The size with two decimals in the largest unit that keeps it at least one. Exact, rounding half to even.
+priv fn write_bytes(mut out: std.text.Builder, bytes: u64) {
+    let amount = bytes.to_f64()
+    if amount >= 18446744073709551616.0 {
+        out.push_str("16777216.00 TB")
+        return
+    }
+    let value = amount.to_u64()
+    let unit: u64 = 0
+    while unit < 4 && (value >> (unit * 10)) >= 1024 { unit += 1 }
+    let shift = unit * 10
+    let one: u64 = 1
+    let mask = (one << shift) - 1
+    let scaled = (value & mask) * 100
+    let whole = value >> shift
+    let hundredths = scaled >> shift
+    let rest = scaled & mask
+    let half = (mask + 1) / 2
+    if shift > 0 && (rest > half || (rest == half && hundredths % 2 == 1)) { hundredths += 1 }
+    if hundredths == 100 {
+        whole += 1
+        hundredths = 0
+    }
+    out.push_str("${whole}.")
+    if hundredths < 10 { out.push_str("0") }
+    out.push_str("${hundredths} ")
+    out.push_str(match unit {
+        0 => "B",
+        1 => "KB",
+        2 => "MB",
+        3 => "GB",
+        _ => "TB",
+    })
+}

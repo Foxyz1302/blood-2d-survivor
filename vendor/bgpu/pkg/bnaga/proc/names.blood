@@ -1,0 +1,104 @@
+/// Types as WGSL writes them, for messages.
+namespace bnaga
+
+/// The name alone of an enum value `shown` as `Type.Name`.
+priv fn bare_name(shown: str) -> str {
+    let at: u64 = 0
+    for i in 0..shown.len() {
+        if shown.byte(i) == '.' { at = i + 1 }
+    }
+    let name: view str = shown[at..]
+    name.to_owned()
+}
+
+priv fn scalar_name(s: Scalar) -> str {
+    match s.kind {
+        .Bool => "bool"
+        .AbstractInt => "{AbstractInt}"
+        .AbstractFloat => "{AbstractFloat}"
+        .Sint => "i${s.width.to_u32() * 8}"
+        .Uint => "u${s.width.to_u32() * 8}"
+        .Float => "f${s.width.to_u32() * 8}"
+    }
+}
+
+priv fn space_name(s: AddressSpace) -> str {
+    match s {
+        .Function => "function"
+        .Private => "private"
+        .WorkGroup => "workgroup"
+        .Uniform => "uniform"
+        .Storage { access } => "storage, ${access_name(access)}"
+        .Handle => "handle"
+        .Immediate => "immediate"
+        .TaskPayload => "task_payload"
+        .RayPayload => "ray_payload"
+        .IncomingRayPayload => "incoming_ray_payload"
+    }
+}
+
+priv fn access_name(access: u32) -> str {
+    if access & ACCESS_ATOMIC != 0 { return "atomic" }
+    if access == ACCESS_LOAD { "read" } else if access == ACCESS_STORE { "write" } else { "read_write" }
+}
+
+/// A stored type by its name if it has one, else by what it is.
+priv fn type_name_of(m: Module, id: TypeId) -> str {
+    if m.types.items[id.ix.to_u64()].name is .Some(name) { return name.clone() }
+    inner_name(m, m.types.inner(id))
+}
+
+priv fn resolution_name(m: Module, r: Resolution) -> str {
+    match r {
+        .Stored(id) => type_name_of(m, id)
+        .Value(inner) => inner_name(m, inner)
+    }
+}
+
+priv fn inner_name(m: Module, i: TypeInner) -> str {
+    match i {
+        .Scalar(s) => scalar_name(s)
+        .Vector { size, scalar } => "vec${size.count()}<${scalar_name(scalar)}>"
+        .Matrix { columns, rows, scalar } => "mat${columns.count()}x${rows.count()}<${scalar_name(scalar)}>"
+        .CooperativeMatrix { columns, rows, scalar, role } => "coop_mat${columns.count()}x${rows.count()}<${scalar_name(scalar)},$role>"
+        .Atomic(s) => "atomic<${scalar_name(s)}>"
+        .Pointer { base, space } => pointer_name(type_name_of(m, base), space)
+        .ValuePointer { size: .None, scalar, space } => pointer_name(scalar_name(scalar), space)
+        .ValuePointer { size: .Some(size), scalar, space } => pointer_name("vec${size.count()}<${scalar_name(scalar)}>", space)
+        .Array { base, size, .. } => "array<${type_name_of(m, base)}${length_name(m, size)}>"
+        .BindingArray { base, size } => "binding_array<${type_name_of(m, base)}${length_name(m, size)}>"
+        .Struct { .. } => "struct"
+        .Sampler { comparison } => if comparison { "sampler_comparison" } else { "sampler" }
+        .Image { .. } => "texture"
+        .AccelerationStructure { vertex_return } => if vertex_return { "acceleration_structure<vertex_return>" } else { "acceleration_structure" }
+        .RayQuery { vertex_return } => if vertex_return { "ray_query<vertex_return>" } else { "ray_query" }
+        .HitObject => "hit_object"
+    }
+}
+
+/// `ptr<space, base>`, with a storage pointer's access mode last.
+priv fn pointer_name(base: str, space: AddressSpace) -> str {
+    match space {
+        .Storage { access } => "ptr<storage, $base, ${access_name(access)}>"
+        _ => "ptr<${space_name(space)}, $base>"
+    }
+}
+
+/// A type as it is written, without the names of aliases. Only structs have a name of their own.
+pub fn Module.type_spelling(m: Module, id: TypeId) -> str {
+    match m.types.inner(id) {
+        .Struct { .. } => if m.types.items[id.ix.to_u64()].name is .Some(name) { name.clone() } else { "{anonymous type}" }
+        .Array { base, size, .. } => "array<${m.type_spelling(base)}${length_name(m, size)}>"
+        .BindingArray { base, size } => "binding_array<${m.type_spelling(base)}${length_name(m, size)}>"
+        .Pointer { base, space } => pointer_name(m.type_spelling(base), space)
+        i => inner_name(m, i)
+    }
+}
+
+priv fn length_name(m: Module, size: ArraySize) -> str {
+    match size {
+        .Constant(n) => ", $n"
+        .Pending(o) => ", ${m.overrides[o.ix.to_u64()].name ?? "{anonymous override}"}"
+        .Dynamic => ""
+    }
+}

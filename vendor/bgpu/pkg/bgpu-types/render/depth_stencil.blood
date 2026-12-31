@@ -1,0 +1,172 @@
+/// Depth and stencil tests, and what a pass does with attachments.
+namespace bgpu_types
+
+@derive(Copy, Eq, Hash, Show) pub enum StencilOperation {
+    Keep, Zero, Replace, Invert, IncrementClamp, DecrementClamp, IncrementWrap, DecrementWrap,
+}
+pub fn StencilOperation.default() -> StencilOperation { .Keep }
+
+@derive(Copy, Eq, Hash, Show) pub enum CompareFunction { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+pub fn CompareFunction.default() -> CompareFunction { .Always }
+
+pub fn CompareFunction.needs_ref_value(f: CompareFunction) -> bool { !(f is .Never | .Always) }
+
+@derive(Copy, Eq, Hash) pub struct StencilFaceState {
+    pub compare: CompareFunction = .Always
+    pub fail_op: StencilOperation = .Keep
+    pub depth_fail_op: StencilOperation = .Keep
+    pub pass_op: StencilOperation = .Keep
+}
+
+pub const StencilFaceState.IGNORE: StencilFaceState = StencilFaceState { compare: .Always, fail_op: .Keep, depth_fail_op: .Keep, pass_op: .Keep }
+
+pub fn StencilFaceState.default() -> StencilFaceState { StencilFaceState {} }
+
+pub fn StencilFaceState.needs_ref_value(s: StencilFaceState) -> bool {
+    s.compare.needs_ref_value() || s.fail_op == StencilOperation.Replace || s.depth_fail_op == StencilOperation.Replace || s.pass_op == StencilOperation.Replace
+}
+
+pub fn StencilFaceState.is_read_only(s: StencilFaceState) -> bool {
+    s.pass_op is .Keep && s.depth_fail_op is .Keep && s.fail_op is .Keep
+}
+
+@derive(Copy, Eq, Hash) pub struct StencilState {
+    pub front: StencilFaceState = StencilFaceState { compare: .Always, fail_op: .Keep, depth_fail_op: .Keep, pass_op: .Keep }
+    pub back: StencilFaceState = StencilFaceState { compare: .Always, fail_op: .Keep, depth_fail_op: .Keep, pass_op: .Keep }
+    pub read_mask: u32 = 0
+    pub write_mask: u32 = 0
+}
+
+pub fn StencilState.default() -> StencilState { StencilState {} }
+
+pub fn StencilState.is_enabled(s: StencilState) -> bool {
+    (s.front != StencilFaceState.IGNORE || s.back != StencilFaceState.IGNORE) && (s.read_mask != 0 || s.write_mask != 0)
+}
+
+pub fn StencilState.is_read_only(s: StencilState, cull_mode: Option<Face>) -> bool {
+    if s.write_mask == 0 { return true }
+    (cull_mode is .Some(.Front) || s.front.is_read_only()) && (cull_mode is .Some(.Back) || s.back.is_read_only())
+}
+
+pub fn StencilState.needs_ref_value(s: StencilState) -> bool { s.front.needs_ref_value() || s.back.needs_ref_value() }
+
+/// Equal and hashed by the bits of its floats, so that it can key a pipeline cache.
+@derive(Copy) pub struct DepthBiasState {
+    pub constant: i32 = 0
+    pub slope_scale: f32 = 0.0
+    pub clamp: f32 = 0.0
+}
+
+impl std.Eq for DepthBiasState {
+    fn eq(a: DepthBiasState, b: DepthBiasState) -> bool {
+        a.constant == b.constant && a.slope_scale.to_bits() == b.slope_scale.to_bits() && a.clamp.to_bits() == b.clamp.to_bits()
+    }
+}
+
+impl std.Hash for DepthBiasState {
+    fn hash(s: DepthBiasState) -> u64 {
+        let constant = s.constant.to_u32().to_u64()
+        let slope = s.slope_scale.to_bits().to_u64()
+        ((constant << 32) | slope).hash() ^ s.clamp.to_bits().to_u64().hash().wrapping_mul(31)
+    }
+}
+
+pub fn DepthBiasState.default() -> DepthBiasState { DepthBiasState {} }
+pub fn DepthBiasState.is_enabled(s: DepthBiasState) -> bool { s.constant != 0 || s.slope_scale != 0.0 }
+
+@derive(Copy, Eq, Hash) pub struct DepthStencilState {
+    pub format: TextureFormat
+    pub depth_write_enabled: Option<bool> = .None
+    pub depth_compare: Option<CompareFunction> = .None
+    pub stencil: StencilState = StencilState {}
+    pub bias: DepthBiasState = DepthBiasState {}
+}
+
+/// A state that only tests the stencil. The format must have one.
+pub fn DepthStencilState.stencil(format: TextureFormat, stencil: StencilState) -> DepthStencilState {
+    assert format.has_stencil_aspect()
+    DepthStencilState { format, stencil }
+}
+
+pub fn DepthStencilState.is_depth_enabled(s: DepthStencilState) -> bool {
+    (s.depth_compare ?? CompareFunction.Always) != CompareFunction.Always || (s.depth_write_enabled ?? false)
+}
+
+pub fn DepthStencilState.is_depth_read_only(s: DepthStencilState) -> bool { !(s.depth_write_enabled ?? false) }
+
+pub fn DepthStencilState.is_stencil_read_only(s: DepthStencilState, cull_mode: Option<Face>) -> bool { s.stencil.is_read_only(cull_mode) }
+
+@derive(Copy, Eq, Hash) pub struct RenderBundleDepthStencil {
+    pub format: TextureFormat
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+}
+
+@derive(Eq, Hash) pub struct RenderBundleDescriptor { pub label: str = "" }
+
+/// Says that the contents of an attachment may be anything when a pass begins. Building one is a promise that the
+/// pass writes every texel before reading it.
+@derive(Copy, Eq, Hash) pub struct LoadOpDontCare { priv unused: u8 = 0 }
+
+pub fn LoadOpDontCare.enabled() -> LoadOpDontCare { LoadOpDontCare {} }
+
+@derive(Copy) pub enum LoadOp<V> {
+    Clear(V),
+    Load,
+    DontCare(LoadOpDontCare),
+}
+
+/// Whether both are the same kind of operation, whatever the clear values.
+pub fn LoadOp.eq_variant<V, T>(a: LoadOp<V>, b: LoadOp<T>) -> bool {
+    match a {
+        .Clear(_) => b is .Clear(_),
+        .Load => b is .Load,
+        .DontCare(_) => b is .DontCare(_),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum StoreOp { Store, Discard }
+pub fn StoreOp.default() -> StoreOp { .Store }
+
+@derive(Copy) pub struct Operations<V> {
+    pub load: LoadOp<V>
+    pub store: StoreOp = .Store
+}
+
+@derive(Copy) pub struct DrawIndirectArgs {
+    pub vertex_count: u32 = 0
+    pub instance_count: u32 = 0
+    pub first_vertex: u32 = 0
+    pub first_instance: u32 = 0
+}
+
+@derive(Copy) pub struct DrawIndexedIndirectArgs {
+    pub index_count: u32 = 0
+    pub instance_count: u32 = 0
+    pub first_index: u32 = 0
+    pub base_vertex: i32 = 0
+    pub first_instance: u32 = 0
+}
+
+@derive(Copy) pub struct DispatchIndirectArgs {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub z: u32 = 0
+}
+
+/// The bytes a buffer of indirect arguments holds, little endian as every supported device is.
+pub fn DrawIndirectArgs.as_bytes(a: DrawIndirectArgs) -> Vec<u8> {
+    words([a.vertex_count, a.instance_count, a.first_vertex, a.first_instance])
+}
+
+pub fn DrawIndexedIndirectArgs.as_bytes(a: DrawIndexedIndirectArgs) -> Vec<u8> {
+    words([a.index_count, a.instance_count, a.first_index, a.base_vertex.to_u32(), a.first_instance])
+}
+
+pub fn DispatchIndirectArgs.as_bytes(a: DispatchIndirectArgs) -> Vec<u8> { words([a.x, a.y, a.z]) }
+
+priv fn words(values: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len() * 4)
+    for i in 0..values.len() { out.push_u32_le(values[i]) }
+    out
+}

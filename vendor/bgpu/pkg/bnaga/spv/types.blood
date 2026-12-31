@@ -1,0 +1,618 @@
+/// Types and constants, each declared once.
+namespace bnaga.spv
+
+@derive(Copy, Eq, Hash)
+priv enum Numeric {
+    Scalar(bnaga.Scalar)
+    Vector { size: bnaga.VectorSize, scalar: bnaga.Scalar }
+    Matrix { columns: bnaga.VectorSize, rows: bnaga.VectorSize, scalar: bnaga.Scalar }
+}
+
+priv const IMAGE_DEPTH: u32 = 1
+priv const IMAGE_ARRAYED: u32 = 2
+priv const IMAGE_MULTISAMPLED: u32 = 4
+priv const IMAGE_SAMPLED: u32 = 8
+
+@derive(Copy, Eq, Hash)
+priv struct Image {
+    sampled: bnaga.Scalar
+    dim: u32
+    /// `IMAGE_*` bits.
+    flags: u32
+    format: u32
+}
+
+priv const EXTERNAL_PLANE: Image = Image { sampled: bnaga.F32, dim: DIM_2D, flags: IMAGE_SAMPLED, format: FORMAT_UNKNOWN }
+
+/// A type made on demand, rather than stored in the module.
+@derive(Copy, Eq, Hash)
+priv enum Local {
+    Numeric(Numeric)
+    Cooperative { columns: bnaga.CooperativeSize, rows: bnaga.CooperativeSize, scalar: bnaga.Scalar, role: bnaga.CooperativeRole }
+    Pointer { base: u32, class: u32 }
+    Image(Image)
+    SampledImage(u32)
+    Sampler
+    BindingArray { base: bnaga.TypeId, size: u32 }
+    AccelerationStructure
+    RayQuery
+    HitObject
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Lookup {
+    Stored(bnaga.TypeId)
+    Local(Local)
+}
+
+priv fn numeric_scalar(n: Numeric) -> bnaga.Scalar {
+    match n {
+        .Scalar(s) => s
+        .Vector { scalar, .. } => scalar
+        .Matrix { scalar, .. } => scalar
+    }
+}
+
+priv fn with_scalar(n: Numeric, s: bnaga.Scalar) -> Numeric {
+    match n {
+        .Scalar(_) => .Scalar(s)
+        .Vector { size, .. } => .Vector { size, scalar: s }
+        .Matrix { columns, rows, .. } => .Matrix { columns, rows, scalar: s }
+    }
+}
+
+priv fn numeric_of(i: bnaga.TypeInner) -> Option<Numeric> {
+    match i {
+        .Scalar(s) => .Some(.Scalar(s))
+        .Atomic(s) => .Some(.Scalar(s))
+        .Vector { size, scalar } => .Some(.Vector { size, scalar })
+        .Matrix { columns, rows, scalar } => .Some(.Matrix { columns, rows, scalar })
+        _ => .None
+    }
+}
+
+priv fn image_of(dim: bnaga.ImageDimension, arrayed: bool, class: bnaga.ImageClass) -> Image {
+    let layered = if arrayed { IMAGE_ARRAYED } else { 0 }
+    let d: u32 = match dim { .D1 => 0, .D2 => 1, .D3 => 2, .Cube => 3 }
+    match class {
+        .Sampled { kind, multi } => {
+            let flags = layered | IMAGE_SAMPLED | (if multi { IMAGE_MULTISAMPLED } else { 0 })
+            Image { sampled: bnaga.Scalar { kind, width: 4 }, dim: d, flags, format: FORMAT_UNKNOWN }
+        }
+        .Depth { multi } => {
+            let flags = layered | IMAGE_SAMPLED | (if multi { IMAGE_MULTISAMPLED } else { IMAGE_DEPTH })
+            Image { sampled: bnaga.F32, dim: d, flags, format: FORMAT_UNKNOWN }
+        }
+        .Storage { format, .. } => Image { sampled: format.scalar(), dim: d, flags: layered, format: image_format(format) }
+        // These become planes and parameters before they get here.
+        .External => EXTERNAL_PLANE
+    }
+}
+
+priv fn image_format(f: bnaga.StorageFormat) -> u32 {
+    match f {
+        .R8Unorm => FORMAT_R8
+        .R8Snorm => FORMAT_R8_SNORM
+        .R8Uint => FORMAT_R8UI
+        .R8Sint => FORMAT_R8I
+        .R16Uint => FORMAT_R16UI
+        .R16Sint => FORMAT_R16I
+        .R16Float => FORMAT_R16F
+        .Rg8Unorm => FORMAT_RG8
+        .Rg8Snorm => FORMAT_RG8_SNORM
+        .Rg8Uint => FORMAT_RG8UI
+        .Rg8Sint => FORMAT_RG8I
+        .R32Uint => FORMAT_R32UI
+        .R32Sint => FORMAT_R32I
+        .R32Float => FORMAT_R32F
+        .Rg16Uint => FORMAT_RG16UI
+        .Rg16Sint => FORMAT_RG16I
+        .Rg16Float => FORMAT_RG16F
+        .Rgba8Unorm => FORMAT_RGBA8
+        .Rgba8Snorm => FORMAT_RGBA8_SNORM
+        .Rgba8Uint => FORMAT_RGBA8UI
+        .Rgba8Sint => FORMAT_RGBA8I
+        .Bgra8Unorm => FORMAT_UNKNOWN
+        .Rgb10a2Uint => FORMAT_RGB10A2UI
+        .Rgb10a2Unorm => FORMAT_RGB10_A2
+        .Rg11b10Ufloat => FORMAT_R11F_G11F_B10F
+        .R64Uint => FORMAT_R64UI
+        .Rg32Uint => FORMAT_RG32UI
+        .Rg32Sint => FORMAT_RG32I
+        .Rg32Float => FORMAT_RG32F
+        .Rgba16Uint => FORMAT_RGBA16UI
+        .Rgba16Sint => FORMAT_RGBA16I
+        .Rgba16Float => FORMAT_RGBA16F
+        .Rgba32Uint => FORMAT_RGBA32UI
+        .Rgba32Sint => FORMAT_RGBA32I
+        .Rgba32Float => FORMAT_RGBA32F
+        .R16Unorm => FORMAT_R16
+        .R16Snorm => FORMAT_R16_SNORM
+        .Rg16Unorm => FORMAT_RG16
+        .Rg16Snorm => FORMAT_RG16_SNORM
+        .Rgba16Unorm => FORMAT_RGBA16
+        .Rgba16Snorm => FORMAT_RGBA16_SNORM
+    }
+}
+
+priv fn storage_class(s: bnaga.AddressSpace) -> u32 {
+    match s {
+        .Handle => CLASS_UNIFORM_CONSTANT
+        .Function => CLASS_FUNCTION
+        .Private => CLASS_PRIVATE
+        .Storage { .. } => CLASS_STORAGE_BUFFER
+        .Uniform => CLASS_UNIFORM
+        .WorkGroup => CLASS_WORKGROUP
+        .Immediate => CLASS_PUSH_CONSTANT
+        .TaskPayload => CLASS_TASK_PAYLOAD_WORKGROUP_EXT
+        .RayPayload => CLASS_RAY_PAYLOAD_KHR
+        .IncomingRayPayload => CLASS_INCOMING_RAY_PAYLOAD_KHR
+    }
+}
+
+// ---------------------------------------------------------------- types
+
+priv fn new_id(mut w: Writer) -> u32 {
+    w.last_id += 1
+    w.last_id
+}
+
+priv fn local_type(mut w: Writer, l: Local) -> u32 {
+    // The two that nearly every expression has are not worth hashing whole.
+    if l is .Numeric(n) { return numeric_type(mut w, n) }
+    if l is .Pointer { base, class } { return pointer_type(mut w, base, class) }
+    if w.locals.lookup(l) is .Some(id) { return id }
+    // The type takes its id before the types it is made of.
+    let id = new_id(mut w)
+    let _ = w.locals.insert(l, id)
+    declare_local(mut w, id, l)
+    id
+}
+
+/// How many places [[numeric_place]] can give.
+priv const NUMERIC_PLACES: u64 = 13 * 6 * 4
+
+/// A place for each number, vector and matrix type.
+priv fn numeric_place(n: Numeric) -> u64 {
+    let s = numeric_scalar(n)
+    let shape: u32 = match n {
+        .Scalar(_) => 0
+        .Vector { size, .. } => size.count() - 1
+        .Matrix { columns, rows, .. } => 4 + (columns.count() - 2) * 3 + rows.count() - 2
+    }
+    let kind: u32 = match s.kind { .Sint => 0, .Uint => 1, .Float => 2, .Bool => 3, .AbstractInt => 4, .AbstractFloat => 5 }
+    ((shape * 6 + kind) * 4 + s.width.trailing_zeros().to_u32()).to_u64()
+}
+
+priv fn numeric_type(mut w: Writer, n: Numeric) -> u32 {
+    let k = numeric_place(n)
+    if w.numeric_ids[k] != 0 { return w.numeric_ids[k] }
+    let id = new_id(mut w)
+    w.numeric_ids[k] = id
+    declare_local(mut w, id, .Numeric(n))
+    id
+}
+
+priv fn pointer_type(mut w: Writer, base: u32, class: u32) -> u32 {
+    let key = base.to_u64() << 32 | class.to_u64()
+    if w.pointers.lookup(key) is .Some(id) { return id }
+    let id = new_id(mut w)
+    let _ = w.pointers.insert(key, id)
+    declare_local(mut w, id, .Pointer { base, class })
+    id
+}
+
+@inline
+priv fn stored_type(w: Writer, ty: bnaga.TypeId) -> u32 { w.type_ids[ty.ix.to_u64()] }
+
+priv fn lookup_type(mut w: Writer, l: Lookup) -> u32 {
+    match l {
+        .Stored(ty) => stored_type(w, ty)
+        .Local(x) => local_type(mut w, x)
+    }
+}
+
+/// `None` for a type that only the module declares.
+priv fn local_of(mut w: Writer, i: bnaga.TypeInner) -> Option<Local> {
+    match i {
+        .Scalar(s) => .Some(.Numeric(.Scalar(s)))
+        .Atomic(s) => .Some(.Numeric(.Scalar(s)))
+        .Vector { size, scalar } => .Some(.Numeric(.Vector { size, scalar }))
+        .Matrix { columns, rows, scalar } => .Some(.Numeric(.Matrix { columns, rows, scalar }))
+        .CooperativeMatrix { columns, rows, scalar, role } => .Some(.Cooperative { columns, rows, scalar, role })
+        .Pointer { base, space } => .Some(.Pointer { base: stored_type(w, base), class: storage_class(space) })
+        .ValuePointer { size, scalar, space } => {
+            let n: Numeric = if size is .Some(s) { .Vector { size: s, scalar } } else { .Scalar(scalar) }
+            .Some(.Pointer { base: numeric_type(mut w, n), class: storage_class(space) })
+        }
+        .Image { dim, arrayed, class } => .Some(.Image(image_of(dim, arrayed, class)))
+        .Sampler { .. } => .Some(.Sampler)
+        .AccelerationStructure { .. } => .Some(.AccelerationStructure)
+        .RayQuery { .. } => .Some(.RayQuery)
+        .HitObject => .Some(.HitObject)
+        .Array { .. } | .Struct { .. } | .BindingArray { .. } => .None
+    }
+}
+
+priv fn resolution_lookup(mut w: Writer, r: bnaga.Resolution) -> Lookup {
+    match r {
+        .Stored(ty) => .Stored(ty)
+        .Value(i) => .Local(local_of(mut w, i) ?? Local.Sampler)
+    }
+}
+
+/// The type of an expression.
+priv fn value_type(mut w: Writer, r: bnaga.Resolution) -> u32 {
+    match r {
+        .Stored(ty) => stored_type(w, ty)
+        .Value(i) => if numeric_of(i) is .Some(n) { numeric_type(mut w, n) } else { local_type(mut w, local_of(mut w, i) ?? Local.Sampler) }
+    }
+}
+
+priv fn scalar_type(mut w: Writer, s: bnaga.Scalar) -> u32 { numeric_type(mut w, .Scalar(s)) }
+priv fn vector_type(mut w: Writer, size: bnaga.VectorSize, scalar: bnaga.Scalar) -> u32 { numeric_type(mut w, .Vector { size, scalar }) }
+priv fn stored_pointer_type(mut w: Writer, base: bnaga.TypeId, class: u32) -> u32 { pointer_type(mut w, stored_type(w, base), class) }
+priv fn u32_type(mut w: Writer) -> u32 { scalar_type(mut w, bnaga.U32) }
+priv fn f32_type(mut w: Writer) -> u32 { scalar_type(mut w, bnaga.F32) }
+priv fn bool_type(mut w: Writer) -> u32 { scalar_type(mut w, bnaga.BOOL) }
+priv fn vec3u_type(mut w: Writer) -> u32 { vector_type(mut w, .Tri, bnaga.U32) }
+
+/// A struct of two `u32`s, which `OpUMulExtended` gives.
+priv fn u32_pair_type(mut w: Writer) -> u32 {
+    if w.u32_pair == 0 {
+        let id = new_id(mut w)
+        let u = u32_type(mut w)
+        put(mut w.declarations, OP_TYPE_STRUCT, [id, u, u])
+        w.u32_pair = id
+    }
+    w.u32_pair
+}
+
+priv fn declare_local(mut w: Writer, id: u32, l: Local) {
+    match l {
+        .Numeric(.Scalar(s)) => declare_scalar(mut w, id, s)
+        .Numeric(.Vector { size, scalar }) => {
+            let s = scalar_type(mut w, scalar)
+            put(mut w.declarations, OP_TYPE_VECTOR, [id, s, size.count()])
+        }
+        .Numeric(.Matrix { columns, rows, scalar }) => {
+            let c = vector_type(mut w, rows, scalar)
+            put(mut w.declarations, OP_TYPE_MATRIX, [id, c, columns.count()])
+        }
+        .Cooperative { columns, rows, scalar, role } => {
+            let s = scalar_type(mut w, scalar)
+            let scope = index_constant(mut w, SCOPE_SUBGROUP)
+            let c = index_constant(mut w, columns.count())
+            let r = index_constant(mut w, rows.count())
+            let used = index_constant(mut w, match role { .A => 0, .B => 1, .C => 2 })
+            put(mut w.declarations, OP_TYPE_COOPERATIVE_MATRIX_KHR, [id, s, scope, r, c, used])
+        }
+        .Pointer { base, class } => put(mut w.declarations, OP_TYPE_POINTER, [id, class, base])
+        .Image(i) => {
+            let s = scalar_type(mut w, i.sampled)
+            let has = i.flags
+            put(mut w.declarations, OP_TYPE_IMAGE, [
+                id, s, i.dim, has & 1, has >> 1 & 1, has >> 2 & 1, if has & IMAGE_SAMPLED != 0 { 1 } else { 2 }, i.format,
+            ])
+        }
+        .Sampler => put(mut w.declarations, OP_TYPE_SAMPLER, [id])
+        .SampledImage(image) => put(mut w.declarations, OP_TYPE_SAMPLED_IMAGE, [id, image])
+        .BindingArray { base, size } => {
+            let element = stored_type(w, base)
+            let n = index_constant(mut w, size)
+            put(mut w.declarations, OP_TYPE_ARRAY, [id, element, n])
+        }
+        .AccelerationStructure => put(mut w.declarations, OP_TYPE_ACCELERATION_STRUCTURE_KHR, [id])
+        .RayQuery => put(mut w.declarations, OP_TYPE_RAY_QUERY_KHR, [id])
+        .HitObject => put(mut w.declarations, OP_TYPE_HIT_OBJECT_EXT, [id])
+    }
+}
+
+priv fn declare_scalar(mut w: Writer, id: u32, s: bnaga.Scalar) {
+    let bits = s.width.to_u32() * 8
+    let float = s.kind is .Float
+    if s.kind is .Bool { return put(mut w.declarations, OP_TYPE_BOOL, [id]) }
+    if bits == 64 { use_capability(mut w, if float { CAP_FLOAT64 } else { CAP_INT64 }) }
+    if bits == 16 {
+        use_capability(mut w, if float { CAP_FLOAT16 } else { CAP_INT16 })
+        use_capability(mut w, CAP_STORAGE_BUFFER_16BIT_ACCESS)
+        use_capability(mut w, CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS)
+        if w.o.storage_input_output_16 { use_capability(mut w, CAP_STORAGE_INPUT_OUTPUT_16) }
+    }
+    if float { put(mut w.declarations, OP_TYPE_FLOAT, [id, bits]) } else {
+        put(mut w.declarations, OP_TYPE_INT, [id, bits, if s.kind is .Sint { 1 } else { 0 }])
+    }
+}
+
+/// Asks for what a type of the module needs.
+priv fn request_type(mut w: Writer, i: bnaga.TypeInner) fails { Error } {
+    match i {
+        .Image { dim, arrayed, class } => {
+            let sampled = !(class is .Storage { .. })
+            if class is .Storage { format, .. } { request_format(mut w, image_format(format))? }
+            if dim is .D1 {
+                if sampled { require(mut w, "sampled 1D images", CAP_SAMPLED_1D)? } else { require(mut w, "1D storage images", CAP_IMAGE_1D)? }
+            }
+            if dim is .Cube && arrayed {
+                if sampled { require(mut w, "sampled cube array images", CAP_SAMPLED_CUBE_ARRAY)? } else {
+                    require(mut w, "cube array storage images", CAP_IMAGE_CUBE_ARRAY)?
+                }
+            }
+        }
+        .AccelerationStructure { .. } => require(mut w, "Acceleration Structure", if w.has_pipelines { CAP_RAY_TRACING_KHR } else { CAP_RAY_QUERY_KHR })?
+        .RayQuery { .. } => require(mut w, "Ray Query", CAP_RAY_QUERY_KHR)?
+        .HitObject => require_hit_objects(mut w)?
+        .Atomic(s) => {
+            if s.width == 8 { require(mut w, "64 bit integer atomics", CAP_INT64_ATOMICS)? } else if s.kind is .Float {
+                require(mut w, "32 bit floating-point atomics", CAP_ATOMIC_FLOAT32_ADD_EXT)?
+                use_extension(mut w, "SPV_EXT_shader_atomic_float_add")
+            }
+        }
+        .Scalar(s) => request_half(mut w, s)?
+        .Vector { scalar, .. } => request_half(mut w, scalar)?
+        .Matrix { scalar, .. } => request_half(mut w, scalar)?
+        .CooperativeMatrix { .. } => {
+            require(mut w, "cooperative matrix", CAP_COOPERATIVE_MATRIX_KHR)?
+            require(mut w, "memory model", CAP_VULKAN_MEMORY_MODEL)?
+            use_extension(mut w, "SPV_KHR_cooperative_matrix")
+            use_extension(mut w, "SPV_KHR_vulkan_memory_model")
+        }
+        _ => {}
+    }
+}
+
+priv fn request_half(mut w: Writer, s: bnaga.Scalar) fails { Error } {
+    if s.width != 2 { return }
+    if s.kind is .Float { require(mut w, "16 bit floating-point", CAP_FLOAT16)? } else { require(mut w, "16 bit integer", CAP_INT16)? }
+    use_extension(mut w, "SPV_KHR_16bit_storage")
+}
+
+priv fn request_format(mut w: Writer, format: u32) fails { Error } {
+    let basic: [u32; 14] = [
+        FORMAT_UNKNOWN, FORMAT_RGBA32F, FORMAT_RGBA16F, FORMAT_R32F, FORMAT_RGBA8, FORMAT_RGBA8_SNORM, FORMAT_RGBA32I, FORMAT_RGBA16I,
+        FORMAT_RGBA8I, FORMAT_R32I, FORMAT_RGBA32UI, FORMAT_RGBA16UI, FORMAT_RGBA8UI, FORMAT_R32UI,
+    ]
+    if format == FORMAT_R64UI {
+        use_extension(mut w, "SPV_EXT_shader_image_int64")
+        return require(mut w, "64-bit integer storage image format", CAP_INT64_IMAGE_EXT)?
+    }
+    let known = false
+    for f in basic { if f == format { known = true } }
+    if !known { require(mut w, "storage image format", CAP_STORAGE_IMAGE_EXTENDED_FORMATS)? }
+}
+
+/// The length of an array type, or `None` when only the buffer it is in tells.
+priv fn array_size(m: bnaga.Module, size: bnaga.ArraySize) -> Option<u32> fails { Error } {
+    if size is .Dynamic { return .None }
+    let n = m.array_length(size)
+    if n.is_none() { fail .ArraySize }
+    n
+}
+
+/// Declares type `ty` of the module.
+priv fn declare_stored(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, has_bool: bool) fails { Error } {
+    let i = m.types.inner(ty)
+    request_type(mut w, i)?
+    let id: u32 = 0
+    if local_of(mut w, i) is .Some(l) { id = local_type(mut w, l) } else {
+        id = new_id(mut w)
+        match i {
+            .Array { base, size, stride } => {
+                // Nothing a host can see holds booleans, so they need no layout.
+                if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }
+                declare_array(mut w, m, id, stored_type(w, base), size)?
+            }
+            .BindingArray { base, size } => declare_array(mut w, m, id, stored_type(w, base), size)?
+            .Struct { members, .. } => {
+                let ids: Vec<u32> = [id]
+                let runtime = false
+                for k in 0..members.len {
+                    let f = m.types.member(members, k)
+                    if m.types.inner(f.ty) is .Array { size: .Dynamic, .. } { runtime = true }
+                    decorate_member(mut w, m, id, k, f, !has_bool)
+                    ids.push(stored_type(w, f.ty))
+                }
+                if runtime { decorate(mut w, id, DECO_BLOCK, []) }
+                put(mut w.declarations, OP_TYPE_STRUCT, ids)
+            }
+            _ => {}
+        }
+    }
+    w.type_ids[ty.ix.to_u64()] = id
+    if m.types.items[ty.ix.to_u64()].name is .Some(name) { name_id(mut w, id, name) }
+}
+
+priv fn declare_array(mut w: Writer, m: bnaga.Module, id: u32, element: u32, size: bnaga.ArraySize) fails { Error } {
+    if array_size(m, size)? is .Some(n) {
+        let length = index_constant(mut w, n)
+        put(mut w.declarations, OP_TYPE_ARRAY, [id, element, length])
+    } else {
+        put(mut w.declarations, OP_TYPE_RUNTIME_ARRAY, [id, element])
+    }
+}
+
+/// Names member `index` of struct `id`, and lays it out if `explicit`.
+priv fn decorate_member(mut w: Writer, m: bnaga.Module, id: u32, index: u32, f: bnaga.StructMember, explicit: bool) {
+    if f.name is .Some(name) { name_member(mut w, id, index, name) }
+    if !explicit { return }
+    put(mut w.annotations, OP_MEMBER_DECORATE, [id, index, DECO_OFFSET, f.offset])
+    let i = m.types.inner(f.ty)
+    while i is .Array { base, .. } { i = m.types.inner(base) }
+    if i is .Matrix { rows, scalar, .. } {
+        let stride = (if rows is .Bi { 2 } else { 4 }) * scalar.width.to_u32()
+        put(mut w.annotations, OP_MEMBER_DECORATE, [id, index, DECO_COL_MAJOR])
+        put(mut w.annotations, OP_MEMBER_DECORATE, [id, index, DECO_MATRIX_STRIDE, stride])
+    }
+}
+
+/// Whether booleans are part of the type, given the types before it.
+priv fn contains_bool(m: bnaga.Module, i: bnaga.TypeInner, before: Vec<bool>) -> bool {
+    match i {
+        .Scalar(s) => s.kind is .Bool
+        .Vector { scalar, .. } => scalar.kind is .Bool
+        .Array { base, .. } => before[base.ix.to_u64()]
+        .Struct { members, .. } => for k in 0..members.len {
+            if before[m.types.member(members, k).ty.ix.to_u64()] { return true }
+        } else { false }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------- layouts uniform buffers cannot have
+
+/// WGSL packs the columns of a two-row matrix 8 bytes apart, and uniform buffers want 16. Such a
+/// matrix is declared as a struct of its columns instead, and so is all that contains one.
+priv struct Std140 {
+    /// The type declared instead.
+    ty: u32
+    /// Where in it each member of the original struct begins.
+    members: Vec<u32> = []
+}
+
+priv fn std140_type(w: Writer, ty: bnaga.TypeId) -> Option<u32> {
+    if w.std140_ids[ty.ix.to_u64()] == 0 { .None } else { .Some(w.std140[(w.std140_ids[ty.ix.to_u64()] - 1).to_u64()].ty) }
+}
+
+priv fn add_std140(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, move s: Std140) -> Option<u32> {
+    let id = s.ty
+    w.std140.push(s)
+    w.std140_ids[ty.ix.to_u64()] = w.std140.len().to_u32()
+    if w.debug { name_id(mut w, id, "std140_${m.type_spelling(ty)}") }
+    .Some(id)
+}
+
+/// Declares the replacement for `ty`, if it needs one.
+priv fn declare_std140(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId) -> Option<u32> fails { Error } {
+    if std140_type(w, ty) is .Some(id) { return .Some(id) }
+    match m.types.inner(ty) {
+        .Matrix { columns, rows: .Bi, scalar } => {
+            let id = new_id(mut w)
+            let column = vector_type(mut w, .Bi, scalar)
+            let ids: Vec<u32> = [id]
+            for k in 0..columns.count() {
+                ids.push(column)
+                put(mut w.annotations, OP_MEMBER_DECORATE, [id, k, DECO_OFFSET, k * 2 * scalar.width.to_u32()])
+                if w.debug { name_member(mut w, id, k, "col$k") }
+            }
+            put(mut w.declarations, OP_TYPE_STRUCT, ids)
+            add_std140(mut w, m, ty, Std140 { ty: id })
+        }
+        .Array { base, size, stride } => {
+            let .Some(element) = declare_std140(mut w, m, base)? else { return .None }
+            let id = new_id(mut w)
+            decorate(mut w, id, DECO_ARRAY_STRIDE, [stride])
+            declare_array(mut w, m, id, element, size)?
+            add_std140(mut w, m, ty, Std140 { ty: id })
+        }
+        .Struct { members, .. } => {
+            let needed = false
+            for k in 0..members.len {
+                let f = m.types.member(members, k).ty
+                let i = m.types.inner(f)
+                if i is .Matrix { rows: .Bi, .. } { needed = true }
+                if i is .Array { .. } | .Struct { .. } && declare_std140(mut w, m, f)?.is_some() { needed = true }
+            }
+            if !needed { return .None }
+            let id = new_id(mut w)
+            let ids: Vec<u32> = [id]
+            let begins: Vec<u32> = []
+            for k in 0..members.len {
+                let f = m.types.member(members, k)
+                let next = ids.len().to_u32() - 1
+                begins.push(next)
+                if m.types.inner(f.ty) is .Matrix { columns, rows: .Bi, scalar } {
+                    let column = vector_type(mut w, .Bi, scalar)
+                    for c in 0..columns.count() {
+                        put(mut w.annotations, OP_MEMBER_DECORATE, [id, next + c, DECO_OFFSET, f.offset + c * 2 * scalar.width.to_u32()])
+                        if w.debug && f.name is .Some(name) { name_member(mut w, id, next + c, "${name}_col$c") }
+                        ids.push(column)
+                    }
+                } else if std140_type(w, f.ty) is .Some(other) {
+                    put(mut w.annotations, OP_MEMBER_DECORATE, [id, next, DECO_OFFSET, f.offset])
+                    if f.name is .Some(name) { name_member(mut w, id, next, name) }
+                    ids.push(other)
+                } else {
+                    decorate_member(mut w, m, id, next, f, true)
+                    ids.push(stored_type(w, f.ty))
+                }
+            }
+            put(mut w.declarations, OP_TYPE_STRUCT, ids)
+            add_std140(mut w, m, ty, Std140 { ty: id, members: begins })
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------- constants
+
+/// A number by its type and bits.
+@derive(Copy, Eq, Hash)
+priv struct ScalarKey { scalar: bnaga.Scalar, bits: u64 }
+
+@derive(Eq, Hash)
+priv struct CompositeKey { ty: Lookup, parts: Vec<u32> }
+
+priv fn index_constant(mut w: Writer, n: u32) -> u32 { scalar_constant(mut w, .U32(n)) }
+
+priv fn scalar_constant(mut w: Writer, l: bnaga.Literal) -> u32 {
+    let bits: u64 = match l {
+        .F64(v) => v.to_bits()
+        .F32(v) => v.to_bits().to_u64()
+        .F16(v) => v.to_u64()
+        .U16(v) => v.to_u64()
+        .I16(v) => v.to_i32().to_i64().to_u64() & 0xFFFF_FFFF
+        .U32(v) => v.to_u64()
+        .I32(v) => v.to_i64().to_u64() & 0xFFFF_FFFF
+        .U64(v) => v
+        .I64(v) => v.to_u64()
+        .Bool(v) => if v { 1 } else { 0 }
+        .AbstractInt(v) => v.to_u64()
+        .AbstractFloat(v) => v.to_bits()
+    }
+    let key = ScalarKey { scalar: l.scalar(), bits }
+    if w.scalars.lookup(key) is .Some(id) { return id }
+    let id = new_id(mut w)
+    let ty = scalar_type(mut w, key.scalar)
+    if key.scalar.kind is .Bool { put(mut w.declarations, if bits == 1 { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, [ty, id]) } else {
+        let length: u64 = if key.scalar.width == 8 { 4 } else { 3 }
+        let words: [u32; 4] = [ty, id, bits.to_u32(), (bits >> 32).to_u32()]
+        put(mut w.declarations, OP_CONSTANT, words[0..length])
+    }
+    let _ = w.scalars.insert(key, id)
+    id
+}
+
+/// `n` in the type `s`.
+priv fn small_constant(mut w: Writer, n: u8, s: bnaga.Scalar) -> u32 {
+    scalar_constant(mut w, bnaga.Literal.small(n, s) ?? bnaga.Literal.U32(0))
+}
+
+priv fn composite_constant(mut w: Writer, ty: Lookup, parts: [u32]) -> u32 {
+    let key = CompositeKey { ty, parts: parts.to_vec() }
+    if w.composites.lookup(key) is .Some(id) { return id }
+    let id = new_id(mut w)
+    let t = lookup_type(mut w, ty)
+    put2(mut w.declarations, OP_CONSTANT_COMPOSITE, [t, id], parts)
+    let _ = w.composites.insert(key, id)
+    id
+}
+
+/// `id` in every component of a value of type `n`.
+priv fn splat_constant(mut w: Writer, n: Numeric, id: u32) -> u32 {
+    let .Vector { size, .. } = n else { return id }
+    let parts: [u32; 4] = [id, id, id, id]
+    composite_constant(mut w, .Local(.Numeric(n)), parts[0..size.count().to_u64()])
+}
+
+priv fn null_constant(mut w: Writer, ty: u32) -> u32 {
+    if w.nulls.lookup(ty) is .Some(id) { return id }
+    let id = fresh_null(mut w, ty)
+    let _ = w.nulls.insert(ty, id)
+    id
+}
+
+priv fn fresh_null(mut w: Writer, ty: u32) -> u32 {
+    let id = new_id(mut w)
+    put(mut w.declarations, OP_CONSTANT_NULL, [ty, id])
+    id
+}

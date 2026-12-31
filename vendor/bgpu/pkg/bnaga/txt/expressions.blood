@@ -1,0 +1,317 @@
+/// A function's expressions.
+namespace bnaga.txt
+
+fn Printer.expr_tuple(mut p: Printer, name: str, ix: u32) {
+    p.tuple(name)
+    p.item()
+    p.handle(ix)
+    p.end()
+}
+
+fn Printer.literal(mut p: Printer, l: bnaga.Literal) {
+    p.tuple("Literal")
+    p.item()
+    match l {
+        .F64(v) => p.value("F64", bnaga.back.f64_debug(v))
+        .F32(v) => p.value("F32", bnaga.back.f32_debug(v))
+        // Rust writes a half as the `f32` it equals.
+        .F16(bits) => p.value("F16", bnaga.back.f32_debug(std.f16.from_bits(bits).to_f64().to_f32()))
+        .U16(v) => p.value("U16", "$v")
+        .I16(v) => p.value("I16", "$v")
+        .U32(v) => p.value("U32", "$v")
+        .I32(v) => p.value("I32", "$v")
+        .U64(v) => p.value("U64", "$v")
+        .I64(v) => p.value("I64", "$v")
+        .Bool(v) => p.value("Bool", "$v")
+        .AbstractInt(v) => p.value("AbstractInt", "$v")
+        .AbstractFloat(v) => p.value("AbstractFloat", bnaga.back.f64_debug(v))
+    }
+    p.end()
+}
+
+/// `name( text )`.
+fn Printer.value(mut p: Printer, name: str, text: str) {
+    p.tuple(name)
+    p.item()
+    p.atom(text)
+    p.end()
+}
+
+fn Printer.sample_level(mut p: Printer, l: bnaga.SampleLevel) {
+    match l {
+        .Auto => p.atom("Auto")
+        .Zero => p.atom("Zero")
+        .Exact(x) => p.expr_tuple("Exact", x.ix)
+        .Bias(x) => p.expr_tuple("Bias", x.ix)
+        .Gradient { x, y } => {
+            p.record("Gradient")
+            p.expr_field("x", x)
+            p.expr_field("y", y)
+            p.end()
+        }
+    }
+}
+
+fn Printer.cooperative_data(mut p: Printer, d: bnaga.CooperativeData) {
+    p.record("CooperativeData")
+    p.expr_field("pointer", d.pointer)
+    p.expr_field("stride", d.stride)
+    p.field("row_major")
+    p.boolean(d.row_major)
+    p.end()
+}
+
+fn Printer.expr_list(mut p: Printer, e: bnaga.Exprs, run: bnaga.Run) {
+    p.list()
+    for k in 0..run.len {
+        p.item()
+        p.handle(e.item(run, k).ix)
+    }
+    p.end()
+}
+
+fn Printer.expr(mut p: Printer, all: bnaga.Exprs, x: bnaga.Expr) {
+    match x {
+        .Literal(l) => p.literal(l)
+        .Constant(c) => p.expr_tuple("Constant", c.ix)
+        .Override(o) => p.expr_tuple("Override", o.ix)
+        .ZeroValue(t) => p.expr_tuple("ZeroValue", t.ix)
+        .Compose { ty, components } => {
+            p.record("Compose")
+            p.type_field("ty", ty)
+            p.field("components")
+            p.expr_list(all, components)
+            p.end()
+        }
+        .Access { base, index } => {
+            p.record("Access")
+            p.expr_field("base", base)
+            p.expr_field("index", index)
+            p.end()
+        }
+        .AccessIndex { base, index } => {
+            p.record("AccessIndex")
+            p.expr_field("base", base)
+            p.field("index")
+            p.number(index.to_u64())
+            p.end()
+        }
+        .Splat { size, value } => {
+            p.record("Splat")
+            p.field("size")
+            p.variant("$size")
+            p.expr_field("value", value)
+            p.end()
+        }
+        .Swizzle { size, vector, pattern } => {
+            p.record("Swizzle")
+            p.field("size")
+            p.variant("$size")
+            p.expr_field("vector", vector)
+            p.field("pattern")
+            p.list()
+            for c in [pattern.x, pattern.y, pattern.z, pattern.w] {
+                p.item()
+                p.variant("$c")
+            }
+            p.end()
+            p.end()
+        }
+        .FunctionArgument(i) => p.value("FunctionArgument", "$i")
+        .GlobalVariable(g) => p.expr_tuple("GlobalVariable", g.ix)
+        .LocalVariable(l) => p.expr_tuple("LocalVariable", l.ix)
+        .Load { pointer } => {
+            p.record("Load")
+            p.expr_field("pointer", pointer)
+            p.end()
+        }
+        .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            p.record("ImageSample")
+            p.expr_field("image", image)
+            p.expr_field("sampler", sampler)
+            p.field("gather")
+            if gather is .Some(c) {
+                p.some()
+                p.variant("$c")
+                p.end()
+            } else {
+                p.atom("None")
+            }
+            p.expr_field("coordinate", coordinate)
+            p.field("array_index")
+            p.optional_expr(array_index)
+            p.field("offset")
+            p.optional_expr(offset)
+            p.field("level")
+            p.sample_level(level)
+            p.field("depth_ref")
+            p.optional_expr(depth_ref)
+            p.field("clamp_to_edge")
+            p.boolean(clamp_to_edge)
+            p.end()
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            p.record("ImageLoad")
+            p.expr_field("image", image)
+            p.expr_field("coordinate", coordinate)
+            p.field("array_index")
+            p.optional_expr(array_index)
+            p.field("sample")
+            p.optional_expr(sample)
+            p.field("level")
+            p.optional_expr(level)
+            p.end()
+        }
+        .ImageQuery { image, query } => {
+            p.record("ImageQuery")
+            p.expr_field("image", image)
+            p.field("query")
+            if query is .Size { level } {
+                p.record("Size")
+                p.field("level")
+                p.optional_expr(level)
+                p.end()
+            } else {
+                p.variant("$query")
+            }
+            p.end()
+        }
+        .Unary { op, expr } => {
+            p.record("Unary")
+            p.field("op")
+            p.variant("$op")
+            p.expr_field("expr", expr)
+            p.end()
+        }
+        .Binary { op, left, right } => {
+            p.record("Binary")
+            p.field("op")
+            p.variant("$op")
+            p.expr_field("left", left)
+            p.expr_field("right", right)
+            p.end()
+        }
+        .Select { condition, accept, reject } => {
+            p.record("Select")
+            p.expr_field("condition", condition)
+            p.expr_field("accept", accept)
+            p.expr_field("reject", reject)
+            p.end()
+        }
+        .Derivative { axis, ctrl, expr } => {
+            p.record("Derivative")
+            p.field("axis")
+            p.variant("$axis")
+            p.field("ctrl")
+            p.variant("$ctrl")
+            p.expr_field("expr", expr)
+            p.end()
+        }
+        .Relational { fun, argument } => {
+            p.record("Relational")
+            p.field("fun")
+            p.variant("$fun")
+            p.expr_field("argument", argument)
+            p.end()
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            p.record("Math")
+            p.field("fun")
+            p.variant("$fun")
+            p.expr_field("arg", arg)
+            p.field("arg1")
+            p.optional_expr(arg1)
+            p.field("arg2")
+            p.optional_expr(arg2)
+            p.field("arg3")
+            p.optional_expr(arg3)
+            p.end()
+        }
+        .As { expr, target } => {
+            p.record("As")
+            p.expr_field("expr", expr)
+            p.field("target")
+            p.scalar(target)
+            p.end()
+        }
+        .Bitcast { expr, ty } => {
+            p.record("Bitcast")
+            p.expr_field("expr", expr)
+            p.type_field("ty", ty)
+            p.end()
+        }
+        .CallResult(f) => p.expr_tuple("CallResult", f.ix)
+        .AtomicResult { ty, comparison } => {
+            p.record("AtomicResult")
+            p.type_field("ty", ty)
+            p.field("comparison")
+            p.boolean(comparison)
+            p.end()
+        }
+        .WorkGroupUniformLoadResult { ty } => {
+            p.record("WorkGroupUniformLoadResult")
+            p.type_field("ty", ty)
+            p.end()
+        }
+        .ArrayLength(a) => p.expr_tuple("ArrayLength", a.ix)
+        .RayQueryVertexPositions { query, committed } => p.ray_query_read("RayQueryVertexPositions", query, committed)
+        .RayQueryProceedResult => p.atom("RayQueryProceedResult")
+        .RayQueryGetIntersection { query, committed } => p.ray_query_read("RayQueryGetIntersection", query, committed)
+        .RayQueryGetCurrentTMax { query } => {
+            p.record("RayQueryGetCurrentTMax")
+            p.expr_field("query", query)
+            p.end()
+        }
+        .HitObjectQuery { hit_object, query } => {
+            p.record("HitObjectQuery")
+            p.expr_field("hit_object", hit_object)
+            p.field("query")
+            p.variant("$query")
+            p.end()
+        }
+        .SubgroupBallotResult => p.atom("SubgroupBallotResult")
+        .SubgroupOperationResult { ty } => {
+            p.record("SubgroupOperationResult")
+            p.type_field("ty", ty)
+            p.end()
+        }
+        .CooperativeLoad { columns, rows, role, data } => {
+            p.record("CooperativeLoad")
+            p.field("columns")
+            p.variant("$columns")
+            p.field("rows")
+            p.variant("$rows")
+            p.field("role")
+            p.variant("$role")
+            p.field("data")
+            p.cooperative_data(data)
+            p.end()
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            p.record("CooperativeMultiplyAdd")
+            p.expr_field("a", a)
+            p.expr_field("b", b)
+            p.expr_field("c", c)
+            p.end()
+        }
+    }
+}
+
+fn Printer.ray_query_read(mut p: Printer, name: str, query: bnaga.ExprId, committed: bool) {
+    p.record(name)
+    p.expr_field("query", query)
+    p.field("committed")
+    p.boolean(committed)
+    p.end()
+}
+
+fn Printer.expressions(mut p: Printer, e: bnaga.Exprs) {
+    p.map()
+    for i in 0..e.items.len() {
+        p.item()
+        p.handle(i.to_u32())
+        p.to()
+        p.expr(e, e.items[i])
+    }
+    p.end()
+}

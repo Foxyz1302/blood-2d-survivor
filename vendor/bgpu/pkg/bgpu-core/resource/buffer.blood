@@ -1,0 +1,263 @@
+/// Buffers.
+namespace bgpu_core
+
+struct Buffer {
+    raw: bgpu_hal.Buffer = bgpu_hal.Buffer {}
+    /// `BufferUsages` bits.
+    usage: u64 = 0
+    size: u64 = 0
+    label: str = ""
+    init: BufferInitTracker = BufferInitTracker.initialized()
+    map: MapState = .Idle
+    /// What the last mapping that was asked for came to, if it failed.
+    map_error: Option<BufferAccessError> = .None
+    /// The bind groups that were made with it, some of which may be gone.
+    groups: Vec<WeakRef> = []
+    /// To turn timestamps in it into nanoseconds.
+    normalization: Option<bgpu_hal.BindGroup> = .None
+    /// To check indirect calls with arguments in it.
+    validation: Option<ValidationGroups> = .None
+    /// A write that waits for the next submission is to it.
+    is_pending: bool = false
+}
+
+/// For dispatches and for draws.
+@derive(Copy) struct ValidationGroups { dispatch: bgpu_hal.BindGroup, draw: bgpu_hal.BindGroup }
+
+/// A resource of a known kind that need not be there any more.
+@derive(Copy, Eq) struct WeakRef { index: u32, epoch: u32 }
+
+fn State.buffer_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .Buffer, label: s.buffers.items[i.to_u64()].label.clone() } }
+
+fn State.check_buffer_usage(s: State, i: u32, expected: u64) fails { MissingBufferUsage } {
+    let actual = s.buffers.items[i.to_u64()].usage
+    if actual & expected != expected { fail MissingBufferUsage { res: s.buffer_ident(i), actual, expected } }
+}
+
+pub fn Device.create_buffer(d: Device, desc: bgpu_types.BufferDescriptor) -> BufferId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BufferId {
+        let i = add_buffer(mut l.state[0], mut l.gear[0], desc)
+        if l.state[0].trace.is_on { l.state[0].trace_buffer(i, desc) }
+        BufferId { at: l.state[0].buffers.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+fn add_buffer(mut s: State, mut g: Gear, desc: bgpu_types.BufferDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    try { build_buffer(mut s, mut g, desc)? } catch { e => {
+        s.handle_error(ErrorSource.CreateBuffer(move e), desc.label, "Device::create_buffer")
+        s.buffers.insert(Buffer { usage: desc.usage, size: desc.size, label: desc.label.clone() }, false)
+    } }
+}
+
+fn build_buffer(mut s: State, mut g: Gear, desc: bgpu_types.BufferDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreateBufferError } {
+    let (uses, padded) = check_buffer(s, desc)?
+    let (raw, real_size) = try { g.hal.create_buffer(bgpu_hal.BufferDescriptor { label: s.label(desc.label), size: padded, usage: uses })? } catch { e => {
+        fail CreateBufferError.Device(s.hal_error_unless_oom(e))
+    } }
+    let normalization = try { normalization_group(mut s, g, raw, desc.label, padded, desc.usage)? } catch { e => {
+        g.hal.destroy_buffer(raw)
+        fail CreateBufferError.Device(move e)
+    } }
+    let validation = try { validation_groups(s, g, raw, desc.size, desc.usage)? } catch { e => {
+        if normalization is .Some(b) { g.hal.destroy_bind_group(b) }
+        g.hal.destroy_buffer(raw)
+        fail CreateBufferError.IndirectValidationBindGroup(move e)
+    } }
+    // The last word, if the size is not a multiple of four, and what comes after are nobody's to see.
+    let tail = desc.size & ~(bgpu_types.COPY_BUFFER_ALIGNMENT - 1)
+    let i = s.buffers.insert(Buffer {
+        raw, usage: desc.usage, size: desc.size, label: desc.label.clone(), init: BufferInitTracker.new(tail), normalization, validation,
+    }, true)
+    try { start_buffer(mut s, mut g, i, desc.mapped_at_creation, tail, real_size)? } catch { e => {
+        free_buffer(mut s, mut g, i)
+        fail e
+    } }
+    i
+}
+
+/// Makes a buffer of one of the hal. All of it is written.
+fn adopt_buffer(mut s: State, g: Gear, raw: bgpu_hal.Buffer, desc: bgpu_types.BufferDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    let made = move try {
+        let normalization = try { normalization_group(mut s, g, raw, desc.label, desc.size, desc.usage)? } catch { e => fail CreateBufferError.Device(move e) }
+        let validation = try { validation_groups(s, g, raw, desc.size, desc.usage)? } catch { e => {
+            if normalization is .Some(b) { g.hal.destroy_bind_group(b) }
+            fail CreateBufferError.IndirectValidationBindGroup(move e)
+        } }
+        Buffer { raw, usage: desc.usage, size: desc.size, label: desc.label.clone(), normalization, validation }
+    }
+    match move made {
+        .Ok(b) => {
+            g.hal.add_raw_buffer(raw)
+            let i = s.buffers.insert(move b, true)
+            s.buffer_uses.insert(i, 0)
+            i
+        }
+        .Err(e) => {
+            g.hal.destroy_buffer(raw)
+            s.handle_error(ErrorSource.CreateBuffer(move e), desc.label, "Device::create_buffer_from_hal")
+            s.buffers.insert(Buffer { usage: desc.usage, size: desc.size, label: desc.label.clone() }, false)
+        }
+    }
+}
+
+/// The hal's `BufferUses` and the size with padding.
+priv fn check_buffer(s: State, desc: bgpu_types.BufferDescriptor) -> (u16, u64) fails { CreateBufferError } {
+    if !s.valid { fail CreateBufferError.Device(.Lost) }
+    let usage = desc.usage
+    let most = s.facts.limits.max_buffer_size
+    if desc.size > most { fail CreateBufferError.MaxBufferSize { requested: desc.size, maximum: most } }
+    if usage & (bgpu_types.BufferUsages.BLAS_INPUT | bgpu_types.BufferUsages.TLAS_INPUT) != 0 {
+        if s.lacks_acceleration_structures() is .Some(m) { fail CreateBufferError.MissingFeatures(m) }
+    }
+    let beside_index = bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.INDIRECT | bgpu_types.BufferUsages.STORAGE
+    if usage & bgpu_types.BufferUsages.INDEX != 0 && usage & beside_index != 0 {
+        if s.lacks_downlevel(bgpu_types.DownlevelFlags.UNRESTRICTED_INDEX_BUFFER) is .Some(m) { fail CreateBufferError.MissingDownlevelFlags(m) }
+    }
+    if usage == 0 || usage & ~bgpu_types.BufferUsages.ALL_BITS != 0 { fail CreateBufferError.InvalidUsage(usage) }
+    if !s.facts.features.contains(bgpu_types.Features.MAPPABLE_PRIMARY_BUFFERS) {
+        let write_mismatch = usage & bgpu_types.BufferUsages.MAP_WRITE != 0 && usage & ~(bgpu_types.BufferUsages.MAP_WRITE | bgpu_types.BufferUsages.COPY_SRC) != 0
+        let read_mismatch = usage & bgpu_types.BufferUsages.MAP_READ != 0 && usage & ~(bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST) != 0
+        if write_mismatch || read_mismatch { fail CreateBufferError.UsageMismatch(usage) }
+    }
+    let uses = map_buffer_usage(usage)
+    if usage & bgpu_types.BufferUsages.INDIRECT != 0 {
+        if s.lacks_downlevel(bgpu_types.DownlevelFlags.INDIRECT_EXECUTION) is .Some(m) { fail CreateBufferError.MissingDownlevelFlags(m) }
+        // The shader that checks indirect calls reads it.
+        uses = uses | bgpu_types.BufferUses.STORAGE_READ_ONLY | bgpu_types.BufferUses.STORAGE_READ_WRITE
+    }
+    // The shader that normalizes timestamps writes to it.
+    if usage & bgpu_types.BufferUsages.QUERY_RESOLVE != 0 { uses = uses | bgpu_types.BufferUses.STORAGE_READ_WRITE }
+    if desc.mapped_at_creation {
+        if desc.size % bgpu_types.COPY_BUFFER_ALIGNMENT != 0 { fail CreateBufferError.UnalignedSize }
+        // What is written to it now goes through a staging buffer.
+        if usage & bgpu_types.BufferUsages.MAP_WRITE == 0 { uses = uses | bgpu_types.BufferUses.COPY_DST }
+    } else {
+        // It may have to be cleared.
+        uses = uses | bgpu_types.BufferUses.COPY_DST
+    }
+    let aligned = bgpu_types.align_to(desc.size, bgpu_types.COPY_BUFFER_ALIGNMENT)
+    let padded = if desc.size == 0 {
+        bgpu_types.COPY_BUFFER_ALIGNMENT
+    } else if usage & (bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.INDEX) != 0 {
+        // Room for an empty binding at the end, which some drivers read past.
+        aligned + bgpu_types.COPY_BUFFER_ALIGNMENT
+    } else {
+        aligned
+    }
+    (uses, padded)
+}
+
+/// Clears the padding, maps the buffer if it must be, and starts to track it.
+priv fn start_buffer(mut s: State, mut g: Gear, i: u32, mapped: bool, tail: u64, real_size: u64) needs { bgpu_hal.Gpu, std.Log } fails { CreateBufferError } {
+    let raw = s.buffers.items[i.to_u64()].raw
+    let size = s.buffers.items[i.to_u64()].size
+    let can_map = s.buffers.items[i.to_u64()].usage & bgpu_types.BufferUsages.MAP_WRITE != 0
+    if can_map {
+        if tail != real_size { clear_tail(mut s, g, i, raw, tail, real_size)? }
+        if !mapped {
+            s.buffer_uses.insert(i, 0)
+            return
+        }
+        // An empty buffer has nothing to map.
+        let mapping = bgpu_hal.BufferMapping.empty()
+        let range = bgpu_hal.MemoryRange { start: 0, end: size }
+        if size > 0 { mapping = try { map_range(mut s, g, i, range, .Write)? } catch { e => fail CreateBufferError.AccessError(move e) } }
+        s.buffers.items[i.to_u64()].map = MapState.Active { mapping, range, mode: .Write }
+        s.buffers.slots[i.to_u64()].is_busy = true
+        s.buffer_uses.insert(i, bgpu_types.BufferUses.MAP_WRITE)
+        return
+    }
+    if !mapped {
+        if tail == real_size {
+            s.buffer_uses.insert(i, 0)
+            return
+        }
+        s.buffer_uses.insert(i, bgpu_types.BufferUses.COPY_DST)
+        try { clear_pending_buffer(mut s, mut g, i, bgpu_hal.MemoryRange { start: tail, end: real_size })? } catch { e => fail CreateBufferError.QueueWrite(QueueWriteError.Queue(move e)) }
+        return
+    }
+    let staging = try { new_staging(mut s, g, real_size)? } catch { e => fail CreateBufferError.Device(move e) }
+    staging.mapping.clear(0, real_size)
+    let written: Vec<bgpu_hal.MemoryRange> = []
+    s.buffers.items[i.to_u64()].init.drain(mut written, bgpu_hal.MemoryRange { start: 0, end: real_size })
+    s.buffers.items[i.to_u64()].map = .Init(staging)
+    s.buffers.slots[i.to_u64()].is_busy = true
+    s.buffer_uses.insert(i, bgpu_types.BufferUses.COPY_DST)
+}
+
+/// Through a mapping of its own.
+priv fn clear_tail(mut s: State, g: Gear, i: u32, raw: bgpu_hal.Buffer, tail: u64, end: u64) needs { bgpu_hal.Gpu, std.Log } fails { CreateBufferError } {
+    let range = bgpu_hal.MemoryRange { start: tail, end }
+    let m = try { map_range(mut s, g, i, range, .Write)? } catch { e => fail CreateBufferError.AccessError(move e) }
+    m.clear(0, end - tail)
+    if !m.is_coherent { g.hal.flush_mapped_ranges(raw, [range]) }
+    g.hal.unmap_buffer(raw)
+}
+
+pub fn Device.buffer_size(d: Device, id: BufferId) -> u64 {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u64 {
+        let .Some(i) = l.state[0].buffer_at(id) else { return 0 }
+        l.state[0].buffers.items[i.to_u64()].size
+    })
+}
+/// `BufferUsages` bits.
+pub fn Device.buffer_usage(d: Device, id: BufferId) -> u64 {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> u64 {
+        let .Some(i) = l.state[0].buffer_at(id) else { return 0 }
+        l.state[0].buffers.items[i.to_u64()].usage
+    })
+}
+
+fn State.buffer_at(s: State, id: BufferId) -> Option<u32> { s.buffers.find(id.at, s.facts.tag, s.clock.now) }
+
+/// Gives up the caller's hold on a buffer. It stays while anything else needs it.
+pub fn Device.drop_buffer(d: Device, id: BufferId) needs { bgpu_hal.Gpu } { d.drop_resource(.Buffer, id.at) }
+
+/// Takes a buffer away at once, whoever needs it: its memory is given back as soon as the GPU has finished with it.
+pub fn Device.destroy_buffer(d: Device, id: BufferId) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].buffer_at(id) else {
+            l.state[0].report_bad_id(l.gear[0], .Buffer, id.at, "Buffer::destroy")
+            return
+        }
+        discard_buffer(mut l.state[0], mut l.gear[0], i)
+        // If it was mapped, what was written to it comes first.
+        if l.state[0].trace.is_on { l.state[0].trace_one("DestroyBuffer", id.at) }
+    })
+}
+
+fn discard_buffer(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu, std.Log } {
+    if !s.buffers.is_usable(i) { return }
+    end_mapping(mut s, mut g, i)
+    s.buffers.slots[i.to_u64()].destroyed = true
+    s.destroys += 1
+    let temp = take_buffer(mut s, i)
+    if s.buffers.items[i.to_u64()].is_pending { s.pending.temps.push(move temp) } else { s.destroy_after(mut g, s.buffers.slots[i.to_u64()].last_use, move temp) }
+}
+
+/// The hal's part of a buffer, which has none after this.
+priv fn take_buffer(mut s: State, i: u32) -> Temp {
+    let none: Option<bgpu_hal.BindGroup> = .None
+    let no_groups: Option<ValidationGroups> = .None
+    let raw = s.buffers.items[i.to_u64()].raw
+    let normalization = s.buffers.items[i.to_u64()].normalization
+    let validation = s.buffers.items[i.to_u64()].validation
+    s.buffers.items[i.to_u64()].normalization = none
+    s.buffers.items[i.to_u64()].validation = no_groups
+    Temp.Buffer { raw, normalization, validation, groups: std.mem.take(mut s.buffers.items[i.to_u64()].groups) }
+}
+
+/// Takes a buffer that nothing needs out of its table.
+fn free_buffer(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if s.buffers.is_valid(i) { s.buffer_uses.remove(i) }
+    if s.buffers.is_usable(i) {
+        match s.buffers.items[i.to_u64()].map {
+            .Active { range, .. } => if range.end > range.start { g.hal.unmap_buffer(s.buffers.items[i.to_u64()].raw) },
+            .Init(staging) => staging.dispose(g),
+            .Waiting { .. } | .Idle => (),
+        }
+        let temp = take_buffer(mut s, i)
+        temp.destroy(mut s, mut g)
+    }
+    let _ = s.buffers.remove(i, Buffer {})
+}

@@ -1,0 +1,88 @@
+/// Who has the context. OpenGL works for the thread the context is current on, so everything that calls it takes the lock, makes
+/// the context current, and undoes both.
+namespace bgpu_hal.gles
+
+@derive(Copy, Eq) enum ContextKind {
+    Wgl
+    Egl
+    /// The caller's, who keeps it current: see `new_external`.
+    External
+}
+
+/// A context, its lock and what makes it current. It copies: the instance owns what it names, and everything made from the
+/// instance is gone when that closes.
+@derive(Copy) struct AdapterContext {
+    kind: ContextKind = .External
+    /// The system's kind of lock, in C's heap.
+    mutex: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+    windows: bgpu_gl.Windows = bgpu_gl.Windows {}
+    wgl: WglContext = WglContext {}
+    egl: EglContext = EglContext {}
+}
+
+/// Room for a `SRWLOCK` or a `pthread_mutex_t` of any system.
+priv const MUTEX_BYTES: u64 = 128
+
+/// Makes the lock.
+fn AdapterContext.init_lock(mut c: AdapterContext) needs { bgpu_hal.Gpu } {
+    c.mutex = bgpu_vk.Ptr.alloc_zeroed(MUTEX_BYTES)
+    assert !c.mutex.is_null()
+    if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs { let _ = System.mutex_init(c.mutex, bgpu_vk.Ptr {}) }
+}
+
+fn AdapterContext.free_lock(c: AdapterContext) needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs { let _ = System.mutex_destroy(c.mutex) }
+    c.mutex.free_heap()
+}
+
+/// Waits for the lock, and leaves the context as it is.
+fn AdapterContext.lock_only(c: AdapterContext) needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Windows {
+        c.windows.acquire_srw_lock_exclusive(gl_ptr(c.mutex))
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        let _ = System.mutex_lock(c.mutex)
+    }
+}
+
+fn AdapterContext.unlock_only(c: AdapterContext) needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Windows {
+        c.windows.release_srw_lock_exclusive(gl_ptr(c.mutex))
+    } else if std.os.target() is std.os.Os.Linux | std.os.Os.MacOs {
+        let _ = System.mutex_unlock(c.mutex)
+    }
+}
+
+/// Waits for the context and makes it this thread's. `unlock` it. A thread must not lock it twice.
+fn AdapterContext.lock(c: AdapterContext) needs { bgpu_hal.Gpu } {
+    c.lock_only()
+    let is_current = match c.kind {
+        .Wgl => c.wgl.set_current(c.wgl.dc),
+        .Egl => c.egl.set_current(c.egl.pbuffer),
+        .External => true,
+    }
+    if !is_current { bgpu_vk.print_error("ERROR The OpenGL context could not be made current\n") }
+    // Nothing that follows would do anything.
+    assert is_current
+}
+
+fn AdapterContext.unlock(c: AdapterContext) needs { bgpu_hal.Gpu } {
+    let is_undone = match c.kind {
+        .Wgl => c.wgl.unset_current(),
+        .Egl => c.egl.unset_current(),
+        .External => true,
+    }
+    if !is_undone { bgpu_vk.print_error("ERROR The OpenGL context could not be given up\n") }
+    c.unlock_only()
+}
+
+/// Whether the back end made it.
+fn AdapterContext.is_owned(c: AdapterContext) -> bool { c.kind != ContextKind.External }
+
+/// `HGLRC` or `EGLContext`, or null if it is the caller's.
+fn AdapterContext.raw_context(c: AdapterContext) -> u64 {
+    match c.kind {
+        .Wgl => c.wgl.context.raw,
+        .Egl => c.egl.raw.raw,
+        .External => 0,
+    }
+}

@@ -1,0 +1,793 @@
+namespace game
+
+pub const GPU_FMT_RGBA8_UNORM: u32 = 0u32
+pub const GPU_FMT_RGBA16_FLOAT: u32 = 1u32
+pub const GPU_USAGE_SAMPLED: u32 = 1u32
+pub const GPU_USAGE_STORAGE: u32 = 2u32
+pub const GPU_USAGE_RENDER: u32 = 4u32
+pub const GPU_USAGE_COPY_SRC: u32 = 8u32
+pub const GPU_USAGE_COPY_DST: u32 = 16u32
+pub const GPU_UNIFORM_SIZE: u32 = 256u32
+pub const GPU_UNIFORM_SLOTS: u32 = 4096u32
+pub const GPU_MAX_TEXTURES: u32 = 64u32
+pub const GPU_MAX_PIPES: u32 = 32u32
+pub const GPU_MAX_SHADERS: u32 = 32u32
+pub const GPU_MAX_BINDS: u32 = 64u32
+pub const GPU_NO_UNIFORM: u32 = 0xFFFFFFFFu32
+
+pub bundle GpuApi = { bgpu.Gpu, std.Log }
+pub bundle WindowApi = { bgpu.Gpu, std.Log, bgpu_window.System }
+
+@derive(Copy)
+struct TexEntry {
+    pub tex: Option<bgpu.Texture> = .None
+    pub view: Option<bgpu.TextureView> = .None
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub fmt: u32 = 0u32
+    pub usage: u32 = 0u32
+    pub gen: u64 = 0u64
+    pub valid: bool = false
+}
+
+@derive(Copy)
+struct BindEntry {
+    pub group: Option<bgpu.BindGroup> = .None
+    pub uniform_slot: u32 = GPU_NO_UNIFORM
+    pub valid: bool = false
+}
+
+@derive(Copy)
+struct PipeEntry {
+    pub compute: Option<bgpu.ComputePipeline> = .None
+    pub render: Option<bgpu.RenderPipeline> = .None
+    pub target: Option<bgpu_types.TextureFormat> = .None
+    pub is_compute: bool = false
+    pub valid: bool = false
+}
+
+@derive(Copy)
+struct PendingOp {
+    pub pipe: u32
+    pub bind: u32
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    pub dyn_offset: u32
+}
+
+pub linear struct GpuHost {
+    priv instance: bgpu.Instance
+    priv adapter: bgpu.Adapter
+    priv device: bgpu.Device
+    priv surface: Option<bgpu.Surface>
+    priv headless: bool
+    priv surface_format: bgpu_types.TextureFormat
+    priv surface_present: bgpu_types.PresentMode
+    priv surface_usage: u32
+    priv surface_alpha: bgpu_types.CompositeAlphaMode
+    priv surface_color_space: bgpu_types.SurfaceColorSpace
+    priv surface_latency: u32
+    priv surf_w: u32
+    priv surf_h: u32
+    priv bgl: bgpu.BindGroupLayout
+    priv pl: bgpu.PipelineLayout
+    priv arena: bgpu.Buffer
+    priv uniform_cpu: Vec<u8>
+    priv uniform_count: u32
+    priv uniform_stride: u32
+    priv pending: Vec<PendingOp>
+    priv textures: Vec<TexEntry>
+    priv binds: Vec<BindEntry>
+    priv pipes: Vec<PipeEntry>
+    priv shaders: Vec<Option<bgpu.ShaderModule>>
+    priv default_sample_view: bgpu.TextureView
+    priv default_storage_view: bgpu.TextureView
+    priv default_sample_tex: bgpu.Texture
+    priv default_storage_tex: bgpu.Texture
+    priv off_tex: Option<bgpu.Texture>
+    priv off_view: Option<bgpu.TextureView>
+    priv off_w: u32
+    priv off_h: u32
+    priv last_valid: bool
+    priv last_is_off: bool
+    priv last_slot: u32
+    priv last_gen: u64
+    priv last_w: u32
+    priv last_h: u32
+    priv last_fmt: u32
+    priv ts_query: Option<bgpu.QuerySet>
+    priv ts_resolve: Option<bgpu.Buffer>
+    priv ts_readback: Option<bgpu.Buffer>
+    priv ts_pending: bool
+    priv ts_period: f32
+    priv tex_gen: u64
+}
+
+priv fn align_up(v: u64, a: u64) -> u64 { ((v + a - 1u64) / a) * a }
+
+priv fn fmt_of(fmt: u32) -> bgpu_types.TextureFormat {
+    if fmt == GPU_FMT_RGBA16_FLOAT { .Rgba16Float } else { .Rgba8Unorm }
+}
+
+priv fn host_assemble(
+    move instance: bgpu.Instance,
+    move adapter: bgpu.Adapter,
+    move device: bgpu.Device,
+    move surface: Option<bgpu.Surface>,
+    headless: bool,
+    sfmt: bgpu_types.TextureFormat,
+    spresent: bgpu_types.PresentMode,
+    susage: u32,
+    salpha: bgpu_types.CompositeAlphaMode,
+    scolor: bgpu_types.SurfaceColorSpace,
+    slatency: u32,
+    sw: u32,
+    sh: u32
+) -> GpuHost needs { GpuApi, std.sys.Stdio } {
+    let tex_ty = bgpu_types.BindingType.Texture { sample_type: .Float { filterable: false }, view_dimension: .D2, multisampled: false }
+    let stor_ty = bgpu_types.BindingType.StorageTexture { access: .WriteOnly, format: .Rgba16Float, view_dimension: .D2 }
+    let uni_ty = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: true, min_binding_size: .Some(GPU_UNIFORM_SIZE.to_u64()) }
+    let both = bgpu_types.ShaderStages.COMPUTE | bgpu_types.ShaderStages.FRAGMENT
+    let comp = bgpu_types.ShaderStages.COMPUTE
+    let entries: Vec<bgpu_types.BindGroupLayoutEntry> = []
+    for b in [0u32, 1u32, 2u32] {
+        entries.push(bgpu_types.BindGroupLayoutEntry { binding: b, visibility: both, ty: tex_ty })
+    }
+    entries.push(bgpu_types.BindGroupLayoutEntry { binding: 3u32, visibility: both, ty: uni_ty })
+    entries.push(bgpu_types.BindGroupLayoutEntry { binding: 4u32, visibility: comp, ty: stor_ty })
+    for b in [5u32, 6u32, 7u32] {
+        entries.push(bgpu_types.BindGroupLayoutEntry { binding: b, visibility: both, ty: tex_ty })
+    }
+    entries.push(bgpu_types.BindGroupLayoutEntry { binding: 8u32, visibility: comp, ty: stor_ty })
+    let bgl = device.create_bind_group_layout(label: "gpu host fixed layout", entries: entries.view_of())
+    let pl = device.create_pipeline_layout(label: "gpu host fixed pipeline layout", bind_group_layouts: [.Some(bgl)])
+
+    let align = device.limits().min_uniform_buffer_offset_alignment
+    let mut_align: u32 = align
+    if mut_align == 0u32 || mut_align > 2048u32 { mut_align = 256u32 }
+    let stride = ((GPU_UNIFORM_SIZE + mut_align - 1u32) / mut_align) * mut_align
+    let arena = device.create_buffer(label: "gpu host uniform arena", size: (GPU_UNIFORM_SLOTS * stride).to_u64(), usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let uniform_cpu = Vec.filled((GPU_UNIFORM_SLOTS * stride).to_u64(), 0u8)
+
+    let default_sample_tex = device.create_texture(label: "gpu host default sample", size: .{ width: 1u32, height: 1u32 }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    let default_sample_view = device.create_view(default_sample_tex)
+    let default_storage_tex = device.create_texture(label: "gpu host default storage", size: .{ width: 1u32, height: 1u32 }, format: .Rgba16Float, usage: bgpu_types.TextureUsages.STORAGE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    let default_storage_view = device.create_view(default_storage_tex)
+
+    let textures: Vec<TexEntry> = Vec.with_capacity(GPU_MAX_TEXTURES.to_u64())
+    let binds: Vec<BindEntry> = Vec.with_capacity(GPU_MAX_BINDS.to_u64())
+    let pipes: Vec<PipeEntry> = Vec.with_capacity(GPU_MAX_PIPES.to_u64())
+    let shaders: Vec<Option<bgpu.ShaderModule>> = Vec.with_capacity(GPU_MAX_SHADERS.to_u64())
+    let k: u32 = 0u32
+    while k < GPU_MAX_TEXTURES {
+        textures.push(TexEntry {})
+        k += 1u32
+    }
+    k = 0u32
+    while k < GPU_MAX_BINDS {
+        binds.push(BindEntry {})
+        k += 1u32
+    }
+    k = 0u32
+    while k < GPU_MAX_PIPES {
+        pipes.push(PipeEntry {})
+        k += 1u32
+    }
+    k = 0u32
+    while k < GPU_MAX_SHADERS {
+        shaders.push(.None)
+        k += 1u32
+    }
+
+    let ts_query: Option<bgpu.QuerySet> = .None
+    let ts_resolve: Option<bgpu.Buffer> = .None
+    let wants_ts = device.features().contains(bgpu_types.Features.TIMESTAMP_QUERY)
+    if wants_ts {
+        ts_query = .Some(device.create_query_set(label: "gpu host timestamps", count: 4u32, ty: .Timestamp))
+        ts_resolve = .Some(device.create_buffer(label: "gpu host timestamp resolve", size: 32u64, usage: bgpu_types.BufferUsages.QUERY_RESOLVE | bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.COPY_DST))
+    }
+    let ts_period = device.get_timestamp_period()
+    let info = adapter.get_info()
+    std.sys.Stdio.eprintln("bgpu: adapter=${info.name} backend=${info.backend} surface=${!headless} present=${spresent} uniform_stride=${stride} timestamps=${if ts_query is .Some(_) { "on" } else { "off" }}")
+    GpuHost {
+        instance: move instance,
+        adapter: move adapter,
+        device: move device,
+        surface: move surface,
+        headless: headless,
+        surface_format: sfmt,
+        surface_present: spresent,
+        surface_usage: susage,
+        surface_alpha: salpha,
+        surface_color_space: scolor,
+        surface_latency: slatency,
+        surf_w: sw,
+        surf_h: sh,
+        bgl: bgl,
+        pl: pl,
+        arena: arena,
+        uniform_cpu: uniform_cpu,
+        uniform_count: 0u32,
+        uniform_stride: stride,
+        pending: [],
+        textures: move textures,
+        binds: move binds,
+        pipes: move pipes,
+        shaders: move shaders,
+        default_sample_view: default_sample_view,
+        default_storage_view: default_storage_view,
+        default_sample_tex: default_sample_tex,
+        default_storage_tex: default_storage_tex,
+        off_tex: .None,
+        off_view: .None,
+        off_w: 0u32,
+        off_h: 0u32,
+        last_valid: false,
+        last_is_off: false,
+        last_slot: 0u32,
+        last_gen: 0u64,
+        last_w: 0u32,
+        last_h: 0u32,
+        last_fmt: 0u32,
+        ts_query: move ts_query,
+        ts_resolve: move ts_resolve,
+        ts_readback: .None,
+        ts_pending: false,
+        ts_period: ts_period,
+        tex_gen: 0u64
+    }
+}
+
+pub fn gpu_host_create_window(win: bgpu_window.Window, width: u32, height: u32) -> GpuHost needs { WindowApi, std.sys.Env, std.sys.Stdio } fails { bgpu.Error } {
+    let handle = bgpu_window.Window.handle(win)
+    let instance = bgpu.Instance.from_env(handle.display)
+    let surface = match try { instance.create_surface(handle)? } {
+        .Ok(s) => move s,
+        .Err(e) => {
+            instance.close()
+            fail e
+        },
+    }
+    let adapter = match try { instance.request_adapter_from_env(.Some(surface))? } {
+        .Ok(a) => move a,
+        .Err(e) => {
+            surface.close()
+            instance.close()
+            fail e
+        },
+    }
+    let mut_features = bgpu_types.Features {}
+    if adapter.features().contains(bgpu_types.Features.TIMESTAMP_QUERY) {
+        mut_features = bgpu_types.Features.TIMESTAMP_QUERY
+    }
+    let device = match try { adapter.request_device(required_features: mut_features, required_limits: bgpu_types.Limits.defaults())? } {
+        .Ok(d) => move d,
+        .Err(e) => {
+            adapter.close()
+            surface.close()
+            instance.close()
+            fail e
+        },
+    }
+    let caps = surface.get_capabilities(adapter)
+    if caps.formats.is_empty() {
+        device.close()
+        adapter.close()
+        surface.close()
+        instance.close()
+        fail bgpu.Error { kind: .Unavailable, message: "surface has no formats" }
+    }
+    let sfmt = caps.formats[0]
+    let present: bgpu_types.PresentMode = .Fifo
+    let mut_present = present
+    for pm in caps.present_modes {
+        if pm is .Mailbox { mut_present = .Mailbox }
+    }
+    let sw = std.num.max(width, 1u32)
+    let sh = std.num.max(height, 1u32)
+    let cfg = bgpu_types.SurfaceConfiguration { format: sfmt, color_space: .Auto, width: sw, height: sh, present_mode: mut_present, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT, alpha_mode: .Auto }
+    surface.configure(device, cfg)
+    host_assemble(move instance, move adapter, move device, .Some(surface), false, sfmt, mut_present, bgpu_types.TextureUsages.RENDER_ATTACHMENT, .Auto, .Auto, 2u32, sw, sh)
+}
+
+pub fn gpu_host_create_headless() -> GpuHost needs { GpuApi, std.sys.Env, std.sys.Stdio } fails { bgpu.Error } {
+    let instance = bgpu.Instance.from_env(.None)
+    let adapter = match try { instance.request_adapter_from_env(.None)? } {
+        .Ok(a) => move a,
+        .Err(e) => {
+            instance.close()
+            fail e
+        },
+    }
+    let mut_features = bgpu_types.Features {}
+    if adapter.features().contains(bgpu_types.Features.TIMESTAMP_QUERY) {
+        mut_features = bgpu_types.Features.TIMESTAMP_QUERY
+    }
+    let device = match try { adapter.request_device(required_features: mut_features, required_limits: bgpu_types.Limits.defaults())? } {
+        .Ok(d) => move d,
+        .Err(e) => {
+            adapter.close()
+            instance.close()
+            fail e
+        },
+    }
+    host_assemble(move instance, move adapter, move device, .None, true, .Rgba8Unorm, .Fifo, bgpu_types.TextureUsages.RENDER_ATTACHMENT, .Auto, .Auto, 2u32, 0u32, 0u32)
+}
+
+pub fn gpu_host_close(move h: GpuHost) needs { GpuApi } {
+    let GpuHost { instance, adapter, device, surface, .. } = move h
+    match move surface {
+        .Some(s) => {
+            s.close()
+        },
+        .None => (),
+    }
+    device.close()
+    adapter.close()
+    instance.close()
+}
+
+pub fn gpu_host_resize(mut h: GpuHost, width: u32, height: u32) needs { GpuApi } {
+    let nw = std.num.max(width, 1u32)
+    let nh = std.num.max(height, 1u32)
+    if h.surf_w == nw && h.surf_h == nh { return }
+    let usage = h.surface_usage
+    let sfmt = h.surface_format
+    let present = h.surface_present
+    let alpha = h.surface_alpha
+    let color = h.surface_color_space
+    let latency = h.surface_latency
+    let cfg = bgpu_types.SurfaceConfiguration { usage: usage, format: sfmt, color_space: color, width: nw, height: nh, present_mode: present, desired_maximum_frame_latency: latency, alpha_mode: alpha }
+    if h.surface is .Some(s) {
+        s.configure(h.device, cfg)
+        h.surf_w = nw
+        h.surf_h = nh
+    }
+}
+
+pub fn gpu_shader(mut h: GpuHost, slot: u32, path: str) -> i32 needs { GpuApi, std.sys.Fs, std.sys.Stdio } {
+    if slot >= GPU_MAX_SHADERS { return -1 }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    if bytes.len() == 0u64 { return -1 }
+    let src = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => { return -1 } }
+    let scope = h.device.push_error_scope(.Validation)
+    let module = h.device.create_shader_module(label: path.clone(), source: .Wgsl(src))
+    let err = scope.pop(h.device)
+    if err is .Some(e) {
+        std.sys.Stdio.eprintln("bgpu: shader failed ${path}: ${e.message}")
+        return -1
+    }
+    let old = h.shaders[slot.to_u64()]
+    if old is .Some(m) { h.device.drop(m) }
+    h.shaders[slot.to_u64()] = .Some(module)
+    0
+}
+
+pub fn gpu_pipeline(mut h: GpuHost, slot: u32, compute: bool, entry: str) -> i32 needs { GpuApi, std.sys.Stdio } {
+    if slot >= GPU_MAX_PIPES { return -1 }
+    let sm = h.shaders[slot.to_u64()]
+    let .Some(module) = sm else { return -1 }
+    let scope = h.device.push_error_scope(.Validation)
+    if compute {
+        let p = h.device.create_compute_pipeline(label: "gpu host compute pipeline", layout: .Some(h.pl), module: module, entry_point: entry.clone())
+        let err = scope.pop(h.device)
+        if err is .Some(e) {
+            std.sys.Stdio.eprintln("bgpu: compute pipeline failed: ${e.message}")
+            return -1
+        }
+        let old = h.pipes[slot.to_u64()]
+        if old.valid {
+            if old.compute is .Some(op) { h.device.drop(op) }
+            if old.render is .Some(op) { h.device.drop(op) }
+        }
+        h.pipes[slot.to_u64()] = PipeEntry { compute: .Some(p), render: .None, target: .None, is_compute: true, valid: true }
+        0
+    } else {
+        let tf = if h.headless { bgpu_types.TextureFormat.Rgba8Unorm } else { h.surface_format }
+        let p = h.device.create_render_pipeline(label: "gpu host render pipeline", layout: .Some(h.pl), vertex: .{ module: module, entry_point: "vs" }, fragment: .Some(.{ module: module, entry_point: entry.clone(), targets: [.Some(.{ format: tf })] }))
+        let err = scope.pop(h.device)
+        if err is .Some(e) {
+            std.sys.Stdio.eprintln("bgpu: render pipeline failed: ${e.message}")
+            return -1
+        }
+        let old = h.pipes[slot.to_u64()]
+        if old.valid {
+            if old.compute is .Some(op) { h.device.drop(op) }
+            if old.render is .Some(op) { h.device.drop(op) }
+        }
+        h.pipes[slot.to_u64()] = PipeEntry { compute: .None, render: .Some(p), target: .Some(tf), is_compute: false, valid: true }
+        0
+    }
+}
+
+pub fn gpu_texture(mut h: GpuHost, slot: u32, w: u32, hgt: u32, fmt: u32, usage: u32) -> i32 needs { GpuApi } {
+    if slot >= GPU_MAX_TEXTURES { return -1 }
+    if w == 0u32 || hgt == 0u32 { return -1 }
+    if fmt > GPU_FMT_RGBA16_FLOAT { return -1 }
+    if (usage & ~(GPU_USAGE_SAMPLED | GPU_USAGE_STORAGE | GPU_USAGE_RENDER | GPU_USAGE_COPY_SRC | GPU_USAGE_COPY_DST)) != 0u32 { return -1 }
+    let u: u32 = 0u32
+    if (usage & GPU_USAGE_SAMPLED) != 0u32 { u = u | bgpu_types.TextureUsages.TEXTURE_BINDING }
+    if (usage & GPU_USAGE_STORAGE) != 0u32 { u = u | bgpu_types.TextureUsages.STORAGE_BINDING }
+    if (usage & GPU_USAGE_RENDER) != 0u32 { u = u | bgpu_types.TextureUsages.RENDER_ATTACHMENT }
+    if (usage & GPU_USAGE_COPY_SRC) != 0u32 { u = u | bgpu_types.TextureUsages.COPY_SRC }
+    if (usage & GPU_USAGE_COPY_DST) != 0u32 { u = u | bgpu_types.TextureUsages.COPY_DST }
+    if u == 0u32 { return -1 }
+    let tex = h.device.create_texture(label: "gpu host texture", size: .{ width: w, height: hgt }, format: fmt_of(fmt), usage: u)
+    let view = h.device.create_view(tex)
+    let old = h.textures[slot.to_u64()]
+    if old.valid {
+        if old.view is .Some(v) { h.device.drop(v) }
+        if old.tex is .Some(t) { h.device.drop(t) }
+    }
+    h.tex_gen += 1u64
+    if h.tex_gen == 0u64 { h.tex_gen = 1u64 }
+    h.textures[slot.to_u64()] = TexEntry { tex: .Some(tex), view: .Some(view), w: w, h: hgt, fmt: fmt, usage: usage, gen: h.tex_gen, valid: true }
+    0
+}
+
+pub fn gpu_upload_tex(mut h: GpuHost, slot: u32, data: [u8]) -> i32 needs { GpuApi } {
+    if slot >= GPU_MAX_TEXTURES { return -1 }
+    let e = h.textures[slot.to_u64()]
+    if !e.valid || (e.usage & GPU_USAGE_COPY_DST) == 0u32 { return -1 }
+    let .Some(tex) = e.tex else { return -1 }
+    let bpp: u32 = if e.fmt == GPU_FMT_RGBA16_FLOAT { 8u32 } else { 4u32 }
+    let need = (e.w * e.h * bpp).to_u64()
+    if data.len() != need { return -1 }
+    let layout = bgpu_types.TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(e.w * bpp), rows_per_image: .Some(e.h) }
+    let size = bgpu_types.Extent3d { width: e.w, height: e.h, depth_or_array_layers: 1u32 }
+    h.device.write_texture(tex.as_image_copy(), data, layout, size)
+    0
+}
+
+pub fn gpu_upload_tex_rect(mut h: GpuHost, slot: u32, x: u32, y: u32, w: u32, hgt: u32, data: [u8], row_bytes: u32) -> i32 needs { GpuApi } {
+    if slot >= GPU_MAX_TEXTURES { return -1 }
+    let e = h.textures[slot.to_u64()]
+    if !e.valid { return -1 }
+    if w == 0u32 || hgt == 0u32 { return -1 }
+    if x.to_u64() + w.to_u64() > e.w.to_u64() || y.to_u64() + hgt.to_u64() > e.h.to_u64() { return -1 }
+    if (e.usage & GPU_USAGE_COPY_DST) == 0u32 { return -1 }
+    let bpp: u32 = if e.fmt == GPU_FMT_RGBA16_FLOAT { 8u32 } else { 4u32 }
+    if row_bytes.to_u64() < w.to_u64() * bpp.to_u64() { return -1 }
+    if data.len() < row_bytes.to_u64() * hgt.to_u64() { return -1 }
+    let .Some(tex) = e.tex else { return -1 }
+    let dest = bgpu_types.TexelCopyTextureInfo { texture: tex, mip_level: 0u32, origin: bgpu_types.Origin3d { x: x, y: y, z: 0u32 }, aspect: .All }
+    let layout = bgpu_types.TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(row_bytes), rows_per_image: .Some(hgt) }
+    let size = bgpu_types.Extent3d { width: w, height: hgt, depth_or_array_layers: 1u32 }
+    h.device.write_texture(dest, data, layout, size)
+    0
+}
+
+pub fn gpu_bind(mut h: GpuHost, slot: u32, res: [u32], count: u32) -> i32 needs { GpuApi } {
+    if slot >= GPU_MAX_BINDS { return -1 }
+    if count > 9u32 { return -1 }
+    if count > 0u32 && res.len() < count.to_u64() { return -1 }
+    let uniform_slot = if count > 3u32 { res[3] } else { GPU_NO_UNIFORM }
+    let entries: Vec<bgpu.BindGroupEntry> = Vec.with_capacity(9u64)
+    let i: u32 = 0u32
+    while i < 9u32 {
+        if i == 3u32 {
+            entries.push(bgpu.BindGroupEntry { binding: 3u32, resource: .Buffer(bgpu.BufferBinding { buffer: h.arena, offset: 0u64, size: .Some(GPU_UNIFORM_SIZE.to_u64()) }) })
+        } else if i == 4u32 || i == 8u32 {
+            if i < count {
+                let s = res[i]
+                if s >= GPU_MAX_TEXTURES { return -1 }
+                let e = h.textures[s.to_u64()]
+                if !e.valid || e.fmt != GPU_FMT_RGBA16_FLOAT || (e.usage & GPU_USAGE_STORAGE) == 0u32 { return -1 }
+                let .Some(v) = e.view else { return -1 }
+                entries.push(bgpu.BindGroupEntry { binding: i, resource: .TextureView(v) })
+            } else {
+                entries.push(bgpu.BindGroupEntry { binding: i, resource: .TextureView(h.default_storage_view) })
+            }
+        } else {
+            if i < count {
+                let s = res[i]
+                if s >= GPU_MAX_TEXTURES { return -1 }
+                let e = h.textures[s.to_u64()]
+                if !e.valid || (e.usage & GPU_USAGE_SAMPLED) == 0u32 { return -1 }
+                let .Some(v) = e.view else { return -1 }
+                entries.push(bgpu.BindGroupEntry { binding: i, resource: .TextureView(v) })
+            } else {
+                entries.push(bgpu.BindGroupEntry { binding: i, resource: .TextureView(h.default_sample_view) })
+            }
+        }
+        i += 1u32
+    }
+    let group = h.device.create_bind_group(label: "gpu host bind group", layout: h.bgl, entries: entries.view_of())
+    let old = h.binds[slot.to_u64()]
+    if old.valid {
+        if old.group is .Some(g) { h.device.drop(g) }
+    }
+    h.binds[slot.to_u64()] = BindEntry { group: .Some(group), uniform_slot: uniform_slot, valid: true }
+    0
+}
+
+priv fn snapshot_uniform(mut h: GpuHost, uniform: [u8]) -> u32 {
+    if h.uniform_count >= GPU_UNIFORM_SLOTS { return GPU_NO_UNIFORM }
+    if uniform.len() < GPU_UNIFORM_SIZE.to_u64() { return GPU_NO_UNIFORM }
+    let off = (h.uniform_count * h.uniform_stride).to_u64()
+    let k: u32 = 0u32
+    while k < GPU_UNIFORM_SIZE {
+        h.uniform_cpu[off + k.to_u64()] = uniform[k.to_u64()]
+        k += 1u32
+    }
+    if h.uniform_stride > GPU_UNIFORM_SIZE {
+        let pad = h.uniform_stride - GPU_UNIFORM_SIZE
+        let j: u32 = 0u32
+        while j < pad {
+            h.uniform_cpu[off + (GPU_UNIFORM_SIZE + j).to_u64()] = 0u8
+            j += 1u32
+        }
+    }
+    let dyn = h.uniform_count * h.uniform_stride
+    h.uniform_count += 1u32
+    dyn
+}
+
+pub fn gpu_dispatch(mut h: GpuHost, pipe: u32, bind: u32, x: u32, y: u32, z: u32, uniform: [u8]) -> i32 needs { GpuApi } {
+    if pipe >= GPU_MAX_PIPES || bind >= GPU_MAX_BINDS { return -1 }
+    let pe = h.pipes[pipe.to_u64()]
+    if !pe.valid || !pe.is_compute { return -1 }
+    let be = h.binds[bind.to_u64()]
+    if !be.valid { return -1 }
+    if x == 0u32 || y == 0u32 || z == 0u32 { return 0 }
+    let dyn_offset = snapshot_uniform(mut h, uniform)
+    if dyn_offset == GPU_NO_UNIFORM { return -1 }
+    h.pending.push(PendingOp { pipe: pipe, bind: bind, x: x, y: y, z: z, dyn_offset: dyn_offset })
+    0
+}
+
+priv fn pick_headless_dims(h: GpuHost) -> (u32, u32) {
+    let best: u64 = 0u64
+    let bw: u32 = 0u32
+    let bh: u32 = 0u32
+    let i: u32 = 0u32
+    while i < GPU_MAX_TEXTURES {
+        let e = h.textures[i.to_u64()]
+        if e.valid && e.fmt == GPU_FMT_RGBA8_UNORM {
+            let area = e.w.to_u64() * e.h.to_u64()
+            if area > best {
+                best = area
+                bw = e.w
+                bh = e.h
+            }
+        }
+        i += 1u32
+    }
+    (bw, bh)
+}
+
+priv fn ensure_offscreen(mut h: GpuHost) -> i32 needs { GpuApi } {
+    let (w, hgt) = pick_headless_dims(h)
+    if w == 0u32 || hgt == 0u32 { return -1 }
+    if h.off_w == w && h.off_h == hgt && h.off_tex is .Some(_) && h.off_view is .Some(_) { return 0 }
+    let tex = h.device.create_texture(label: "gpu host headless target", size: .{ width: w, height: hgt }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
+    let view = h.device.create_view(tex)
+    let old_view = h.off_view
+    let old_tex = h.off_tex
+    if old_view is .Some(v) { h.device.drop(v) }
+    if old_tex is .Some(t) { h.device.drop(t) }
+    h.off_tex = .Some(tex)
+    h.off_view = .Some(view)
+    h.off_w = w
+    h.off_h = hgt
+    0
+}
+
+priv fn encode_submit(mut h: GpuHost, target_view: bgpu.TextureView, target_fmt: bgpu_types.TextureFormat, pipe: u32, bind: u32, render_dyn: u32) -> i32 needs { GpuApi } {
+    let pe = h.pipes[pipe.to_u64()]
+    if !pe.valid || pe.is_compute { return -1 }
+    if pe.target is .Some(tf) && tf != target_fmt { return -1 }
+    let be = h.binds[bind.to_u64()]
+    if !be.valid { return -1 }
+    let .Some(render_pipe) = pe.render else { return -1 }
+    let .Some(group) = be.group else { return -1 }
+
+    if h.uniform_count > 0u32 {
+        let len = (h.uniform_count * h.uniform_stride).to_u64()
+        h.device.write_buffer(h.arena, 0u64, h.uniform_cpu[0..len])
+    }
+
+    let has_ts = h.ts_query is .Some(_)
+    let compute_tw: Option<bgpu.PassTimestampWrites> = .None
+    let render_tw: Option<bgpu.PassTimestampWrites> = .None
+    if h.ts_query is .Some(q) {
+        compute_tw = .Some(bgpu.PassTimestampWrites { query_set: q, beginning_of_pass_write_index: .Some(0u32), end_of_pass_write_index: .Some(1u32) })
+        render_tw = .Some(bgpu.PassTimestampWrites { query_set: q, beginning_of_pass_write_index: .Some(2u32), end_of_pass_write_index: .Some(3u32) })
+    }
+
+    let enc = h.device.create_command_encoder()
+    if h.pending.len() > 0u64 {
+        let cp = enc.begin_compute_pass(label: "gpu host compute", timestamp_writes: compute_tw)
+        let last_pipe: u32 = 0xFFFFFFFFu32
+        let i: u64 = 0u64
+        while i < h.pending.len() {
+            let op = h.pending[i]
+            if op.pipe != last_pipe {
+                let p = h.pipes[op.pipe.to_u64()]
+                if p.compute is .Some(cp_handle) { cp.set_pipeline(cp_handle) }
+                last_pipe = op.pipe
+            }
+            let b = h.binds[op.bind.to_u64()]
+            if b.group is .Some(g) {
+                cp.set_bind_group(0u32, g, [op.dyn_offset])
+            }
+            cp.dispatch_workgroups(op.x, op.y, op.z)
+            i += 1u64
+        }
+        cp.end(mut enc)
+    }
+    let color = bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let rp = enc.begin_render_pass(label: "gpu host composite", color_attachments: [.Some(.{ view: target_view, ops: .{ load: .Clear(color), store: .Store } })], timestamp_writes: render_tw)
+    rp.set_pipeline(render_pipe)
+    rp.set_bind_group(0u32, group, [render_dyn])
+    rp.draw(0..3)
+    rp.end(mut enc)
+
+    let mut_rb: Option<bgpu.Buffer> = .None
+    if !h.ts_pending {
+        if h.ts_query is .Some(q) && h.ts_resolve is .Some(resolve_buf) {
+            let rb = h.device.create_buffer(label: "gpu host timestamp readback", size: 32u64, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
+            enc.resolve_query_set(q, 0..4, resolve_buf, 0u64)
+            enc.copy_buffer_to_buffer(resolve_buf, 0u64, rb, 0u64, .Some(32u64))
+            mut_rb = .Some(rb)
+        }
+    }
+    let cmd = enc.finish()
+    let _ = h.device.submit([cmd])
+    if mut_rb is .Some(rb) {
+        h.ts_readback = .Some(rb)
+        h.ts_pending = true
+        let _ = h.device.map_async(rb, .Read, 0u64, .Some(32u64))
+    }
+    h.uniform_count = 0u32
+    h.pending.clear()
+    if h.headless {
+        h.last_valid = true
+        h.last_is_off = true
+        h.last_w = h.off_w
+        h.last_h = h.off_h
+        h.last_fmt = GPU_FMT_RGBA8_UNORM
+    }
+    0
+}
+
+priv fn configure_surface_again(h: GpuHost) needs { GpuApi } {
+    let cfg = bgpu_types.SurfaceConfiguration { usage: h.surface_usage, format: h.surface_format, color_space: h.surface_color_space, width: h.surf_w, height: h.surf_h, present_mode: h.surface_present, desired_maximum_frame_latency: h.surface_latency, alpha_mode: h.surface_alpha }
+    if h.surface is .Some(s) {
+        s.configure(h.device, cfg)
+    }
+}
+
+priv fn restore_surface(mut h: GpuHost, move surface: bgpu.Surface) needs { GpuApi } {
+    let old = std.mem.replace(mut h.surface, .Some(move surface))
+    match move old {
+        .Some(prev) => { prev.close() },
+        .None => (),
+    }
+}
+
+priv fn draw_window(mut h: GpuHost, pipe: u32, bind: u32, render_dyn: u32) -> i32 needs { GpuApi } {
+    let surf_opt = std.mem.take(mut h.surface)
+    match move surf_opt {
+        .Some(surface) => {
+            let got = try { surface.get_current_texture(h.device)? } catch { why => {
+                if why is .Outdated {
+                    configure_surface_again(h)
+                    let retry = try { surface.get_current_texture(h.device)? } catch { why2 => {
+                        restore_surface(mut h, move surface)
+                        if why2 is .Timeout || why2 is .Occluded { return 0 }
+                        return -1
+                    } }
+                    let view = h.device.create_view(retry.texture())
+                    let rc = encode_submit(mut h, view, h.surface_format, pipe, bind, render_dyn)
+                    if rc == 0 {
+                        let _ = retry.present_with_status(surface, h.device)
+                    } else {
+                        retry.discard(surface, h.device)
+                    }
+                    restore_surface(mut h, move surface)
+                    return rc
+                }
+                restore_surface(mut h, move surface)
+                if why is .Timeout || why is .Occluded { return 0 }
+                return -1
+            } }
+            let view = h.device.create_view(got.texture())
+            let rc = encode_submit(mut h, view, h.surface_format, pipe, bind, render_dyn)
+            if rc == 0 {
+                let _ = got.present_with_status(surface, h.device)
+            } else {
+                got.discard(surface, h.device)
+            }
+            restore_surface(mut h, move surface)
+            rc
+        },
+        .None => -1,
+    }
+}
+
+pub fn gpu_draw(mut h: GpuHost, pipe: u32, bind: u32, uniform: [u8]) -> i32 needs { GpuApi } {
+    let render_dyn = snapshot_uniform(mut h, uniform)
+    if render_dyn == GPU_NO_UNIFORM { return -1 }
+    if h.headless {
+        if ensure_offscreen(mut h) != 0 { return -1 }
+        let ov = h.off_view
+        let .Some(view) = ov else { return -1 }
+        encode_submit(mut h, view, .Rgba8Unorm, pipe, bind, render_dyn)
+    } else {
+        draw_window(mut h, pipe, bind, render_dyn)
+    }
+}
+
+pub fn gpu_readback(mut h: GpuHost) -> Vec<u8> needs { GpuApi } {
+    if !h.last_valid || !h.last_is_off { return [] }
+    if h.last_fmt != GPU_FMT_RGBA8_UNORM { return [] }
+    let .Some(src_tex) = h.off_tex else { return [] }
+    let w = h.last_w
+    let hgt = h.last_h
+    if w == 0u32 || hgt == 0u32 { return [] }
+    let row_bytes = w.to_u64() * 4u64
+    let aligned_row = align_up(row_bytes, 256u64)
+    let need = aligned_row * hgt.to_u64()
+    let buf = h.device.create_buffer(label: "gpu host readback", size: need, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
+    let enc = h.device.create_command_encoder()
+    let dst = bgpu_types.TexelCopyBufferInfo { buffer: buf, layout: bgpu_types.TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(aligned_row.to_u32()), rows_per_image: .Some(hgt) } }
+    let size = bgpu_types.Extent3d { width: w, height: hgt, depth_or_array_layers: 1u32 }
+    enc.copy_texture_to_buffer(src_tex.as_image_copy(), dst, size)
+    let cmd = enc.finish()
+    let _ = h.device.submit([cmd])
+    let bytes = try { h.device.read_buffer(buf)? } catch { _ => { h.device.drop(buf); return [] } }
+    h.device.drop(buf)
+    if aligned_row == row_bytes {
+        return bytes
+    }
+    let out: Vec<u8> = Vec.with_capacity(row_bytes * hgt.to_u64())
+    let y: u64 = 0u64
+    while y < hgt.to_u64() {
+        let base = y * aligned_row
+        let i: u64 = 0u64
+        while i < row_bytes {
+            out.push(bytes[base + i])
+            i += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+pub fn gpu_time_ns(mut h: GpuHost, mut out: [u64]) -> i32 needs { GpuApi } {
+    if !h.ts_pending { return 0 }
+    let .Some(rb) = h.ts_readback else { return 0 }
+    let _ = try { h.device.poll(.Poll)? } catch { _ => { return 0 } }
+    match h.device.map_status(rb) {
+        .Mapped(_) => {
+            let bytes = try { h.device.read_mapped(rb, 0u64, .Some(32u64))? } catch { _ => {
+                h.device.unmap(rb)
+                h.device.drop(rb)
+                h.ts_readback = .None
+                h.ts_pending = false
+                return 0
+            } }
+            h.device.unmap(rb)
+            h.device.drop(rb)
+            h.ts_readback = .None
+            h.ts_pending = false
+            let q = bgpu.to_u64s(bytes.view_of())
+            if q.len() < 4u64 { return 0 }
+            let c = if q[1] > q[0] { q[1] - q[0] } else { 0u64 }
+            let d = if q[3] > q[2] { q[3] - q[2] } else { 0u64 }
+            let per = h.ts_period.to_f64()
+            out[0] = (c.to_f64() * per).to_u64()
+            out[1] = (d.to_f64() * per).to_u64()
+            return 1
+        },
+        .Failed(_) => {
+            h.device.drop(rb)
+            h.ts_readback = .None
+            h.ts_pending = false
+            0
+        },
+        _ => 0,
+    }
+}

@@ -1,0 +1,206 @@
+/// Getting textures from a surface, and showing them.
+namespace bgpu_core
+
+/// How long a frame is waited for.
+priv const FRAME_TIMEOUT_MS: i64 = 1000
+
+/// What the surface had to give. There is a texture if `status` is `Good` or `Suboptimal`.
+@derive(Copy) pub struct SurfaceOutput { pub status: bgpu_types.SurfaceStatus, pub texture: Option<TextureId> = .None }
+
+/// Gives the next texture to draw on, which then has to be shown ([[Surface.present]]) or given back
+/// ([[Surface.discard]]). Waits up to a second for it.
+///
+/// Mistakes go to the error scopes of the device, and give `Validation`. This only fails if there is no device.
+pub fn Surface.get_current_texture(s: Surface) -> SurfaceOutput needs { bgpu_hal.Gpu, std.Log } fails { SurfaceError } {
+    std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> SurfaceOutput {
+        if x.device.len_linear() == 0 { fail SurfaceError.NotConfigured }
+        match move try { x.acquire()? } {
+            .Ok(out) => out,
+            .Err(e) => {
+                x.report(move e, "Surface::get_current_texture_view")
+                SurfaceOutput { status: .Validation }
+            }
+        }
+    })
+}
+
+@cold
+priv fn SurfaceState.report(x: SurfaceState, move e: SurfaceError, fn_ident: str) { std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| { l.state[0].handle_error(.Surface(e.clone()), "", fn_ident) }) }
+
+priv fn SurfaceState.acquire(mut x: SurfaceState) -> SurfaceOutput needs { bgpu_hal.Gpu, std.Log } fails { SurfaceError } {
+    let (fence, backend) = std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| -> (bgpu_hal.Fence, bgpu_hal.Backend) {
+        if !l.state[0].valid { fail SurfaceError.Device(.Lost) }
+        (l.state[0].fence, l.gear[0].hal.backend())
+    })
+    // Told before the system is asked, which has nothing to say about it.
+    if x.acquired is .Some { fail SurfaceError.AlreadyAcquired }
+    let .Some(raw) = x.raw_of(backend) else { fail SurfaceError.Invalid }
+    // The device is not locked meanwhile, so other threads can go on.
+    let got = try { x.raws[raw].acquire_texture(.Some(std.time.millis(FRAME_TIMEOUT_MS)), fence)? } catch { e => {
+        let status: bgpu_types.SurfaceStatus = match e {
+            .Timeout => .Timeout,
+            .Occluded => .Occluded,
+            .Lost => .Lost,
+            .Outdated => .Outdated,
+            .Device(why) => fail SurfaceError.Device(std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| -> DeviceError { l.state[0].hal_error(why) })),
+            .Other(why) => {
+                std.Log.error("acquire error: $why")
+                .Lost
+            }
+        }
+        return SurfaceOutput { status }
+    } }
+    let .Some(config) = x.config.clone() else { fail SurfaceError.NotConfigured }
+    let (i, id) = std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| -> (u32, TextureId) {
+        let i = add_surface_texture(mut l.state[0], l.gear[0], got.texture, config)?
+        if l.state[0].trace.is_on { l.state[0].trace_frame(x.number, i) }
+        (i, TextureId { at: l.state[0].textures.ref_to(i, l.state[0].facts.tag) })
+    })
+    x.acquired = .Some(i)
+    SurfaceOutput { status: if got.suboptimal { .Suboptimal } else { .Good }, texture: .Some(id) }
+}
+
+priv fn add_surface_texture(mut s: State, g: Gear, t: bgpu_hal.SurfaceTexture, config: bgpu_types.SurfaceConfiguration) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { SurfaceError } {
+    let view_desc = bgpu_hal.TextureViewDescriptor { label: s.label("(wgpu internal) clear surface texture view"), format: config.format, usage: bgpu_types.TextureUses.COLOR_TARGET }
+    let clear = try { g.hal.create_texture_view(t.texture(), view_desc)? } catch { e => fail SurfaceError.Device(s.hal_error(e)) }
+    let desc = bgpu_types.TextureDescriptor {
+        label: "<Surface Texture>", size: bgpu_types.Extent3d { width: config.width, height: config.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+        dimension: .D2, format: config.format, usage: config.usage, view_formats: config.view_formats.clone(),
+    }
+    let flags = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4 | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
+    let i = s.textures.insert(Texture {
+        raw: t.texture(), surface: .Some(t), desc, features: bgpu_types.TextureFormatFeatures { allowed_usages: bgpu_types.TextureUsages.RENDER_ATTACHMENT, flags },
+        init: TextureInitTracker.new(1, 1), clear: ClearMode.RenderPass { views: [clear], is_color: true },
+    }, true)
+    s.texture_uses.insert(i, TextureExtent { mips: 1, layers: 1 }, bgpu_types.TextureUses.UNINITIALIZED)
+    // For the surface, beside the user.
+    s.textures.hold(i)
+    i
+}
+
+/// Takes the texture back from whoever has its id, and gives what the hal calls it, or `.None` if it was destroyed.
+fn take_surface_texture(mut s: State, mut g: Gear, i: u32) -> Option<bgpu_hal.SurfaceTexture> needs { bgpu_hal.Gpu } {
+    let raw = if s.textures.is_usable(i) { s.textures.items[i.to_u64()].surface } else { .None }
+    discard_texture(mut s, mut g, i)
+    release(mut s, mut g, .Texture, i)
+    raw
+}
+
+/// Shows the texture that was acquired. `damage_rects` says which parts are not as in the last frame; none means any.
+/// Mistakes go to the error scopes of `d`, which must be the device it is configured for.
+pub fn Surface.present(s: Surface, d: Device, damage_rects: [bgpu_types.Rect]) -> bgpu_types.SurfaceStatus needs { bgpu_hal.Gpu, std.Log } {
+    let shown = std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> Result<bgpu_types.SurfaceStatus, SurfaceError> { try { x.present(d, damage_rects)? } })
+    match move shown {
+        .Ok(status) => status,
+        .Err(e) => {
+            std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { l.state[0].handle_error(.Surface(e.clone()), "", "Queue::present") })
+            .Validation
+        }
+    }
+}
+
+priv fn SurfaceState.present(mut x: SurfaceState, d: Device, damage_rects: [bgpu_types.Rect]) -> bgpu_types.SurfaceStatus needs { bgpu_hal.Gpu, std.Log } fails { SurfaceError } {
+    if x.device.len_linear() == 0 { fail SurfaceError.NotConfigured }
+    if x.device[0].tag != d.link.tag {
+        let theirs = std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| -> str { l.state[0].facts.label.clone() })
+        let mismatch = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> DeviceMismatch {
+            DeviceMismatch { res: l.state[0].queue_ident(), res_device: ResourceIdent { kind: .Device, label: l.state[0].facts.label.clone() }, target_device: ResourceIdent { kind: .Device, label: theirs.clone() } }
+        })
+        fail SurfaceError.Device(.DeviceMismatch(Box.new(move mismatch)))
+    }
+    let .Some(config) = x.config.clone() else { fail SurfaceError.NotConfigured }
+    let .Some(i) = x.acquired else { fail SurfaceError.NothingToPresent }
+    let whole = bgpu_types.Rect { x: 0, y: 0, w: config.width, h: config.height }
+    let damaged: Vec<bgpu_types.Rect> = []
+    for r in damage_rects { if r.intersect(whole) is .Some(part) { damaged.push(part) } }
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_types.SurfaceStatus {
+        if !l.state[0].valid { fail SurfaceError.Device(.Lost) }
+        x.acquired = .None
+        if l.state[0].trace.is_on { l.state[0].trace_surface("Present", x.number) }
+        let ready = try { make_presentable(mut l.state[0], mut l.gear[0], i)? }
+        let texture = take_surface_texture(mut l.state[0], mut l.gear[0], i)
+        if move ready is .Err(e) { fail SurfaceError.Device(move e) }
+        let .Some(raw) = texture else { fail SurfaceError.TextureDestroyed }
+        let .Some(at) = x.raw_of(l.gear[0].hal.backend()) else { fail SurfaceError.Invalid }
+        try {
+            l.gear[0].queue.present(x.raws[at], raw, damaged)?
+            .Good
+        } catch { e => match e {
+            .Timeout => .Timeout,
+            .Occluded => .Occluded,
+            .Lost => .Lost,
+            .Outdated => .Outdated,
+            .Device(why) => fail SurfaceError.Device(l.state[0].hal_error(why)),
+            .Other(why) => {
+                std.Log.error("present error: $why")
+                fail SurfaceError.Invalid
+            }
+        } }
+    })
+}
+
+/// Puts a texture in the state it is shown in. If nobody drew on it, it is cleared.
+priv fn make_presentable(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    if s.textures.is_destroyed(i) { return }
+    let index = s.next_submission()?
+    let all = TextureInitRange { mips: bgpu_hal.IndexRange { start: 0, end: 1 }, layers: bgpu_hal.IndexRange { start: 0, end: 1 } }
+    let is_new = s.textures.items[i.to_u64()].init.check(all) is .Some
+    if is_new {
+        let e = activate(mut s, mut g)?
+        try { clear_on_device(mut s, mut g, e, i, all, .None)? } catch { x => match x {
+            .Device(why) => fail why.clone(),
+            _ => fail DeviceError.Lost,
+        } }
+        let cleared: Vec<bgpu_hal.IndexRange> = []
+        s.textures.items[i.to_u64()].init.drain(mut cleared, 0, all.layers)
+    }
+    // The submission that drew on it left it ready, and another would only make the GPU and the screen wait.
+    if !is_new && s.texture_uses.is_all(i, bgpu_types.TextureUses.PRESENT) { return }
+    s.texture_uses.set_single(s.shown_use(i))
+    if s.texture_uses.barriers.is_empty() { return }
+    let e = activate(mut s, mut g)?
+    flush_device_barriers(mut s, mut g, e)
+    s.note_pending_texture(i)
+    submit_runs(mut s, mut g, [], index)?
+}
+
+/// All of a surface's texture, ready to be shown.
+fn State.shown_use(s: State, i: u32) -> TextureUse {
+    let extent = s.textures.items[i.to_u64()].extent()
+    TextureUse { index: i, extent, selector: extent.selector(), state: bgpu_types.TextureUses.PRESENT }
+}
+
+/// Gives the texture that was acquired back without showing it.
+pub fn Surface.discard(s: Surface) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| {
+        if x.device.len_linear() == 0 { return }
+        if move try { x.discard()? } is .Err(e) { x.report(move e, "Surface::discard_texture") }
+    })
+}
+
+priv fn SurfaceState.discard(mut x: SurfaceState) needs { bgpu_hal.Gpu, std.Log } fails { SurfaceError } {
+    let taken = std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| -> (Option<bgpu_hal.SurfaceTexture>, bgpu_hal.Backend) {
+        if !l.state[0].valid { fail SurfaceError.Device(.Lost) }
+        let .Some(i) = x.acquired else { fail SurfaceError.NothingToPresent }
+        x.acquired = .None
+        if l.state[0].trace.is_on { l.state[0].trace_surface("DiscardSurfaceTexture", x.number) }
+        (take_surface_texture(mut l.state[0], mut l.gear[0], i), l.gear[0].hal.backend())
+    })
+    let (texture, backend) = taken
+    let .Some(raw) = texture else { fail SurfaceError.TextureDestroyed }
+    if x.raw_of(backend) is .Some(at) { x.raws[at].discard_texture(raw) }
+}
+
+/// Lets go of a texture and of every view of it, for those who have no use for them once it was shown.
+pub fn Device.drop_texture_and_views(d: Device, id: TextureId) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].texture_at(id) else { return }
+        let views = l.state[0].textures.items[i.to_u64()].views.clone()
+        for v in views {
+            if !l.state[0].views.is_there(v) { continue }
+            let at = Ref { index: v.index, epoch: v.epoch, device: l.state[0].facts.tag }
+            if l.state[0].views.slots[v.index.to_u64()].users > 0 { drop_user(mut l.state[0], mut l.gear[0], .TextureView, at) }
+        }
+        drop_user(mut l.state[0], mut l.gear[0], .Texture, id.at)
+    })
+}

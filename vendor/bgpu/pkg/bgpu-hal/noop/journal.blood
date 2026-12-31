@@ -1,0 +1,185 @@
+/// Writing down the calls the back end gets, to see from a test what reaches it. It also checks them: what a call names
+/// must exist, and nothing may be left when the device is closed.
+///
+/// Things are named by a letter and a number that counts those of their kind from 1. Labels are left out.
+namespace bgpu_hal.noop
+
+struct Journal {
+    lines: Vec<str> = []
+    /// How many there were of each kind of thing, by its place in `KINDS`.
+    counts: Vec<u32> = Vec.filled(16, 0)
+    /// What was made and not destroyed.
+    live: Set<str> = Set.new()
+    /// The names of buffers, by their memory.
+    buffers: Vec<u32> = []
+}
+
+/// The letters: buffers, textures, views, samplers, query sets, bind group layouts, pipeline layouts, bind groups, shader
+/// modules, compute and render pipelines, pipeline caches, acceleration structures, ray tracing pipelines, encoders and
+/// command buffers.
+priv const KINDS: str = "btvsqlygmprkanec"
+
+fn Journal.name(mut j: Journal, kind: str) -> u32 {
+    let i = KINDS.find(kind) ?? 0
+    j.counts[i] += 1
+    let n = j.counts[i]
+    // Encoders and command buffers go in other ways.
+    if i < 14 { let _ = j.live.insert("$kind$n") }
+    n
+}
+
+fn Journal.note(mut j: Journal, move line: str) { j.lines.push(move line) }
+
+/// Notes that something was destroyed, which must be there.
+fn Journal.destroy(mut j: Journal, kind: str, n: u32) {
+    let was_live = j.live.remove("$kind$n")
+    assert was_live
+}
+
+/// The name of something that must be there.
+fn Journal.live(j: Journal, kind: str, n: u32) -> str {
+    let name = "$kind$n"
+    let is_live = j.live.contains(name)
+    assert is_live
+    name
+}
+
+fn Journal.buffer(j: Journal, b: bgpu_hal.Buffer) -> str { j.live("b", j.buffers[b.memory.to_u64()]) }
+
+fn Journal.name_buffer(mut j: Journal, memory: u32) -> u32 {
+    while j.buffers.len() <= memory.to_u64() { j.buffers.push(0) }
+    let n = j.name("b")
+    j.buffers[memory.to_u64()] = n
+    n
+}
+
+fn option_text(v: Option<u32>) -> str { if v is .Some(n) { "Some($n)" } else { "None" } }
+
+priv fn extent_text(e: bgpu_hal.CopyExtent) -> str { "${e.width}x${e.height}x${e.depth}" }
+priv fn base_text(b: bgpu_hal.TextureCopyBase) -> str { "${b.mip_level}/${b.array_layer}/${b.origin.x},${b.origin.y},${b.origin.z}/${b.aspect}" }
+
+fn region_text(r: bgpu_hal.BufferTextureCopy) -> str {
+    let l = r.buffer_layout
+    "${l.offset}/${option_text(l.bytes_per_row)}/${option_text(l.rows_per_image)}@${base_text(r.texture_base)}*${extent_text(r.size)}"
+}
+
+fn copy_text(r: bgpu_hal.TextureCopy) -> str { "${base_text(r.src_base)}>${base_text(r.dst_base)}*${extent_text(r.size)}" }
+
+fn numbers(v: [u32]) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_u64(mut out, v[i].to_u64())
+    }
+    out.push("]")
+    out
+}
+
+/// A name for something new, if calls are written down, and 0 if not.
+fn Device.note_new(d: Device, kind: str, what: |mut Journal| -> str from { what }) -> u32 {
+    if !d.records { return 0 }
+    std.sync.Shared.with_mutex(d.state, |mut s: State| -> u32 {
+        let text = what(mut s.journal)
+        let n = s.journal.name(kind)
+        s.journal.note("${kind_word(kind)} $kind$n $text")
+        n
+    })
+}
+
+priv fn kind_word(kind: str) -> str {
+    let words = ["buffer", "texture", "texture_view", "sampler", "query_set", "bind_group_layout", "pipeline_layout", "bind_group", "shader_module",
+        "compute_pipeline", "render_pipeline", "pipeline_cache", "acceleration_structure", "ray_tracing_pipeline"]
+    words[KINDS.find(kind) ?? 0].clone()
+}
+
+fn Device.unmake(d: Device, kind: str, n: u32) {
+    if d.records { std.sync.Shared.with_mutex(d.state, |mut s: State| { s.journal.destroy(kind, n) }) }
+}
+
+fn Device.take_calls(d: Device) -> Vec<str> { std.sync.Shared.with_mutex(d.state, |mut s: State| -> Vec<str> { std.mem.take(mut s.journal.lines) }) }
+
+/// Writes down a call to the encoder, if any are.
+fn CommandEncoder.note(e: CommandEncoder, what: |mut Journal| -> str from { what }) {
+    if e.name == 0 { return }
+    let .Some(state) = e.state else { return }
+    std.sync.Shared.with_mutex(state, |mut s: State| {
+        let text = what(mut s.journal)
+        s.journal.note("e${e.name} $text")
+    })
+}
+
+fn CommandEncoder.transition_buffers(e: CommandEncoder, barriers: [bgpu_hal.BufferBarrier]) {
+    if barriers.is_empty() { return }
+    e.note(|mut j: Journal| -> str {
+        let out = "buffers"
+        for i in 0..barriers.len() {
+            let b = barriers[i]
+            out.push(" ${j.buffer(b.buffer)}:${b.usage.from}>${b.usage.to}")
+        }
+        out
+    })
+}
+
+fn CommandEncoder.transition_textures(e: CommandEncoder, barriers: [bgpu_hal.TextureBarrier]) {
+    if barriers.is_empty() { return }
+    e.note(|mut j: Journal| -> str {
+        let out = "textures"
+        for i in 0..barriers.len() {
+            let b = barriers[i]
+            let r = b.range
+            out.push(" ${j.live("t", b.texture.id.to_u32())}[${r.base_mip_level}+${option_text(r.mip_level_count)},${r.base_array_layer}+${option_text(r.array_layer_count)}]:${b.usage.from}>${b.usage.to}")
+        }
+        out
+    })
+}
+
+fn CommandEncoder.copy_texture_to_texture(e: CommandEncoder, src: bgpu_hal.Texture, src_usage: u32, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) {
+    e.note(|mut j: Journal| -> str {
+        let out = "copy ${j.live("t", src.id.to_u32())}:$src_usage>${j.live("t", dst.id.to_u32())}"
+        for i in 0..regions.len() { out.push(" ${copy_text(regions[i])}") }
+        out
+    })
+}
+
+fn CommandEncoder.copy_buffer_to_texture(e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) {
+    e.note(|mut j: Journal| -> str {
+        let out = "copy ${j.buffer(src)}>${j.live("t", dst.id.to_u32())}"
+        for i in 0..regions.len() { out.push(" ${region_text(regions[i])}") }
+        out
+    })
+}
+
+fn CommandEncoder.copy_texture_to_buffer(e: CommandEncoder, src: bgpu_hal.Texture, src_usage: u32, dst: bgpu_hal.Buffer, regions: [bgpu_hal.BufferTextureCopy]) {
+    e.note(|mut j: Journal| -> str {
+        let out = "copy ${j.live("t", src.id.to_u32())}:$src_usage>${j.buffer(dst)}"
+        for i in 0..regions.len() { out.push(" ${region_text(regions[i])}") }
+        out
+    })
+}
+
+fn CommandEncoder.query(e: CommandEncoder, what: str, set: bgpu_hal.QuerySet, index: u32) {
+    e.note(|mut j: Journal| -> str { "$what ${j.live("q", set.raw.to_u32())} $index" })
+}
+
+fn CommandEncoder.reset_queries(e: CommandEncoder, set: bgpu_hal.QuerySet, r: bgpu_hal.IndexRange) {
+    e.note(|mut j: Journal| -> str { "reset ${j.live("q", set.raw.to_u32())} ${r.start}..${r.end}" })
+}
+
+fn CommandEncoder.copy_query_results(e: CommandEncoder, set: bgpu_hal.QuerySet, r: bgpu_hal.IndexRange, buffer: bgpu_hal.Buffer, offset: u64, stride: u64) {
+    e.note(|mut j: Journal| -> str { "results ${j.live("q", set.raw.to_u32())} ${r.start}..${r.end}>${j.buffer(buffer)}+$offset stride=$stride" })
+}
+
+@inline(never) fn CommandEncoder.set_bind_group(e: CommandEncoder, layout: bgpu_hal.PipelineLayout, index: u32, group: bgpu_hal.BindGroup, offsets: [u32]) {
+    e.note(|mut j: Journal| -> str { "group $index ${j.live("y", layout.entry)} ${j.live("g", group.pool)} ${numbers(offsets)}" })
+}
+
+@inline(never) fn CommandEncoder.set_immediates(e: CommandEncoder, layout: bgpu_hal.PipelineLayout, offset: u32, data: [u32]) {
+    e.note(|mut j: Journal| -> str { "immediates ${j.live("y", layout.entry)} $offset ${numbers(data)}" })
+}
+
+fn CommandEncoder.begin_compute_pass(e: CommandEncoder, desc: bgpu_hal.ComputePassDescriptor) {
+    e.note(|mut j: Journal| -> str {
+        let .Some(t) = desc.timestamp_writes else { return "compute -" }
+        "compute ${j.live("q", t.query_set.raw.to_u32())} ${option_text(t.beginning_of_pass_write_index)} ${option_text(t.end_of_pass_write_index)}"
+    })
+}

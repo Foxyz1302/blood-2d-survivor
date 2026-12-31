@@ -1,0 +1,194 @@
+/// What the interface's words are in OpenGL: samplers, and the state of pipelines.
+namespace bgpu_hal.gles
+
+fn map_min_filter(min: bgpu_types.FilterMode, mip: bgpu_types.MipmapFilterMode) -> u32 {
+    match min {
+        .Nearest => if mip is .Nearest { bgpu_gl.NEAREST_MIPMAP_NEAREST } else { bgpu_gl.NEAREST_MIPMAP_LINEAR },
+        .Linear => if mip is .Nearest { bgpu_gl.LINEAR_MIPMAP_NEAREST } else { bgpu_gl.LINEAR_MIPMAP_LINEAR },
+    }
+}
+
+fn map_mag_filter(mag: bgpu_types.FilterMode) -> u32 {
+    match mag {
+        .Nearest => bgpu_gl.NEAREST,
+        .Linear => bgpu_gl.LINEAR,
+    }
+}
+
+fn map_address_mode(m: bgpu_types.AddressMode) -> u32 {
+    match m {
+        .Repeat => bgpu_gl.REPEAT,
+        .MirrorRepeat => bgpu_gl.MIRRORED_REPEAT,
+        .ClampToEdge => bgpu_gl.CLAMP_TO_EDGE,
+        .ClampToBorder => bgpu_gl.CLAMP_TO_BORDER,
+    }
+}
+
+fn map_border_color(c: bgpu_types.SamplerBorderColor) -> [f32; 4] {
+    match c {
+        .TransparentBlack | .Zero => [0.0, 0.0, 0.0, 0.0],
+        .OpaqueBlack => [0.0, 0.0, 0.0, 1.0],
+        .OpaqueWhite => [1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+fn map_compare_func(f: bgpu_types.CompareFunction) -> u32 {
+    match f {
+        .Never => bgpu_gl.NEVER,
+        .Less => bgpu_gl.LESS,
+        .LessEqual => bgpu_gl.LEQUAL,
+        .Equal => bgpu_gl.EQUAL,
+        .GreaterEqual => bgpu_gl.GEQUAL,
+        .Greater => bgpu_gl.GREATER,
+        .NotEqual => bgpu_gl.NOTEQUAL,
+        .Always => bgpu_gl.ALWAYS,
+    }
+}
+
+fn map_primitive_topology(t: bgpu_types.PrimitiveTopology) -> u32 {
+    match t {
+        .PointList => bgpu_gl.POINTS,
+        .LineList => bgpu_gl.LINES,
+        .LineStrip => bgpu_gl.LINE_STRIP,
+        .TriangleList => bgpu_gl.TRIANGLES,
+        .TriangleStrip => bgpu_gl.TRIANGLE_STRIP,
+    }
+}
+
+/// How primitives are drawn. The default is what a pass starts with, which is nothing a pipeline has.
+@derive(Copy, Eq) struct PrimitiveState {
+    front_face: u32 = 0
+    /// Zero to cull none.
+    cull_face: u32 = 0
+    unclipped_depth: bool = false
+    polygon_mode: u32 = 0
+}
+
+fn map_primitive_state(s: bgpu_types.PrimitiveState) -> PrimitiveState {
+    PrimitiveState {
+        // The other way round, since shaders turn the picture upside down.
+        front_face: match s.front_face {
+            .Cw => bgpu_gl.CCW,
+            .Ccw => bgpu_gl.CW,
+        },
+        cull_face: match s.cull_mode {
+            .Some(.Front) => bgpu_gl.FRONT,
+            .Some(.Back) => bgpu_gl.BACK,
+            .None => 0,
+        },
+        unclipped_depth: s.unclipped_depth,
+        polygon_mode: match s.polygon_mode {
+            .Fill => bgpu_gl.FILL,
+            .Line => bgpu_gl.LINE,
+            .Point => bgpu_gl.POINT,
+        },
+    }
+}
+
+fn map_stencil_op(op: bgpu_types.StencilOperation) -> u32 {
+    match op {
+        .Keep => bgpu_gl.KEEP,
+        .Zero => bgpu_gl.ZERO,
+        .Replace => bgpu_gl.REPLACE,
+        .Invert => bgpu_gl.INVERT,
+        .IncrementClamp => bgpu_gl.INCR,
+        .DecrementClamp => bgpu_gl.DECR,
+        .IncrementWrap => bgpu_gl.INCR_WRAP,
+        .DecrementWrap => bgpu_gl.DECR_WRAP,
+    }
+}
+
+/// The stencil test of the front faces, or of the back ones.
+@derive(Copy, Eq) struct StencilSide {
+    function: u32 = bgpu_gl.ALWAYS
+    mask_read: u32 = 0xFF
+    mask_write: u32 = 0xFF
+    reference: u32 = 0
+    pass: u32 = bgpu_gl.KEEP
+    fail_op: u32 = bgpu_gl.KEEP
+    depth_fail: u32 = bgpu_gl.KEEP
+}
+
+fn map_stencil_side(s: bgpu_types.StencilState, face: bgpu_types.StencilFaceState) -> StencilSide {
+    StencilSide {
+        function: map_compare_func(face.compare), mask_read: s.read_mask, mask_write: s.write_mask, reference: 0,
+        pass: map_stencil_op(face.pass_op), fail_op: map_stencil_op(face.fail_op), depth_fail: map_stencil_op(face.depth_fail_op),
+    }
+}
+
+priv fn map_blend_factor(f: bgpu_types.BlendFactor) -> u32 {
+    match f {
+        .Zero => bgpu_gl.ZERO,
+        .One => bgpu_gl.ONE,
+        .Src => bgpu_gl.SRC_COLOR,
+        .OneMinusSrc => bgpu_gl.ONE_MINUS_SRC_COLOR,
+        .Dst => bgpu_gl.DST_COLOR,
+        .OneMinusDst => bgpu_gl.ONE_MINUS_DST_COLOR,
+        .SrcAlpha => bgpu_gl.SRC_ALPHA,
+        .OneMinusSrcAlpha => bgpu_gl.ONE_MINUS_SRC_ALPHA,
+        .DstAlpha => bgpu_gl.DST_ALPHA,
+        .OneMinusDstAlpha => bgpu_gl.ONE_MINUS_DST_ALPHA,
+        .Constant => bgpu_gl.CONSTANT_COLOR,
+        .OneMinusConstant => bgpu_gl.ONE_MINUS_CONSTANT_COLOR,
+        .SrcAlphaSaturated => bgpu_gl.SRC_ALPHA_SATURATE,
+        .Src1 => bgpu_gl.SRC1_COLOR,
+        .OneMinusSrc1 => bgpu_gl.ONE_MINUS_SRC1_COLOR,
+        .Src1Alpha => bgpu_gl.SRC1_ALPHA,
+        .OneMinusSrc1Alpha => bgpu_gl.ONE_MINUS_SRC1_ALPHA,
+    }
+}
+
+priv fn map_blend_operation(o: bgpu_types.BlendOperation) -> u32 {
+    match o {
+        .Add => bgpu_gl.FUNC_ADD,
+        .Subtract => bgpu_gl.FUNC_SUBTRACT,
+        .ReverseSubtract => bgpu_gl.FUNC_REVERSE_SUBTRACT,
+        .Min => bgpu_gl.MIN,
+        .Max => bgpu_gl.MAX,
+    }
+}
+
+/// What is written to one color target, and how it is mixed with what is there.
+@derive(Copy, Eq) struct ColorTarget {
+    /// `ColorWrites` bits.
+    mask: u32 = 0
+    blends: bool = false
+    color_equation: u32 = 0
+    alpha_equation: u32 = 0
+    color_src: u32 = 0
+    color_dst: u32 = 0
+    alpha_src: u32 = 0
+    alpha_dst: u32 = 0
+}
+
+fn map_color_target(t: bgpu_types.ColorTargetState) -> ColorTarget {
+    let .Some(b) = t.blend else { return ColorTarget { mask: t.write_mask } }
+    ColorTarget {
+        mask: t.write_mask, blends: true,
+        color_equation: map_blend_operation(b.color.operation), alpha_equation: map_blend_operation(b.alpha.operation),
+        color_src: map_blend_factor(b.color.src_factor), color_dst: map_blend_factor(b.color.dst_factor),
+        alpha_src: map_blend_factor(b.alpha.src_factor), alpha_dst: map_blend_factor(b.alpha.dst_factor),
+    }
+}
+
+fn map_storage_access(a: bgpu_types.StorageTextureAccess) -> u32 {
+    match a {
+        .ReadOnly => bgpu_gl.READ_ONLY,
+        .WriteOnly => bgpu_gl.WRITE_ONLY,
+        .ReadWrite | .Atomic => bgpu_gl.READ_WRITE,
+    }
+}
+
+/// Where a texture of this shape is bound. OpenGL ES has none of one dimension.
+fn target_for_view_dimension(d: bgpu_types.TextureViewDimension) -> u32 {
+    match d {
+        .D1 | .D2 => bgpu_gl.TEXTURE_2D,
+        .D2Array => bgpu_gl.TEXTURE_2D_ARRAY,
+        .Cube => bgpu_gl.TEXTURE_CUBE_MAP,
+        .CubeArray => bgpu_gl.TEXTURE_CUBE_MAP_ARRAY,
+        .D3 => bgpu_gl.TEXTURE_3D,
+    }
+}
+
+/// Whether calls name a layer of it by a number of its own, rather than by the target.
+@inline fn is_layered_target(target: u32) -> bool { target != bgpu_gl.TEXTURE_2D && target != bgpu_gl.TEXTURE_CUBE_MAP }

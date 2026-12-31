@@ -1,0 +1,308 @@
+/// Expressions, parsed into each statement's tree: naga's `parser/expressions.rs`.
+namespace bnaga.glsl_in
+
+priv fn hir(p: Front, id: u32) -> HirExpr { p.hir[p.frame.hir_base + id.to_u64()] }
+
+priv fn hir_depth(p: Front, id: u32) -> u32 { p.hir[p.frame.hir_base + id.to_u64()].depth }
+
+priv fn hir_meta(p: Front, id: u32) -> bnaga.Span { p.hir[p.frame.hir_base + id.to_u64()].meta }
+
+/// Adds a node whose deepest operand is `below` deep.
+priv fn hir_add(mut p: Front, kind: HirKind, meta: bnaga.Span, below: u32) -> u32 fails { Error } {
+    if below >= MAX_TREE_DEPTH { fail internal("Expression is too deep", meta) }
+    p.hir.push(HirExpr { kind, meta, depth: below + 1 })
+    (p.hir.len() - 1 - p.frame.hir_base).to_u32()
+}
+
+/// Stores the operands of a call or sequence, and gives the depth of the deepest.
+priv fn hir_list(mut p: Front, ids: Vec<u32>) -> (bnaga.Run, u32) {
+    let start = p.hir_lists.len()
+    let deepest = 0u32
+    for id in ids {
+        p.hir_lists.push(id)
+        deepest = std.num.max(deepest, hir_depth(p, id))
+    }
+    (bnaga.Run { start: start.to_u32(), len: ids.len().to_u32() }, deepest)
+}
+
+priv fn hir_item(p: Front, run: bnaga.Run, i: u32) -> u32 { p.hir_lists[(run.start + i).to_u64()] }
+
+priv fn parse_primary(mut p: Front) -> u32 fails { Error } {
+    let token = bump(mut p)?
+    let literal: bnaga.Literal = .Bool(false)
+    match token.value {
+        .IntConstant { value, signed, width } => {
+            if width != 32 { push_error(mut p, semantic_str("Unsupported non-32bit integer", token.meta)) }
+            let bits = (value & 0xFFFF_FFFF).to_u32()
+            literal = if signed { .I32(reinterpret_i32(bits)) } else { .U32(bits) }
+        }
+        .FloatConstant { bits, width } => {
+            if width != 32 {
+                push_error(mut p, semantic_str(
+                    "Unsupported floating-point value (expected single-precision floating-point number)", token.meta))
+            }
+            literal = .F32(f32.from_bits(bits))
+        }
+        .BoolConstant(b) => literal = .Bool(b)
+        .LeftParen => {
+            let expr = parse_expression(mut p)?
+            let _ = expect(mut p, .RightParen)?
+            return expr
+        }
+        _ => {
+            let wanted: [Expected; 4] = [.Token(.LeftParen), .IntLiteral, .FloatLiteral, .BoolLiteral]
+            fail mismatch(p, token, wanted)
+        }
+    }
+    hir_add(mut p, .Literal(literal), token.meta, 0)?
+}
+
+priv fn parse_call_args(mut p: Front, mut meta: bnaga.Span) -> Vec<u32> fails { Error } {
+    let args: Vec<u32> = []
+    if bump_if(mut p, .RightParen) is .Some(t) {
+        meta = subsume(meta, t.meta)
+        return args
+    }
+    loop {
+        args.push(parse_assignment(mut p)?)
+        if args.len() > 10000 { fail internal("Too many arguments", meta) }
+        let token = bump(mut p)?
+        if token.value is .Comma { continue }
+        if token.value is .RightParen {
+            meta = subsume(meta, token.meta)
+            return args
+        }
+        let wanted: [Expected; 2] = [.Token(.Comma), .Token(.RightParen)]
+        fail mismatch(p, token, wanted)
+    }
+}
+
+/// `T(...)`.
+priv fn parse_constructor(mut p: Front) -> u32 fails { Error } {
+    let (handle, start) = parse_type_non_void(mut p)?
+    let meta = start
+    let _ = expect(mut p, .LeftParen)?
+    let args = parse_call_args(mut p, mut meta)?
+    if type_inner(p, handle) is .Array { base, size: .Dynamic, stride } {
+        let at = p.s.b.m.types.spans[handle.ix.to_u64()]
+        if args.len() == 0 { fail semantic_str("There must be at least one argument", meta) }
+        let count = args.len().to_u32()
+        if stride.to_u64() * args.len() > MAX_SPAN { fail semantic_str("Type is too large", meta) }
+        handle = insert_type(mut p, .None, .Array { base, size: .Constant(count), stride }, at)
+    }
+    let (run, deepest) = hir_list(mut p, args)
+    hir_add(mut p, .Call { target: .Constructor(handle), args: run }, meta, deepest)?
+}
+
+/// A call or a variable.
+priv fn parse_named(mut p: Front) -> u32 fails { Error } {
+    let (id, start) = expect_ident(mut p)?
+    let meta = start
+    let name = name_of(p, id)
+    if bump_if(mut p, .LeftParen).is_some() {
+        let args = parse_call_args(mut p, mut meta)?
+        let target: CallTarget = if p.lookup_type.lookup(name) is .Some(ty) { .Constructor(ty) } else { .Function(id) }
+        let (run, deepest) = hir_list(mut p, args)
+        return hir_add(mut p, .Call { target, args: run }, meta, deepest)?
+    }
+    let .Some(var) = lookup_variable(mut p, name, meta)? else { fail unknown_variable(name, meta) }
+    hir_add(mut p, .Variable(var), meta, 0)?
+}
+
+priv fn parse_postfix(mut p: Front) -> u32 fails { Error } {
+    let base: u32 = 0
+    if peek_type_name(mut p) {
+        base = parse_constructor(mut p)?
+    } else if expect_peek(mut p)?.value is .Identifier(_) {
+        base = parse_named(mut p)?
+    } else {
+        base = parse_primary(mut p)?
+    }
+    loop {
+        let next = expect_peek(mut p)?.value
+        if !(next is .LeftBracket | .Dot | .Increment | .Decrement) { return base }
+        let token = bump(mut p)?
+        let meta = token.meta
+        if token.value is .LeftBracket {
+            let index = parse_expression(mut p)?
+            let end = expect(mut p, .RightBracket)?
+            meta = subsume(meta, end.meta)
+            base = hir_add(mut p, .Access { base, index }, meta, std.num.max(hir_depth(p, base), hir_depth(p, index)))?
+        } else if token.value is .Dot {
+            let (field, end) = expect_ident(mut p)?
+            if bump_if(mut p, .LeftParen).is_some() {
+                let args = parse_call_args(mut p, mut meta)?
+                let (run, deepest) = hir_list(mut p, args)
+                base = hir_add(mut p, .Method { expr: base, name: field, args: run }, meta,
+                    std.num.max(deepest, hir_depth(p, base)))?
+                continue
+            }
+            meta = subsume(meta, end)
+            base = hir_add(mut p, .Select { base, field }, meta, hir_depth(p, base))?
+        } else {
+            let op: bnaga.BinaryOp = if token.value is .Increment { .Add } else { .Subtract }
+            base = hir_add(mut p, .PrePostfix { op, postfix: true, expr: base }, meta, hir_depth(p, base))?
+        }
+    }
+}
+
+priv fn parse_unary(mut p: Front) -> u32 fails { Error } {
+    enter_level(mut p)?
+    let out: u32 = 0
+    let next = expect_peek(mut p)?.value
+    if next is .Plus | .Dash | .Bang | .Tilde {
+        let token = bump(mut p)?
+        let expr = parse_unary(mut p)?
+        if token.value is .Plus {
+            out = expr
+        } else {
+            let op: bnaga.UnaryOp = if token.value is .Dash { .Negate }
+                else if token.value is .Bang { .LogicalNot } else { .BitwiseNot }
+            let meta = subsume(token.meta, hir_meta(p, expr))
+            out = hir_add(mut p, .Unary { op, expr }, meta, hir_depth(p, expr))?
+        }
+    } else if next is .Increment | .Decrement {
+        let token = bump(mut p)?
+        let expr = parse_unary(mut p)?
+        let op: bnaga.BinaryOp = if token.value is .Increment { .Add } else { .Subtract }
+        out = hir_add(mut p, .PrePostfix { op, postfix: false, expr }, token.meta, hir_depth(p, expr))?
+    } else {
+        out = parse_postfix(mut p)?
+    }
+    leave_level(mut p)
+    out
+}
+
+/// How tightly an operator binds on each side, and what it is.
+priv fn binding_power(t: Tok) -> Option<(u32, u32, bnaga.BinaryOp)> {
+    .Some(match t {
+        .LogicalOr => (1, 2, .LogicalOr)
+        .LogicalXor => (3, 4, .NotEqual)
+        .LogicalAnd => (5, 6, .LogicalAnd)
+        .VerticalBar => (7, 8, .InclusiveOr)
+        .Caret => (9, 10, .ExclusiveOr)
+        .Ampersand => (11, 12, .And)
+        .Equal => (13, 14, .Equal)
+        .NotEqual => (13, 14, .NotEqual)
+        .GreaterEqual => (15, 16, .GreaterEqual)
+        .LessEqual => (15, 16, .LessEqual)
+        .LeftAngle => (15, 16, .Less)
+        .RightAngle => (15, 16, .Greater)
+        .LeftShift => (17, 18, .ShiftLeft)
+        .RightShift => (17, 18, .ShiftRight)
+        .Plus => (19, 20, .Add)
+        .Dash => (19, 20, .Subtract)
+        .Star => (21, 22, .Multiply)
+        .Slash => (21, 22, .Divide)
+        .Percent => (21, 22, .Modulo)
+        _ => return .None
+    })
+}
+
+priv fn parse_binary(mut p: Front, passthrough: Option<u32>, min_bp: u32) -> u32 fails { Error } {
+    let left: u32 = 0
+    if passthrough is .Some(e) { left = e } else { left = parse_unary(mut p)? }
+    let meta = hir_meta(p, left)
+    loop {
+        let .Some((l_bp, r_bp, op)) = binding_power(expect_peek(mut p)?.value) else { break }
+        if l_bp < min_bp { break }
+        let _ = bump(mut p)?
+        let right = parse_binary(mut p, .None, r_bp)?
+        meta = subsume(meta, hir_meta(p, right))
+        left = hir_add(mut p, .Binary { left, op, right }, meta, std.num.max(hir_depth(p, left), hir_depth(p, right)))?
+    }
+    left
+}
+
+priv fn parse_conditional(mut p: Front, passthrough: Option<u32>) -> u32 fails { Error } {
+    let condition = parse_binary(mut p, passthrough, 0)?
+    let meta = hir_meta(p, condition)
+    if bump_if(mut p, .Question).is_none() { return condition }
+    enter_level(mut p)?
+    let accept = parse_expression(mut p)?
+    let _ = expect(mut p, .Colon)?
+    let reject = parse_assignment(mut p)?
+    leave_level(mut p)
+    meta = subsume(meta, hir_meta(p, reject))
+    let deepest = std.num.max(hir_depth(p, condition), std.num.max(hir_depth(p, accept), hir_depth(p, reject)))
+    hir_add(mut p, .Conditional { condition, accept, reject }, meta, deepest)?
+}
+
+priv fn compound_op(t: Tok) -> Option<bnaga.BinaryOp> {
+    .Some(match t {
+        .OrAssign => .InclusiveOr
+        .AndAssign => .And
+        .AddAssign => .Add
+        .DivAssign => .Divide
+        .ModAssign => .Modulo
+        .SubAssign => .Subtract
+        .MulAssign => .Multiply
+        .LeftShiftAssign => .ShiftLeft
+        .RightShiftAssign => .ShiftRight
+        .XorAssign => .ExclusiveOr
+        _ => return .None
+    })
+}
+
+priv fn parse_assignment(mut p: Front) -> u32 fails { Error } {
+    let tgt = parse_unary(mut p)?
+    let meta = hir_meta(p, tgt)
+    let next = expect_peek(mut p)?.value
+    let op = compound_op(next)
+    if !(next is .Assign) && op.is_none() { return parse_conditional(mut p, .Some(tgt))? }
+    let _ = bump(mut p)?
+    enter_level(mut p)?
+    let value = parse_assignment(mut p)?
+    leave_level(mut p)
+    meta = subsume(meta, hir_meta(p, value))
+    if op is .Some(op) {
+        let deepest = std.num.max(hir_depth(p, tgt), hir_depth(p, value))
+        value = hir_add(mut p, .Binary { left: tgt, op, right: value }, meta, deepest)?
+    }
+    hir_add(mut p, .Assign { tgt, value }, meta, std.num.max(hir_depth(p, tgt), hir_depth(p, value)))?
+}
+
+priv fn parse_expression(mut p: Front) -> u32 fails { Error } {
+    enter_level(mut p)?
+    let exprs: Vec<u32> = []
+    let expr = parse_assignment(mut p)?
+    exprs.push(expr)
+    while expect_peek(mut p)?.value is .Comma {
+        let _ = bump(mut p)?
+        expr = parse_assignment(mut p)?
+        exprs.push(expr)
+        if exprs.len() > 10000 { fail internal("Too many expressions", hir_meta(p, expr)) }
+    }
+    leave_level(mut p)
+    if exprs.len() == 1 { return expr }
+    let meta = hir_meta(p, exprs[0])
+    for i in 1..exprs.len() { meta = subsume(meta, hir_meta(p, exprs[i])) }
+    let (run, deepest) = hir_list(mut p, exprs)
+    hir_add(mut p, .Sequence(run), meta, deepest)?
+}
+
+/// A constant expression, lowered in a context of its own into module scope.
+priv fn parse_constant_expression(mut p: Front) -> (bnaga.ExprId, bnaga.Span) fails { Error } {
+    let level = p.nesting
+    let outer = open_context(mut p, true)?
+    let result = (bnaga.ExprId { ix: 0 }, bnaga.Span {})
+    let failure: Option<Error> = .None
+    try { result = constant_in_context(mut p)? } catch { e => failure = .Some(e) }
+    // The caller may go on after an error, so the context is closed either way.
+    let _ = close_context(mut p, outer)
+    let .Some(e) = failure else { return result }
+    p.nesting = level
+    fail e
+}
+
+priv fn constant_in_context(mut p: Front) -> (bnaga.ExprId, bnaga.Span) fails { Error } {
+    let expr = parse_conditional(mut p, .None)?
+    lower_expect(mut p, expr, .Rhs)?
+}
+
+/// The same 32 bits as a signed number, and back.
+priv fn reinterpret_i32(bits: u32) -> i32 {
+    if bits <= 0x7FFF_FFFF { bits.to_i32() } else { (bits.to_i64() - 0x1_0000_0000).to_i32() }
+}
+
+priv fn reinterpret_u32(v: i32) -> u32 { (v.to_i64() & 0xFFFF_FFFF).to_u32() }

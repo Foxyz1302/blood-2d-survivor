@@ -1,0 +1,127 @@
+/// Making a surface ready for a device.
+namespace bgpu_core
+
+/// The color space that `Auto` stands for with a format, if the surface has any that will do.
+fn resolve_auto_color_space(format: bgpu_types.TextureFormat, color_spaces: u32) -> Option<bgpu_types.SurfaceColorSpace> {
+    let linear_ = bgpu_types.SurfaceColorSpaces.EXTENDED_SRGB_LINEAR
+    if format is .Rgba16Float && color_spaces & linear_ != 0 { return .Some(.ExtendedSrgbLinear) }
+    if color_spaces & bgpu_types.SurfaceColorSpaces.SRGB != 0 { .Some(.Srgb) } else { .None }
+}
+
+/// Requires that the surface can do what is asked, and settles what was left to it.
+fn check_surface_configuration(mut c: bgpu_hal.SurfaceConfiguration, caps: bgpu_hal.SurfaceCapabilities, max_size: u32) fails { ConfigureSurfaceError } {
+    let (width, height) = (c.extent.width, c.extent.height)
+    if width > max_size || height > max_size { fail ConfigureSurfaceError.TooLarge { width, height, max_texture_dimension_2d: max_size } }
+    if !caps.present_modes.contains(c.present_mode) {
+        let instead: Vec<bgpu_types.PresentMode> = match c.present_mode {
+            .AutoVsync => [.FifoRelaxed, .Fifo],
+            .AutoNoVsync => [.Immediate, .Mailbox, .Fifo],
+            _ => fail ConfigureSurfaceError.UnsupportedPresentMode { requested: c.present_mode, available: caps.present_modes.clone() },
+        }
+        // Every surface has `Fifo`.
+        let chosen: bgpu_types.PresentMode = .Fifo
+        for m in instead {
+            if !caps.present_modes.contains(m) { continue }
+            chosen = m
+            break
+        }
+        c.present_mode = chosen
+    }
+    let found: Option<bgpu_types.SurfaceFormatCapabilities> = .None
+    for f in caps.formats { if f.format == c.format && found is .None { found = .Some(f) } }
+    let .Some(format) = found else { fail ConfigureSurfaceError.UnsupportedFormat { requested: c.format, available: [f.format for f in caps.formats] } }
+    if c.color_space is .Auto {
+        let .Some(space) = resolve_auto_color_space(c.format, format.color_spaces) else {
+            fail ConfigureSurfaceError.UnsupportedColorSpace { requested: c.color_space, format: c.format, available: format.color_spaces }
+        }
+        c.color_space = space
+    }
+    let wanted = c.color_space.to_color_spaces() ?? 0
+    if format.color_spaces & wanted != wanted { fail ConfigureSurfaceError.UnsupportedColorSpace { requested: c.color_space, format: c.format, available: format.color_spaces } }
+    if !caps.composite_alpha_modes.contains(c.composite_alpha_mode) {
+        if !(c.composite_alpha_mode is .Auto) { fail ConfigureSurfaceError.UnsupportedAlphaMode { requested: c.composite_alpha_mode, available: caps.composite_alpha_modes.clone() } }
+        // Every surface has one of the two.
+        c.composite_alpha_mode = if caps.composite_alpha_modes.contains(.Opaque) { .Opaque } else { .Inherit }
+    }
+    if caps.usage & c.usage != c.usage { fail ConfigureSurfaceError.UnsupportedUsage { requested: c.usage, available: caps.usage } }
+    if width == 0 || height == 0 { fail ConfigureSurfaceError.ZeroArea }
+}
+
+/// Makes the surface give textures of this size and format to a device. A device it was configured for before finishes its
+/// work first. A mistake goes to the device's error scopes, and leaves the surface as it was if it is found in time.
+pub fn Surface.configure(s: Surface, d: Device, config: bgpu_types.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } {
+    let done = std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| -> Result<(), ConfigureSurfaceError> { try { x.configure(d, config)? } })
+    if move done is .Err(e) { std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { l.state[0].handle_error(.ConfigureSurface(e.clone()), "", "Surface::configure") }) }
+}
+
+/// Undoes that, after the device has finished its work.
+pub fn Surface.unconfigure(s: Surface) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| {
+        x.unconfigure()
+        std.mem.replace(mut x.device, Vec.new_linear()).drain_with(|move d: DeviceLink| { DeviceLink.close(move d) })
+    })
+}
+
+/// What the hal is to be told, if all of it can be done.
+priv fn hal_configuration(s: State, caps: bgpu_hal.SurfaceCapabilities, config: bgpu_types.SurfaceConfiguration) -> bgpu_hal.SurfaceConfiguration fails { ConfigureSurfaceError } {
+    let view_formats: Vec<bgpu_types.TextureFormat> = []
+    for f in config.view_formats {
+        if f == config.format { continue }
+        let is_there = false
+        for c in caps.formats { if c.format == config.format { is_there = true } }
+        if !is_there { fail ConfigureSurfaceError.UnsupportedFormat { requested: config.format, available: [c.format for c in caps.formats] } }
+        if config.format.remove_srgb_suffix() != f.remove_srgb_suffix() { fail ConfigureSurfaceError.InvalidViewFormat { view_: f, format: config.format } }
+        view_formats.push(f)
+    }
+    if !view_formats.is_empty() { if s.lacks_downlevel(bgpu_types.DownlevelFlags.SURFACE_VIEW_FORMATS) is .Some(m) { fail ConfigureSurfaceError.MissingDownlevelFlags(m) } }
+    let storage = bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_ONLY | bgpu_types.TextureFormatFeatureFlags.STORAGE_WRITE_ONLY | bgpu_types.TextureFormatFeatureFlags.STORAGE_READ_WRITE
+    let out = bgpu_hal.SurfaceConfiguration {
+        maximum_frame_latency: std.num.clamp(config.desired_maximum_frame_latency, caps.min_frame_latency, caps.max_frame_latency),
+        present_mode: config.present_mode, composite_alpha_mode: config.alpha_mode, format: config.format, color_space: config.color_space,
+        extent: bgpu_types.Extent3d { width: config.width, height: config.height, depth_or_array_layers: 1 },
+        usage: map_texture_usage(config.usage, bgpu_hal.FormatAspects.COLOR, storage), view_formats: move view_formats,
+    }
+    check_surface_configuration(mut out, caps, s.facts.limits.max_texture_dimension_2d)?
+    if !s.valid { fail ConfigureSurfaceError.Device(.Lost) }
+    out
+}
+
+fn SurfaceState.configure(mut x: SurfaceState, d: Device, config: bgpu_types.SurfaceConfiguration) needs { bgpu_hal.Gpu, std.Log } fails { ConfigureSurfaceError } {
+    let adapter = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_hal.Adapter { l.state[0].facts.adapter.clone() })
+    let .Some(raw) = x.raw_of(adapter.backend()) else { fail ConfigureSurfaceError.UnsupportedQueueFamily }
+    let .Some(caps) = adapter.surface_capabilities(x.raws[raw]) else { fail ConfigureSurfaceError.UnsupportedQueueFamily }
+    let hal_config = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> bgpu_hal.SurfaceConfiguration {
+        if l.state[0].trace.is_on { l.state[0].trace_configure(x.number, config) }
+        hal_configuration(l.state[0], caps, config)?
+    })
+
+    x.unconfigure()
+    std.mem.replace(mut x.device, Vec.new_linear()).drain_with(|move old: DeviceLink| { DeviceLink.close(move old) })
+    let failed: Option<ConfigureSurfaceError> = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> Option<ConfigureSurfaceError> {
+        try {
+            x.raws[raw].configure(l.gear[0].hal, hal_config)?
+            .None
+        } catch { e => match e {
+            .Outdated | .Lost | .Occluded | .Timeout => .Some(.InvalidSurface),
+            .Device(why) => .Some(.Device(l.state[0].hal_error(why))),
+            .Other(why) => {
+                std.Log.error("surface configuration failed: $why")
+                .Some(.InvalidSurface)
+            }
+        } }
+    })
+    if move failed is .Some(e) { fail e }
+    x.device.push_linear(d.link.share())
+    x.config = .Some(config.clone())
+}
+
+/// Waits for the device it is configured for, and takes the surface away from it. The device is still there to be closed.
+fn SurfaceState.unconfigure(mut x: SurfaceState) needs { bgpu_hal.Gpu, std.Log } {
+    if x.device.len_linear() == 0 { return }
+    if x.acquired is .Some(i) { std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| { let _ = take_surface_texture(mut l.state[0], mut l.gear[0], i) }) }
+    x.acquired = .None
+    x.config = .None
+    // If the device is lost, there is nothing to wait for.
+    let _ = try { poll_locked(x.device[0].locked, bgpu_types.PollType.wait_indefinitely())? } catch { WaitIdleError.Device(_) | WaitIdleError.Timeout | WaitIdleError.WrongSubmissionIndex { .. } => bgpu_types.PollStatus.Poll }
+    std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| { if x.raw_of(l.gear[0].hal.backend()) is .Some(raw) { x.raws[raw].unconfigure(l.gear[0].hal) } })
+}

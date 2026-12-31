@@ -1,0 +1,203 @@
+/// DXGI and Direct3D 12, loaded for the images that Vulkan presents through them.
+namespace bgpu_hal.dxgi
+
+/// What a warning tells to do instead.
+const USE_NATIVE_HINT: str = "select VulkanSwapchainKind::Native (WGPU_VULKAN_SWAPCHAIN_KIND=native)"
+
+/// The instance owns it, and devices and surfaces copy it.
+@derive(Copy) struct Runtime {
+    dxgi: bgpu_vk.SystemLibrary
+    d3d12: bgpu_vk.SystemLibrary
+    /// `IDXGIFactory4`.
+    factory: Object
+    /// `ID3D12DeviceFactory`, if a Direct3D 12 other than the system's is used.
+    device_factory: Object = Object {}
+    supports_allow_tearing: bool = false
+}
+
+/// Loads both, or says why not and gives `.None`. `flags` is `InstanceFlags` bits.
+fn Runtime.new(kind: bgpu_types.VulkanSwapchainKind, agility_sdk: Option<view bgpu_types.Dx12AgilitySDK>, flags: u32) -> Option<Runtime> needs { bgpu_vk.Memory, bgpu_vk.Library, bgpu_vk.At, Com, std.Log } {
+    let .Some(dxgi) = bgpu_vk.SystemLibrary.open("dxgi.dll") else {
+        std.Log.warn("Using the native Vulkan swapchain instead of $kind because dxgi.dll did not load; to silence this, $USE_NATIVE_HINT")
+        return .None
+    }
+    let factory = try { create_factory4(dxgi, flags)? } catch {
+        h => {
+            std.Log.warn("Using the native Vulkan swapchain instead of $kind because DXGI factory creation failed (${h.text()}); to silence this, $USE_NATIVE_HINT")
+            dxgi.close()
+            return .None
+        }
+    }
+    let .Some(d3d12) = bgpu_vk.SystemLibrary.open("d3d12.dll") else {
+        std.Log.warn("Using the native Vulkan swapchain instead of $kind because d3d12.dll did not load; to silence this, $USE_NATIVE_HINT")
+        factory.release()
+        dxgi.close()
+        return .None
+    }
+    let r = Runtime { dxgi, d3d12, factory }
+    if agility_sdk is .Some(sdk) {
+        r.device_factory = try { create_device_factory(d3d12, sdk)? } catch {
+            h => {
+                let what = "Failed to initialize D3D12 Agility SDK (v${sdk.sdk_version} at '${sdk.sdk_path}'): ${h.text()}"
+                if sdk.on_load_failure is .Error {
+                    std.Log.warn("Using the native Vulkan swapchain instead of $kind because D3D12 device factory creation failed ($what); to silence this, $USE_NATIVE_HINT")
+                    r.close()
+                    return .None
+                }
+                std.Log.warn("$what; falling back to system D3D12 runtime")
+                Object {}
+            }
+        }
+    }
+    r.enable_debug_layer(flags)
+    r.supports_allow_tearing = supports_allow_tearing(factory)
+    .Some(r)
+}
+
+fn Runtime.close(r: Runtime) needs { bgpu_vk.Memory, bgpu_vk.Library, Com } {
+    r.device_factory.release()
+    r.factory.release()
+    r.d3d12.close()
+    r.dxgi.close()
+}
+
+/// Calls a function that must be there.
+priv fn found(f: u64) -> u64 fails { HResult } {
+    if f == 0 { fail HResult { code: E_NOINTERFACE } }
+    f
+}
+
+priv fn create_factory4(dxgi: bgpu_vk.SystemLibrary, flags: u32) -> Object needs { bgpu_vk.Memory, bgpu_vk.Library, Com } fails { HResult } {
+    let factory_flags: u32 = 0
+    if flags & bgpu_types.InstanceFlags.VALIDATION != 0 {
+        // `DXGI_CREATE_FACTORY_DEBUG` fails without the debug layer, which this asks for.
+        let get = dxgi.symbol(c"DXGIGetDebugInterface1")
+        let queue = Object {}
+        if get != 0 && Com.create_factory_with(get, 0, IID_IDXGIINFOQUEUE, mut queue.addr) >= 0 { factory_flags = 1 }
+        queue.release()
+    }
+    let out = Object {}
+    HResult.check(Com.create_factory_with(found(dxgi.symbol(c"CreateDXGIFactory2"))?, factory_flags, IID_IDXGIFACTORY4, mut out.addr))?
+    out
+}
+
+/// Whether presenting may tear. As in the original, any answer to the question is a yes.
+priv fn supports_allow_tearing(factory: Object) -> bool needs { bgpu_vk.Memory, Com, std.Log } {
+    let factory5 = try { factory.cast(IID_IDXGIFACTORY5)? } catch { HResult { .. } => return false }
+    defer factory5.release()
+    let allowed: i32 = 0
+    try { HResult.check(Com.check_feature(factory5.method(28), factory5.addr, 0, mut allowed, 4))? } catch {
+        h => {
+            std.Log.warn("Unable to check for tearing support: ${h.text()}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn create_device_factory(d3d12: bgpu_vk.SystemLibrary, sdk: bgpu_types.Dx12AgilitySDK) -> Object needs { bgpu_vk.Memory, bgpu_vk.Library, bgpu_vk.At, Com } fails { HResult } {
+    let config = Object {}
+    HResult.check(Com.get_interface(found(d3d12.symbol(c"D3D12GetInterface"))?, CLSID_D3D12SDKCONFIGURATION, IID_ID3D12SDKCONFIGURATION1, mut config.addr))?
+    defer config.release()
+    let path = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(path)
+    path.push(sdk.sdk_path)
+    let out = Object {}
+    HResult.check(Com.create_device_factory(config.method(4), config.addr, sdk.sdk_version, path.at(0), IID_ID3D12DEVICEFACTORY, mut out.addr))?
+    out
+}
+
+priv fn Runtime.debug_interface(r: Runtime) -> Object needs { bgpu_vk.Memory, bgpu_vk.Library, Com } fails { HResult } {
+    let out = Object {}
+    if r.device_factory.addr != 0 {
+        HResult.check(Com.factory_interface(r.device_factory.method(7), r.device_factory.addr, CLSID_D3D12DEBUG, IID_ID3D12DEBUG, mut out.addr))?
+    } else {
+        HResult.check(Com.create_factory(found(r.d3d12.symbol(c"D3D12GetDebugInterface"))?, IID_ID3D12DEBUG, mut out.addr))?
+    }
+    out
+}
+
+/// `DXGI_ERROR_SDK_COMPONENT_MISSING`: the debug layer is not installed.
+priv const COMPONENT_MISSING: i32 = -2005270483
+
+priv fn Runtime.enable_debug_layer(r: Runtime, flags: u32) needs { bgpu_vk.Memory, bgpu_vk.Library, Com, std.Log } {
+    if flags & (bgpu_types.InstanceFlags.VALIDATION | bgpu_types.InstanceFlags.GPU_BASED_VALIDATION) == 0 { return }
+    let debug = try { r.debug_interface()? } catch {
+        h => {
+            if h.code != COMPONENT_MISSING { std.Log.warn("Failed to get debug interface: ${h.text()}") }
+            return
+        }
+    }
+    defer debug.release()
+    if flags & bgpu_types.InstanceFlags.VALIDATION != 0 { let _ = Com.call(debug.method(3), debug.addr) }
+    if flags & bgpu_types.InstanceFlags.GPU_BASED_VALIDATION != 0 {
+        let debug1 = try { debug.cast(IID_ID3D12DEBUG1)? } catch {
+            _ => {
+                std.Log.warn("Failed to enable GPU-based validation")
+                return
+            }
+        }
+        let _ = Com.call_u32(debug1.method(4), debug1.addr, 1)
+        debug1.release()
+    }
+}
+
+/// The device of Direct3D 12 on the same GPU as Vulkan's, and its queue. All the surfaces of a device share them.
+@derive(Copy) struct Interop { device: Object, queue: Object }
+
+fn Interop.release(i: Interop) needs { bgpu_vk.Memory, Com } {
+    i.queue.release()
+    i.device.release()
+}
+
+@cold priv fn unavailable(what: str, h: HResult) -> bgpu_hal.SurfaceError needs { std.Log } {
+    std.Log.error("DXGI swapchain on Vulkan: $what failed: ${h.text()}")
+    .Other(what.clone())
+}
+
+/// `luid` is what both APIs know the GPU by.
+fn Runtime.create_interop(r: Runtime, luid: Option<[u8; 8]>) -> Interop needs { bgpu_vk.Memory, bgpu_vk.Library, Com, std.Log } fails { bgpu_hal.SurfaceError } {
+    let .Some(id) = luid else {
+        std.Log.error("DXGI swapchain on Vulkan: the Vulkan device does not report a LUID")
+        fail bgpu_hal.SurfaceError.Other("no Vulkan device LUID")
+    }
+    let number: u64 = 0
+    for i in 0..8 { number = number | id[i].to_u64() << (8 * i).to_u32() }
+    let adapter = Object {}
+    try { HResult.check(Com.adapter_by_luid(r.factory.method(26), r.factory.addr, number, IID_IDXGIADAPTER1, mut adapter.addr))? } catch {
+        h => {
+            std.Log.error("DXGI swapchain on Vulkan: no DXGI adapter has the Vulkan device LUID: ${h.text()}")
+            fail bgpu_hal.SurfaceError.Other("no DXGI adapter matches the Vulkan device LUID")
+        }
+    }
+    defer adapter.release()
+    let device = try { r.create_device(adapter)? } catch { h => fail unavailable("interop D3D12 device creation", h) }
+    errdefer device.release()
+    if !supports_shader_model_6(device) {
+        std.Log.error("DXGI swapchain on Vulkan: the interop D3D12 device does not support Shader Model 6.0")
+        fail bgpu_hal.SurfaceError.Other("interop D3D12 device does not support Shader Model 6.0")
+    }
+    let queue = Object {}
+    try { HResult.check(Com.create_with(device.method(8), device.addr, FourNumbers {}, IID_ID3D12COMMANDQUEUE, mut queue.addr))? } catch {
+        h => fail bgpu_hal.SurfaceError.Device(h.to_device("ID3D12Device::CreateCommandQueue"))
+    }
+    Interop { device, queue }
+}
+
+/// Of `D3D_FEATURE_LEVEL_11_0`.
+priv fn Runtime.create_device(r: Runtime, adapter: Object) -> Object needs { bgpu_vk.Memory, bgpu_vk.Library, Com } fails { HResult } {
+    let level: i32 = 0xB000
+    let out = Object {}
+    if r.device_factory.addr != 0 {
+        HResult.check(Com.factory_create_device(r.device_factory.method(9), r.device_factory.addr, adapter.addr, level, IID_ID3D12DEVICE, mut out.addr))?
+    } else {
+        HResult.check(Com.create_device(found(r.d3d12.symbol(c"D3D12CreateDevice"))?, adapter.addr, level, IID_ID3D12DEVICE, mut out.addr))?
+    }
+    out
+}
+
+/// The shaders of the swapchain need it.
+priv fn supports_shader_model_6(device: Object) -> bool needs { bgpu_vk.Memory, Com } {
+    let model: i32 = 0x60
+    Com.check_feature(device.method(13), device.addr, 7, mut model, 4) >= 0 && model >= 0x60
+}

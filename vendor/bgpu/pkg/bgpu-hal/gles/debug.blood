@@ -1,0 +1,83 @@
+/// What the driver says when the instance has `InstanceFlags.VALIDATION`.
+namespace bgpu_hal.gles
+
+priv fn severity_name(severity: u32) -> str {
+    match severity {
+        bgpu_gl.DEBUG_SEVERITY_HIGH => "ERROR",
+        bgpu_gl.DEBUG_SEVERITY_MEDIUM => "WARN",
+        bgpu_gl.DEBUG_SEVERITY_LOW => "DEBUG",
+        _ => "TRACE",
+    }
+}
+
+priv fn source_name(source: u32) -> str {
+    match source {
+        bgpu_gl.DEBUG_SOURCE_API => "API",
+        bgpu_gl.DEBUG_SOURCE_WINDOW_SYSTEM => "Window System",
+        bgpu_gl.DEBUG_SOURCE_SHADER_COMPILER => "ShaderCompiler",
+        bgpu_gl.DEBUG_SOURCE_THIRD_PARTY => "Third Party",
+        bgpu_gl.DEBUG_SOURCE_APPLICATION => "Application",
+        _ => "Other",
+    }
+}
+
+priv fn type_name(kind: u32) -> str {
+    match kind {
+        bgpu_gl.DEBUG_TYPE_DEPRECATED_BEHAVIOR => "Deprecated Behavior",
+        bgpu_gl.DEBUG_TYPE_ERROR => "Error",
+        bgpu_gl.DEBUG_TYPE_MARKER => "Marker",
+        bgpu_gl.DEBUG_TYPE_PERFORMANCE => "Performance",
+        bgpu_gl.DEBUG_TYPE_POP_GROUP => "Pop Group",
+        bgpu_gl.DEBUG_TYPE_PORTABILITY => "Portability",
+        bgpu_gl.DEBUG_TYPE_PUSH_GROUP => "Push Group",
+        bgpu_gl.DEBUG_TYPE_UNDEFINED_BEHAVIOR => "Undefined Behavior",
+        _ => "Other",
+    }
+}
+
+/// The line for a message.
+fn debug_line(source: u32, kind: u32, id: u32, severity: u32, message: str) -> str {
+    "${severity_name(severity)} GLES: [${source_name(source)}/${type_name(kind)}] ID $id : $message\n"
+}
+
+/// OpenGL calls it, maybe from a thread of its own. What is less than a warning is not written, for that has a line for each buffer made.
+@c_fn("bgpu_hal_gl_debug_callback")
+pub fn debug_callback(source: u32, kind: u32, id: u32, severity: u32, length: i32, message: u64, _user_data: u64) {
+    if severity != bgpu_gl.DEBUG_SEVERITY_HIGH && severity != bgpu_gl.DEBUG_SEVERITY_MEDIUM { return }
+    provide { std.Unsafe } {
+        provide { bgpu_hal.Gpu } {
+            let p = bgpu_gl.CStrPtr { addr: message }
+            let text = p.to_str()
+            if length >= 0 && length.to_u64() < text.len() { text = text[0..length.to_u64()].clone() }
+            bgpu_vk.print_error(debug_line(source, kind, id, severity, text))
+        }
+    }
+}
+
+const EGL_DEBUG_MSG_CRITICAL_KHR: u32 = 0x33B9
+const EGL_DEBUG_MSG_ERROR_KHR: u32 = 0x33BA
+const EGL_DEBUG_MSG_WARN_KHR: u32 = 0x33BB
+const EGL_DEBUG_MSG_INFO_KHR: u32 = 0x33BC
+
+/// The same for EGL.
+@c_fn("bgpu_hal_egl_debug_callback")
+pub fn egl_debug_callback(error: u32, command: u64, kind: u32, _thread: u64, _object: u64, message: u64) {
+    let severity = match kind {
+        EGL_DEBUG_MSG_CRITICAL_KHR | EGL_DEBUG_MSG_ERROR_KHR => "ERROR",
+        EGL_DEBUG_MSG_WARN_KHR => "WARN",
+        _ => return,
+    }
+    provide { std.Unsafe } {
+        provide { bgpu_hal.Gpu } {
+            let from_ = bgpu_gl.CStrPtr { addr: command }.to_str()
+            let text = bgpu_gl.CStrPtr { addr: message }.to_str()
+            bgpu_vk.print_error("$severity EGL '$from_' code 0x${hex(error)}: $text\n")
+        }
+    }
+}
+
+fn hex(n: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n.to_u64(), 1, std.enc.Case.Lower)
+    out.to_str() ?? "?"
+}

@@ -1,0 +1,125 @@
+/// Having a shader look at the arguments of indirect draws, which it copies as zeros if they ask for too much.
+namespace bgpu_core
+
+/// A buffer of `INDIRECT_DRAW_BUFFER_SIZE` and its group, for the arguments that were checked or for what to check. The
+/// device keeps those that no command buffer uses.
+@derive(Copy) struct DrawBuffer { raw: bgpu_hal.Buffer, group: bgpu_hal.BindGroup, is_metadata: bool }
+
+fn take_draw_buffer(mut s: State, g: Gear, v: IndirectValidation, is_metadata: bool) -> DrawBuffer needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let spare = if is_metadata { s.internals.spare_draw_metadata.try_pop() } else { s.internals.spare_draw_buffers.try_pop() }
+    if spare is .Some(b) { return b }
+    let label = if is_metadata { INDIRECT_DRAW_METADATA_BUFFER_LABEL } else { INDIRECT_DRAW_DST_BUFFER_LABEL }
+    let usage = if is_metadata { INDIRECT_DRAW_METADATA_USES } else { INDIRECT_DRAW_DST_USES }
+    let (raw, _) = g.hal.create_buffer(bgpu_hal.BufferDescriptor { label: s.label(label), size: INDIRECT_DRAW_BUFFER_SIZE, usage })?
+    let group_label = if is_metadata { INDIRECT_DRAW_METADATA_BIND_GROUP_LABEL } else { INDIRECT_DRAW_DST_BIND_GROUP_LABEL }
+    let layout = if is_metadata { v.draw_metadata } else { v.draw_destination }
+    let group = try { internal_group(g, s.label(group_label), layout, raw, INDIRECT_DRAW_BUFFER_SIZE)? } catch { e => {
+        g.hal.destroy_buffer(raw)
+        fail e
+    } }
+    DrawBuffer { raw, group, is_metadata }
+}
+
+/// Gives one back once the GPU has finished with it.
+fn State.keep_draw_buffer(mut s: State, b: DrawBuffer) { if b.is_metadata { s.internals.spare_draw_metadata.push(b) } else { s.internals.spare_draw_buffers.push(b) } }
+
+/// Adds a draw to those that have to be looked at, and answers where its arguments will be.
+fn add_checked_draw(
+    mut s: State, g: Gear, mut w: Work, mut draws: IndirectDrawBatcher, buffer: u32, offset: u64, family: DrawCommandFamily, limit: u64, instance_limit: u64,
+) -> PoolPlace needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    // D3D12 needs room for the constants it adds.
+    let stride = family.args_size() + (if s.facts.info.backend is .Dx12 { 12 } else { 0 })
+    let place = draws.add(s.facts.adapter_limits, buffer, s.buffers.items[buffer.to_u64()].size, offset, family is .DrawIndexed, stride, limit, instance_limit)
+    if place.buffer.to_u64() >= w.draw_buffers.len() && s.internals.indirect is .Some(v) {
+        w.draw_buffers.push(try { take_draw_buffer(mut s, g, v, false)? } catch { e => fail RenderPassErrorInner.Device(DeviceError.from_hal(e)) })
+    }
+    place
+}
+
+/// Barriers for some of the buffers, each once.
+priv fn change_all(mut g: Gear, e: u64, all: Vec<bgpu_hal.Buffer>, from: u16, to: u16, mut out: Vec<bgpu_hal.BufferBarrier>) {
+    for i in 0..all.len() {
+        let seen = false
+        for k in 0..i { seen = seen || all[k] == all[i] }
+        if !seen { out.push(barrier_of(all[i], from, to)) }
+    }
+}
+
+/// Records the checks of all the draws of a pass, before it.
+fn record_draw_checks(mut s: State, mut g: Gear, mut w: Work, draws: IndirectDrawBatcher) needs { bgpu_hal.Gpu, std.Log } fails { RenderPassErrorInner } {
+    let .Some(v) = s.internals.indirect else { return }
+    let e = w.encoder.to_u64()
+    let plan = draws.plan()
+    let first = w.temps.len()
+    let staging: Vec<Staging> = []
+    for size in plan.staging_sizes {
+        let b = try { new_staging(mut s, g, size)? } catch { x => fail RenderPassErrorInner.Device(move x) }
+        staging.push(b)
+        w.temps.push(.Staging(b.raw))
+    }
+    for i in 0..draws.batches.len() {
+        let at = plan.placements[i].staging
+        let bytes: Vec<u8> = Vec.with_capacity(draws.batches[i].entries.len() * DRAW_METADATA_SIZE)
+        for x in draws.batches[i].entries { for n in [x.src_offset, x.dst_offset, x.vertex_or_index_limit, x.instance_limit] { bytes.push_u32_le(n) } }
+        staging[at.buffer.to_u64()].mapping.write(at.offset, bytes)
+    }
+    for b in staging { b.flush(g) }
+    let from_: Vec<bgpu_hal.Buffer> = []
+    let metadata: Vec<bgpu_hal.Buffer> = []
+
+    for i in 0..draws.batches.len() {
+        let at = plan.placements[i].metadata.buffer.to_u64()
+        while w.draw_metadata.len() <= at { w.draw_metadata.push(try { take_draw_buffer(mut s, g, v, true)? } catch { x => fail RenderPassErrorInner.Device(DeviceError.from_hal(x)) }) }
+        from_.push(staging[plan.placements[i].staging.buffer.to_u64()].raw)
+        metadata.push(w.draw_metadata[at].raw)
+    }
+    // The two kinds of draws share a cursor, so transition each destination just once.
+    let to = [w.draw_buffers[i].raw for i in 0..draws.destination_count()]
+    assert w.temps.len() - first == staging.len()
+
+    let barriers: Vec<bgpu_hal.BufferBarrier> = []
+    change_all(mut g, e, from_, bgpu_types.BufferUses.MAP_WRITE, bgpu_types.BufferUses.COPY_SRC, mut barriers)
+    change_all(mut g, e, metadata, bgpu_types.BufferUses.STORAGE_READ_ONLY, bgpu_types.BufferUses.COPY_DST, mut barriers)
+    g.encoders[e].transition_buffers(barriers)
+    for i in 0..draws.batches.len() {
+        let size = draws.batches[i].entries.len() * DRAW_METADATA_SIZE
+        let x = plan.placements[i]
+        g.encoders[e].copy_buffer_to_buffer(from_[i], metadata[i], [bgpu_hal.BufferCopy { src_offset: x.staging.offset, dst_offset: x.metadata.offset, size }])
+    }
+    barriers.clear()
+    change_all(mut g, e, metadata, bgpu_types.BufferUses.COPY_DST, bgpu_types.BufferUses.STORAGE_READ_ONLY, mut barriers)
+    for b in to { barriers.push(barrier_of(b, bgpu_types.BufferUses.INDIRECT, bgpu_types.BufferUses.STORAGE_READ_WRITE)) }
+    g.encoders[e].transition_buffers(barriers)
+
+    g.encoders[e].begin_compute_pass(bgpu_hal.ComputePassDescriptor { label: s.label(INDIRECT_DRAW_PASS_LABEL) })
+    g.encoders[e].set_compute_pipeline(v.draw.pipeline)
+    for i in 0..draws.batches.len() {
+        let b = draws.batches[i]
+        let n = b.entries.len().to_u32()
+        let at = plan.placements[i].metadata
+        g.encoders[e].set_immediates(v.draw.layout, 0, [(at.offset / DRAW_METADATA_SIZE).to_u32(), n])
+        g.encoders[e].set_bind_group(v.draw.layout, 0, w.draw_metadata[at.buffer.to_u64()].group, [])
+        if s.buffers.is_destroyed(b.src) { fail RenderPassErrorInner.DestroyedResource(DestroyedResource { res: s.buffer_ident(b.src) }) }
+        let .Some(groups) = s.buffers.items[b.src.to_u64()].validation else { continue }
+        g.encoders[e].set_bind_group(v.draw.layout, 1, groups.draw, [b.src_dynamic_offset.to_u32()])
+        g.encoders[e].set_bind_group(v.draw.layout, 2, w.draw_buffers[b.dst_buffer.to_u64()].group, [])
+        g.encoders[e].dispatch_workgroups((n + 63) / 64, 1, 1)
+    }
+    if v.counted is .Some(shader) && !draws.counted.is_empty() {
+        g.encoders[e].set_compute_pipeline(shader.pipeline)
+        for b in draws.counted {
+            let x = b.first
+            g.encoders[e].set_immediates(shader.layout, 0, [x.src_offset, x.dst_offset, x.vertex_or_index_limit, x.instance_limit, b.count_offset, b.skipped, b.maximum])
+            let .Some(counts) = s.buffers.items[b.counts.to_u64()].validation else { fail RenderPassErrorInner.Device(.Lost) }
+            let .Some(src) = s.buffers.items[b.src.to_u64()].validation else { fail RenderPassErrorInner.Device(.Lost) }
+            g.encoders[e].set_bind_group(shader.layout, 0, counts.draw, [b.count_dynamic])
+            g.encoders[e].set_bind_group(shader.layout, 1, src.draw, [b.src_dynamic])
+            g.encoders[e].set_bind_group(shader.layout, 2, w.draw_buffers[b.dst.buffer.to_u64()].group, [])
+            g.encoders[e].dispatch_workgroups((b.maximum + 63) / 64, 1, 1)
+        }
+    }
+    g.encoders[e].end_compute_pass()
+    barriers.clear()
+    for b in to { barriers.push(barrier_of(b, bgpu_types.BufferUses.STORAGE_READ_WRITE, bgpu_types.BufferUses.INDIRECT)) }
+    g.encoders[e].transition_buffers(barriers)
+}

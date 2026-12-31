@@ -1,0 +1,132 @@
+/// What can only be done once the whole module has been read.
+namespace bnaga.spv_in
+
+priv fn finish(move p: Parser) -> bnaga.Module fails { Error } {
+    if p.atomics.globals.len() > 0 {
+        try { p.m.upgrade_atomics(p.atomics)? } catch {
+            bnaga.AtomicUpgradeError.Malformed => fail malformed(bnaga.AtomicUpgradeError.Malformed.text())
+            e => fail .AtomicUpgrade(e)
+        }
+    }
+    for i in 0..p.ready.len() {
+        let (entry, id) = p.ready[i]
+        let slot_ = std.mem.replace(mut p.entry_points[entry.to_u64()], .None)
+        let .Some(e) = move slot_ else { continue }
+        add_entry_point(mut p, move e, id)?
+    }
+    let sources = order_functions(mut p)?
+    for i in 0..sources.len() {
+        // Its parameters are sampled as those of the functions it passes them to.
+        let k = sources[i].to_u64()
+        p.parameter_sampling = std.mem.replace(mut p.functions[k].sampling, [])
+        link_calls(mut p, .Function(i))?
+        p.functions[k].sampling = std.mem.replace(mut p.parameter_sampling, [])
+    }
+    for i in 0..p.m.entry_points.len() { link_calls(mut p, .Entry(i))? }
+    let tracked: Vec<u32> = [i.to_u32() + 1 for i in 0..p.sampling.len() if p.sampling[i].is_some()]
+    for i in hash_order(tracked) { settle_sampling(mut p, bnaga.GlobalId { ix: tracked[i.to_u64()] - 1 })? }
+    let Parser { m, .. } = p
+    m
+}
+
+/// Puts each function after those it calls. Answers which of [[Parser]]`.functions` each is now.
+priv fn order_functions(mut p: Parser) -> Vec<u32> fails { Error } {
+    let sources: Vec<u32> = []
+    let order = call_order(p.graph)?
+    order.reverse()
+    let old = std.mem.replace(mut p.m.functions, [])
+    // The ids above this one stand for entry points.
+    let limit = ~old.len().to_u32()
+    for id in order {
+        if id > limit { continue }
+        let k = p.items[at(p, id)].function
+        if k == NONE { fail malformed("a function that is not there is called") }
+        let from = p.functions[k.to_u64()].handle.ix.to_u64()
+        p.functions[k.to_u64()].handle = bnaga.FnId { ix: p.m.functions.len().to_u32() }
+        p.m.functions.push(std.mem.replace(mut old[from], bnaga.Function {}))
+        sources.push(k)
+    }
+    sources
+}
+
+/// A function by its index, or that of the entry point it belongs to.
+@derive(Copy)
+priv enum Owner { Function(u64), Entry(u64) }
+
+/// Makes each call name its function, and each image and sampler it passes be sampled as there.
+priv fn link_calls(mut p: Parser, owner: Owner) fails { Error } {
+    let f = match owner {
+        .Function(i) => std.mem.replace(mut p.m.functions[i], bnaga.Function {})
+        .Entry(i) => std.mem.replace(mut p.m.entry_points[i].function, bnaga.Function {})
+    }
+    for k in 0..f.exprs.items.len() {
+        if f.exprs.items[k] is .CallResult(call) { f.exprs.items[k] = .CallResult(p.functions[callee_of(p, call)?].handle) }
+    }
+    // Blocks that are left to go through, the current one last.
+    let stack: Vec<bnaga.Run> = [f.body.root]
+    while stack.len() > 0 {
+        let run = stack[stack.len() - 1]
+        if run.len == 0 {
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        stack[stack.len() - 1] = bnaga.Run { start: run.start + 1, len: run.len - 1 }
+        let s = f.body.lists[run.start.to_u64()].to_u64()
+        match f.body.stmts[s] {
+            .If { accept, reject, .. } => {
+                stack.push(accept)
+                stack.push(reject)
+            }
+            .Loop { body, continuing, .. } => {
+                stack.push(continuing)
+                stack.push(body)
+            }
+            .Switch { cases, .. } => for back in 1..=cases.len { stack.push(f.body.cases[(cases.start + cases.len - back).to_u64()].body) }
+            .Call { function, arguments, result } => {
+                let k = callee_of(p, function)?
+                f.body.stmts[s] = .Call { function: p.functions[k].handle, arguments, result }
+                for a in 0..std.num.min(arguments.len.to_u64(), p.functions[k].sampling.len()) {
+                    let flags = p.functions[k].sampling[a]
+                    if flags == 0 { continue }
+                    let x = bnaga.ExprId { ix: f.body.lists[arguments.start.to_u64() + a] }
+                    match f.exprs.get(x) {
+                        .GlobalVariable(g) => {
+                            let _ = mark_global(mut p, g, flags)
+                        }
+                        .FunctionArgument(n) => p.parameter_sampling[n.to_u64()] |= flags
+                        _ => fail .InvalidGlobalVar(f.exprs.describe(x))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match owner {
+        .Function(i) => p.m.functions[i] = f
+        .Entry(i) => p.m.entry_points[i].function = f
+    }
+}
+
+/// The function that `call` stands for: an index into [[Parser]]`.functions`.
+priv fn callee_of(p: Parser, call: bnaga.FnId) -> u64 fails { Error } {
+    let id = p.calls[call.ix.to_u64()]
+    let k = p.items[at(p, id)].function
+    if k == NONE { fail .InvalidId(id) }
+    k.to_u64()
+}
+
+/// Gives a variable that is only used for comparison sampling the type for that.
+priv fn settle_sampling(mut p: Parser, g: bnaga.GlobalId) fails { Error } {
+    let .Some(flags) = p.sampling[g.ix.to_u64()] else { return }
+    if flags & COMPARISON == 0 { return }
+    if flags & REGULAR != 0 { fail .InconsistentComparisonSampling(g) }
+    let old = p.m.globals[g.ix.to_u64()].ty
+    let inner: bnaga.TypeInner = match p.m.types.inner(old) {
+        .Image { dim, arrayed, class: .Sampled { multi, .. } } => .Image { dim, arrayed, class: .Depth { multi } }
+        .Sampler { .. } => .Sampler { comparison: true }
+        _ => fail malformed("an array of images or samplers is used for comparisons")
+    }
+    let name = p.m.types.items[old.ix.to_u64()].name.clone()
+    let span = p.m.types.spans[old.ix.to_u64()]
+    p.m.globals[g.ix.to_u64()].ty = p.m.types.insert(move name, inner, span)
+}

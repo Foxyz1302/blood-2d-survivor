@@ -1,0 +1,95 @@
+/// What describes buffers, textures and samplers.
+namespace bgpu_hal
+
+@derive(Copy) pub struct BufferDescriptor {
+    pub label: Option<view str> = .None
+    /// The back end may allocate more. The contents are undefined.
+    pub size: u64
+    /// `BufferUses` bits.
+    pub usage: u16
+    /// `MemoryFlags` bits.
+    pub memory_flags: u32 = 0
+}
+
+/// A buffer's memory as the CPU sees it.
+@derive(Copy) pub struct BufferMapping {
+    pub ptr: bgpu_vk.Ptr
+    /// Whether what one side writes is at once visible to the other.
+    pub is_coherent: bool
+}
+
+/// Of nothing.
+pub fn BufferMapping.empty() -> BufferMapping { BufferMapping { ptr: bgpu_vk.Ptr {}, is_coherent: true } }
+
+/// What is mapped from `offset` on, which must lie within the range.
+pub fn BufferMapping.from_offset(m: BufferMapping, offset: u64) -> BufferMapping { BufferMapping { ptr: m.ptr.add(offset), is_coherent: m.is_coherent } }
+
+/// Copies `bytes` to `offset` in the mapped range, which must have room for them.
+pub fn BufferMapping.write(m: BufferMapping, offset: u64, bytes: [u8]) needs { Gpu } { m.ptr.add(offset).upload_u8(bytes) }
+pub fn BufferMapping.write_u32(m: BufferMapping, offset: u64, words: [u32]) needs { Gpu } { m.ptr.add(offset).upload_u32(words) }
+pub fn BufferMapping.write_f32(m: BufferMapping, offset: u64, numbers: [f32]) needs { Gpu } { m.ptr.add(offset).upload_f32(numbers) }
+
+/// Fills `size` bytes from `offset` with zeros. The mapped range must have them.
+pub fn BufferMapping.clear(m: BufferMapping, offset: u64, size: u64) needs { Gpu } { m.ptr.add(offset).fill(0, size) }
+
+/// Fills `bytes` from `offset` in the mapped range, which must hold as many.
+pub fn BufferMapping.read(m: BufferMapping, offset: u64, mut bytes: [u8]) needs { Gpu } { m.ptr.add(offset).download_u8(mut bytes) }
+pub fn BufferMapping.read_u32(m: BufferMapping, offset: u64, mut words: [u32]) needs { Gpu } { m.ptr.add(offset).download_u32(mut words) }
+pub fn BufferMapping.read_f32(m: BufferMapping, offset: u64, mut numbers: [f32]) needs { Gpu } { m.ptr.add(offset).download_f32(mut numbers) }
+
+@derive(Copy) pub struct TextureDescriptor {
+    pub label: Option<view str> = .None
+    pub size: bgpu_types.Extent3d
+    pub mip_level_count: u32 = 1
+    pub sample_count: u32 = 1
+    pub dimension: bgpu_types.TextureDimension = .D2
+    pub format: bgpu_types.TextureFormat
+    /// `TextureUses` bits.
+    pub usage: u32
+    /// `MemoryFlags` bits.
+    pub memory_flags: u32 = 0
+    /// The dimension bindings will view it with. Only back ends without `ARBITRARY_BINDING_VIEW_DIMENSIONS` need it.
+    pub texture_binding_view_dimension: Option<bgpu_types.TextureViewDimension> = .None
+    /// The other formats that views of it may have.
+    pub view_formats: [bgpu_types.TextureFormat]
+}
+
+pub fn TextureDescriptor.copy_extent(d: TextureDescriptor) -> CopyExtent { CopyExtent.of_texture(d.size, d.dimension) }
+
+pub fn TextureDescriptor.is_cube_compatible(d: TextureDescriptor) -> bool {
+    d.dimension is .D2 && d.size.depth_or_array_layers % 6 == 0 && d.sample_count == 1 && d.size.width == d.size.height
+}
+
+pub fn TextureDescriptor.array_layer_count(d: TextureDescriptor) -> u32 {
+    match d.dimension {
+        .D1 | .D3 => 1,
+        .D2 => d.size.depth_or_array_layers,
+    }
+}
+
+/// - `format` is the texture's, or one of its `view_formats`.
+/// - `dimension` can view the texture's.
+/// - `usage` is part of the texture's, and `range` lies within it.
+@derive(Copy) pub struct TextureViewDescriptor {
+    pub label: Option<view str> = .None
+    pub format: bgpu_types.TextureFormat
+    pub dimension: bgpu_types.TextureViewDimension = .D2
+    /// `TextureUses` bits.
+    pub usage: u32
+    pub range: bgpu_types.ImageSubresourceRange = bgpu_types.ImageSubresourceRange {}
+    pub swizzle: bgpu_types.TextureComponentSwizzle = bgpu_types.TextureComponentSwizzle {}
+}
+
+@derive(Copy) pub struct SamplerDescriptor {
+    pub label: Option<view str> = .None
+    pub address_modes: [bgpu_types.AddressMode; 3] = [.ClampToEdge, .ClampToEdge, .ClampToEdge]
+    pub mag_filter: bgpu_types.FilterMode = .Nearest
+    pub min_filter: bgpu_types.FilterMode = .Nearest
+    pub mipmap_filter: bgpu_types.MipmapFilterMode = .Nearest
+    pub lod_min_clamp: f32 = 0.0
+    pub lod_max_clamp: f32 = 32.0
+    pub compare: Option<bgpu_types.CompareFunction> = .None
+    /// From 1 to 16. Above 1, all three filters must be linear.
+    pub anisotropy_clamp: u16 = 1
+    pub border_color: Option<bgpu_types.SamplerBorderColor> = .None
+}

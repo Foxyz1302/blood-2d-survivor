@@ -1,0 +1,288 @@
+/// Tracking of textures: `TextureUses` bits for the whole texture or, when its parts differ, for each layer of each mip
+/// level.
+///
+/// As with buffers, states live in flat arrays by index and are handled 64 at a time. A texture whose parts differ has
+/// `SPLIT` and a slot of a [[RangePool]] there instead of a state, and only such textures leave the fast path. Two
+/// states are special:
+///
+/// - `UNKNOWN`, only in parts: nothing here has used them yet. It never reaches a barrier.
+/// - `UNINITIALIZED`: the contents are junk, and a barrier from it may lose them.
+namespace bgpu_core
+
+/// How many mip levels and array layers a texture has. A 3D texture has one layer.
+@derive(Copy, Eq, Show) pub struct TextureExtent { pub mips: u32, pub layers: u32 }
+
+pub fn TextureExtent.selector(e: TextureExtent) -> bgpu_types.TextureSelector {
+    bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: 0, end: e.mips }, layers: bgpu_types.MipRange { start: 0, end: e.layers } }
+}
+
+/// Part of a texture that has to go from one state to another.
+@derive(Copy, Eq) pub struct TextureBarrier { pub index: u32, pub selector: bgpu_types.TextureSelector, pub from: u32, pub to: u32 }
+
+/// A part of a texture and how a bind group uses it.
+@derive(Copy, Eq) pub struct TextureUse { pub index: u32, pub extent: TextureExtent, pub selector: bgpu_types.TextureSelector, pub state: u32 }
+
+/// Marks a texture whose parts differ. The other bits are its slot.
+priv const SPLIT: u32 = 0x8000_0000
+
+/// A state for some layers of some mip levels of a texture.
+@derive(Copy) struct Part { selector: bgpu_types.TextureSelector, state: u32 }
+
+/// A state for each texture.
+struct TextureStates {
+    /// 64 for each word of the owner's bits. A texture that is not in use has 0.
+    state: Vec<u32> = []
+    pool: RangePool = RangePool {}
+}
+
+/// The states of textures within one usage scope.
+pub struct TextureScope {
+    priv owned: Vec<u64> = []
+    priv set: TextureStates = TextureStates {}
+    /// Of each texture in use.
+    priv extents: Vec<TextureExtent> = []
+    priv parts: Vec<Part> = []
+}
+
+/// The first and the last states of textures within a command buffer.
+pub struct TextureTracker {
+    priv owned: Vec<u64> = []
+    priv start: TextureStates = TextureStates {}
+    priv end: TextureStates = TextureStates {}
+    priv extents: Vec<TextureExtent> = []
+    priv parts: Vec<Part> = []
+    /// `TextureUses` bits that need no barrier between two uses that are the same.
+    pub ordered: u32
+    /// What the calls so far found necessary. The caller records them and clears this.
+    pub barriers: Vec<TextureBarrier> = []
+}
+
+/// The states textures have on the device.
+pub struct DeviceTextureTracker {
+    priv owned: Vec<u64> = []
+    priv set: TextureStates = TextureStates {}
+    priv extents: Vec<TextureExtent> = []
+    priv parts: Vec<Part> = []
+    pub ordered: u32
+    pub barriers: Vec<TextureBarrier> = []
+}
+
+/// Reading one aspect while the other is written.
+priv const VALID_WITH_WRITES: [u32; 7] = [
+    bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE,
+    bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_READ,
+    bgpu_types.TextureUses.STENCIL_WRITE | bgpu_types.TextureUses.DEPTH_READ,
+    bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.STENCIL_READ,
+    bgpu_types.TextureUses.STENCIL_WRITE | bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.DEPTH_READ,
+    bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.STENCIL_READ | bgpu_types.TextureUses.STENCIL_SAMPLED,
+    bgpu_types.TextureUses.STENCIL_WRITE | bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.DEPTH_READ | bgpu_types.TextureUses.DEPTH_SAMPLED,
+]
+
+/// Uses that allow no other, or only some.
+priv const ALONE: u32 = bgpu_types.TextureUses.EXCLUSIVE | bgpu_types.TextureUses.DEPTH_WRITE | bgpu_types.TextureUses.STENCIL_WRITE
+/// Which aspect is sampled makes no difference to barriers.
+priv const ASPECT_SAMPLED: u32 = bgpu_types.TextureUses.DEPTH_SAMPLED | bgpu_types.TextureUses.STENCIL_SAMPLED
+
+/// Whether `state` mixes uses that cannot be together.
+@inline pub fn texture_state_is_invalid(state: u32) -> bool { state & ALONE != 0 && state & (state - 1) != 0 && is_bad_mix(state) }
+
+priv fn is_bad_mix(state: u32) -> bool {
+    if state & bgpu_types.TextureUses.EXCLUSIVE != 0 { return true }
+    for v in VALID_WITH_WRITES { if state == v { return false } }
+    true
+}
+
+@inline priv fn needs_barrier32(from: u32, to: u32, ordered: u32) -> bool {
+    (from ^ to) & ~ASPECT_SAMPLED != 0 || from & ~ASPECT_SAMPLED & ~ordered != 0
+}
+
+@inline priv fn one_mip(mip: u32, start: u32, end: u32) -> bgpu_types.TextureSelector {
+    bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: mip, end: mip + 1 }, layers: bgpu_types.MipRange { start, end } }
+}
+
+/// The parts of the texture at `i`, which must be split.
+fn TextureStates.collect(s: TextureStates, i: u64, extent: TextureExtent, mut parts: Vec<Part>) {
+    parts.clear()
+    let slot = s.state[i] & ~SPLIT
+    for mip in 0..extent.mips {
+        let c = s.pool.head(slot, mip)
+        while c != NIL {
+            let r = s.pool.at(c)
+            parts.push(Part { selector: one_mip(mip, r.start, r.end), state: r.state })
+            c = r.next
+        }
+    }
+}
+
+/// Forgets the state at `i`.
+fn TextureStates.release(mut s: TextureStates, i: u64, extent: TextureExtent) {
+    if s.state[i] & SPLIT != 0 { s.pool.release(s.state[i] & ~SPLIT, extent) }
+    s.state[i] = 0
+}
+
+/// The state at `i`, which had none, becomes `state` or, if that is `SPLIT`, `parts`.
+fn TextureStates.insert(mut s: TextureStates, i: u64, extent: TextureExtent, state: u32, parts: [Part]) {
+    if state != SPLIT {
+        s.state[i] = state
+        return
+    }
+    let slot = s.pool.slot(extent, bgpu_types.TextureUses.UNKNOWN)
+    for p in parts { for mip in p.selector.mips.start..p.selector.mips.end { s.pool.fill(slot, mip, p.selector.layers.start, p.selector.layers.end, p.state) } }
+    s.state[i] = SPLIT | slot
+}
+
+/// The state at `i`, which had none, becomes that in `other`.
+fn TextureStates.insert_from(mut s: TextureStates, i: u64, extent: TextureExtent, other: TextureStates) {
+    let state = other.state[i]
+    s.state[i] = if state & SPLIT == 0 { state } else { SPLIT | s.pool.copy_slot(other.pool, state & ~SPLIT, extent) }
+}
+
+/// Adds uses to the state at `i`.
+fn TextureStates.merge(mut s: TextureStates, i: u64, extent: TextureExtent, state: u32, parts: [Part]) fails { UsageConflict } {
+    let index = i.to_u32()
+    let current = s.state[i]
+    if current & SPLIT == 0 {
+        if state != SPLIT {
+            if texture_state_is_invalid(current | state) { fail .Texture { index, selector: extent.selector(), current, new: state } }
+            s.state[i] = current | state
+            return
+        }
+        for p in parts { if texture_state_is_invalid(current | p.state) { fail .Texture { index, selector: p.selector, current, new: p.state } } }
+        let slot = s.pool.slot(extent, current)
+        s.state[i] = SPLIT | slot
+        for p in parts {
+            for mip in p.selector.mips.start..p.selector.mips.end {
+                s.pool.fill(slot, mip, p.selector.layers.start, p.selector.layers.end, current | p.state)
+                s.pool.coalesce(slot, mip)
+            }
+        }
+        return
+    }
+    let slot = current & ~SPLIT
+    if state != SPLIT {
+        for mip in 0..extent.mips {
+            let first = s.pool.head(slot, mip)
+            s.pool.merge_nodes(index, mip, Isolated { first, after: NIL }, state)?
+            s.pool.coalesce(slot, mip)
+        }
+        return
+    }
+    for p in parts {
+        for mip in p.selector.mips.start..p.selector.mips.end {
+            let nodes = s.pool.isolate(slot, mip, p.selector.layers.start, p.selector.layers.end, bgpu_types.TextureUses.UNKNOWN)
+            s.pool.merge_nodes(index, mip, nodes, p.state)?
+            s.pool.coalesce(slot, mip)
+        }
+    }
+}
+
+/// Adds `state` to some ranges.
+fn RangePool.merge_nodes(mut p: RangePool, index: u32, mip: u32, nodes: Isolated, state: u32) fails { UsageConflict } {
+    let c = nodes.first
+    while c != nodes.after {
+        let r = p.at(c)
+        let merged = (r.state | state) & ~bgpu_types.TextureUses.UNKNOWN
+        // Nothing is known of this part, still.
+        if merged != 0 {
+            if texture_state_is_invalid(merged) { fail .Texture { index, selector: one_mip(mip, r.start, r.end), current: r.state, new: state } }
+            p.nodes[c.to_u64()].state = merged
+        }
+        c = r.next
+    }
+}
+
+/// The barriers from the state at `i` to `state`, or to `parts` if that is `SPLIT`.
+fn TextureStates.barriers(s: TextureStates, mut out: Vec<TextureBarrier>, i: u64, extent: TextureExtent, state: u32, parts: [Part], ordered: u32) {
+    let index = i.to_u32()
+    let current = s.state[i]
+    if current & SPLIT == 0 {
+        if state != SPLIT {
+            if needs_barrier32(current, state, ordered) { out.push(TextureBarrier { index, selector: extent.selector(), from: current, to: state }) }
+            return
+        }
+        for p in parts {
+            if p.state != bgpu_types.TextureUses.UNKNOWN && needs_barrier32(current, p.state, ordered) {
+                out.push(TextureBarrier { index, selector: p.selector, from: current, to: p.state })
+            }
+        }
+        return
+    }
+    let slot = current & ~SPLIT
+    if state != SPLIT {
+        for mip in 0..extent.mips { s.pool.barriers(mut out, index, slot, one_mip(mip, 0, extent.layers), state, ordered) }
+        return
+    }
+    for p in parts {
+        if p.state == bgpu_types.TextureUses.UNKNOWN { continue }
+        for mip in p.selector.mips.start..p.selector.mips.end {
+            s.pool.barriers(mut out, index, slot, one_mip(mip, p.selector.layers.start, p.selector.layers.end), p.state, ordered)
+        }
+    }
+}
+
+/// The barriers from the ranges of one mip level to `state`, for the layers of `part`.
+fn RangePool.barriers(p: RangePool, mut out: Vec<TextureBarrier>, index: u32, slot: u32, part: bgpu_types.TextureSelector, state: u32, ordered: u32) {
+    let mip = part.mips.start
+    let c = p.head(slot, mip)
+    while c != NIL {
+        let r = p.at(c)
+        c = r.next
+        if r.end <= part.layers.start || r.start >= part.layers.end || r.state == bgpu_types.TextureUses.UNKNOWN { continue }
+        if !needs_barrier32(r.state, state, ordered) { continue }
+        let selector = one_mip(mip, std.num.max(r.start, part.layers.start), std.num.min(r.end, part.layers.end))
+        out.push(TextureBarrier { index, selector, from: r.state, to: state })
+    }
+}
+
+/// Records in `s`, the first states, what `state` or `parts` say of the parts that `current` knows nothing of yet.
+fn TextureStates.backfill(mut s: TextureStates, i: u64, extent: TextureExtent, current: TextureStates, state: u32, parts: [Part]) {
+    // Only a texture that is split can have unknown parts.
+    if current.state[i] & SPLIT == 0 || s.state[i] & SPLIT == 0 { return }
+    let slot = s.state[i] & ~SPLIT
+    let known = current.state[i] & ~SPLIT
+    if state != SPLIT {
+        for mip in 0..extent.mips { s.pool.fill_unknown(slot, current.pool, known, one_mip(mip, 0, extent.layers), state) }
+        return
+    }
+    for p in parts {
+        if p.state == bgpu_types.TextureUses.UNKNOWN { continue }
+        for mip in p.selector.mips.start..p.selector.mips.end {
+            s.pool.fill_unknown(slot, current.pool, known, one_mip(mip, p.selector.layers.start, p.selector.layers.end), p.state)
+        }
+    }
+}
+
+/// Fills the layers of `part`, in one mip level, that are unknown in the slot `known` of `current`.
+fn RangePool.fill_unknown(mut p: RangePool, slot: u32, current: RangePool, known: u32, part: bgpu_types.TextureSelector, state: u32) {
+    let mip = part.mips.start
+    let c = current.head(known, mip)
+    while c != NIL {
+        let r = current.at(c)
+        c = r.next
+        if r.end <= part.layers.start || r.start >= part.layers.end || r.state != bgpu_types.TextureUses.UNKNOWN { continue }
+        p.fill(slot, mip, std.num.max(r.start, part.layers.start), std.num.min(r.end, part.layers.end), state)
+        p.coalesce(slot, mip)
+    }
+}
+
+/// The state at `i` becomes `state` or, if that is `SPLIT`, that of the known `parts`.
+fn TextureStates.update(mut s: TextureStates, i: u64, extent: TextureExtent, state: u32, parts: [Part]) {
+    let current = s.state[i]
+    if state != SPLIT {
+        s.release(i, extent)
+        s.state[i] = state
+        return
+    }
+    let slot = current & ~SPLIT
+    if current & SPLIT == 0 {
+        slot = s.pool.slot(extent, current)
+        s.state[i] = SPLIT | slot
+    }
+    for p in parts {
+        if p.state == bgpu_types.TextureUses.UNKNOWN { continue }
+        for mip in p.selector.mips.start..p.selector.mips.end {
+            s.pool.fill(slot, mip, p.selector.layers.start, p.selector.layers.end, p.state)
+            s.pool.coalesce(slot, mip)
+        }
+    }
+}

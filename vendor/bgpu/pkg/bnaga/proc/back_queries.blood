@@ -1,0 +1,71 @@
+/// Questions about layouts and array lengths, for back ends.
+namespace bnaga
+
+/// Size and alignment of each type, or `None` when one is too large.
+pub fn Module.type_layouts(m: Module) -> Option<Vec<Layout>> {
+    let out: Vec<Layout> = []
+    try { update_layouts(mut out, m)? } catch { TooLarge { .. } => return .None }
+    .Some(out)
+}
+
+/// How long an array is.
+@derive(Copy, Eq, Show)
+pub enum ArrayLen {
+    Known(u32)
+    Dynamic
+    /// An override that has no value yet.
+    Unresolved
+    /// Its override is not a positive integer.
+    NotPositive
+}
+
+pub fn Module.array_len(m: Module, size: ArraySize) -> ArrayLen {
+    match size {
+        .Constant(n) => .Known(n)
+        .Dynamic => .Dynamic
+        .Pending(o) => {
+            let .Some(init) = m.overrides[o.ix.to_u64()].init else { return .Unresolved }
+            match const_u32_in(m, m.global_exprs, init) {
+                .Ok(n) => if n == 0 { .NotPositive } else { .Known(n) }
+                .Err(.NotConst) => .Unresolved
+                .Err(_) => .NotPositive
+            }
+        }
+    }
+}
+
+/// How many bytes a type takes. A runtime array counts as one element.
+pub fn Module.type_size(m: Module, i: TypeInner) -> u32 {
+    match i {
+        .Scalar(s) => s.width.to_u32()
+        .Atomic(s) => s.width.to_u32()
+        .Vector { size, scalar } => size.count() * scalar.width.to_u32()
+        .Matrix { columns, rows, scalar } => (if rows is .Bi { 2 } else { 4 }) * scalar.width.to_u32() * columns.count()
+        .CooperativeMatrix { columns, rows, scalar, .. } => columns.count() * rows.count() * scalar.width.to_u32()
+        .Pointer { .. } | .ValuePointer { .. } => 4
+        .Array { size, stride, .. } => {
+            let n: u32 = if size is .Dynamic { 1 } else { m.array_length(size) ?? 0 }
+            n * stride
+        }
+        .Struct { span, .. } => span
+        _ => 0
+    }
+}
+
+test "array lengths, layouts and texts of types" {
+    let m = Module {}
+    let f = m.types.insert(.None, .Scalar(F32), Span {})
+    let v = m.types.insert(.None, .Vector { size: .Tri, scalar: F32 }, Span {})
+    assert m.array_len(.Constant(4)) == ArrayLen.Known(4) && m.array_len(.Dynamic) is .Dynamic
+    m.overrides.push(Override { name: .None, id: .None, ty: f, init: .None })
+    let pending = ArraySize.Pending(OverrideId { ix: 0 })
+    assert m.array_len(pending) is .Unresolved
+    m.overrides[0].init = .Some(m.global_exprs.push(.Literal(.I32(-1)), Span {}))
+    assert m.array_len(pending) is .NotPositive
+    m.overrides[0].init = .Some(m.global_exprs.push(.Literal(.I32(7)), Span {}))
+    assert m.array_len(pending) == ArrayLen.Known(7)
+    let .Some(layouts) = m.type_layouts() else { return assert false }
+    assert layouts[v.ix.to_u64()] == Layout { size: 12, align: 16 }
+    assert rust_debug("$F32") == "Scalar { kind: Float, width: 4 }"
+    assert m.type_debug(m.types.inner(v)) == "Vector { size: Tri, scalar: Scalar { kind: Float, width: 4 } }"
+}

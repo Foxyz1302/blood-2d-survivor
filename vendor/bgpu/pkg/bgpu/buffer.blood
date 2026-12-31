@@ -1,0 +1,100 @@
+/// Buffers, and reading and writing them.
+namespace bgpu
+
+/// Makes a buffer of `size` bytes, all zeros. `usage` is `BufferUsages` bits. One that is `mapped_at_creation` can be
+/// written with [[Device.write_mapped]] until [[Device.unmap]].
+pub fn Device.create_buffer(d: Device, desc: bgpu_types.BufferDescriptor) -> Buffer needs { Gpu, std.Log } {
+    let id = d.core.create_buffer(desc)
+    d.check()
+    Buffer { id, size: desc.size, usage: desc.usage }
+}
+
+/// Copies `data` to a buffer, before the next submission runs. `offset` and the length are multiples of 4.
+pub fn Device.write_buffer(d: Device, buffer: Buffer, offset: u64, data: [u8]) needs { Gpu, std.Log } {
+    d.core.write_buffer(buffer.id, offset, data)
+    d.check()
+}
+
+/// How the mapping of a buffer stands.
+@derive(Eq) pub enum MapStatus {
+    Unmapped,
+    /// [[Device.poll]] will complete it when the GPU has finished with the buffer.
+    Pending,
+    Mapped(bgpu_types.MapMode),
+    /// The last one that was asked for came to nothing.
+    Failed(str),
+}
+
+/// Asks for part of a buffer to be mapped, by default all of it. It is when the GPU has finished with the buffer and the
+/// device was polled: [[Device.map_status]] says. The answer is the submission to wait for, or `.None` if it cannot be.
+pub fn Device.map_async(d: Device, buffer: Buffer, mode: bgpu_types.MapMode, offset: u64 = 0, size: Option<u64> = .None) -> Option<u64> needs { Gpu, std.Log } {
+    let index = d.core.map_async(buffer.id, core_mode(mode), offset, size)
+    d.check()
+    index
+}
+
+/// How the last mapping that was asked for stands, as of the last poll.
+pub fn Device.map_status(d: Device, buffer: Buffer) -> MapStatus {
+    match d.core.map_status(buffer.id) {
+        .Unmapped => .Unmapped,
+        .Pending => .Pending,
+        .Mapped(mode) => .Mapped(mode),
+        .Failed(e) => .Failed(e.text()),
+    }
+}
+
+@derive(Copy) struct DeferredMap { buffer: Buffer, mode: bgpu_types.MapMode, offset: u64, size: Option<u64> }
+priv fn core_mode(mode: bgpu_types.MapMode) -> u32 { if mode is .Read { bgpu_core.MAP_READ } else { bgpu_core.MAP_WRITE } }
+fn CommandEncoder.defer_maps(mut e: CommandEncoder, all: [DeferredMap]) { for m in all { e.map_buffer_on_submit(m.buffer, m.mode, m.offset, m.size) } }
+
+/// Asks for a mapping, as [[Device.map_async]] does, when the command buffer of this encoder is submitted. So it can be asked
+/// for next to the commands that write the buffer. [[Device.map_status]] says when it is done.
+pub fn CommandEncoder.map_buffer_on_submit(mut e: CommandEncoder, buffer: Buffer, mode: bgpu_types.MapMode, offset: u64 = 0, size: Option<u64> = .None) { e.core.map_buffer_on_submit(buffer.id, core_mode(mode), offset, size) }
+/// The same from inside a pass.
+pub fn ComputePass.map_buffer_on_submit(mut p: ComputePass, buffer: Buffer, mode: bgpu_types.MapMode, offset: u64 = 0, size: Option<u64> = .None) { p.maps.push(DeferredMap { buffer, mode, offset, size }) }
+/// The same from inside a pass.
+pub fn RenderPass.map_buffer_on_submit(mut p: RenderPass, buffer: Buffer, mode: bgpu_types.MapMode, offset: u64 = 0, size: Option<u64> = .None) { p.maps.push(DeferredMap { buffer, mode, offset, size }) }
+/// The same for a command buffer that is not submitted yet.
+pub fn Device.map_buffer_on_submit(d: Device, commands: CommandBuffer, buffer: Buffer, mode: bgpu_types.MapMode, offset: u64 = 0, size: Option<u64> = .None) { d.core.map_buffer_on_submit(commands.id, buffer.id, core_mode(mode), offset, size) }
+
+/// Lets `fill` write `size` bytes, which start as zeros, and then does as [[Device.write_buffer]] with them.
+pub fn Device.write_buffer_with(d: Device, buffer: Buffer, offset: u64, size: u64, fill: (mut [u8]) -> ()) needs { Gpu, std.Log } {
+    let bytes = Vec.filled(size, 0u8)
+    fill(mut bytes)
+    d.write_buffer(buffer, offset, bytes)
+}
+
+/// Copies part of what is mapped to read, by default up to the end of the buffer.
+pub fn Device.read_mapped(d: Device, buffer: Buffer, offset: u64 = 0, size: Option<u64> = .None) -> Vec<u8> needs { Gpu } fails { Error } {
+    try {
+        let r = d.core.get_mapped_range(buffer.id, offset, size)?
+        d.core.read_mapped(r, 0, r.size)?
+    } catch { e => fail Error { kind: .Validation, message: e.text() } }
+}
+
+/// Writes to what is mapped to write. The GPU sees it after [[Device.unmap]].
+pub fn Device.write_mapped(d: Device, buffer: Buffer, offset: u64, data: [u8]) needs { Gpu } fails { Error } {
+    // A range is made of whole words, so the last one may be longer than what is written.
+    let size = std.num.min((data.len() + 3) & ~3u64, buffer.size.saturating_sub(offset))
+    try {
+        let r = d.core.get_mapped_range(buffer.id, offset, .Some(size))?
+        d.core.write_mapped(r, 0, data)?
+    } catch { e => fail Error { kind: .Validation, message: e.text() } }
+}
+
+/// Ends the mapping, or takes back what was asked for.
+pub fn Device.unmap(d: Device, buffer: Buffer) needs { Gpu, std.Log } {
+    d.core.unmap_buffer(buffer.id)
+    d.check()
+}
+
+/// Maps a buffer, waits for the GPU, copies the contents and ends the mapping. The buffer must have been made with
+/// `MAP_READ`.
+pub fn Device.read_buffer(d: Device, buffer: Buffer, offset: u64 = 0, size: Option<u64> = .None) -> Vec<u8> needs { Gpu, std.Log } fails { Error } {
+    let _ = d.map_async(buffer, .Read, offset, size)
+    let _ = try { d.poll()? } catch { e => fail Error { kind: .DeviceLost, message: e.text() } }
+    if d.map_status(buffer) is .Failed(why) { fail Error { kind: .Validation, message: why.clone() } }
+    let bytes = d.read_mapped(buffer, offset, size)?
+    d.unmap(buffer)
+    bytes
+}

@@ -1,0 +1,414 @@
+/// Windows of macOS, through messages to AppKit. The libraries are loaded at run time, so nothing here needs a Mac to be
+/// built.
+///
+/// AppKit has one queue of events for the whole program, so each window has an array that they are put in as they come, and
+/// [[Window.next_event]] reads that of its own. The array and the delegate go with the window's object.
+namespace bgpu_window
+
+/// What the windows of macOS need. Those without a name are found at run time.
+pub extern service AppKit {
+    @target(os: "macos") fn open_library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @c_symbol("bgpu_window_should_close") fn should_close() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @indirect fn plain(f: u64) -> u64
+    @indirect fn look_up(f: u64, name: std.ffi.CStr) -> u64
+    @indirect fn drop_pool(f: u64, pool: u64)
+    @indirect fn new_class(f: u64, parent: u64, name: std.ffi.CStr, extra: u64) -> u64
+    @indirect fn add_method(f: u64, class: u64, selector: u64, procedure: u64, types: std.ffi.CStr) -> i32
+    @indirect fn associate(f: u64, object: u64, key: u64, value: u64, policy: u64)
+    @indirect fn associated(f: u64, object: u64, key: u64) -> u64
+    @indirect fn tie_pointer(f: u64, on: u32) -> i32
+    // It takes a `CGPoint`, which goes as its two numbers.
+    @indirect fn warp_pointer(f: u64, x: f64, y: f64) -> i32
+    // Messages, by what they take and give.
+    @indirect fn get(f: u64, to: u64, selector: u64) -> u64
+    @indirect fn get_f64(f: u64, to: u64, selector: u64) -> f64
+    @indirect fn get_point(f: u64, to: u64, selector: u64) -> AppKitPoint
+    @indirect fn get_rect(f: u64, to: u64, selector: u64) -> AppKitRect
+    @indirect fn get_at(f: u64, to: u64, selector: u64, x: u64) -> u64
+    @indirect fn set(f: u64, to: u64, selector: u64, x: u64)
+    @indirect fn set_size(f: u64, to: u64, selector: u64, width: f64, height: f64)
+    @indirect fn new_text(f: u64, to: u64, selector: u64, @ptr text: [u8]) -> u64
+    @indirect fn new_window(f: u64, to: u64, selector: u64, x: f64, y: f64, width: f64, height: f64, style: u64, backing: u64, later: bool) -> u64
+    @indirect fn next(f: u64, to: u64, selector: u64, mask: u64, until: u64, mode: u64, remove: bool) -> u64
+}
+
+@derive(Copy) @repr(C) struct AppKitPoint { x: f64 = 0.0, y: f64 = 0.0 }
+@derive(Copy) @repr(C) struct AppKitRect { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 0.0, height: f64 = 0.0 }
+
+/// The addresses that messages need: the library of Objective-C, how to send, and how to find the number of a name.
+@derive(Copy) priv struct Sender { library: u64, send: u64, register: u64 }
+
+priv fn mac_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { AppKit } {
+    if std.os.target() is std.os.Os.MacOs { return AppKit.find(library, name) }
+    0
+}
+priv fn Sender.new(library: u64) -> Sender needs { AppKit } {
+    Sender { library, send: mac_symbol(library, c"objc_msgSend"), register: mac_symbol(library, c"sel_registerName") }
+}
+priv fn Sender.selector(s: Sender, name: std.ffi.CStr) -> u64 needs { AppKit } { AppKit.look_up(s.register, name) }
+priv fn Sender.class_of(s: Sender, name: std.ffi.CStr) -> u64 needs { AppKit } { AppKit.look_up(mac_symbol(s.library, c"objc_getClass"), name) }
+priv fn Sender.get(s: Sender, to: u64, name: std.ffi.CStr) -> u64 needs { AppKit } { AppKit.get(s.send, to, s.selector(name)) }
+/// Of a message that gives a `BOOL`, only the lowest byte counts.
+priv fn Sender.is(s: Sender, to: u64, name: std.ffi.CStr) -> bool needs { AppKit } { s.get(to, name) & 0xFF != 0 }
+priv fn Sender.get_f64(s: Sender, to: u64, name: std.ffi.CStr) -> f64 needs { AppKit } { AppKit.get_f64(s.send, to, s.selector(name)) }
+priv fn Sender.set(s: Sender, to: u64, name: std.ffi.CStr, x: u64) needs { AppKit } { AppKit.set(s.send, to, s.selector(name), x) }
+priv fn Sender.app(s: Sender) -> u64 needs { AppKit } { s.get(s.class_of(c"NSApplication"), c"sharedApplication") }
+
+/// What is autoreleased goes when the pool closes.
+priv fn Sender.open_pool(s: Sender) -> u64 needs { AppKit } { AppKit.plain(mac_symbol(s.library, c"objc_autoreleasePoolPush")) }
+priv fn Sender.close_pool(s: Sender, pool: u64) needs { AppKit } { AppKit.drop_pool(mac_symbol(s.library, c"objc_autoreleasePoolPop"), pool) }
+
+/// The array of events of a window, or zero if it is not one of ours.
+priv fn Sender.events_of(s: Sender, window: u64) -> u64 needs { AppKit } {
+    if window == 0 { return 0 }
+    AppKit.associated(mac_symbol(s.library, c"objc_getAssociatedObject"), window, s.selector(c"bgpuEvents"))
+}
+/// Lets a window own an object that was just made.
+priv fn Sender.give(s: Sender, window: u64, key: std.ffi.CStr, object: u64) needs { AppKit } {
+    // `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
+    AppKit.associate(mac_symbol(s.library, c"objc_setAssociatedObject"), window, s.selector(key), object, 1)
+    let _ = s.get(object, c"release")
+}
+
+/// AppKit asks it when the person wants to close a window. It says no, and the delegate among the events is the note of it.
+@c_fn("bgpu_window_should_close")
+pub fn note_close(delegate: u64, _selector: u64, window: u64) -> i32 {
+    if std.os.target() is std.os.Os.MacOs {
+        provide { std.Unsafe } { provide { AppKit } {
+            let s = Sender.new(AppKit.open_library(OBJC, 2))
+            let events = s.events_of(window)
+            if events != 0 { s.set(events, c"addObject:", delegate) }
+        } }
+    }
+    0
+}
+
+priv const OBJC: std.ffi.CStr = c"/usr/lib/libobjc.A.dylib"
+priv const DELEGATE: std.ffi.CStr = c"BgpuWindowDelegate"
+/// `NSWindowStyleMask`: a title, and it can be closed, minimized and resized.
+priv const APPKIT_STYLE: u64 = 1 | 2 | 4 | 8
+
+/// Makes the program one with windows, unless it is already.
+fn connect_appkit() -> Display needs { AppKit } fails { Error } {
+    let library: u64 = 0
+    let framework: u64 = 0
+    if std.os.target() is std.os.Os.MacOs {
+        library = AppKit.open_library(OBJC, 2)
+        framework = AppKit.open_library(c"/System/Library/Frameworks/AppKit.framework/AppKit", 2)
+    }
+    if library == 0 || framework == 0 { fail Error { message: "AppKit is not on this system" } }
+    if AppKit.plain(mac_symbol(library, c"pthread_main_np")) & 0xFFFF_FFFF == 0 { fail Error { message: "macOS only has windows on the main thread, and this is another" } }
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    if s.class_of(DELEGATE) == 0 {
+        let class = AppKit.new_class(mac_symbol(library, c"objc_allocateClassPair"), s.class_of(c"NSObject"), DELEGATE, 0)
+        let _ = AppKit.add_method(mac_symbol(library, c"class_addMethod"), class, s.selector(c"windowShouldClose:"), AppKit.should_close().raw(), c"c@:@")
+        AppKit.drop_pool(mac_symbol(library, c"objc_registerClassPair"), class)
+        let app = s.app()
+        // Another library may have done it.
+        if !s.is(app, c"isRunning") {
+            // `NSApplicationActivationPolicyRegular`: without it a program that is only a file has no menu nor the keyboard.
+            s.set(app, c"setActivationPolicy:", 0)
+            let _ = s.get(app, c"finishLaunching")
+        }
+    }
+    s.close_pool(pool)
+    Display { kind: .AppKit, library }
+}
+
+/// The window's id is that of its view, for that is what surfaces take.
+fn open_appkit(library: u64, o: WindowOptions) -> Window needs { AppKit } fails { Error } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    // `NSBackingStoreBuffered`. The size is in points until it is known how many pixels those have.
+    let window = AppKit.new_window(s.send, s.get(s.class_of(c"NSWindow"), c"alloc"), s.selector(c"initWithContentRect:styleMask:backing:defer:"), 0.0, 0.0, o.width.to_f64(), o.height.to_f64(), APPKIT_STYLE, 2, false)
+    if window == 0 {
+        s.close_pool(pool)
+        fail Error { message: "AppKit did not open a window" }
+    }
+    s.set(window, c"setReleasedWhenClosed:", 0)
+    s.set(window, c"setAcceptsMouseMovedEvents:", 1)
+    let view_ = s.get(window, c"contentView")
+    s.resize(window, o.width, o.height)
+    let title = ended(o.title)
+    s.set(window, c"setTitle:", AppKit.new_text(s.send, s.class_of(c"NSString"), s.selector(c"stringWithUTF8String:"), title))
+    s.give(window, c"bgpuEvents", s.get(s.class_of(c"NSMutableArray"), c"new"))
+    let delegate = s.get(s.class_of(DELEGATE), c"new")
+    s.set(window, c"setDelegate:", delegate)
+    s.give(window, c"bgpuDelegate", delegate)
+    let _ = s.get(window, c"center")
+    if o.takes_focus {
+        s.set(window, c"makeKeyAndOrderFront:", 0)
+        s.set(s.app(), c"activateIgnoringOtherApps:", 1)
+    } else {
+        let _ = s.get(window, c"orderFrontRegardless")
+    }
+    let (width, height) = s.size_of(window)
+    s.close_pool(pool)
+    Window { kind: .AppKit, id: view_, instance: library, width, height }
+}
+
+fn set_appkit_title(library: u64, view_: u64, title: str) needs { AppKit } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    let window = s.get(view_, c"window")
+    let text = ended(title)
+    s.set(window, c"setTitle:", AppKit.new_text(s.send, s.class_of(c"NSString"), s.selector(c"stringWithUTF8String:"), text))
+    s.close_pool(pool)
+}
+
+fn close_appkit(library: u64, view_: u64) needs { AppKit } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    let window = s.get(view_, c"window")
+    s.set(window, c"setDelegate:", 0)
+    let _ = s.get(window, c"close")
+    let _ = s.get(window, c"release")
+    // It leaves the screen when the system hears of it.
+    s.sort_events()
+    s.close_pool(pool)
+}
+
+fn resize_appkit(library: u64, view_: u64, width: u32, height: u32) needs { AppKit } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    s.resize(s.get(view_, c"window"), width, height)
+    s.close_pool(pool)
+}
+
+priv fn Sender.resize(s: Sender, window: u64, width: u32, height: u32) needs { AppKit } {
+    let scale = s.get_f64(window, c"backingScaleFactor")
+    AppKit.set_size(s.send, window, s.selector(c"setContentSize:"), width.to_f64() / scale, height.to_f64() / scale)
+}
+
+/// The size of the part to draw in, in pixels.
+priv fn Sender.size_of(s: Sender, window: u64) -> (u32, u32) needs { AppKit } {
+    if s.is(window, c"isMiniaturized") { return (0, 0) }
+    let scale = s.get_f64(window, c"backingScaleFactor")
+    let r = AppKit.get_rect(s.send, s.get(window, c"contentView"), s.selector(c"bounds"))
+    ((r.width * scale + 0.5).to_u32(), (r.height * scale + 0.5).to_u32())
+}
+
+/// Takes all that is in the queue of the program: each event goes to the array of its window, and to AppKit.
+priv fn Sender.sort_events(s: Sender) needs { AppKit } {
+    let app = s.app()
+    let mode = AppKit.new_text(s.send, s.class_of(c"NSString"), s.selector(c"stringWithUTF8String:"), ended("kCFRunLoopDefaultMode"))
+    let take = s.selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+    loop {
+        let event = AppKit.next(s.send, app, take, u64.MAX, 0, mode, true)
+        if event == 0 { break () }
+        let events = s.events_of(s.get(event, c"window"))
+        if events != 0 { s.set(events, c"addObject:", event) }
+        // Keys are the program's. AppKit beeps at those that nothing in a window takes.
+        let kind = s.get(event, c"type")
+        if events == 0 || (kind != KEY_DOWN && kind != KEY_UP) { s.set(app, c"sendEvent:", event) }
+    }
+}
+
+/// AppKit has already loaded CoreGraphics. RTLD_DEFAULT searches the loaded images without opening another handle.
+fn settle_appkit_mouse(library: u64, view_: u64, mut m: Mouse) -> bool needs { AppKit } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    let ok = s.capture(view_, mut m)
+    s.close_pool(pool)
+    ok
+}
+
+priv fn Sender.capture(s: Sender, view_: u64, mut m: Mouse) -> bool needs { AppKit } {
+    let window = s.get(view_, c"window")
+    let app = s.app()
+    let on = m.is_wanted && s.is(window, c"isKeyWindow") && s.is(app, c"isActive") && !s.is(window, c"isMiniaturized")
+    if on == m.is_held && m.is_held == m.detached { return true }
+    let key = s.selector(c"bgpuMouseOwner")
+    let tie = mac_symbol(u64.MAX - 1, c"CGAssociateMouseAndMouseCursorPosition")
+    let cursor = s.class_of(c"NSCursor")
+    let owner = AppKit.associated(mac_symbol(s.library, c"objc_getAssociatedObject"), app, key)
+    if !on {
+        if m.is_held {
+            let _ = s.get(cursor, c"unhide")
+            m.is_held = false
+            // The view may be closing. Never leave a dangling owner if reassociation fails.
+            AppKit.associate(mac_symbol(s.library, c"objc_setAssociatedObject"), app, key, 0, 0)
+        } else if owner != 0 && owner != view_ {
+            // Another window has since taken over the detached pointer.
+            m.detached = false
+            return true
+        }
+        if tie == 0 || AppKit.tie_pointer(tie, 1) != 0 { return false }
+        m.detached = false
+        return true
+    }
+    // Association and the hide count belong to the application. Wait for the previous window to release both.
+    if owner != 0 && owner != view_ { return false }
+    let warp = mac_symbol(u64.MAX - 1, c"CGWarpMouseCursorPosition")
+    if cursor == 0 || tie == 0 || warp == 0 { return false }
+    // Window frames and CoreGraphics use points with opposite vertical axes.
+    let inner = AppKit.get_rect(s.send, view_, s.selector(c"bounds"))
+    let outer = AppKit.get_rect(s.send, window, s.selector(c"frame"))
+    let screens = s.get(s.class_of(c"NSScreen"), c"screens")
+    if inner.width <= 0.0 || inner.height <= 0.0 || s.get(screens, c"count") == 0 { return false }
+    let first = AppKit.get_at(s.send, screens, s.selector(c"objectAtIndex:"), 0)
+    let screen = AppKit.get_rect(s.send, first, s.selector(c"frame"))
+    if AppKit.warp_pointer(warp, outer.x + inner.width / 2.0, screen.height - outer.y - inner.height / 2.0) != 0 { return false }
+    if AppKit.tie_pointer(tie, 0) != 0 { return false }
+    AppKit.associate(mac_symbol(s.library, c"objc_setAssociatedObject"), app, key, view_, 0)
+    m.detached = true
+    let _ = s.get(cursor, c"hide")
+    m.is_held = true
+    true
+}
+
+/// `width` and `height` are the last ones known.
+fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32, mut m: Mouse) -> Option<Event> needs { AppKit } {
+    let s = Sender.new(library)
+    let pool = s.open_pool()
+    s.sort_events()
+    if m.is_wanted || m.detached { let _ = s.capture(view_, mut m) }
+    let window = s.get(view_, c"window")
+    let events = s.events_of(window)
+    let found: Option<Event> = .None
+    while found is .None && s.get(events, c"count") != 0 {
+        let first = AppKit.get_at(s.send, events, s.selector(c"objectAtIndex:"), 0)
+        found = if first == s.get(window, c"delegate") { .Some(.CloseRequested) } else { s.event_of(window, first, m.is_held) }
+        // The array is what keeps it.
+        s.set(events, c"removeObjectAtIndex:", 0)
+    }
+    if found is .None {
+        let (w, h) = s.size_of(window)
+        if w != width || h != height { found = .Some(.Resized { width: w, height: h }) }
+    }
+    s.close_pool(pool)
+    found
+}
+
+/// Some of `NSEventType`.
+priv const KEY_DOWN: u64 = 10
+priv const KEY_UP: u64 = 11
+
+priv fn Sender.event_of(s: Sender, window: u64, event: u64, is_mouse_held: bool) -> Option<Event> needs { AppKit } {
+    match s.get(event, c"type") {
+        5 | 6 | 7 | 27 if is_mouse_held => {
+            let scale = s.get_f64(window, c"backingScaleFactor")
+            appkit_motion(s.get_f64(event, c"deltaX"), s.get_f64(event, c"deltaY"), scale)
+        }
+        1 | 3 | 25 => {
+            // The title and its buttons are AppKit's.
+            let (_, _, is_inside) = s.place_of(window, event)
+            if is_inside { s.button_of(event, true) } else { .None }
+        }
+        2 | 4 | 26 => s.button_of(event, false),
+        5 => {
+            let (x, y, is_inside) = s.place_of(window, event)
+            if is_inside { .Some(.MouseMoved { x, y }) } else { .None }
+        }
+        // While a button is held it is told of outside too.
+        6 | 7 | 27 => {
+            let (x, y, _) = s.place_of(window, event)
+            .Some(.MouseMoved { x, y })
+        }
+        10 | 11 => {
+            let code = s.get(event, c"keyCode").to_u16()
+            let text = AppKit.get_at(s.send, event, s.selector(c"charactersByApplyingModifiers:"), 0)
+            let letter = if s.get(text, c"length") == 0 { 0u16 } else { AppKit.get_at(s.send, text, s.selector(c"characterAtIndex:"), 0).to_u16() }
+            .Some(.Key { key: appkit_key(code, letter), pressed: s.get(event, c"type") == KEY_DOWN })
+        }
+        12 => {
+            let code = s.get(event, c"keyCode").to_u16()
+            .Some(.Key { key: appkit_key(code, 0), pressed: is_modifier_down(code, s.get(event, c"modifierFlags")) })
+        }
+        22 => {
+            let y = s.get_f64(event, c"scrollingDeltaY")
+            // Trackpads tell of points.
+            let lines = if s.is(event, c"hasPreciseScrollingDeltas") { y / POINTS_OF_LINE } else { y }
+            if lines == 0.0 { .None } else { .Some(.Scrolled(lines.to_f32())) }
+        }
+        _ => .None,
+    }
+}
+priv const POINTS_OF_LINE: f64 = 10.0
+
+/// Where the mouse was, in pixels from the top left of the part to draw in, and whether that is in it.
+priv fn Sender.place_of(s: Sender, window: u64, event: u64) -> (f32, f32, bool) needs { AppKit } {
+    let scale = s.get_f64(window, c"backingScaleFactor")
+    let r = AppKit.get_rect(s.send, s.get(window, c"contentView"), s.selector(c"bounds"))
+    // From the bottom left.
+    let p = AppKit.get_point(s.send, event, s.selector(c"locationInWindow"))
+    let y = r.height - p.y
+    ((p.x * scale).to_f32(), (y * scale).to_f32(), p.x >= 0.0 && p.x < r.width && y >= 0.0 && y < r.height)
+}
+
+/// `.None` for the buttons beyond the three.
+priv fn Sender.button_of(s: Sender, event: u64, pressed: bool) -> Option<Event> needs { AppKit } {
+    match s.get(event, c"type") {
+        1 | 2 => .Some(.MouseButton { button: .Left, pressed }),
+        3 | 4 => .Some(.MouseButton { button: .Right, pressed }),
+        _ => if s.get(event, c"buttonNumber") == 2 { .Some(.MouseButton { button: .Middle, pressed }) } else { .None },
+    }
+}
+
+/// `code` is the place of the key, and `letter` what it writes in the layout of the person, or zero.
+priv fn appkit_key(code: u16, letter: u16) -> Key {
+    if letter >= 0x61 && letter <= 0x7A { return .Char((letter - 0x20).to_u8()) }
+    if letter >= 0x30 && letter <= 0x39 { return .Char(letter.to_u8()) }
+    match code {
+        53 => .Escape,
+        // The other is that of the keypad.
+        36 | 76 => .Enter,
+        49 => .Space,
+        48 => .Tab,
+        51 => .Backspace,
+        123 => .Left,
+        124 => .Right,
+        125 => .Down,
+        126 => .Up,
+        56 | 60 => .Shift,
+        59 | 62 => .Control,
+        58 | 61 => .Alt,
+        _ => .Other(code.to_u32()),
+    }
+}
+
+/// AppKit only tells that a modifier changed. The flags have a bit for each, and others for its left and its right key, which
+/// events that a program made may lack.
+priv fn is_modifier_down(code: u16, flags: u64) -> bool {
+    let (either, left, right, is_left): (u64, u64, u64, bool) = match code {
+        56 | 60 => (0x2_0000, 0x2, 0x4, code == 56),
+        59 | 62 => (0x4_0000, 0x1, 0x2000, code == 59),
+        58 | 61 => (0x8_0000, 0x20, 0x40, code == 58),
+        55 | 54 => (0x10_0000, 0x8, 0x10, code == 55),
+        // Caps Lock, and the key of functions.
+        57 => return flags & 0x1_0000 != 0,
+        _ => return flags & 0x80_0000 != 0,
+    }
+    if flags & either == 0 { return false }
+    flags & (left | right) == 0 || flags & (if is_left { left } else { right }) != 0
+}
+
+test "keys of macOS go by what they write, and else by where they are" {
+    // The key next to Tab in a French layout.
+    assert(appkit_key(12, 0x61) == .Char(0x41))
+    assert(appkit_key(18, 0x31) == .Char(0x31))
+    assert(appkit_key(18, 0x26) == .Other(18))
+    assert(appkit_key(53, 0x1B) == .Escape)
+    assert(appkit_key(123, 0xF702) == .Left)
+}
+
+test "a modifier is up when only the other of its two keys is down" {
+    assert(is_modifier_down(56, 0x2_0002))
+    assert(!is_modifier_down(56, 0x2_0004))
+    assert(is_modifier_down(60, 0x2_0006))
+    assert(!is_modifier_down(60, 0x100))
+    assert(is_modifier_down(59, 0x4_0000))
+}
+
+priv fn appkit_motion(dx: f64, dy: f64, scale: f64) -> Option<Event> {
+    if dx == 0.0 && dy == 0.0 { return .None }
+    .Some(.MouseMotion { dx: (dx * scale).to_f32(), dy: (dy * scale).to_f32() })
+}
+
+test "AppKit motion uses the current backing scale and preserves fractional pixels" {
+    assert(appkit_motion(0.0, 0.0, 2.0) is .None)
+    assert(appkit_motion(-0.25, 1.5, 2.0) == .Some(.MouseMotion { dx: -0.5, dy: 3.0 }))
+    assert(appkit_motion(-0.25, 1.5, 1.0) == .Some(.MouseMotion { dx: -0.25, dy: 1.5 }))
+}

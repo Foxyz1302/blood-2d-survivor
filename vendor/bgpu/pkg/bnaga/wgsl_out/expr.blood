@@ -1,0 +1,429 @@
+/// Expressions.
+namespace bnaga.wgsl_out
+
+/// The function being written.
+@derive(Copy)
+priv struct Context {
+    m: view bnaga.Module
+    f: view bnaga.Function
+    info: view bnaga.FunctionInfo
+    o: bnaga.back.Owner
+}
+
+/// Whether an expression is written as a value or as the place a pointer points to.
+@derive(Copy, Eq)
+priv enum Indirection { Ordinary, Reference }
+
+priv fn put_component(mut w: Writer, i: u32) { w.out.push_byte(match i { 0 => 'x', 1 => 'y', 2 => 'z', _ => 'w' }) }
+
+priv fn inner_of(fx: Context, e: bnaga.ExprId) -> bnaga.TypeInner { fx.m.types.resolve(fx.info.types[e.ix.to_u64()]) }
+
+priv fn is_named(w: Writer, e: bnaga.ExprId) -> bool { !w.named[e.ix.to_u64()].is_empty() }
+
+priv fn write_literal(mut w: Writer, l: bnaga.Literal) fails { Error } {
+    match l {
+        .F16(bits) => {
+            bnaga.back.push_f32(mut w.out, std.f16.from_bits(bits).to_f64().to_f32())
+            put(mut w, "h")
+        }
+        .F32(v) => {
+            bnaga.back.push_f32(mut w.out, v)
+            put(mut w, "f")
+        }
+        .U16(v) => {
+            put(mut w, "u16(")
+            put_u32(mut w, v.to_u32())
+            put(mut w, ")")
+        }
+        .I16(v) => {
+            put(mut w, "i16(")
+            std.text.push_i64(mut w.out, v.to_i64())
+            put(mut w, ")")
+        }
+        .U32(v) => {
+            put_u32(mut w, v)
+            put(mut w, "u")
+        }
+        // `-2147483648i` is not a literal WGSL accepts.
+        .I32(v) => if v == std.i32.MIN {
+            put(mut w, "i32(-2147483648)")
+        } else {
+            std.text.push_i64(mut w.out, v.to_i64())
+            put(mut w, "i")
+        }
+        .Bool(v) => put(mut w, if v { "true" } else { "false" })
+        .F64(v) => {
+            bnaga.back.push_f64_debug(mut w.out, v)
+            put(mut w, "lf")
+        }
+        .I64(v) => if v == std.i64.MIN {
+            put(mut w, "i64(-9223372036854775807 - 1)")
+        } else {
+            std.text.push_i64(mut w.out, v)
+            put(mut w, "li")
+        }
+        .U64(v) => {
+            std.text.push_u64(mut w.out, v)
+            put(mut w, "lu")
+        }
+        .AbstractInt(_) | .AbstractFloat(_) => fail .Custom("Abstract types should not appear in IR presented to backends")
+    }
+}
+
+/// An expression that may stand outside a function, from the arena `exprs`.
+priv fn write_const(mut w: Writer, m: bnaga.Module, exprs: bnaga.Exprs, id: bnaga.ExprId) fails { Error } {
+    match exprs.get(id) {
+        .Literal(l) => write_literal(mut w, l)?
+        .Constant(c) => if m.constants[c.ix.to_u64()].name.is_some() {
+            w.out.push(w.names.constants[c.ix.to_u64()])
+        } else {
+            write_const(mut w, m, m.global_exprs, m.constants[c.ix.to_u64()].init)?
+        }
+        .ZeroValue(ty) => {
+            put_type(mut w, m, ty)?
+            put(mut w, "()")
+        }
+        .Compose { ty, components } => {
+            put_type(mut w, m, ty)?
+            put(mut w, "(")
+            for i in 0..components.len {
+                if i != 0 { put(mut w, ", ") }
+                write_const(mut w, m, exprs, exprs.item(components, i))?
+            }
+            put(mut w, ")")
+        }
+        .Splat { size, value } => {
+            put(mut w, "vec")
+            put(mut w, size_text(size))
+            put(mut w, "(")
+            write_const(mut w, m, exprs, value)?
+            put(mut w, ")")
+        }
+        .Override(o) => w.out.push(w.names.overrides[o.ix.to_u64()])
+        _ => fail .Custom("not a constant expression")
+    }
+}
+
+priv fn write_expr(mut w: Writer, fx: Context, id: bnaga.ExprId) fails { Error } {
+    write_indirected(mut w, fx, id, .Ordinary)?
+}
+
+/// Which of the two the expression is as it stands.
+priv fn plain_indirection(w: Writer, fx: Context, id: bnaga.ExprId) -> Indirection {
+    if is_named(w, id) { return .Ordinary }
+    match fx.f.exprs.get(id) {
+        .LocalVariable(_) => .Reference
+        .GlobalVariable(g) => if fx.m.globals[g.ix.to_u64()].space is .Handle { .Ordinary } else { .Reference }
+        .Access { base, .. } => base_indirection(fx, base)
+        .AccessIndex { base, .. } => base_indirection(fx, base)
+        _ => .Ordinary
+    }
+}
+
+priv fn base_indirection(fx: Context, base: bnaga.ExprId) -> Indirection {
+    if inner_of(fx, base) is .Pointer { .. } | .ValuePointer { .. } { .Reference } else { .Ordinary }
+}
+
+/// Writes the expression as `wanted`, adding `&` or `*` where it is the other.
+priv fn write_indirected(mut w: Writer, fx: Context, id: bnaga.ExprId, wanted: Indirection) fails { Error } {
+    let plain = plain_indirection(w, fx, id)
+    if wanted == plain {
+        write_plain(mut w, fx, id, plain)?
+        return
+    }
+    put(mut w, if wanted is .Ordinary { "(&" } else { "(*" })
+    write_plain(mut w, fx, id, plain)?
+    put(mut w, ")")
+}
+
+priv fn write_argument(mut w: Writer, fx: Context, id: bnaga.ExprId) fails { Error } {
+    put(mut w, ", ")
+    write_expr(mut w, fx, id)?
+}
+
+priv fn write_call(mut w: Writer, fx: Context, name: str, argument: bnaga.ExprId) fails { Error } {
+    put(mut w, name)
+    put(mut w, "(")
+    write_expr(mut w, fx, argument)?
+    put(mut w, ")")
+}
+
+priv fn is_atomic_pointer(fx: Context, pointer: bnaga.ExprId) -> bool {
+    if inner_of(fx, pointer) is .Pointer { base, .. } { fx.m.types.inner(base) is .Atomic(_) } else { false }
+}
+
+priv fn write_plain(mut w: Writer, fx: Context, id: bnaga.ExprId, indirection: Indirection) fails { Error } {
+    if is_named(w, id) {
+        w.out.push(w.named[id.ix.to_u64()])
+        return
+    }
+    match fx.f.exprs.get(id) {
+        .Binary { op, left, right } => write_binary(mut w, fx, op, left, right)?
+        .Swizzle { size, vector, pattern } => write_swizzle(mut w, fx, size, vector, pattern)?
+        .Unary { op, expr } => write_unary(mut w, fx, op, expr)?
+        _ => write_other(mut w, fx, id, indirection)?
+    }
+}
+
+@inline(never)
+priv fn write_binary(mut w: Writer, fx: Context, op: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId) fails { Error } {
+    put(mut w, "(")
+    write_expr(mut w, fx, left)?
+    put(mut w, " ")
+    let text = bnaga.back.binary_text(op)
+    put(mut w, text)
+    put(mut w, " ")
+    write_expr(mut w, fx, right)?
+    put(mut w, ")")
+}
+
+@inline(never)
+priv fn write_swizzle(mut w: Writer, fx: Context, size: bnaga.VectorSize, vector: bnaga.ExprId, pattern: bnaga.Pattern) fails { Error } {
+    write_expr(mut w, fx, vector)?
+    put(mut w, ".")
+    let parts = [pattern.x, pattern.y, pattern.z, pattern.w]
+    for i in 0..size.count().to_u64() { put_component(mut w, parts[i].index()) }
+}
+
+@inline(never)
+priv fn write_unary(mut w: Writer, fx: Context, op: bnaga.UnaryOp, expr: bnaga.ExprId) fails { Error } {
+    let text: str = match op { .Negate => "-", .LogicalNot => "!", .BitwiseNot => "~" }
+    write_call(mut w, fx, text, expr)?
+}
+
+/// The rest of [[write_plain]], apart because calls to it nest deeply and most need little of this.
+@inline(never)
+priv fn write_other(mut w: Writer, fx: Context, id: bnaga.ExprId, indirection: Indirection) fails { Error } {
+    let x = fx.f.exprs.get(id)
+    match x {
+        .Literal(_) | .Constant(_) | .ZeroValue(_) | .Override(_) => write_const(mut w, fx.m, fx.f.exprs, id)?
+        .Compose { ty, components } => {
+            put_type(mut w, fx.m, ty)?
+            put(mut w, "(")
+            for i in 0..components.len {
+                if i != 0 { put(mut w, ", ") }
+                write_expr(mut w, fx, fx.f.exprs.item(components, i))?
+            }
+            put(mut w, ")")
+        }
+        .Splat { size, value } => {
+            put(mut w, "vec")
+            put(mut w, size_text(size))
+            write_call(mut w, fx, "", value)?
+        }
+        .FunctionArgument(i) => w.out.push(w.names.of(fx.o).arguments[i.to_u64()])
+        .Binary { op, left, right } => write_binary(mut w, fx, op, left, right)?
+        .Access { base, index } => {
+            write_indirected(mut w, fx, base, indirection)?
+            put(mut w, "[")
+            write_expr(mut w, fx, index)?
+            put(mut w, "]")
+        }
+        .AccessIndex { base, index } => {
+            write_indirected(mut w, fx, base, indirection)?
+            write_member(mut w, fx, base, index)?
+        }
+        .ImageSample { .. } => write_sample(mut w, fx, x)?
+        .ImageQuery { image, query } => {
+            let name: str = match query {
+                .Size { .. } => "textureDimensions"
+                .NumLevels => "textureNumLevels"
+                .NumLayers => "textureNumLayers"
+                .NumSamples => "textureNumSamples"
+            }
+            put(mut w, name)
+            put(mut w, "(")
+            write_expr(mut w, fx, image)?
+            if query is .Size { level: .Some(level) } { write_argument(mut w, fx, level)? }
+            put(mut w, ")")
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            put(mut w, "textureLoad(")
+            write_expr(mut w, fx, image)?
+            write_argument(mut w, fx, coordinate)?
+            if array_index is .Some(a) { write_argument(mut w, fx, a)? }
+            if sample is .Some(s) { write_argument(mut w, fx, s)? } else if level is .Some(l) { write_argument(mut w, fx, l)? }
+            put(mut w, ")")
+        }
+        .GlobalVariable(g) => w.out.push(w.names.globals[g.ix.to_u64()])
+        .As { expr, target } => write_conversion(mut w, fx, expr, target)?
+        .Bitcast { expr, ty } => {
+            put(mut w, "bitcast<")
+            put_type(mut w, fx.m, ty)?
+            write_call(mut w, fx, ">", expr)?
+        }
+        .Load { pointer } => if is_atomic_pointer(fx, pointer) {
+            write_call(mut w, fx, "atomicLoad", pointer)?
+        } else {
+            write_indirected(mut w, fx, pointer, .Reference)?
+        }
+        .LocalVariable(l) => w.out.push(w.names.of(fx.o).locals[l.ix.to_u64()])
+        .ArrayLength(a) => write_call(mut w, fx, "arrayLength", a)?
+        .Math { .. } => write_math(mut w, fx, x)?
+        .Swizzle { size, vector, pattern } => write_swizzle(mut w, fx, size, vector, pattern)?
+        .Unary { op, expr } => write_unary(mut w, fx, op, expr)?
+        .Select { condition, accept, reject } => {
+            put(mut w, "select(")
+            write_expr(mut w, fx, reject)?
+            write_argument(mut w, fx, accept)?
+            write_argument(mut w, fx, condition)?
+            put(mut w, ")")
+        }
+        .Derivative { axis, ctrl, expr } => {
+            let name: str = match axis {
+                .X => match ctrl { .Coarse => "dpdxCoarse", .Fine => "dpdxFine", .None => "dpdx" }
+                .Y => match ctrl { .Coarse => "dpdyCoarse", .Fine => "dpdyFine", .None => "dpdy" }
+                .Width => match ctrl { .Coarse => "fwidthCoarse", .Fine => "fwidthFine", .None => "fwidth" }
+            }
+            write_call(mut w, fx, name, expr)?
+        }
+        .Relational { fun, argument } => {
+            let name: str = match fun {
+                .All => "all"
+                .Any => "any"
+                .IsNan | .IsInf => fail .UnsupportedRelationalFunction(fun)
+            }
+            write_call(mut w, fx, name, argument)?
+        }
+        .HitObjectQuery { hit_object, query } => {
+            let name: str = match query {
+                .IsEmpty => "hitObjectIsEmpty"
+                .IsHit => "hitObjectIsHit"
+                .IsMiss => "hitObjectIsMiss"
+                .Intersection => "hitObjectGetIntersection"
+            }
+            write_call(mut w, fx, name, hit_object)?
+        }
+        .RayQueryGetIntersection { .. } | .RayQueryGetCurrentTMax { .. } | .RayQueryVertexPositions { .. } => {
+            fail .Unimplemented("naga cannot write ray queries as WGSL")
+        }
+        // The statements that make these name them.
+        .CallResult(_) | .AtomicResult { .. } | .RayQueryProceedResult | .SubgroupBallotResult | .SubgroupOperationResult { .. }
+            | .WorkGroupUniformLoadResult { .. } => {}
+        .CooperativeLoad { columns, rows, role, data } => {
+            let .Some(pointee) = inner_of(fx, data.pointer).pointee() else { fail .Custom("coopLoad needs a pointer") }
+            let .Some(scalar) = fx.m.types.resolve(pointee).scalar() else { fail .Custom("coopLoad needs a pointer to numbers") }
+            put(mut w, if data.row_major { "coopLoadT<coop_mat" } else { "coopLoad<coop_mat" })
+            put_u32(mut w, columns.count())
+            put(mut w, "x")
+            put_u32(mut w, rows.count())
+            put(mut w, "<")
+            write_scalar(mut w.out, scalar)?
+            put(mut w, ",")
+            put(mut w, role_text(role))
+            put(mut w, ">>(")
+            write_expr(mut w, fx, data.pointer)?
+            write_argument(mut w, fx, data.stride)?
+            put(mut w, ")")
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            put(mut w, "coopMultiplyAdd(")
+            write_expr(mut w, fx, a)?
+            write_argument(mut w, fx, b)?
+            write_argument(mut w, fx, c)?
+            put(mut w, ")")
+        }
+    }
+}
+
+/// What follows `base` when its part `index` is accessed.
+priv fn write_member(mut w: Writer, fx: Context, base: bnaga.ExprId, index: u32) fails { Error } {
+    let inner = inner_of(fx, base)
+    if inner is .Pointer { base: pointee, .. } { inner = fx.m.types.inner(pointee) }
+    match inner {
+        .Vector { .. } => {
+            put(mut w, ".")
+            put_component(mut w, index)
+        }
+        .Matrix { .. } | .Array { .. } | .BindingArray { .. } | .ValuePointer { .. } => {
+            put(mut w, "[")
+            put_u32(mut w, index)
+            put(mut w, "]")
+        }
+        .Struct { members, .. } => {
+            put(mut w, ".")
+            w.out.push(w.names.member(members, index))
+        }
+        other => fail .Custom("Cannot index $other")
+    }
+}
+
+priv fn write_sample(mut w: Writer, fx: Context, sample: bnaga.Expr) fails { Error } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } = sample else { return }
+    let compare: str = if depth_ref.is_some() { "Compare" } else { "" }
+    if gather is .Some(component) {
+        put(mut w, "textureGather")
+        put(mut w, compare)
+        put(mut w, "(")
+        if !(inner_of(fx, image) is .Image { class: .Depth { .. }, .. }) {
+            put_u32(mut w, component.index())
+            put(mut w, ", ")
+        }
+    } else {
+        let suffix: str = match level {
+            .Auto => ""
+            .Zero => if clamp_to_edge { "BaseClampToEdge" } else { "Level" }
+            .Exact(_) => "Level"
+            .Bias(_) => "Bias"
+            .Gradient { .. } => "Grad"
+        }
+        put(mut w, "textureSample")
+        put(mut w, compare)
+        put(mut w, suffix)
+        put(mut w, "(")
+    }
+    write_expr(mut w, fx, image)?
+    write_argument(mut w, fx, sampler)?
+    write_argument(mut w, fx, coordinate)?
+    if array_index is .Some(a) { write_argument(mut w, fx, a)? }
+    if depth_ref is .Some(d) { write_argument(mut w, fx, d)? }
+    if gather.is_none() {
+        match level {
+            .Auto => {}
+            .Zero => if depth_ref.is_none() && !clamp_to_edge { put(mut w, ", 0.0") }
+            .Exact(e) => write_argument(mut w, fx, e)?
+            .Bias(e) => write_argument(mut w, fx, e)?
+            .Gradient { x, y } => {
+                write_argument(mut w, fx, x)?
+                write_argument(mut w, fx, y)?
+            }
+        }
+    }
+    if offset is .Some(o) {
+        put(mut w, ", ")
+        write_const(mut w, fx.m, fx.f.exprs, o)?
+    }
+    put(mut w, ")")
+}
+
+priv fn write_conversion(mut w: Writer, fx: Context, expr: bnaga.ExprId, target: bnaga.Scalar) fails { Error } {
+    let inner = inner_of(fx, expr)
+    let .Some(scalar) = scalar_text(target) else {
+        fail unsupported("scalar type", "Scalar { kind: ${kind_name(target.kind)}, width: ${target.width} }")
+    }
+    match inner {
+        .Matrix { columns, rows, .. } => {
+            put(mut w, "mat")
+            put(mut w, size_text(columns))
+            put(mut w, "x")
+            put(mut w, size_text(rows))
+            put(mut w, "<")
+            put(mut w, scalar)
+            put(mut w, ">")
+        }
+        .Vector { size, .. } => {
+            put(mut w, "vec")
+            put(mut w, size_text(size))
+            put(mut w, "<")
+            put(mut w, scalar)
+            put(mut w, ">")
+        }
+        .Scalar(_) => put(mut w, scalar)
+        other => fail .Unimplemented("write_expr expression::as $other")
+    }
+    write_call(mut w, fx, "", expr)?
+}
+
+priv fn kind_name(k: bnaga.ScalarKind) -> str {
+    match k { .Sint => "Sint", .Uint => "Uint", .Float => "Float", .Bool => "Bool", .AbstractInt => "AbstractInt", .AbstractFloat => "AbstractFloat" }
+}

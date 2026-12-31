@@ -1,0 +1,321 @@
+/// Recording a compute pass into the hal.
+namespace bgpu_core
+
+/// `is_first` says that no command after it names something that is not valid, which would be told instead.
+struct PassFailure { error: ComputePassError, is_first: bool }
+
+/// A pass on its way into the hal.
+struct ComputeProgress {
+    state: PassState
+    pipeline: Option<u32> = .None
+    /// The set and the index of the query that has begun.
+    query: Option<(u32, u32)> = .None
+    debug_depth: u32 = 0
+    /// How much of these lists of the tape has gone by.
+    offsets: u64 = 0
+    words: u64 = 0
+    text: u64 = 0
+}
+
+/// Fails if something that a pass names, from the command `from_` on, is not valid, or with the error it was ended with.
+fn check_pass_names(s: State, g: Gear, run: ComputeRun, from_: u64, clock: u64) fails { ComputePassError } {
+    if from_ == 0 && run.timestamps is .Some(ts) {
+        try { check_timestamps(s, g, run.tape.more, ts, run.clock)? } catch { inner => fail ComputePassError { scope: .Pass, inner: move inner } }
+    }
+    let now = clock
+    for k in from_..run.tape.commands.len() {
+        let c = run.tape.commands[k]
+        if c is .Clock(n) { now = n } else { check_compute_names(s, g, run.tape.more, c, now)? }
+    }
+    if run.error is .Some(e) { fail e.clone() }
+}
+
+@cold
+priv fn check_compute_names(s: State, g: Gear, m: Tape, c: ComputeCommand, clock: u64) fails { ComputePassError } {
+    let (kind, name, scope) = match c {
+        .SetPipeline(n) => (ResourceKind.ComputePipeline, n, PassErrorScope.SetPipelineCompute),
+        .SetGroup { group, .. } => (ResourceKind.BindGroup, group, PassErrorScope.SetBindGroup),
+        .DispatchIndirect { buffer, .. } => (ResourceKind.Buffer, buffer, PassErrorScope.Dispatch { indirect: true }),
+        .WriteTimestamp { set, .. } => (ResourceKind.QuerySet, set, PassErrorScope.WriteTimestamp),
+        .BeginStatistics { set, .. } => (ResourceKind.QuerySet, set, PassErrorScope.BeginPipelineStatisticsQuery),
+        .Transition { buffers, textures } => {
+            try { check_transition_names(s, g, m, .TextureView, buffers, textures, clock)? } catch { e => fail ComputePassError { scope: .TransitionResources, inner: .InvalidResource(move e) } }
+            return
+        }
+        _ => return,
+    }
+    try { s.check_name(g, m, kind, name, clock)? } catch { e => fail ComputePassError { scope, inner: .InvalidResource(move e) } }
+}
+
+/// The index of the query set.
+priv fn check_timestamps(s: State, g: Gear, m: Tape, ts: NamedTimestamps, clock: u64) -> u32 fails { ComputePassErrorInner } {
+    if s.lacks(bgpu_types.Features.TIMESTAMP_QUERY) is .Some(x) { fail ComputePassErrorInner.MissingFeatures(x) }
+    try { s.check_name(g, m, .QuerySet, ts.set, clock)? } catch { e => fail ComputePassErrorInner.InvalidResource(move e) }
+    let set = try { s.here(g, m, .QuerySet, ts.set)? } catch { e => fail ComputePassErrorInner.Device(move e) }
+    try {
+        if ts.begin is .Some(i) { s.check_query(set, .Timestamp, i)? }
+        if ts.end is .Some(i) { s.check_query(set, .Timestamp, i)? }
+    } catch { e => fail ComputePassErrorInner.QueryUse(move e) }
+    if ts.begin is .Some(a) && ts.end is .Some(b) && a == b { fail ComputePassErrorInner.TimestampWrites(.IndicesEqual { idx: a }) }
+    if ts.begin.is_none() && ts.end.is_none() { fail ComputePassErrorInner.TimestampWrites(.IndicesMissing) }
+    set
+}
+
+fn encode_compute_pass(mut s: State, mut g: Gear, mut w: Work, run: ComputeRun) needs { bgpu_hal.Gpu, std.Log } fails { PassFailure } {
+    let t = run.tape
+    let set: Option<u32> = .None
+    if run.timestamps is .Some(ts) { set = .Some(try { check_timestamps(s, g, t.more, ts, run.clock)? } catch { inner => fail PassFailure { error: ComputePassError { scope: .Pass, inner: move inner }, is_first: true } }) }
+    let p = ComputeProgress { state: s.new_pass() }
+    let clock = run.clock
+    let next: u64 = 0
+    let failed: Option<PassFailure> = .None
+    try {
+        begin(mut s, mut g, mut w, run, set)?
+        while next < t.commands.len() {
+            let c = t.commands[next]
+            next += 1
+            if c is .Clock(now) {
+                clock = now
+                continue
+            }
+            encode_compute_command(mut s, mut g, mut w, mut p, t, c, clock)?
+        }
+        // What was wrong when it was recorded comes before what only is when the pass is over.
+        if run.error is .Some(e) { fail ComputePassFault { error: e.clone(), is_first: true } }
+        finish_pass(mut s, mut g, mut w, mut p)?
+    } catch { f => {
+        let ComputePassFault { error, is_first } = move f
+        failed = .Some(PassFailure { error: move error, is_first })
+    } }
+    let ComputeProgress { state, .. } = move p
+    s.recycle_pass(move state)
+    if move failed is .Some(f) {
+        if !f.is_first { try { check_pass_names(s, g, run, next, clock)? } catch { e => fail PassFailure { error: move e, is_first: true } } }
+        fail f
+    }
+}
+
+/// The same as [[PassFailure]], from one command.
+priv struct ComputePassFault { error: ComputePassError, is_first: bool = false }
+
+priv fn pass_fault(move inner: ComputePassErrorInner, scope: PassErrorScope) -> ComputePassFault { ComputePassFault { error: ComputePassError { scope, inner: move inner } } }
+
+priv fn begin(mut s: State, mut g: Gear, mut w: Work, run: ComputeRun, set: Option<u32>) needs { bgpu_hal.Gpu, std.Log } fails { ComputePassFault } {
+    try {
+        w.close(mut s, mut g)?
+        w.open_new(mut s, mut g, run.label)?
+    } catch { e => fail pass_fault(.Device(move e), .Pass) }
+    let e = w.encoder.to_u64()
+    let writes: Option<bgpu_hal.PassTimestampWrites> = .None
+    if run.timestamps is .Some(ts) && set is .Some(q) {
+        if ts.begin is .Some(i) { w.note_query(q, i) }
+        if ts.end is .Some(i) { w.note_query(q, i) }
+        s.keep_query_set(mut w, q)
+        let raw = try { s.raw_query_set(q)? } catch { x => fail pass_fault(.DestroyedResource(move x), .Pass) }
+        let a = ts.begin ?? (ts.end ?? 0)
+        let b = ts.end ?? a
+        g.encoders[e].reset_queries(raw, bgpu_hal.IndexRange { start: std.num.min(a, b), end: std.num.max(a, b) + 1 })
+        writes = .Some(bgpu_hal.PassTimestampWrites { query_set: raw, beginning_of_pass_write_index: ts.begin, end_of_pass_write_index: ts.end })
+    }
+    g.encoders[e].begin_compute_pass(bgpu_hal.ComputePassDescriptor { label: s.label(run.label), timestamp_writes: writes })
+}
+
+/// Ends the pass, and records what has to come before it.
+priv fn finish_pass(mut s: State, mut g: Gear, mut w: Work, mut p: ComputeProgress) needs { bgpu_hal.Gpu, std.Log } fails { ComputePassFault } {
+    if p.debug_depth > 0 { fail pass_fault(.DebugGroupError(.MissingPop), .Pass) }
+    g.encoders[w.encoder.to_u64()].end_compute_pass()
+    try { record_before_pass(mut s, mut g, mut w, p.state)? } catch { e => fail pass_fault(.Device(move e), .Pass) }
+}
+
+priv fn encode_compute_command(mut s: State, mut g: Gear, mut w: Work, mut p: ComputeProgress, t: ComputeTape, c: ComputeCommand, clock: u64) needs { bgpu_hal.Gpu } fails { ComputePassFault } {
+    let e = w.encoder.to_u64()
+    let has_labels = s.facts.flags & bgpu_types.InstanceFlags.DISCARD_HAL_LABELS == 0
+    match c {
+        .Clock(_) => (),
+        .SetPipeline(name) => {
+            if !s.compute_pipelines.is_good(name, clock) { must_be_good(s, g, t, c, clock)? }
+            let i = try { s.here(g, t.more, .ComputePipeline, name)? } catch { x => fail pass_fault(.Device(move x), .SetPipelineCompute) }
+            p.pipeline = .Some(i)
+            if s.compute_pipelines.mark(i, s.mark) { w.held[0].compute_pipelines.push(i) }
+            g.encoders[e].set_compute_pipeline(s.compute_pipelines.items[i.to_u64()].raw)
+            p.state.change_layout(s, s.compute_pipelines.items[i.to_u64()].layout)
+        }
+        .SetGroup { index, offsets, group } => {
+            if !s.groups.is_good(group, clock) { must_be_good(s, g, t, c, clock)? }
+            try { s.check_group_index(index)? } catch { x => fail pass_fault(.BindGroupIndexOutOfRange(x), .SetBindGroup) }
+            let i = try { s.here(g, t.more, .BindGroup, group)? } catch { x => fail pass_fault(.Device(move x), .SetBindGroup) }
+            let from_ = p.offsets
+            p.offsets += offsets.to_u64()
+            try { p.state.set_group(mut s, mut w, index, i, t.offsets.view_of()[from_..p.offsets])? } catch { x => fail pass_fault(.Bind(move x), .SetBindGroup) }
+        }
+        .ClearGroup { index, offsets } => {
+            try { s.check_group_index(index)? } catch { x => fail pass_fault(.BindGroupIndexOutOfRange(x), .SetBindGroup) }
+            p.offsets += offsets.to_u64()
+            try { p.state.clear_group(index, offsets)? } catch { x => fail pass_fault(.Bind(move x), .SetBindGroup) }
+        }
+        .SetImmediates { offset, words } => {
+            let from_ = p.words
+            p.words += words.to_u64()
+            try { p.state.set_immediates(s.facts.limits.max_immediate_size, offset, t.words.view_of()[from_..p.words])? } catch { x => fail pass_fault(.ImmediateData(x), .SetImmediate) }
+        }
+        .Dispatch { x, y, z } => try { dispatch(s, mut g, mut w, mut p, [x, y, z])? } catch { inner => fail pass_fault(move inner, .Dispatch { indirect: false }) },
+        .DispatchIndirect { buffer, offset } => {
+            if !s.buffers.is_good(buffer, clock) { must_be_good(s, g, t, c, clock)? }
+            let i = try { s.here(g, t.more, .Buffer, buffer)? } catch { x => fail pass_fault(.Device(move x), .Dispatch { indirect: true }) }
+            try { dispatch_indirect(s, mut g, mut w, mut p, i, offset)? } catch { inner => fail pass_fault(move inner, .Dispatch { indirect: true }) }
+        }
+        .PushGroup(n) => {
+            p.debug_depth += 1
+            if has_labels { g.encoders[e].begin_debug_marker(t.more.label(p.text, n)) }
+            p.text += n.to_u64()
+        }
+        .PopGroup => {
+            if p.debug_depth == 0 { fail pass_fault(.DebugGroupError(.InvalidPop), .PopDebugGroup) }
+            p.debug_depth -= 1
+            if has_labels { g.encoders[e].end_debug_marker() }
+        }
+        .Marker(n) => {
+            if has_labels { g.encoders[e].insert_debug_marker(t.more.label(p.text, n)) }
+            p.text += n.to_u64()
+        }
+        .WriteTimestamp { set, index } => {
+            must_be_good(s, g, t, c, clock)?
+            let i = try { s.here(g, t.more, .QuerySet, set)? } catch { x => fail pass_fault(.Device(move x), .WriteTimestamp) }
+            if s.lacks(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_PASSES) is .Some(x) { fail pass_fault(.MissingFeatures(x), .WriteTimestamp) }
+            try { record_timestamp(mut s, mut g, mut w, i, index, true)? } catch { x => fail pass_fault(.QueryUse(move x), .WriteTimestamp) }
+        }
+        .BeginStatistics { set, index } => {
+            must_be_good(s, g, t, c, clock)?
+            let i = try { s.here(g, t.more, .QuerySet, set)? } catch { x => fail pass_fault(.QueryUse(.Device(move x)), .BeginPipelineStatisticsQuery) }
+            try { begin_statistics(mut s, mut g, mut w, mut p, i, index)? } catch { x => fail pass_fault(.QueryUse(move x), .BeginPipelineStatisticsQuery) }
+        }
+        .EndStatistics => try { end_statistics(s, mut g, mut w, mut p)? } catch { x => fail pass_fault(.QueryUse(move x), .EndPipelineStatisticsQuery) },
+        .Transition { buffers, textures } => {
+            must_be_good(s, g, t, c, clock)?
+            try { transition_in_pass(s, mut g, mut w, mut p.state, t.more, buffers, textures)? } catch { x => fail pass_fault(.TransitionResources(move x), .TransitionResources) }
+        }
+    }
+}
+
+/// Fails if what the command names is not valid.
+priv fn must_be_good(s: State, g: Gear, t: ComputeTape, c: ComputeCommand, clock: u64) fails { ComputePassFault } {
+    try { check_compute_names(s, g, t.more, c, clock)? } catch { e => fail ComputePassFault { error: move e, is_first: true } }
+}
+
+/// The pipeline, if all it needs is set.
+priv fn check_ready(s: State, p: ComputeProgress) -> u32 fails { DispatchError } {
+    let .Some(i) = p.pipeline else { fail DispatchError.MissingPipeline }
+    let pipeline = s.compute_pipelines.items[i.to_u64()]
+    try { p.state.binder.check_compatibility(pipeline.late_sizes)? } catch { e => fail DispatchError.IncompatibleBindGroup(s.binder_error(p.state, e, s.compute_pipeline_ident(i))) }
+    if !p.state.immediates_set.contains(pipeline.immediates) { fail DispatchError.MissingImmediateData { missing: pipeline.immediates.difference(p.state.immediates_set) } }
+    i
+}
+
+/// See [[flush_uses]].
+priv fn flush_dispatch(s: State, mut g: Gear, mut w: Work, mut p: PassState, layout: u32, indirect: Option<u32>, is_read: bool) needs { bgpu_hal.Gpu } fails { ComputePassErrorInner } {
+    try { flush_uses(s, mut g, mut w, mut p, layout, indirect, is_read)? } catch { e => match move e {
+        .Usage(x) => fail ComputePassErrorInner.ResourceUsageCompatibility(move x),
+        .Destroyed(x) => fail ComputePassErrorInner.DestroyedResource(move x),
+    } }
+}
+
+priv fn dispatch(s: State, mut g: Gear, mut w: Work, mut p: ComputeProgress, size: [u32; 3]) needs { bgpu_hal.Gpu } fails { ComputePassErrorInner } {
+    let i = try { check_ready(s, p)? } catch { e => fail ComputePassErrorInner.Dispatch(move e) }
+    let layout = s.compute_pipelines.items[i.to_u64()].layout
+    flush_dispatch(s, mut g, mut w, mut p.state, layout, .None, false)?
+    p.state.flush_immediates(s, mut g, w, layout)
+    let limit = s.facts.limits.max_compute_workgroups_per_dimension
+    if size[0] > limit || size[1] > limit || size[2] > limit { fail ComputePassErrorInner.Dispatch(.InvalidGroupSize { current: size, limit }) }
+    g.encoders[w.encoder.to_u64()].dispatch_workgroups(size[0], size[1], size[2])
+}
+
+/// The bytes of three numbers.
+priv const DISPATCH_ARGS_SIZE: u64 = 12
+
+priv fn dispatch_indirect(s: State, mut g: Gear, mut w: Work, mut p: ComputeProgress, b: u32, offset: u64) needs { bgpu_hal.Gpu } fails { ComputePassErrorInner } {
+    let i = try { check_ready(s, p)? } catch { e => fail ComputePassErrorInner.Dispatch(move e) }
+    if s.lacks_downlevel(bgpu_types.DownlevelFlags.INDIRECT_EXECUTION) is .Some(m) { fail ComputePassErrorInner.MissingDownlevelFlags(m) }
+    try { s.check_buffer_usage(b, bgpu_types.BufferUsages.INDIRECT)? } catch { e => fail ComputePassErrorInner.MissingBufferUsage(move e) }
+    if offset % 4 != 0 { fail ComputePassErrorInner.UnalignedIndirectBufferOffset(offset) }
+    let buffer_size = s.buffers.items[b.to_u64()].size
+    if buffer_size < DISPATCH_ARGS_SIZE || buffer_size - DISPATCH_ARGS_SIZE < offset { fail ComputePassErrorInner.IndirectBufferOverrun { args_size: DISPATCH_ARGS_SIZE, offset, buffer_size } }
+    if s.buffers.is_destroyed(b) { fail ComputePassErrorInner.DestroyedResource(DestroyedResource { res: s.buffer_ident(b) }) }
+    w.note_init(s, b, offset, offset + DISPATCH_ARGS_SIZE, .NeedsInitializedMemory)
+    let e = w.encoder.to_u64()
+    let layout = s.compute_pipelines.items[i.to_u64()].layout
+    if s.internals.indirect is .Some(v) && s.buffers.items[b.to_u64()].validation is .Some(groups) {
+        record_dispatch_check(s, mut g, w, mut p.state, v.dispatch, groups, b, offset)
+        // The pass goes on as it was.
+        g.encoders[e].set_compute_pipeline(s.compute_pipelines.items[i.to_u64()].raw)
+        p.state.immediates_dirty = true
+        p.state.flush_immediates(s, mut g, w, layout)
+        for k in 0..bgpu_hal.MAX_BIND_GROUPS.to_u32() {
+            let .Some(group) = p.state.binder.valid_group(k) else { continue }
+            try { s.check_group_whole(group)? } catch { x => fail ComputePassErrorInner.DestroyedResource(move x) }
+            g.encoders[e].set_bind_group(s.pipeline_layouts.items[layout.to_u64()].raw, k, s.groups.items[group.to_u64()].raw, p.state.binder.dynamic_offsets(k))
+        }
+        g.encoders[e].transition_buffers([barrier_of(v.dispatch.buffer, bgpu_types.BufferUses.STORAGE_READ_WRITE, bgpu_types.BufferUses.INDIRECT)])
+        flush_dispatch(s, mut g, mut w, mut p.state, layout, .Some(b), false)?
+        g.encoders[e].dispatch_workgroups_indirect(v.dispatch.buffer, 0)
+        return
+    }
+    flush_dispatch(s, mut g, mut w, mut p.state, layout, .Some(b), true)?
+    p.state.flush_immediates(s, mut g, w, layout)
+    g.encoders[e].dispatch_workgroups_indirect(s.buffers.items[b.to_u64()].raw, offset)
+}
+
+/// Has a shader copy the arguments to a buffer of the device, as zeros if they are too large.
+fn record_dispatch_check(s: State, mut g: Gear, w: Work, mut p: PassState, v: DispatchCheck, groups: ValidationGroups, b: u32, offset: u64) needs { bgpu_hal.Gpu } {
+    let e = w.encoder.to_u64()
+    let at = IndirectDispatchOffsets.new(s.facts.limits, offset, s.buffers.items[b.to_u64()].size)
+    g.encoders[e].set_compute_pipeline(v.shader.pipeline)
+    g.encoders[e].set_immediates(v.shader.layout, 0, [(at.offset_remainder / 4).to_u32()])
+    g.encoders[e].set_bind_group(v.shader.layout, 0, v.group, [])
+    g.encoders[e].set_bind_group(v.shader.layout, 1, groups.dispatch, [at.aligned_offset.to_u32()])
+    if p.inner_buffers.set_single(b, bgpu_types.BufferUses.STORAGE_READ_ONLY) is .Some(x) { g.encoders[e].transition_buffers([s.hal_buffer_barrier(x)]) }
+    g.encoders[e].transition_buffers([barrier_of(v.buffer, bgpu_types.BufferUses.INDIRECT, bgpu_types.BufferUses.STORAGE_READ_WRITE)])
+    g.encoders[e].dispatch_workgroups(1, 1, 1)
+}
+
+priv fn begin_statistics(mut s: State, mut g: Gear, mut w: Work, mut p: ComputeProgress, set: u32, index: u32) needs { bgpu_hal.Gpu } fails { QueryUseError } {
+    s.check_query(set, .PipelineStatistics, index)?
+    s.keep_query_set(mut w, set)
+    if p.query is .Some(old) { fail QueryUseError.AlreadyStarted { active_query_index: old.1, new_query_index: index } }
+    p.query = .Some((set, index))
+    let raw = try { s.raw_query_set(set)? } catch { e => fail QueryUseError.DestroyedResource(move e) }
+    let e = w.encoder.to_u64()
+    g.encoders[e].reset_queries(raw, bgpu_hal.IndexRange { start: index, end: index + 1 })
+    g.encoders[e].begin_query(raw, index)
+}
+
+priv fn end_statistics(s: State, mut g: Gear, mut w: Work, mut p: ComputeProgress) needs { bgpu_hal.Gpu } fails { QueryUseError } {
+    let .Some(q) = p.query else { fail QueryUseError.AlreadyStopped }
+    let (set, index) = q
+    p.query = .None
+    let raw = try { s.raw_query_set(set)? } catch { e => fail QueryUseError.DestroyedResource(move e) }
+    g.encoders[w.encoder.to_u64()].end_query(raw, index)
+    w.note_query(set, index)
+}
+
+priv fn transition_in_pass(s: State, mut g: Gear, mut w: Work, mut p: PassState, m: Tape, buffers: Span, views: Span) needs { bgpu_hal.Gpu } fails { TransitionResourcesError } {
+    let used: Vec<BufferUse> = []
+    let parts: Vec<TextureUse> = []
+    for k in buffers.first..buffers.end() {
+        let b = m.buffer_states[k.to_u64()]
+        let i = try { s.here(g, m, .Buffer, b.buffer)? } catch { e => fail TransitionResourcesError.Device(move e) }
+        try { p.buffers.merge_single(i, b.state)? } catch { e => fail TransitionResourcesError.ResourceUsage(s.usage_error(e)) }
+        used.push(BufferUse { index: i, state: b.state })
+    }
+    p.inner_buffers.set_and_remove_from_scope(mut p.buffers, used)
+    for k in views.first..views.end() {
+        let t = m.texture_states[k.to_u64()]
+        let v = try { s.here(g, m, .TextureView, t.texture)? } catch { e => fail TransitionResourcesError.Device(move e) }
+        let i = s.views.items[v.to_u64()].texture ?? 0
+        let part = TextureUse { index: i, extent: s.textures.items[i.to_u64()].extent(), selector: t.selector ?? s.whole_texture(i), state: t.state }
+        if !part.is_within() { continue }
+        try { p.textures.merge_single(part)? } catch { e => fail TransitionResourcesError.ResourceUsage(s.usage_error(e)) }
+        parts.push(TextureUse { selector: s.views.items[v.to_u64()].selector, ..part })
+    }
+    p.inner_textures.set_and_remove_from_scope(mut p.textures, parts)
+    p.flush_inner_barriers(s, mut g, mut w)
+}

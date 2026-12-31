@@ -1,0 +1,170 @@
+/// What a handle's `raw` leads to when one object is not enough: records in C's heap that nothing changes once they are
+/// made, so that recording reads them without a lock.
+namespace bgpu_hal.metal
+
+/// The stages of a pipeline, in the order that bind groups list what each of them sees.
+const STAGES: u64 = 5
+const VERTEX: u64 = 0
+const TASK: u64 = 1
+const MESH: u64 = 2
+const FRAGMENT: u64 = 3
+const COMPUTE: u64 = 4
+
+fn naga_stages() -> [bnaga.ShaderStage; 5] { [.Vertex, .Task, .Mesh, .Fragment, .Compute] }
+
+/// How many of each kind of slot.
+@derive(Copy) @repr(C) struct Slots { buffers: u32 = 0, textures: u32 = 0, samplers: u32 = 0 }
+
+/// Where in each stage the slots of a group begin.
+@derive(Copy) @repr(C) struct GroupBase { stages: [Slots; 5] = [Slots {}; 5] }
+
+@derive(Copy) @repr(C) struct LayoutRecord {
+    /// In words.
+    immediates: u32 = 0
+    /// The slot of the immediates in each stage, or `NO_SLOT`. The same number for all.
+    immediates_slot: u32 = 0xFFFF_FFFF
+    groups: [GroupBase; 8] = [GroupBase {}; 8]
+}
+
+/// What recording a pipeline sets besides its state. Lists of words follow it: see `StageLists`.
+@derive(Copy) @repr(C) struct PipelineRecord {
+    raw: u64 = 0
+    /// The same for draws from an indirect command buffer, or zero.
+    icb_raw: u64 = 0
+    depth_stencil: u64 = 0
+    /// How many words follow.
+    words: u64 = 0
+    primitive: u64 = 0
+    fill_mode: u64 = 0
+    winding: u64 = 0
+    cull_mode: u64 = 0
+    /// `NO_SLOT` if it is not to be set.
+    depth_clip_mode: u64 = 0xFFFF_FFFF
+    bias: f32 = 0.0
+    bias_slope: f32 = 0.0
+    bias_clamp: f32 = 0.0
+    /// A bit for each stage it has.
+    stages: u32 = 0
+    /// Threads in a group, of the task shader or the compute shader, and of the mesh shader.
+    group_size: bgpu_metal.MTLSize = bgpu_metal.MTLSize {}
+    mesh_group_size: bgpu_metal.MTLSize = bgpu_metal.MTLSize {}
+    lists: [StageLists; 5] = [StageLists {}; 5]
+}
+
+/// Where in the words of a pipeline the lists of a stage are.
+@derive(Copy) @repr(C) struct StageLists {
+    /// The slot of the sizes of buffers, or `NO_SLOT`.
+    sizes_slot: u32 = 0xFFFF_FFFF
+    /// The buffers whose size the shader wants: the group, and then the binding in the high half and the element in the low.
+    sized_start: u32 = 0
+    sized: u32 = 0
+    /// The slots of vertex buffers whose size it wants after those.
+    vertex_start: u32 = 0
+    vertex: u32 = 0
+    /// The size of each variable of a workgroup.
+    memory_start: u32 = 0
+    memory: u32 = 0
+}
+
+/// The start of a bind group. Words follow it: first its buffers, `BUFFER_WORDS` each, stage by stage, and then its
+/// textures, its samplers, the sizes of its storage buffers in pairs, what it uses through argument buffers in pairs, and
+/// the argument buffers, which it owns.
+@derive(Copy) @repr(C) struct GroupRecord {
+    words: u64 = 0
+    stages: [Slots; 5] = [Slots {}; 5]
+    sizes: u32 = 0
+    uses: u32 = 0
+    owned: u32 = 0
+}
+
+/// The object, its offset, and what kind it is with which dynamic offset it has.
+const BUFFER_WORDS: u64 = 3
+const NO_DYNAMIC_OFFSET: u64 = 0xFFFF_FFFF
+/// In place of the number of a dynamic offset: the object is an acceleration structure.
+const IS_STRUCTURE: u64 = 0xFFFF_FFFE
+
+/// A set of queries: a buffer for the results, and where the GPU writes times down. Zero for one it does not have.
+@derive(Copy) @repr(C) struct QueryRecord { buffer: u64 = 0, samples: u64 = 0 }
+
+/// What the back end needs of the system besides Metal.
+pub shareable extern service System {
+    priv fn put_layout(to: bgpu_vk.Ptr, x: LayoutRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn get_layout(mut x: LayoutRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn get_base(mut x: GroupBase, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn put_pipeline(to: bgpu_vk.Ptr, x: PipelineRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn get_pipeline(mut x: PipelineRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn put_group(to: bgpu_vk.Ptr, x: GroupRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn get_group(mut x: GroupRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn put_queries(to: bgpu_vk.Ptr, x: QueryRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn get_queries(mut x: QueryRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn put_words(to: bgpu_vk.Ptr, @ptr xs: [u64], bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn get_words(@ptr mut xs: [u64], from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+}
+
+/// Room for a record and the words after it, or a failure if C's heap has none.
+priv fn room(bytes: u64) -> bgpu_vk.Ptr needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = bgpu_vk.Ptr.alloc_zeroed(bytes)
+    if p.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    p
+}
+
+/// Gives the record's memory back.
+@inline fn forget(raw: u64) needs { bgpu_hal.Gpu } { bgpu_vk.Ptr { addr: raw }.free_heap() }
+
+/// Copies the `n` words that follow a record of `after` bytes into `out`, which grows if it must.
+@inline priv fn read_words(raw: u64, after: u64, n: u64, mut out: Vec<u64>) needs { bgpu_hal.Gpu } {
+    if out.len() < n { out = Vec.filled(n, 0) }
+    if n != 0 { let _ = System.get_words(mut out, bgpu_vk.Ptr { addr: raw + after }, n * 8) }
+}
+
+fn LayoutRecord.keep(x: LayoutRecord) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = room(std.mem.size_of<LayoutRecord>())?
+    System.put_layout(p, x, std.mem.size_of<LayoutRecord>()).addr
+}
+fn LayoutRecord.at(raw: u64) -> LayoutRecord needs { bgpu_hal.Gpu } {
+    let x = LayoutRecord {}
+    let _ = System.get_layout(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<LayoutRecord>())
+    x
+}
+/// Only where the group at `index` begins.
+@inline fn GroupBase.load(mut x: GroupBase, layout: u64, index: u32) needs { bgpu_hal.Gpu } {
+    let _ = System.get_base(mut x, bgpu_vk.Ptr { addr: layout + 8 + index.to_u64() * std.mem.size_of<GroupBase>() }, std.mem.size_of<GroupBase>())
+}
+
+fn PipelineRecord.keep(x: PipelineRecord, words: [u64]) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let size = std.mem.size_of<PipelineRecord>()
+    let p = room(size + words.len() * 8)?
+    let whole = x
+    whole.words = words.len()
+    let _ = System.put_pipeline(p, whole, size)
+    if !words.is_empty() { let _ = System.put_words(p.add(size), words, words.len() * 8) }
+    p.addr
+}
+@inline fn PipelineRecord.load(mut x: PipelineRecord, raw: u64, mut words: Vec<u64>) needs { bgpu_hal.Gpu } {
+    let _ = System.get_pipeline(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<PipelineRecord>())
+    read_words(raw, std.mem.size_of<PipelineRecord>(), x.words, mut words)
+}
+
+fn GroupRecord.keep(x: GroupRecord, words: [u64]) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let size = std.mem.size_of<GroupRecord>()
+    let p = room(size + words.len() * 8)?
+    let whole = x
+    whole.words = words.len()
+    let _ = System.put_group(p, whole, size)
+    if !words.is_empty() { let _ = System.put_words(p.add(size), words, words.len() * 8) }
+    p.addr
+}
+@inline fn GroupRecord.load(mut x: GroupRecord, raw: u64, mut words: Vec<u64>) needs { bgpu_hal.Gpu } {
+    let _ = System.get_group(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<GroupRecord>())
+    read_words(raw, std.mem.size_of<GroupRecord>(), x.words, mut words)
+}
+
+fn QueryRecord.keep(x: QueryRecord) -> u64 needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    let p = room(std.mem.size_of<QueryRecord>())?
+    System.put_queries(p, x, std.mem.size_of<QueryRecord>()).addr
+}
+@inline fn QueryRecord.at(raw: u64) -> QueryRecord needs { bgpu_hal.Gpu } {
+    let x = QueryRecord {}
+    let _ = System.get_queries(mut x, bgpu_vk.Ptr { addr: raw }, std.mem.size_of<QueryRecord>())
+    x
+}

@@ -1,0 +1,317 @@
+/// Types.
+namespace bnaga.spv_in
+
+/// Adds a type, named by the decorations of `id`, that `id` stands for from now on.
+priv fn add_type(mut p: Parser, id: u32, move name: Option<str>, inner: bnaga.TypeInner, base: Option<u32>) -> bnaga.TypeId {
+    let ty = p.m.types.insert(move name, inner, p.span)
+    define_type(mut p, id, ty, base)
+    ty
+}
+
+priv fn unnamed(mut p: Parser, inner: bnaga.TypeInner) -> bnaga.TypeId { p.m.types.insert(.None, inner, bnaga.Span {}) }
+
+/// A width in bytes.
+priv fn width_of(bits: u32) -> u8 fails { Error } {
+    if bits >> 3 > 255 { fail .InvalidTypeWidth(bits) }
+    (bits >> 3).to_u8()
+}
+
+priv fn vector_size(n: u32) -> bnaga.VectorSize fails { Error } {
+    if n < 2 || n > 4 { fail .InvalidVectorSize(n) }
+    bnaga.VectorSize.from_count(n)
+}
+
+priv fn parse_type(mut p: Parser, i: Inst) fails { Error } {
+    match i.op {
+        OP_TYPE_VOID => {
+            expect(i, 2)?
+            p.void_type = .Some(next(mut p)?)
+        }
+        OP_TYPE_BOOL => {
+            expect(i, 2)?
+            let id = next(mut p)?
+            let name = take_name(mut p, id)
+            let _ = add_type(mut p, id, move name, .Scalar(bnaga.BOOL), .None)
+        }
+        OP_TYPE_INT => {
+            expect(i, 4)?
+            let id = next(mut p)?
+            let bits = next(mut p)?
+            let sign = next(mut p)?
+            if sign > 1 { fail .InvalidSign(sign) }
+            let s = bnaga.Scalar { kind: if sign == 0 { .Uint } else { .Sint }, width: width_of(bits)? }
+            let name = take_name(mut p, id)
+            let _ = add_type(mut p, id, move name, .Scalar(s), .None)
+        }
+        OP_TYPE_FLOAT => {
+            expect(i, 3)?
+            let id = next(mut p)?
+            let bits = next(mut p)?
+            let s = bnaga.Scalar { kind: .Float, width: width_of(bits)? }
+            let name = take_name(mut p, id)
+            let _ = add_type(mut p, id, move name, .Scalar(s), .None)
+        }
+        OP_TYPE_VECTOR => {
+            expect(i, 4)?
+            let id = next(mut p)?
+            let base = next(mut p)?
+            let .Scalar(scalar) = inner_of(p, base)? else { fail .InvalidInnerType(base) }
+            let size = vector_size(next(mut p)?)?
+            let name = take_name(mut p, id)
+            let _ = add_type(mut p, id, move name, .Vector { size, scalar }, .Some(base))
+        }
+        OP_TYPE_MATRIX => {
+            expect(i, 4)?
+            let id = next(mut p)?
+            let base = next(mut p)?
+            let count = next(mut p)?
+            let .Vector { size, scalar } = inner_of(p, base)? else { fail .InvalidInnerType(base) }
+            let columns = vector_size(count)?
+            let name = take_name(mut p, id)
+            let _ = add_type(mut p, id, move name, .Matrix { columns, rows: size, scalar }, .Some(base))
+        }
+        OP_TYPE_FUNCTION => {
+            let count = at_least(i, 3)?
+            let id = next(mut p)?
+            let result = next(mut p)?
+            let parameters = take_words(mut p, count)
+            let run = bnaga.Run { start: p.parameters.len().to_u32(), len: parameters.len().to_u32() }
+            p.parameters.append_copy(parameters)
+            let k = slot(mut p, id)
+            p.items[k].function_type = p.function_types.len().to_u32()
+            p.function_types.push(FunctionType { parameters: run, result })
+        }
+        OP_TYPE_POINTER => parse_pointer(mut p, i)?
+        OP_TYPE_ARRAY => {
+            expect(i, 4)?
+            let id = next(mut p)?
+            let base = next(mut p)?
+            let length = next(mut p)?
+            let n = known_u32(p, constant_of(p, length)?) ?? 0
+            if n == 0 { fail .InvalidArraySize(length) }
+            add_array(mut p, id, base, .Constant(n))?
+        }
+        OP_TYPE_RUNTIME_ARRAY => {
+            expect(i, 3)?
+            let id = next(mut p)?
+            let base = next(mut p)?
+            add_array(mut p, id, base, .Dynamic)?
+        }
+        OP_TYPE_STRUCT => parse_struct(mut p, i)?
+        OP_TYPE_IMAGE => parse_image_type(mut p, i)?
+        OP_TYPE_SAMPLED_IMAGE => {
+            expect(i, 3)?
+            let id = next(mut p)?
+            let image = next(mut p)?
+            let ty = type_of(p, image)?
+            define_type(mut p, id, ty, .Some(image))
+        }
+        _ => {
+            expect(i, 2)?
+            let id = next(mut p)?
+            let name = take_name(mut p, id)
+            let _ = add_type(mut p, id, move name, .Sampler { comparison: false }, .None)
+        }
+    }
+}
+
+/// Where the variables of a storage class go.
+@derive(Copy)
+priv enum Class { Global(bnaga.AddressSpace), Input, Output }
+
+priv fn class_of(n: u32) -> Class fails { Error } {
+    match n {
+        CLASS_FUNCTION => .Global(.Function)
+        CLASS_INPUT => .Input
+        CLASS_OUTPUT => .Output
+        CLASS_PRIVATE => .Global(.Private)
+        CLASS_UNIFORM_CONSTANT => .Global(.Handle)
+        CLASS_STORAGE_BUFFER => .Global(.Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
+        CLASS_UNIFORM => .Global(.Uniform)
+        CLASS_WORKGROUP => .Global(.WorkGroup)
+        CLASS_PUSH_CONSTANT => .Global(.Immediate)
+        _ => fail .UnsupportedStorageClass(n)
+    }
+}
+
+/// The access that type `ty` allows, if it is a `BufferBlock`.
+priv fn buffer_access(p: Parser, ty: bnaga.TypeId) -> Option<u32> {
+    if ty.ix < p.types.len() { p.types[ty.ix.to_u64()].storage } else { .None }
+}
+
+priv fn parse_pointer(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 4)?
+    let id = next(mut p)?
+    let class = next(mut p)?
+    let base_id = next(mut p)?
+    let name = take_name(mut p, id)
+    let base = type_of(p, base_id)?
+    let inner = p.m.types.inner(base)
+    let space: bnaga.AddressSpace = if inner.space() is .Some(s) {
+        s
+    } else if buffer_access(p, base).is_some() {
+        .Storage { access: 0 }
+    } else {
+        match class_of(class)? { .Global(s) => s, _ => .Private }
+    }
+    if inner is .Array { size: .Dynamic, .. } && !(space is .Storage { .. }) { fail .UnsupportedRuntimeArrayStorageClass }
+    if space is .Handle {
+        // The type itself, with what it is made of.
+        let k = p.items[at(p, base_id)].base
+        define_type(mut p, id, base, k)
+        return
+    }
+    let _ = add_type(mut p, id, move name, .Pointer { base, space }, .Some(base_id))
+}
+
+priv fn add_array(mut p: Parser, id: u32, base_id: u32, size: bnaga.ArraySize) fails { Error } {
+    let d = take_decoration(mut p, id)
+    let base = type_of(p, base_id)?
+    update_layouts(mut p)?
+    let inner: bnaga.TypeInner = if p.m.types.inner(base) is .Image { .. } | .Sampler { .. } {
+        .BindingArray { base, size }
+    } else {
+        .Array { base, size, stride: d.array_stride ?? layout(p, base).stride() }
+    }
+    let Decoration { name, .. } = d
+    let _ = add_type(mut p, id, move name, inner, .Some(base_id))
+}
+
+priv fn parse_struct(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 2)?
+    let id = next(mut p)?
+    let own = take_decoration(mut p, id)
+    update_layouts(mut p)?
+    // Reading them all first only matters for a module that ends here, which has no such ids either.
+    let decorations = take_members(mut p, id, std.num.min(count, (p.words.len() - p.at).to_u32()))
+    let start = p.m.types.members.len()
+    let first = p.members.len()
+    let access: u32 = 0
+    let size: u32 = 0
+    let align: u32 = 1
+    for k in 0..count.to_u64() {
+        let type_id = next(mut p)?
+        let ty = type_of(p, type_id)?
+        let d = std.mem.replace(mut decorations[k], Decoration {})
+        access |= storage_access(d.flags)
+        p.members.push(Member { type_id, row_major: d.row_major })
+        let l = layout(p, ty)
+        align = std.num.max(align, l.align)
+        let offset = d.offset ?? bnaga.round_up(l.align, size)
+        size = offset.wrapping_add(l.size)
+        if p.m.types.inner(ty) is .Matrix { columns, rows, scalar } && d.matrix_stride is .Some(stride) {
+            let expected = (if rows is .Bi { 2u32 } else { 4 }) * scalar.width.to_u32()
+            if stride != expected {
+                fail .UnsupportedMatrixStride { stride, columns: columns.count(), rows: rows.count(), width: scalar.width }
+            }
+        }
+        let binding = optional_binding(d)?
+        let Decoration { name, .. } = d
+        p.m.types.members.push(bnaga.StructMember { name, ty, binding, offset })
+    }
+    let Decoration { name, storage_buffer, .. } = own
+    let inner = bnaga.TypeInner.Struct { members: bnaga.Run { start: start.to_u32(), len: count }, span: bnaga.round_up(align, size) }
+    let ty = add_type(mut p, id, move name, inner, .None)
+    for _ in p.types.len()..ty.ix.to_u64() + 1 { p.types.push(TypeFacts {}) }
+    if storage_buffer { p.types[ty.ix.to_u64()].storage = .Some(access) }
+    p.types[ty.ix.to_u64()].members = first.to_u32()
+}
+
+/// Member `index` of the struct type `ty`, whose id is `type_id`.
+priv fn member_of(p: Parser, ty: bnaga.TypeId, type_id: u32, index: u32) -> Member fails { Error } {
+    let .Struct { members, .. } = p.m.types.inner(ty) else { fail .InvalidAccessType(type_id) }
+    if index >= members.len || ty.ix >= p.types.len() { fail .InvalidAccessType(type_id) }
+    let first = p.types[ty.ix.to_u64()].members
+    if first == NONE { fail .InvalidAccessType(type_id) }
+    p.members[(first + index).to_u64()]
+}
+
+/// How many coordinates an image has beyond the first, as the size of their vector.
+priv fn coordinate_size(d: bnaga.ImageDimension) -> Option<bnaga.VectorSize> {
+    match d {
+        .D1 => .None
+        .D2 => .Some(.Bi)
+        .D3 | .Cube => .Some(.Tri)
+    }
+}
+
+priv fn parse_image_type(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 9)?
+    let id = next(mut p)?
+    let texel = next(mut p)?
+    let dim_word = next(mut p)?
+    let depth = next(mut p)?
+    let arrayed = next(mut p)? != 0
+    let multi = next(mut p)? != 0
+    let sampled = next(mut p)?
+    let format = next(mut p)?
+    let dim: bnaga.ImageDimension = match dim_word {
+        DIM_1D => .D1
+        DIM_2D => .D2
+        DIM_3D => .D3
+        DIM_CUBE => .Cube
+        _ => fail .UnsupportedImageDim(dim_word)
+    }
+    let name = take_name(mut p, id)
+    // The type of its coordinates, which sampling may have to build.
+    let _ = unnamed(mut p, match coordinate_size(dim) { .None => .Scalar(bnaga.F32), .Some(size) => .Vector { size, scalar: bnaga.F32 } })
+    let base = type_of(p, texel)?
+    let .Some(scalar) = p.m.types.inner(base).scalar() else { fail .InvalidImageBaseType(base) }
+    let class: bnaga.ImageClass = if depth == 1 {
+        if sampled == 2 { fail .InvalidImageDepthStorage }
+        .Depth { multi }
+    } else if sampled == 2 && format == 0 {
+        fail .InvalidStorageImageWithoutFormat
+    } else if format != 0 && (sampled == 0 || sampled == 2) {
+        .Storage { format: format_of(format)?, access: 0 }
+    } else {
+        .Sampled { kind: scalar.kind, multi }
+    }
+    let _ = add_type(mut p, id, move name, .Image { dim, arrayed, class }, .Some(texel))
+}
+
+priv fn format_of(n: u32) -> bnaga.StorageFormat fails { Error } {
+    match n {
+        FORMAT_R8 => .R8Unorm
+        FORMAT_R8_SNORM => .R8Snorm
+        FORMAT_R8UI => .R8Uint
+        FORMAT_R8I => .R8Sint
+        FORMAT_R16 => .R16Unorm
+        FORMAT_R16_SNORM => .R16Snorm
+        FORMAT_R16UI => .R16Uint
+        FORMAT_R16I => .R16Sint
+        FORMAT_R16F => .R16Float
+        FORMAT_RG8 => .Rg8Unorm
+        FORMAT_RG8_SNORM => .Rg8Snorm
+        FORMAT_RG8UI => .Rg8Uint
+        FORMAT_RG8I => .Rg8Sint
+        FORMAT_R32UI => .R32Uint
+        FORMAT_R32I => .R32Sint
+        FORMAT_R32F => .R32Float
+        FORMAT_RG16 => .Rg16Unorm
+        FORMAT_RG16_SNORM => .Rg16Snorm
+        FORMAT_RG16UI => .Rg16Uint
+        FORMAT_RG16I => .Rg16Sint
+        FORMAT_RG16F => .Rg16Float
+        FORMAT_RGBA8 => .Rgba8Unorm
+        FORMAT_RGBA8_SNORM => .Rgba8Snorm
+        FORMAT_RGBA8UI => .Rgba8Uint
+        FORMAT_RGBA8I => .Rgba8Sint
+        FORMAT_RGB10A2UI => .Rgb10a2Uint
+        FORMAT_RGB10_A2 => .Rgb10a2Unorm
+        FORMAT_R11F_G11F_B10F => .Rg11b10Ufloat
+        FORMAT_R64UI => .R64Uint
+        FORMAT_RG32UI => .Rg32Uint
+        FORMAT_RG32I => .Rg32Sint
+        FORMAT_RG32F => .Rg32Float
+        FORMAT_RGBA16 => .Rgba16Unorm
+        FORMAT_RGBA16_SNORM => .Rgba16Snorm
+        FORMAT_RGBA16UI => .Rgba16Uint
+        FORMAT_RGBA16I => .Rgba16Sint
+        FORMAT_RGBA16F => .Rgba16Float
+        FORMAT_RGBA32UI => .Rgba32Uint
+        FORMAT_RGBA32I => .Rgba32Sint
+        FORMAT_RGBA32F => .Rgba32Float
+        _ => fail .UnsupportedImageFormat(n)
+    }
+}

@@ -1,0 +1,289 @@
+/// The connection to Direct3D and DXGI, and the adapters they find.
+namespace bgpu_hal.dx12
+
+struct Instance {
+    libraries: Libraries
+    factory: bgpu_d3d12.IDXGIFactory4
+    /// Null if the system is too old for it.
+    factory5: bgpu_d3d12.IDXGIFactory5
+    factory_media: bgpu_d3d12.IDXGIFactoryMedia
+    /// Null unless the program brings its own Direct3D: the Agility SDK.
+    device_factory: bgpu_d3d12.ID3D12DeviceFactory
+    supports_allow_tearing: bool
+    /// `InstanceFlags` bits.
+    flags: u32
+    memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds
+    options: Options
+    compiler: Compiler
+    /// Objects of the adapters it exposed, which own nothing themselves.
+    exposed: Owned
+}
+
+/// References to give up in the end, in one of Windows' lists that several threads may add to at once: an instance is
+/// only read once it is made, so it can hold no mutex.
+@derive(Copy) struct Owned { head: bgpu_vk.Ptr }
+
+/// All zeros is an empty list.
+priv fn Owned.new() -> Owned needs { bgpu_hal.Gpu } { Owned { head: bgpu_vk.Ptr.alloc_zeroed(16) } }
+
+/// Each entry is two words: the next one's address, which the list keeps, and the object.
+priv fn Owned.add(o: Owned, l: Libraries, object: u64) needs { bgpu_hal.Gpu } {
+    let entry = bgpu_vk.Ptr.alloc_zeroed(16)
+    let words: [u32; 2] = [object.to_u32(), (object >> 32).to_u32()]
+    bgpu_d3d12.Ptr { addr: entry.addr + 8 }.upload_u32(words)
+    let _ = System.push_entry(bgpu_d3d12.function(l.kernel.library, c"InterlockedPushEntrySList"), o.head, entry)
+}
+
+priv fn Owned.release_all(o: Owned, l: Libraries) needs { bgpu_hal.Gpu } {
+    let entry = System.flush_entries(bgpu_d3d12.function(l.kernel.library, c"InterlockedFlushSList"), o.head)
+    while !entry.is_null() {
+        let words: [u64; 2] = [0; 2]
+        bgpu_d3d12.Ptr { addr: entry.addr }.download_u64(mut words)
+        release(words[1])
+        entry.free_heap()
+        entry = bgpu_vk.Ptr { addr: words[0] }
+    }
+    o.head.free_heap()
+}
+
+/// What is left of the back end's options once the instance is made.
+@derive(Copy) struct Options {
+    presentation_system: bgpu_types.Dx12SwapchainKind = .DxgiFromHwnd
+    latency_waitable_object: bgpu_types.Dx12UseFrameLatencyWaitableObject = .Wait
+    force_shader_model: Option<bgpu_types.DxcShaderModel> = .None
+}
+
+@cold priv fn not_loaded(e: bgpu_d3d12.LoadError) -> bgpu_hal.InstanceError {
+    let name = e.library
+    bgpu_hal.InstanceError { message: "failed to load $name" }
+}
+
+fn Instance.init(desc: bgpu_hal.InstanceDescriptor) -> Instance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let o = desc.backend_options.dx12.clone()
+    let l = Libraries {
+        d3d12: try { bgpu_d3d12.D3d12Dll.load()? } catch { e => fail not_loaded(e) },
+        dxgi: try { bgpu_d3d12.DxgiDll.load()? } catch { e => fail not_loaded(e) },
+        kernel: try { bgpu_d3d12.Kernel32Dll.load()? } catch { e => fail not_loaded(e) },
+    }
+    let device_factory = l.create_device_factory(o.agility_sdk)?
+    errdefer release(device_factory.raw)
+    l.enable_debug_layer(device_factory, desc.flags)
+    let factory = l.create_factory(desc.flags)?
+    errdefer release(factory.raw)
+    let compiler = l.create_compiler(o.shader_compiler)?
+    let factory5: bgpu_d3d12.IDXGIFactory5 = factory.cast() ?? bgpu_d3d12.IDXGIFactory5 {}
+    Instance {
+        libraries: l, factory, factory5, factory_media: l.dxgi.create_dxgi_factory1() ?? bgpu_d3d12.IDXGIFactoryMedia {}, device_factory,
+        supports_allow_tearing: l.supports_allow_tearing(factory5), flags: desc.flags, memory_budget_thresholds: desc.memory_budget_thresholds,
+        options: Options { presentation_system: o.presentation_system, latency_waitable_object: o.latency_waitable_object, force_shader_model: o.force_shader_model.get() },
+        compiler, exposed: Owned.new(),
+    }
+}
+
+fn Instance.close(move i: Instance) needs { bgpu_hal.Gpu } {
+    let Instance { libraries: l, factory, factory5, factory_media, device_factory, compiler, exposed, .. } = move i
+    exposed.release_all(l)
+    compiler.close()
+    release(factory_media.raw)
+    release(factory5.raw)
+    release(factory.raw)
+    release(device_factory.raw)
+    l.dxgi.close()
+    l.d3d12.close()
+    l.kernel.close()
+}
+
+/// The factory of the Direct3D the program asks for, or null for the system's.
+priv fn Libraries.create_device_factory(l: Libraries, sdk: Option<bgpu_types.Dx12AgilitySDK>) -> bgpu_d3d12.ID3D12DeviceFactory needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let nothing = bgpu_d3d12.ID3D12DeviceFactory {}
+    let .Some(s) = sdk else {
+        std.Log.debug("No D3D12 Agility SDK configuration provided; using system D3D12 runtime")
+        return nothing
+    }
+    let which = "v${s.sdk_version}"
+    let where_ = s.sdk_path
+    match l.create_independent(s) {
+        .Ok(f) => {
+            std.Log.debug("Using D3D12 Agility SDK $which from '$where_'")
+            return f
+        }
+        .Err(why) => {
+            let message = "Failed to initialize D3D12 Agility SDK ($which at '$where_'): $why"
+            if s.on_load_failure is .Error { fail bgpu_hal.InstanceError { message } }
+            std.Log.warn("$message; falling back to system D3D12 runtime")
+        }
+    }
+    nothing
+}
+
+priv fn Libraries.create_independent(l: Libraries, s: bgpu_types.Dx12AgilitySDK) -> Result<bgpu_d3d12.ID3D12DeviceFactory, str> needs { bgpu_hal.Gpu } {
+    if l.d3d12.d3d12_get_interface_fp == 0 { return .Err("failed to get ID3D12SDKConfiguration1: D3D12GetInterface not found in d3d12.dll") }
+    let path: [u8] = s.sdk_path
+    if std.bytes.find_byte(path, 0, path.len(), 0) != path.len() { return .Err("SDK path contains null bytes") }
+    let config: bgpu_d3d12.ID3D12SDKConfiguration1 = try { l.d3d12.d3d12_get_interface(bgpu_d3d12.CLSID_D3D12SDKConfiguration)? } catch {
+        e => {
+            let why = l.explain(e.result)
+            return .Err("failed to get ID3D12SDKConfiguration1: D3D12GetInterface failed: $why")
+        }
+    }
+    defer release(config.raw)
+    let name = c_string(s.sdk_path)
+    defer bgpu_d3d12.keep(name)
+    let made: bgpu_d3d12.ID3D12DeviceFactory = try { config.create_device_factory(s.sdk_version, c_string_ptr(name))? } catch {
+        e => {
+            let why = l.explain(e.result)
+            return .Err("CreateDeviceFactory failed: $why")
+        }
+    }
+    .Ok(made)
+}
+
+/// `s` with a zero at the end. `keep` it past the call that reads it.
+fn c_string(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 1)
+    let bytes: [u8] = s
+    for b in bytes { out.push(b) }
+    out.push(0)
+    out
+}
+@inline fn c_string_ptr(s: Vec<u8>) -> bgpu_d3d12.CStrPtr needs { bgpu_hal.Gpu } { bgpu_d3d12.CStrPtr { addr: bgpu_d3d12.At.u8_slice(s).addr } }
+
+/// Turns on the debug layer, if the instance wants it and the machine has it.
+priv fn Libraries.enable_debug_layer(l: Libraries, f: bgpu_d3d12.ID3D12DeviceFactory, flags: u32) needs { bgpu_hal.Gpu, std.Log } {
+    if flags & (bgpu_types.InstanceFlags.VALIDATION | bgpu_types.InstanceFlags.GPU_BASED_VALIDATION) == 0 { return }
+    let debug: bgpu_d3d12.ID3D12Debug = try {
+        if f.is_null() { l.d3d12.d3d12_get_debug_interface()? } else { f.get_configuration_interface(bgpu_d3d12.CLSID_D3D12Debug)? }
+    } catch {
+        e => {
+            // The Graphics Tools, which have it, are an optional part of Windows.
+            if e.result == bgpu_d3d12.DXGI_ERROR_SDK_COMPONENT_MISSING && f.is_null() { return }
+            let why = l.explain(e.result)
+            std.Log.warn("Failed to get debug interface: $why")
+            return
+        }
+    }
+    defer release(debug.raw)
+    if flags & bgpu_types.InstanceFlags.VALIDATION != 0 { debug.enable_debug_layer() }
+    if flags & bgpu_types.InstanceFlags.GPU_BASED_VALIDATION != 0 {
+        let debug1: bgpu_d3d12.ID3D12Debug1 = debug.cast() ?? bgpu_d3d12.ID3D12Debug1 {}
+        if debug1.is_null() {
+            std.Log.warn("Failed to enable GPU-based validation")
+        } else {
+            debug1.set_enable_gpu_based_validation(true)
+            release(debug1.raw)
+        }
+    }
+}
+
+priv fn Libraries.create_factory(l: Libraries, flags: u32) -> bgpu_d3d12.IDXGIFactory4 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let how = bgpu_d3d12.DXGI_CREATE_FACTORY_FLAGS {}
+    if flags & bgpu_types.InstanceFlags.VALIDATION != 0 && l.dxgi.dxgi_get_debug_interface1_fp != 0 {
+        // A factory for debugging fails where there is nothing to debug with.
+        let queue: bgpu_d3d12.IDXGIInfoQueue = l.dxgi.dxgi_get_debug_interface1(0) ?? bgpu_d3d12.IDXGIInfoQueue {}
+        if !queue.is_null() {
+            how = bgpu_d3d12.DXGI_CREATE_FACTORY_DEBUG
+            release(queue.raw)
+        }
+    }
+    try { l.dxgi.create_dxgi_factory2(how)? } catch {
+        e => {
+            let error = l.failed("create_factory4", e)
+            fail bgpu_hal.InstanceError { message: "IDXGIFactory4 creation failed: ${error.text()}" }
+        }
+    }
+}
+
+/// Whether a swapchain can show a frame at once, in the middle of the last one.
+priv fn Libraries.supports_allow_tearing(l: Libraries, factory5: bgpu_d3d12.IDXGIFactory5) -> bool needs { bgpu_hal.Gpu, std.Log } {
+    if factory5.is_null() { return false }
+    let allowed: [i32; 1] = [0]
+    try {
+        factory5.check_feature_support(bgpu_d3d12.DXGI_FEATURE_PRESENT_ALLOW_TEARING, bgpu_d3d12.At.i32_slice_mut(mut allowed), 4)?
+        allowed[0] != 0
+    } catch {
+        e => {
+            let why = l.explain(e.result)
+            std.Log.warn("Unable to check for tearing support: $why")
+            false
+        }
+    }
+}
+
+/// Intel's fourth generation, whose driver breaks Direct3D 12: https://github.com/gfx-rs/wgpu/issues/2929
+priv const HASWELL_DEVICE_IDS: [u32; 60] = [
+    0x0422, 0x0426, 0x042A, 0x042B, 0x042E, 0x0C22, 0x0C26, 0x0C2A, 0x0C2B, 0x0C2E, 0x0A22, 0x0A2A, 0x0A2B, 0x0D2A, 0x0D2B, 0x0D2E, 0x0A26, 0x0A2E, 0x0D22, 0x0D26,
+    0x0412, 0x0416, 0x0D12, 0x041A, 0x041B, 0x0C12, 0x0C16, 0x0C1A, 0x0C1B, 0x0C1E, 0x0A12, 0x0A1A, 0x0A1B, 0x0D16, 0x0D1A, 0x0D1B, 0x0D1E, 0x041E, 0x0A16, 0x0A1E,
+    0x0402, 0x0406, 0x040A, 0x040B, 0x040E, 0x0C02, 0x0C06, 0x0C0A, 0x0C0B, 0x0C0E, 0x0A02, 0x0A06, 0x0A0A, 0x0A0B, 0x0A0E, 0x0D02, 0x0D06, 0x0D0A, 0x0D0B, 0x0D0E,
+]
+
+fn is_software(flags: u32) -> bool { bgpu_d3d12.DXGI_ADAPTER_FLAG { raw: flags.to_i32() }.contains(bgpu_d3d12.DXGI_ADAPTER_FLAG_SOFTWARE) }
+
+priv fn should_keep_adapter(a: bgpu_d3d12.IDXGIAdapter1) -> bool needs { bgpu_hal.Gpu } {
+    let d = a.get_desc1() ?? bgpu_d3d12.DXGI_ADAPTER_DESC1 {}
+    if d.vendor_id == bgpu_hal.VENDOR_INTEL { for id in HASWELL_DEVICE_IDS { if d.device_id == id { return false } } }
+    // Without a driver, the screen is run by an adapter that looks like WARP and says it is hardware. The real one comes
+    // too.
+    !(d.vendor_id == 5140 && !is_software(d.flags) && bgpu_d3d12.wide_text(d.description).contains("Microsoft Basic Render Driver"))
+}
+
+fn Instance.enumerate_adapters(i: Instance, luid: Option<u64>) -> Vec<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu, std.Log } {
+    let out: Vec<bgpu_hal.ExposedAdapter> = []
+    for a in i.find_adapters(luid) {
+        let outcome = AdapterOutcome.ShaderModel6Requirement
+        if i.expose(a, mut outcome) is .Some(x) { out.push(move x) }
+    }
+    out
+}
+
+/// Those of DXGI that are worth a look. The instance keeps them.
+fn Instance.find_adapters(i: Instance, luid: Option<u64>) -> Vec<bgpu_d3d12.IDXGIAdapter3> needs { bgpu_hal.Gpu, std.Log } {
+    let out: Vec<bgpu_d3d12.IDXGIAdapter3> = []
+    let n: u32 = 0
+    loop {
+        let adapter1 = try { i.factory.as_factory1().enum_adapters1(n)? } catch {
+            e => {
+                if e.result != bgpu_d3d12.DXGI_ERROR_NOT_FOUND {
+                    let why = i.libraries.explain(e.result)
+                    std.Log.error("Failed enumerating adapters: $why")
+                }
+                break ()
+            }
+        }
+        n += 1
+        if should_keep_adapter(adapter1) && i.has_luid(adapter1, luid) {
+            let adapter: bgpu_d3d12.IDXGIAdapter3 = adapter1.cast() ?? bgpu_d3d12.IDXGIAdapter3 {}
+            if !adapter.is_null() {
+                i.own(adapter.raw)
+                out.push(adapter)
+            }
+        }
+        release(adapter1.raw)
+    }
+    out
+}
+
+/// Whether it is the adapter that is asked for, if one is.
+priv fn Instance.has_luid(i: Instance, a: bgpu_d3d12.IDXGIAdapter1, wanted: Option<u64>) -> bool needs { bgpu_hal.Gpu, std.Log } {
+    let .Some(luid) = wanted else { return true }
+    try { (a.get_desc1()?).adapter_luid.bits() == luid } catch { e => {
+        let why = i.libraries.explain(e.result)
+        std.Log.error("GetDesc failed for dxgi adapter: $why")
+        false
+    } }
+}
+
+/// Keeps a reference until the instance closes.
+fn Instance.own(i: Instance, object: u64) needs { bgpu_hal.Gpu } { i.exposed.add(i.libraries, object) }
+
+fn Instance.create_surface(i: Instance, _display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let .Win32 { hwnd, .. } = window else { fail bgpu_hal.InstanceError { message: "window handle is not a Win32 handle" } }
+    let handle = bgpu_d3d12.HWND { raw: hwnd }
+    i.surface_on(if i.options.presentation_system is .DxgiFromVisual { .VisualFromWndHandle(handle) } else { .WndHandle(handle) })
+}
+
+/// Makes a surface with whatever a swapchain can be put on.
+fn Instance.surface_on(i: Instance, target: SurfaceTarget) -> Surface needs { bgpu_hal.Gpu, std.Log } {
+    add_ref(i.factory.raw)
+    add_ref(i.factory_media.raw)
+    Surface.new(i.libraries, i.factory, i.factory_media, target, i.supports_allow_tearing, i.options)
+}

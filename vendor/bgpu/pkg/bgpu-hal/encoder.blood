@@ -1,0 +1,533 @@
+/// Recording commands.
+namespace bgpu_hal
+
+/// Records command buffers, and owns their memory. One thread at a time uses it.
+///
+/// It is closed at first. `begin_encoding` makes it record until `end_encoding` gives a command buffer or
+/// `discard_encoding` drops it, and either closes it again. A closed encoder takes its command buffers back with
+/// `reset_all`, once the GPU has finished with them.
+///
+/// Recording checks nothing. The caller keeps the order of the calls, and everything a command names must exist until the
+/// GPU has run it.
+///
+/// `CommandEncoder.close` it when it is closed and the GPU has finished with all it recorded.
+pub linear struct CommandEncoder {
+    priv backend: Backend
+    /// Only the one of `backend` is used. An enum's contents cannot be changed in place, and recording must not copy.
+    priv noop: bgpu_hal.noop.CommandEncoder
+    priv vulkan: bgpu_hal.vulkan.CommandEncoder
+    priv dx12: bgpu_hal.dx12.CommandEncoder
+    priv gles: bgpu_hal.gles.CommandEncoder
+    priv web: bgpu_hal.web.CommandEncoder
+    /// One, or none if the back end is another: it is large.
+    priv metal: Vec<bgpu_hal.metal.CommandEncoder>
+}
+
+fn CommandEncoder.from_metal(move e: bgpu_hal.metal.CommandEncoder) -> CommandEncoder {
+    let one: Vec<bgpu_hal.metal.CommandEncoder> = Vec.new_linear()
+    one.push_linear(move e)
+    CommandEncoder {
+        backend: .Metal, noop: bgpu_hal.noop.CommandEncoder.empty(), vulkan: bgpu_hal.vulkan.CommandEncoder.empty(), dx12: bgpu_hal.dx12.CommandEncoder.empty(),
+        gles: bgpu_hal.gles.CommandEncoder.empty(), web: bgpu_hal.web.CommandEncoder.empty(), metal: move one,
+    }
+}
+
+fn CommandEncoder.from_web(move e: bgpu_hal.web.CommandEncoder) -> CommandEncoder {
+    CommandEncoder {
+        backend: .Web, noop: bgpu_hal.noop.CommandEncoder.empty(), vulkan: bgpu_hal.vulkan.CommandEncoder.empty(), dx12: bgpu_hal.dx12.CommandEncoder.empty(),
+        gles: bgpu_hal.gles.CommandEncoder.empty(), web: move e, metal: Vec.new_linear(),
+    }
+}
+
+/// The encoder of the Vulkan back end, which `e` must be of.
+fn CommandEncoder.as_vulkan(e: CommandEncoder) -> view bgpu_hal.vulkan.CommandEncoder { e.vulkan }
+
+pub fn CommandEncoder.close(move e: CommandEncoder) needs { Gpu } {
+    let CommandEncoder { noop: n, vulkan: v, dx12: x, gles: g, web: _, metal: m, .. } = move e
+    bgpu_hal.noop.CommandEncoder.close(move n)
+    bgpu_hal.vulkan.CommandEncoder.close(move v)
+    bgpu_hal.dx12.CommandEncoder.close(move x)
+    bgpu_hal.gles.CommandEncoder.close(move g)
+    m.drain_with(|move x: bgpu_hal.metal.CommandEncoder| { bgpu_hal.metal.CommandEncoder.close(move x) })
+}
+
+/// Starts a command buffer. The encoder must be closed, and is recording afterwards.
+pub fn CommandEncoder.begin_encoding(mut e: CommandEncoder, label: Option<view str>) needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.begin_encoding(label) } else { e.noop.begin_encoding() } }
+    match e.backend {
+        .Noop | .Web => e.noop.begin_encoding(),
+        .Vulkan => e.vulkan.begin_encoding(label)?,
+        .Dx12 => e.dx12.begin_encoding(label)?,
+        .Gles => e.gles.begin_encoding(label),
+        .Metal => e.metal[0].begin_encoding(label)?,
+    }
+}
+
+/// Drops what was recorded, and closes the encoder. It must be recording. After an error while recording this is the only
+/// thing to do.
+pub fn CommandEncoder.discard_encoding(mut e: CommandEncoder) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.discard_encoding() } else { e.noop.discard_encoding() } }
+    match e.backend {
+        .Noop | .Web => e.noop.discard_encoding(),
+        .Vulkan => e.vulkan.discard_encoding(),
+        .Dx12 => e.dx12.discard_encoding(),
+        .Gles => e.gles.discard_encoding(),
+        .Metal => e.metal[0].discard_encoding(),
+    }
+}
+
+/// Ends the command buffer and gives it, and closes the encoder. It must be recording.
+pub fn CommandEncoder.end_encoding(mut e: CommandEncoder) -> CommandBuffer needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.end_encoding() } else { e.noop.end_encoding() } }
+    match e.backend {
+        .Noop | .Web => e.noop.end_encoding(),
+        .Vulkan => e.vulkan.end_encoding()?,
+        .Dx12 => e.dx12.end_encoding()?,
+        .Gles => e.gles.end_encoding(),
+        .Metal => e.metal[0].end_encoding()?,
+    }
+}
+
+/// Takes back every command buffer this encoder made that still exists. It must be closed, and the GPU must have finished
+/// with them.
+pub fn CommandEncoder.reset_all(mut e: CommandEncoder, command_buffers: [CommandBuffer]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.reset_all(command_buffers) } }
+    match e.backend {
+        .Noop | .Web => e.noop.reset_all(command_buffers),
+        .Vulkan => e.vulkan.reset_all(command_buffers),
+        .Dx12 => e.dx12.reset_all(command_buffers),
+        .Gles => e.gles.reset_all(command_buffers),
+        .Metal => e.metal[0].reset_all(command_buffers),
+    }
+}
+
+/// Orders the uses of buffers before this against those after it. A buffer's `from` must be the state it is in.
+pub fn CommandEncoder.transition_buffers(mut e: CommandEncoder, barriers: [BufferBarrier]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.transition_buffers(barriers) } }
+    match e.backend {
+        .Noop | .Web => e.noop.transition_buffers(barriers),
+        .Vulkan => e.vulkan.transition_buffers(barriers),
+        .Dx12 => e.dx12.transition_buffers(barriers),
+        .Gles => e.gles.transition_buffers(barriers),
+        .Metal => (),
+    }
+}
+
+/// The same for textures, or parts of them.
+pub fn CommandEncoder.transition_textures(mut e: CommandEncoder, barriers: [TextureBarrier]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.transition_textures(barriers) } }
+    match e.backend {
+        .Noop | .Web => e.noop.transition_textures(barriers),
+        .Vulkan => e.vulkan.transition_textures(barriers),
+        .Dx12 => e.dx12.transition_textures(barriers),
+        .Gles => e.gles.transition_textures(barriers),
+        .Metal => (),
+    }
+}
+
+/// Fills `range` with zeros. The buffer must be in `COPY_DST`, and `range` be whole words.
+pub fn CommandEncoder.clear_buffer(mut e: CommandEncoder, buffer: Buffer, range: MemoryRange) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.clear_buffer(buffer, range) } else { e.noop.clear_buffer(buffer, range) } }
+    match e.backend {
+        .Noop | .Web => e.noop.clear_buffer(buffer, range),
+        .Vulkan => e.vulkan.clear_buffer(buffer, range),
+        .Dx12 => e.dx12.clear_buffer(buffer, range),
+        .Gles => e.gles.clear_buffer(buffer, range),
+        .Metal => e.metal[0].clear_buffer(buffer, range),
+    }
+}
+
+/// `src` must be in `COPY_SRC` and `dst` in `COPY_DST`. The regions must not overlap.
+pub fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: Buffer, dst: Buffer, regions: [BufferCopy]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.copy_buffer_to_buffer(src, dst, regions) } else { e.noop.copy_buffer_to_buffer(src, dst, regions) } }
+    match e.backend {
+        .Noop | .Web => e.noop.copy_buffer_to_buffer(src, dst, regions),
+        .Vulkan => e.vulkan.copy_buffer_to_buffer(src, dst, regions),
+        .Dx12 => e.dx12.copy_buffer_to_buffer(src, dst, regions),
+        .Gles => e.gles.copy_buffer_to_buffer(src, dst, regions),
+        .Metal => e.metal[0].copy_buffer_to_buffer(src, dst, regions),
+    }
+}
+
+/// `src_usage` is the `TextureUses` state `src` is in; `dst` must be in `COPY_DST`. Each region copies one layer.
+pub fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: Texture, src_usage: u32, dst: Texture, regions: [TextureCopy]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.copy_texture_to_texture(src, src_usage, dst, regions) } else { e.noop.copy_texture_to_texture(src, src_usage, dst, regions) } }
+    match e.backend {
+        .Noop | .Web => e.noop.copy_texture_to_texture(src, src_usage, dst, regions),
+        .Vulkan => e.vulkan.copy_texture_to_texture(src, src_usage, dst, regions),
+        .Dx12 => e.dx12.copy_texture_to_texture(src, dst, regions),
+        .Gles => e.gles.copy_texture_to_texture(src, dst, regions),
+        .Metal => e.metal[0].copy_texture_to_texture(src, dst, regions),
+    }
+}
+
+/// `dst` must be in `COPY_DST`. Each region copies one layer.
+pub fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: Buffer, dst: Texture, regions: [BufferTextureCopy]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.copy_buffer_to_texture(src, dst, regions) } else { e.noop.copy_buffer_to_texture(src, dst, regions) } }
+    match e.backend {
+        .Noop | .Web => e.noop.copy_buffer_to_texture(src, dst, regions),
+        .Vulkan => e.vulkan.copy_buffer_to_texture(src, dst, regions),
+        .Dx12 => e.dx12.copy_buffer_to_texture(src, dst, regions),
+        .Gles => e.gles.copy_buffer_to_texture(src, dst, regions),
+        .Metal => e.metal[0].copy_buffer_to_texture(src, dst, regions),
+    }
+}
+
+/// `src_usage` is the `TextureUses` state `src` is in. Each region copies one layer.
+pub fn CommandEncoder.copy_texture_to_buffer(mut e: CommandEncoder, src: Texture, src_usage: u32, dst: Buffer, regions: [BufferTextureCopy]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.copy_texture_to_buffer(src, src_usage, dst, regions) } else { e.noop.copy_texture_to_buffer(src, src_usage, dst, regions) } }
+    match e.backend {
+        .Noop | .Web => e.noop.copy_texture_to_buffer(src, src_usage, dst, regions),
+        .Vulkan => e.vulkan.copy_texture_to_buffer(src, src_usage, dst, regions),
+        .Dx12 => e.dx12.copy_texture_to_buffer(src, dst, regions),
+        .Gles => e.gles.copy_texture_to_buffer(src, dst, regions),
+        .Metal => e.metal[0].copy_texture_to_buffer(src, dst, regions),
+    }
+}
+
+/// To compact, `dst` must have the size `read_acceleration_structure_compact_size` gave.
+pub fn CommandEncoder.copy_acceleration_structure_to_acceleration_structure(mut e: CommandEncoder, src: AccelerationStructure, dst: AccelerationStructure, copy: bgpu_types.AccelerationStructureCopy) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.copy_acceleration_structure(src, dst, copy) } }
+    match e.backend {
+        .Noop | .Web => e.noop.copy_acceleration_structure(src, dst, copy),
+        .Vulkan => e.vulkan.copy_acceleration_structure_to_acceleration_structure(src, dst, copy),
+        .Dx12 => e.dx12.copy_acceleration_structure(src, dst, copy),
+        .Gles => assert false,
+        .Metal => e.metal[0].copy_acceleration_structure(src, dst, copy),
+    }
+}
+
+/// Sets the bind group at `index`, within a pass.
+///
+/// A layout that differs from the last one passed, from some group on, clears the groups from there on.
+///
+/// - The group's layout must be the one `layout` has at `index`.
+/// - `dynamic_offsets` has one offset for each buffer of that layout with a dynamic offset, by increasing binding, and each
+///   must be good for its buffer.
+@inline(always)
+pub fn CommandEncoder.set_bind_group(mut e: CommandEncoder, layout: PipelineLayout, index: u32, group: BindGroup, dynamic_offsets: [u32]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_bind_group(layout, index, group, dynamic_offsets) } else { e.noop.set_bind_group(layout, index, group, dynamic_offsets) } }
+    match e.backend {
+        .Noop | .Web => e.noop.set_bind_group(layout, index, group, dynamic_offsets),
+        .Vulkan => e.vulkan.set_bind_group(layout, index, group, dynamic_offsets),
+        .Dx12 => e.dx12.set_bind_group(layout, index, group, dynamic_offsets),
+        .Gles => e.gles.set_bind_group(layout, index, group, dynamic_offsets),
+        .Metal => e.metal[0].set_bind_group(layout, index, group, dynamic_offsets),
+    }
+}
+
+/// Sets immediate data from `offset_bytes`, a multiple of four. `data` must not be empty, and must fit the layout.
+@inline(always)
+pub fn CommandEncoder.set_immediates(mut e: CommandEncoder, layout: PipelineLayout, offset_bytes: u32, data: [u32]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_immediates(offset_bytes, data) } else { e.noop.set_immediates(layout, offset_bytes, data) } }
+    match e.backend {
+        .Noop | .Web => e.noop.set_immediates(layout, offset_bytes, data),
+        .Vulkan => e.vulkan.set_immediates(layout, offset_bytes, data),
+        .Dx12 => e.dx12.set_immediates(layout, offset_bytes, data),
+        .Gles => e.gles.set_immediates(offset_bytes, data),
+        .Metal => e.metal[0].set_immediates(layout, offset_bytes, data),
+    }
+}
+
+pub fn CommandEncoder.insert_debug_marker(mut e: CommandEncoder, label: str) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.insert_debug_marker(label) } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "marker $label" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "marker $label" }),
+        .Vulkan => e.vulkan.insert_debug_marker(label),
+        .Dx12 => e.dx12.insert_debug_marker(label),
+        .Gles => e.gles.insert_debug_marker(label),
+        .Metal => e.metal[0].insert_debug_marker(label),
+    }
+}
+
+pub fn CommandEncoder.begin_debug_marker(mut e: CommandEncoder, group_label: str) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.begin_debug_marker(group_label) } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "push $group_label" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "push $group_label" }),
+        .Vulkan => e.vulkan.begin_debug_marker(group_label),
+        .Dx12 => e.dx12.begin_debug_marker(group_label),
+        .Gles => e.gles.begin_debug_marker(group_label),
+        .Metal => e.metal[0].begin_debug_marker(group_label),
+    }
+}
+
+pub fn CommandEncoder.end_debug_marker(mut e: CommandEncoder) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.end_debug_marker() } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "pop" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "pop" }),
+        .Vulkan => e.vulkan.end_debug_marker(),
+        .Dx12 => e.dx12.end_debug_marker(),
+        .Gles => e.gles.end_debug_marker(),
+        .Metal => e.metal[0].end_debug_marker(),
+    }
+}
+
+/// An occlusion query must be of the set the render pass names.
+pub fn CommandEncoder.begin_query(mut e: CommandEncoder, set: QuerySet, index: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.begin_query(set, index) } else { e.noop.query("begin_query", set, index) } }
+    match e.backend {
+        .Noop | .Web => e.noop.query("begin_query", set, index),
+        .Vulkan => e.vulkan.begin_query(set, index),
+        .Dx12 => e.dx12.begin_query(set, index),
+        .Gles => e.gles.begin_query(set, index),
+        .Metal => e.metal[0].begin_query(set, index),
+    }
+}
+
+pub fn CommandEncoder.end_query(mut e: CommandEncoder, set: QuerySet, index: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.end_query(set, index) } else { e.noop.query("end_query", set, index) } }
+    match e.backend {
+        .Noop | .Web => e.noop.query("end_query", set, index),
+        .Vulkan => e.vulkan.end_query(set, index),
+        .Dx12 => e.dx12.end_query(set, index),
+        .Gles => e.gles.end_query(set),
+        .Metal => e.metal[0].end_query(set, index),
+    }
+}
+
+pub fn CommandEncoder.write_timestamp(mut e: CommandEncoder, set: QuerySet, index: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.query("timestamp", set, index) } }
+    match e.backend {
+        .Noop | .Web => e.noop.query("timestamp", set, index),
+        .Vulkan => e.vulkan.write_timestamp(set, index),
+        .Dx12 => e.dx12.write_timestamp(set, index),
+        .Gles => e.gles.write_timestamp(set, index),
+        .Metal => e.metal[0].write_timestamp(set, index),
+    }
+}
+
+/// Queries must be reset before they are written again.
+pub fn CommandEncoder.reset_queries(mut e: CommandEncoder, set: QuerySet, range: IndexRange) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.reset_queries(set, range) } }
+    match e.backend {
+        .Noop | .Web => e.noop.reset_queries(set, range),
+        .Vulkan => e.vulkan.reset_queries(set, range),
+        .Dx12 => (),
+        .Gles => (),
+        .Metal => (),
+    }
+}
+
+/// Waits for the queries in `range` and writes their results, `stride` bytes apart, from `offset`. The buffer must be in
+/// `QUERY_RESOLVE`.
+pub fn CommandEncoder.copy_query_results(mut e: CommandEncoder, set: QuerySet, range: IndexRange, buffer: Buffer, offset: u64, stride: u64) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.copy_query_results(set, range, buffer, offset, stride) } else { e.noop.copy_query_results(set, range, buffer, offset, stride) } }
+    match e.backend {
+        .Noop | .Web => e.noop.copy_query_results(set, range, buffer, offset, stride),
+        .Vulkan => e.vulkan.copy_query_results(set, range, buffer, offset, stride),
+        .Dx12 => e.dx12.copy_query_results(set, range, buffer, offset),
+        .Gles => e.gles.copy_query_results(set, range, buffer, offset),
+        .Metal => e.metal[0].copy_query_results(set, range, buffer, offset),
+    }
+}
+
+/// Starts a render pass, with nothing bound. No other pass may be open.
+pub fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: RenderPassDescriptor) needs { Gpu, std.Log } fails { DeviceError } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.begin_render_pass(desc) } else { e.noop.begin_render_pass(desc) } }
+    match e.backend {
+        .Noop | .Web => e.noop.begin_render_pass(desc),
+        .Vulkan => e.vulkan.begin_render_pass(desc)?,
+        .Dx12 => e.dx12.begin_render_pass(desc)?,
+        .Gles => e.gles.begin_render_pass(desc),
+        .Metal => e.metal[0].begin_render_pass(desc)?,
+    }
+}
+
+pub fn CommandEncoder.end_render_pass(mut e: CommandEncoder) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.end_render_pass() } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "end_render" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "end_render" }),
+        .Vulkan => e.vulkan.end_render_pass(),
+        .Dx12 => e.dx12.end_render_pass(),
+        .Gles => e.gles.end_render_pass(),
+        .Metal => e.metal[0].end_render_pass(),
+    }
+}
+
+@inline(always)
+pub fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, pipeline: RenderPipeline) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_render_pipeline(pipeline) } else { e.noop.set_pipeline("r", pipeline.raw) } }
+    match e.backend {
+        .Noop | .Web => e.noop.set_pipeline("r", pipeline.raw),
+        .Vulkan => e.vulkan.set_render_pipeline(pipeline),
+        .Dx12 => e.dx12.set_render_pipeline(pipeline),
+        .Gles => e.gles.set_render_pipeline(pipeline),
+        .Metal => e.metal[0].set_render_pipeline(pipeline),
+    }
+}
+
+/// `binding.offset` must be a multiple of four and less than the size of the buffer. Some back ends ignore the size: what lies
+/// between an empty binding and the end of the buffer must be zeros, and the same goes for vertex buffers.
+@inline(always)
+pub fn CommandEncoder.set_index_buffer(mut e: CommandEncoder, binding: BufferBinding, format: bgpu_types.IndexFormat) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_index_buffer(binding, format) } else { e.noop.set_index_buffer(binding, format) } }
+    match e.backend {
+        .Noop | .Web => e.noop.set_index_buffer(binding, format),
+        .Vulkan => e.vulkan.set_index_buffer(binding, format),
+        .Dx12 => e.dx12.set_index_buffer(binding, format),
+        .Gles => e.gles.set_index_buffer(binding, format),
+        .Metal => e.metal[0].set_index_buffer(binding, format),
+    }
+}
+
+@inline(always)
+pub fn CommandEncoder.set_vertex_buffer(mut e: CommandEncoder, index: u32, binding: BufferBinding) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_vertex_buffer(index, binding) } else { e.noop.set_vertex_buffer(index, binding) } }
+    match e.backend {
+        .Noop | .Web => e.noop.set_vertex_buffer(index, binding),
+        .Vulkan => e.vulkan.set_vertex_buffer(index, binding),
+        .Dx12 => e.dx12.set_vertex_buffer(index, binding),
+        .Gles => e.gles.set_vertex_buffer(index, binding),
+        .Metal => e.metal[0].set_vertex_buffer(index, binding),
+    }
+}
+
+@inline
+pub fn CommandEncoder.set_viewport(mut e: CommandEncoder, rect: Rect<f32>, min_depth: f32, max_depth: f32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_viewport(rect, min_depth, max_depth) } else { e.noop.set_viewport(rect, min_depth, max_depth) } }
+    match e.backend {
+        .Noop | .Web => e.noop.set_viewport(rect, min_depth, max_depth),
+        .Vulkan => e.vulkan.set_viewport(rect, min_depth, max_depth),
+        .Dx12 => e.dx12.set_viewport(rect, min_depth, max_depth),
+        .Gles => e.gles.set_viewport(rect, min_depth, max_depth),
+        .Metal => e.metal[0].set_viewport(rect, min_depth, max_depth),
+    }
+}
+
+@inline
+pub fn CommandEncoder.set_scissor_rect(mut e: CommandEncoder, rect: Rect<u32>) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_scissor_rect(rect) } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "scissor ${rect.x} ${rect.y} ${rect.w} ${rect.h}" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "scissor ${rect.x} ${rect.y} ${rect.w} ${rect.h}" }),
+        .Vulkan => e.vulkan.set_scissor_rect(rect),
+        .Dx12 => e.dx12.set_scissor_rect(rect),
+        .Gles => e.gles.set_scissor_rect(rect),
+        .Metal => e.metal[0].set_scissor_rect(rect),
+    }
+}
+
+@inline
+pub fn CommandEncoder.set_stencil_reference(mut e: CommandEncoder, value: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_stencil_reference(value) } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "stencil $value" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "stencil $value" }),
+        .Vulkan => e.vulkan.set_stencil_reference(value),
+        .Dx12 => e.dx12.set_stencil_reference(value),
+        .Gles => e.gles.set_stencil_reference(value),
+        .Metal => e.metal[0].set_stencil_reference(value),
+    }
+}
+
+@inline
+pub fn CommandEncoder.set_blend_constants(mut e: CommandEncoder, color: [f32; 4]) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.set_blend_constants(color) } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "blend ${bnaga.back.f32_debug(color[0])} ${bnaga.back.f32_debug(color[1])} ${bnaga.back.f32_debug(color[2])} ${bnaga.back.f32_debug(color[3])}" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "blend ${bnaga.back.f32_debug(color[0])} ${bnaga.back.f32_debug(color[1])} ${bnaga.back.f32_debug(color[2])} ${bnaga.back.f32_debug(color[3])}" }),
+        .Vulkan => e.vulkan.set_blend_constants(color),
+        .Dx12 => e.dx12.set_blend_constants(color),
+        .Gles => e.gles.set_blend_constants(color),
+        .Metal => e.metal[0].set_blend_constants(color),
+    }
+}
+
+@inline(always)
+pub fn CommandEncoder.draw(mut e: CommandEncoder, first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.draw(first_vertex, vertex_count, first_instance, instance_count) } else { e.noop.draw(first_vertex, vertex_count, first_instance, instance_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw(first_vertex, vertex_count, first_instance, instance_count),
+        .Vulkan => e.vulkan.draw(first_vertex, vertex_count, first_instance, instance_count),
+        .Dx12 => e.dx12.draw(first_vertex, vertex_count, first_instance, instance_count),
+        .Gles => e.gles.draw(first_vertex, vertex_count, first_instance, instance_count),
+        .Metal => e.metal[0].draw(first_vertex, vertex_count, first_instance, instance_count),
+    }
+}
+
+@inline(always)
+pub fn CommandEncoder.draw_indexed(mut e: CommandEncoder, first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count) } else { e.noop.draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count),
+        .Vulkan => e.vulkan.draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count),
+        .Dx12 => e.dx12.draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count),
+        .Gles => e.gles.draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count),
+        .Metal => e.metal[0].draw_indexed(first_index, index_count, base_vertex, first_instance, instance_count),
+    }
+}
+
+/// The buffer must be in `INDIRECT`, here and below. For more than one draw, see `encode_deferred_multi_draws`.
+pub fn CommandEncoder.draw_indirect(mut e: CommandEncoder, buffer: Buffer, offset: u64, draw_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.draw_indirect(buffer, offset, draw_count) } else { e.noop.draw_indirect("draw_indirect", buffer, offset, draw_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indirect("draw_indirect", buffer, offset, draw_count),
+        .Vulkan => e.vulkan.draw_indirect(buffer, offset, draw_count),
+        .Dx12 => e.dx12.draw_indirect(buffer, offset, draw_count),
+        .Gles => e.gles.draw_indirect(buffer, offset, draw_count),
+        .Metal => e.metal[0].draw_indirect(buffer, offset, draw_count),
+    }
+}
+
+pub fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, buffer: Buffer, offset: u64, draw_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { e.web.draw_indexed_indirect(buffer, offset, draw_count) } else { e.noop.draw_indirect("draw_indexed_indirect", buffer, offset, draw_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indirect("draw_indexed_indirect", buffer, offset, draw_count),
+        .Vulkan => e.vulkan.draw_indexed_indirect(buffer, offset, draw_count),
+        .Dx12 => e.dx12.draw_indexed_indirect(buffer, offset, draw_count),
+        .Gles => e.gles.draw_indexed_indirect(buffer, offset, draw_count),
+        .Metal => e.metal[0].draw_indexed_indirect(buffer, offset, draw_count),
+    }
+}
+
+pub fn CommandEncoder.draw_indirect_count(mut e: CommandEncoder, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.draw_indirect_count("draw_indirect_count", buffer, offset, count_buffer, count_offset, max_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indirect_count("draw_indirect_count", buffer, offset, count_buffer, count_offset, max_count),
+        .Vulkan => e.vulkan.draw_indirect_count(buffer, offset, count_buffer, count_offset, max_count),
+        .Dx12 => e.dx12.draw_indirect_count(buffer, offset, count_buffer, count_offset, max_count),
+        .Gles => assert false,
+        .Metal => (),
+    }
+}
+
+pub fn CommandEncoder.draw_indexed_indirect_count(mut e: CommandEncoder, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.draw_indirect_count("draw_indexed_indirect_count", buffer, offset, count_buffer, count_offset, max_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indirect_count("draw_indexed_indirect_count", buffer, offset, count_buffer, count_offset, max_count),
+        .Vulkan => e.vulkan.draw_indexed_indirect_count(buffer, offset, count_buffer, count_offset, max_count),
+        .Dx12 => e.dx12.draw_indexed_indirect_count(buffer, offset, count_buffer, count_offset, max_count),
+        .Gles => assert false,
+        .Metal => (),
+    }
+}
+
+pub fn CommandEncoder.draw_mesh_tasks(mut e: CommandEncoder, group_count_x: u32, group_count_y: u32, group_count_z: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "draw_mesh $group_count_x $group_count_y $group_count_z" }) } }
+    match e.backend {
+        .Noop | .Web => e.noop.note(|mut _j: bgpu_hal.noop.Journal| -> str { "draw_mesh $group_count_x $group_count_y $group_count_z" }),
+        .Vulkan => e.vulkan.draw_mesh_tasks(group_count_x, group_count_y, group_count_z),
+        .Dx12 => e.dx12.draw_mesh_tasks(group_count_x, group_count_y, group_count_z),
+        .Gles => assert false,
+        .Metal => e.metal[0].draw_mesh_tasks(group_count_x, group_count_y, group_count_z),
+    }
+}
+
+pub fn CommandEncoder.draw_mesh_tasks_indirect(mut e: CommandEncoder, buffer: Buffer, offset: u64, draw_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.draw_indirect("draw_mesh_indirect", buffer, offset, draw_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indirect("draw_mesh_indirect", buffer, offset, draw_count),
+        .Vulkan => e.vulkan.draw_mesh_tasks_indirect(buffer, offset, draw_count),
+        .Dx12 => e.dx12.draw_mesh_tasks_indirect(buffer, offset, draw_count),
+        .Gles => assert false,
+        .Metal => e.metal[0].draw_mesh_tasks_indirect(buffer, offset, draw_count),
+    }
+}
+
+pub fn CommandEncoder.draw_mesh_tasks_indirect_count(mut e: CommandEncoder, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) needs { Gpu } {
+    if std.os.target() is .Wasm { return if e.backend is .Web { () } else { e.noop.draw_indirect_count("draw_mesh_indirect_count", buffer, offset, count_buffer, count_offset, max_count) } }
+    match e.backend {
+        .Noop | .Web => e.noop.draw_indirect_count("draw_mesh_indirect_count", buffer, offset, count_buffer, count_offset, max_count),
+        .Vulkan => e.vulkan.draw_mesh_tasks_indirect_count(buffer, offset, count_buffer, count_offset, max_count),
+        .Dx12 => e.dx12.draw_mesh_tasks_indirect_count(buffer, offset, count_buffer, count_offset, max_count),
+        .Gles => assert false,
+        .Metal => (),
+    }
+}

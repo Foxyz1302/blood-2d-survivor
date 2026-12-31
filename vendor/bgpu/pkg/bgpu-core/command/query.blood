@@ -1,0 +1,134 @@
+/// Queries outside of passes, and what passes share.
+namespace bgpu_core
+
+fn SimplifiedQueryType.of(t: bgpu_types.QueryType) -> SimplifiedQueryType {
+    match t { .Occlusion => .Occlusion, .Timestamp => .Timestamp, .PipelineStatistics(_) => .PipelineStatistics }
+}
+
+/// Requires a query set to have such a query.
+fn State.check_query(s: State, set: u32, query_type: SimplifiedQueryType, query_index: u32) fails { QueryUseError } {
+    let q = s.query_sets.items[set.to_u64()]
+    if query_index >= q.count { fail QueryUseError.OutOfBounds { query_index, query_set_size: q.count } }
+    let set_type = SimplifiedQueryType.of(q.ty)
+    if set_type != query_type { fail QueryUseError.IncompatibleType { query_type, set_type } }
+}
+
+fn State.raw_query_set(s: State, i: u32) -> bgpu_hal.QuerySet fails { DestroyedResource } {
+    if s.query_sets.is_destroyed(i) { fail DestroyedResource { res: s.query_set_ident(i) } }
+    s.query_sets.items[i.to_u64()].raw
+}
+
+/// Records a timestamp, in or out of a pass. `needs_reset` is not for render passes, which reset their queries before.
+fn record_timestamp(mut s: State, mut g: Gear, mut w: Work, set: u32, index: u32, needs_reset: bool) needs { bgpu_hal.Gpu } fails { QueryUseError } {
+    s.check_query(set, .Timestamp, index)?
+    let raw = try { s.raw_query_set(set)? } catch { e => fail QueryUseError.DestroyedResource(move e) }
+    let e = w.encoder.to_u64()
+    if needs_reset { g.encoders[e].reset_queries(raw, bgpu_hal.IndexRange { start: index, end: index + 1 }) }
+    g.encoders[e].write_timestamp(raw, index)
+    w.note_query(set, index)
+    s.keep_query_set(mut w, set)
+}
+
+fn State.keep_query_set(mut s: State, mut w: Work, set: u32) { if s.query_sets.mark(set, s.mark) { w.held[0].query_sets.push(set) } }
+
+/// Notes that the command buffer being made needs what is at `i`, and says whether that is news.
+@inline
+fn Table.mark<T>(mut t: Table<T>, i: u32, mark: u64) -> bool {
+    if t.slots[i.to_u64()].mark == mark { return false }
+    t.slots[i.to_u64()].mark = mark
+    true
+}
+
+fn write_encoder_timestamp(mut s: State, mut g: Gear, mut w: Work, m: Tape, name: Name, index: u32) needs { bgpu_hal.Gpu } fails { QueryError } {
+    if s.lacks(bgpu_types.Features.TIMESTAMP_QUERY_INSIDE_ENCODERS) is .Some(x) { fail QueryError.MissingFeature(x) }
+    let set = try { s.here(g, m, .QuerySet, name)? } catch { e => fail QueryError.Device(move e) }
+    try { record_timestamp(mut s, mut g, mut w, set, index, true)? } catch { e => fail QueryError.Use(move e) }
+}
+
+fn resolve_queries(mut s: State, mut g: Gear, mut w: Work, m: Tape, set_name: Name, start: u32, count: u32, buffer_name: Name, offset: u64) needs { bgpu_hal.Gpu, std.Log } fails { QueryError } {
+    if offset % bgpu_types.QUERY_RESOLVE_BUFFER_ALIGNMENT != 0 { fail QueryError.Resolve(.BufferOffsetAlignment) }
+    let set = try { s.here(g, m, .QuerySet, set_name)? } catch { e => fail QueryError.Device(move e) }
+    let b = try { s.here(g, m, .Buffer, buffer_name)? } catch { e => fail QueryError.Device(move e) }
+    if s.buffers.is_destroyed(b) { fail QueryError.DestroyedResource(DestroyedResource { res: s.buffer_ident(b) }) }
+    let ty = s.query_sets.items[set.to_u64()].ty
+    let stride = try { check_resolve(s, set, start, count, b, offset)? } catch { e => fail QueryError.Resolve(move e) }
+    let end = start + count
+    s.keep_query_set(mut w, set)
+    w.note_init(s, b, offset, offset + stride * count.to_u64(), .ImplicitlyInitialized)
+    try { w.open(mut s, mut g)? } catch { e => fail QueryError.Device(move e) }
+    w.use_buffer(s, mut g, b, bgpu_types.BufferUses.COPY_DST)
+
+    let at = w.queries_of(set)
+    let all_written = at.is_some()
+    if at is .Some(i) { for q in start..end { all_written = all_written && w.query_writes[i].written.contains(q) } }
+    // WebGPU zeroes unwritten queries itself. Splitting a resolve into runs would break its 256-byte alignment.
+    if all_written || s.facts.info.backend is .BrowserWebGpu {
+        let raw = try { s.raw_query_set(set)? } catch { e => fail QueryError.DestroyedResource(move e) }
+        g.encoders[w.encoder.to_u64()].copy_query_results(raw, bgpu_hal.IndexRange { start, end }, s.buffers.items[b.to_u64()].raw, offset, stride)
+    } else {
+        // Earlier submissions may have written the others.
+        try { w.close(mut s, mut g)? } catch { e => fail QueryError.Device(move e) }
+        let written = if at is .Some(i) { w.query_writes[i].written.clone() } else { IndexSet {} }
+        w.resolves.push(DeferredResolve { set, written, start, end, buffer: b, offset, stride, position: w.list.len() })
+    }
+    if ty is .Timestamp {
+        try { w.open(mut s, mut g)? } catch { e => fail QueryError.Device(move e) }
+        normalize_timestamps(s, mut g, mut w, b, offset, count)
+    }
+}
+
+/// The bytes that each query takes.
+priv fn check_resolve(s: State, set: u32, start_query: u32, count: u32, b: u32, offset: u64) -> u64 fails { ResolveError } {
+    try { s.check_buffer_usage(b, bgpu_types.BufferUsages.QUERY_RESOLVE)? } catch { e => fail ResolveError.MissingBufferUsage(move e) }
+    let q = s.query_sets.items[set.to_u64()]
+    let end = start_query.to_u64() + count.to_u64()
+    if end > q.count.to_u64() { fail ResolveError.QueryOverrun { start_query, end_query: end, query_set_size: q.count } }
+    let each: u32 = if q.ty is .PipelineStatistics(kinds) { kinds.to_u32().popcount() } else { 1 }
+    let stride = each * bgpu_types.QUERY_SIZE
+    let bytes_used = stride.to_u64() * count.to_u64()
+    let buffer_size = s.buffers.items[b.to_u64()].size
+    if offset > buffer_size || bytes_used > buffer_size - offset {
+        fail ResolveError.BufferOverrun { start_query, end_query: end.to_u32(), stride, buffer_size, buffer_start_offset: offset, bytes_used }
+    }
+    stride.to_u64()
+}
+
+/// Turns timestamps in a buffer into nanoseconds, if the GPU counts in something else.
+priv fn normalize_timestamps(s: State, mut g: Gear, mut w: Work, b: u32, offset: u64, count: u32) needs { bgpu_hal.Gpu } {
+    let .Some(n) = s.internals.normalizer else { return }
+    let .Some(group) = s.buffers.items[b.to_u64()].normalization else { return }
+    w.use_buffer(s, mut g, b, TIMESTAMP_NORMALIZATION_BUFFER_USES)
+    let e = w.encoder.to_u64()
+    g.encoders[e].begin_compute_pass(bgpu_hal.ComputePassDescriptor { label: s.label(TIMESTAMP_NORMALIZATION_PASS_LABEL) })
+    g.encoders[e].set_compute_pipeline(n.shader.pipeline)
+    g.encoders[e].set_bind_group(n.shader.layout, 0, group, [])
+    g.encoders[e].set_immediates(n.shader.layout, 0, [(offset / 8).to_u32(), count])
+    g.encoders[e].dispatch_workgroups((count + 63) / 64, 1, 1)
+    g.encoders[e].end_compute_pass()
+}
+
+/// Records the results that had to wait until it is known which queries were ever written. The last goes first, so that
+/// the places of the others stay right.
+fn record_deferred_resolves(mut s: State, mut g: Gear, mut w: Work) needs { bgpu_hal.Gpu, std.Log } fails { DeviceError } {
+    let n = w.resolves.len()
+    while n > 0 {
+        n -= 1
+        let position = w.resolves[n].position
+        w.open_new(mut s, mut g, "(wgpu internal) Deferred query set resolve")?
+        let set = w.resolves[n].set.to_u64()
+        w.resolves[n].written.union(s.query_sets.items[set].written)
+        let raw = s.buffers.items[w.resolves[n].buffer.to_u64()].raw
+        let e = w.encoder.to_u64()
+        let start = w.resolves[n].start
+        for r in query_runs(w.resolves[n].written, start, w.resolves[n].end) {
+            let from_ = w.resolves[n].offset + (r.start - start).to_u64() * w.resolves[n].stride
+            if r.written {
+                g.encoders[e].copy_query_results(s.query_sets.items[set].raw, bgpu_hal.IndexRange { start: r.start, end: r.end }, raw, from_, w.resolves[n].stride)
+            } else {
+                g.encoders[e].clear_buffer(raw, bgpu_hal.MemoryRange { start: from_, end: from_ + (r.end - r.start).to_u64() * w.resolves[n].stride })
+            }
+        }
+        w.close_at(mut s, mut g, position)?
+    }
+    for q in w.query_writes { s.query_sets.items[q.set.to_u64()].written.union(q.written) }
+}

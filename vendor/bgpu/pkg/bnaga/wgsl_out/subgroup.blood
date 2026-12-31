@@ -1,0 +1,107 @@
+/// Subgroup operations and hit objects.
+namespace bnaga.wgsl_out
+
+priv fn collective_name(collective: bnaga.CollectiveOperation, op: bnaga.SubgroupOperation) -> str fails { Error } {
+    let name: str = match collective {
+        .Reduce => match op {
+            .All => "subgroupAll"
+            .Any => "subgroupAny"
+            .Add => "subgroupAdd"
+            .Mul => "subgroupMul"
+            .Max => "subgroupMax"
+            .Min => "subgroupMin"
+            .And => "subgroupAnd"
+            .Or => "subgroupOr"
+            .Xor => "subgroupXor"
+        }
+        .ExclusiveScan => match op {
+            .Add => "subgroupExclusiveAdd"
+            .Mul => "subgroupExclusiveMul"
+            _ => ""
+        }
+        .InclusiveScan => match op {
+            .Add => "subgroupInclusiveAdd"
+            .Mul => "subgroupInclusiveMul"
+            _ => ""
+        }
+    }
+    if name.is_empty() { fail .Unimplemented("naga cannot write this subgroup scan") }
+    name
+}
+
+priv fn write_gather(mut w: Writer, fx: Context, mode: bnaga.GatherMode, argument: bnaga.ExprId) fails { Error } {
+    match mode {
+        .BroadcastFirst => write_statement_call(mut w, fx, "subgroupBroadcastFirst", [argument])?
+        .Broadcast(i) => write_statement_call(mut w, fx, "subgroupBroadcast", [argument, i])?
+        .Shuffle(i) => write_statement_call(mut w, fx, "subgroupShuffle", [argument, i])?
+        .ShuffleDown(i) => write_statement_call(mut w, fx, "subgroupShuffleDown", [argument, i])?
+        .ShuffleUp(i) => write_statement_call(mut w, fx, "subgroupShuffleUp", [argument, i])?
+        .ShuffleXor(i) => write_statement_call(mut w, fx, "subgroupShuffleXor", [argument, i])?
+        .QuadBroadcast(i) => write_statement_call(mut w, fx, "quadBroadcast", [argument, i])?
+        .QuadSwap(direction) => {
+            let name: str = match direction { .X => "quadSwapX", .Y => "quadSwapY", .Diagonal => "quadSwapDiagonal" }
+            write_statement_call(mut w, fx, name, [argument])?
+        }
+    }
+}
+
+/// WGSL has no search for a bit in a ballot, so its four words are searched one by one.
+priv fn write_find_bit(mut w: Writer, fx: Context, order: bnaga.BallotFindBitOrder, argument: bnaga.ExprId, result: bnaga.ExprId, level: u32) fails { Error } {
+    let words: Vec<str> = []
+    for component in 0..4 {
+        put_indent(mut w, level)
+        let name = w.namer.call("")
+        put(mut w, "let ")
+        put(mut w, name)
+        put(mut w, " = ")
+        write_expr(mut w, fx, argument)?
+        put(mut w, ".")
+        put_component(mut w, component.to_u32())
+        put(mut w, ";\n")
+        words.push(name)
+    }
+    put_indent(mut w, level)
+    bind_result(mut w, fx, result)?
+    write_found(mut w, words, order, 3)
+    put(mut w, ";\n")
+}
+
+/// The first of the words `0..=priority` that has a bit, the lowest priority winning.
+priv fn write_found(mut w: Writer, words: Vec<str>, order: bnaga.BallotFindBitOrder, priority: u32) {
+    let word = if order is .Lsb { 3 - priority } else { priority }
+    if priority != 0 {
+        put(mut w, "select(")
+        write_found(mut w, words, order, priority - 1)
+        put(mut w, ", ")
+    }
+    put(mut w, if order is .Lsb { "firstTrailingBit(" } else { "firstLeadingBit(" })
+    put(mut w, words[word.to_u64()])
+    put(mut w, ")")
+    if word != 0 {
+        put(mut w, " + ")
+        put_u32(mut w, word * 32)
+        put(mut w, "u")
+    }
+    if priority != 0 {
+        put(mut w, ", ")
+        put(mut w, words[word.to_u64()])
+        put(mut w, " != 0u)")
+    }
+}
+
+priv fn write_hit_object(mut w: Writer, fx: Context, hit_object: bnaga.ExprId, fun: bnaga.HitObjectFunction) fails { Error } {
+    match fun {
+        .TraceRay { acceleration_structure, descriptor, payload } => {
+            write_statement_call(mut w, fx, "hitObjectTraceRay", [hit_object, acceleration_structure, descriptor, payload])?
+        }
+        .RecordMiss { descriptor } => write_statement_call(mut w, fx, "hitObjectRecordMiss", [hit_object, descriptor])?
+        .RecordFromQuery { query } => write_statement_call(mut w, fx, "hitObjectRecordFromQuery", [hit_object, query])?
+        .RecordEmpty => write_statement_call(mut w, fx, "hitObjectRecordEmpty", [hit_object])?
+        .ExecuteShader { payload } => write_statement_call(mut w, fx, "hitObjectExecuteShader", [hit_object, payload])?
+        .Reorder { hint } => if hint is .Some(h) {
+            write_statement_call(mut w, fx, "reorderThread", [hit_object, h.hint, h.bits])?
+        } else {
+            write_statement_call(mut w, fx, "reorderThread", [hit_object])?
+        }
+    }
+}

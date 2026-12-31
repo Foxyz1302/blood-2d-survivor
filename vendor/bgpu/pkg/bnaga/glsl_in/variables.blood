@@ -1,0 +1,331 @@
+/// Names: built-in variables, member and swizzle selection, and declarations of globals and
+/// locals. naga's `front/glsl/variables.rs`.
+namespace bnaga.glsl_in
+
+/// A declaration's parts.
+priv struct VarDeclaration {
+    ty: bnaga.TypeId
+    name: Option<str>
+    init: Option<bnaga.ExprId>
+    meta: bnaga.Span
+}
+
+@derive(Copy)
+priv enum Declared {
+    Global(bnaga.GlobalId)
+    Constant(bnaga.ConstId)
+    Override(bnaga.OverrideId)
+}
+
+@derive(Copy)
+priv struct BuiltInData {
+    inner: bnaga.TypeInner
+    builtin: bnaga.BuiltIn
+    mutable: bool
+    storage: Storage
+}
+
+priv fn built_in(mut p: Front, name: str, meta: bnaga.Span) -> Option<BuiltInData> {
+    let vec4: bnaga.TypeInner = .Vector { size: .Quad, scalar: bnaga.F32 }
+    let float: bnaga.TypeInner = .Scalar(bnaga.F32)
+    let uint: bnaga.TypeInner = .Scalar(bnaga.U32)
+    let uvec3: bnaga.TypeInner = .Vector { size: .Tri, scalar: bnaga.U32 }
+    let input: Storage = .Input
+    let output: Storage = .Output
+    let (inner, builtin, mutable, storage): (bnaga.TypeInner, bnaga.BuiltIn, bool, Storage) = match name {
+        "gl_Position" => (vec4, .Position { invariant: false }, true, output)
+        "gl_FragCoord" => (vec4, .Position { invariant: false }, false, input)
+        "gl_PointCoord" => (.Vector { size: .Bi, scalar: bnaga.F32 }, .PointCoord, false, input)
+        "gl_GlobalInvocationID" => (uvec3, .GlobalInvocationId, false, input)
+        "gl_NumWorkGroups" => (uvec3, .NumWorkGroups, false, input)
+        "gl_WorkGroupSize" => (uvec3, .WorkGroupSize, false, input)
+        "gl_WorkGroupID" => (uvec3, .WorkGroupId, false, input)
+        "gl_LocalInvocationID" => (uvec3, .LocalInvocationId, false, input)
+        "gl_FrontFacing" => (.Scalar(bnaga.BOOL), .FrontFacing, false, input)
+        "gl_PointSize" => (float, .PointSize, true, output)
+        "gl_FragDepth" => (float, .FragDepth, true, output)
+        "gl_ClipDistance" | "gl_CullDistance" => {
+            let base = insert_type(mut p, .None, float, meta)
+            let builtin: bnaga.BuiltIn = if name == "gl_ClipDistance" { .ClipDistances } else { .CullDistance }
+            (.Array { base, size: .Dynamic, stride: 4 }, builtin, p.meta.stage is .Vertex, output)
+        }
+        "gl_BaseVertex" => (uint, .BaseVertex, false, input)
+        "gl_BaseInstance" => (uint, .BaseInstance, false, input)
+        "gl_PrimitiveID" => (uint, .PrimitiveIndex, false, input)
+        "gl_BaryCoordEXT" => (uint, .Barycentric { perspective: true }, false, input)
+        "gl_BaryCoordNoPerspEXT" => (uint, .Barycentric { perspective: false }, false, input)
+        "gl_InstanceIndex" => (uint, .InstanceIndex, false, input)
+        "gl_VertexIndex" => (uint, .VertexIndex, false, input)
+        "gl_SampleID" => (uint, .SampleIndex, false, input)
+        "gl_LocalInvocationIndex" => (uint, .LocalInvocationIndex, false, input)
+        "gl_DrawID" => (uint, .DrawIndex, false, input)
+        "gl_SubgroupSize" => (uint, .SubgroupSize, false, input)
+        "gl_SubgroupInvocationID" => (uint, .SubgroupInvocationId, false, input)
+        _ => return .None
+    }
+    .Some(BuiltInData { inner, builtin, mutable, storage })
+}
+
+priv fn add_builtin(mut p: Front, name: str, data: BuiltInData, meta: bnaga.Span) -> VarRef fails { Error } {
+    let ty = insert_type(mut p, .None, data.inner, meta)
+    p.s.b.m.globals.push(bnaga.GlobalVariable {
+        name: .Some(name.clone()), space: .Private, binding: .None, ty, init: .None, memory: 0, span: meta,
+    })
+    let global = bnaga.GlobalId { ix: (p.s.b.m.globals.len() - 1).to_u32() }
+    let idx = p.entry_args.len()
+    p.entry_args.push(EntryArg { name: .Some(name.clone()), binding: .BuiltIn(data.builtin), global, storage: data.storage })
+    p.globals.push(GlobalName {
+        name: name.clone(),
+        lookup: GlobalLookup { kind: .Variable(global), entry_arg: .Some(idx), mutable: data.mutable },
+    })
+    let expr = add_expression(mut p, .GlobalVariable(global), meta)?
+    let var = VarRef { expr, load: true, mutable: data.mutable, constant: .None, entry_arg: .Some(idx) }
+    add_root_symbol(mut p, name, var)
+    var
+}
+
+priv fn lookup_variable(mut p: Front, name: str, meta: bnaga.Span) -> Option<VarRef> fails { Error } {
+    if lookup_symbol(p, name) is .Some(v) { return .Some(v) }
+    let .Some(data) = built_in(mut p, name, meta) else { return .None }
+    .Some(add_builtin(mut p, name, data, meta)?)
+}
+
+priv fn make_variable_invariant(mut p: Front, name: str, meta: bnaga.Span) fails { Error } {
+    let .Some(var) = lookup_variable(mut p, name, meta)? else { return }
+    let .Some(i) = var.entry_arg else { return }
+    if p.entry_args[i].binding is .BuiltIn(.Position { .. }) {
+        p.entry_args[i].binding = .BuiltIn(.Position { invariant: true })
+    }
+}
+
+// ---------------------------------------------------------------- members
+
+priv fn member_index(p: Front, members: bnaga.Run, name: str) -> Option<u32> {
+    for i in 0..members.len {
+        if p.s.b.m.types.member(members, i).name is .Some(n) && n == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Which components `name` picks, if all come from one of the three sets and lie inside `size`.
+priv fn swizzle_components(name: str, set: str, size: u32) -> Option<Vec<bnaga.Component>> {
+    let out: Vec<bnaga.Component> = []
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let found: Option<u32> = .None
+        for k in 0..set.len() {
+            if set.byte(k) == c {
+                found = .Some(k.to_u32())
+                break
+            }
+        }
+        let .Some(k) = found else { return .None }
+        if k >= size { return .None }
+        let component: bnaga.Component = match k { 0 => .X, 1 => .Y, 2 => .Z, _ => .W }
+        out.push(component)
+    }
+    .Some(out)
+}
+
+priv fn pattern_at(pat: bnaga.Pattern, i: u64) -> bnaga.Component {
+    match i { 0 => pat.x, 1 => pat.y, 2 => pat.z, _ => pat.w }
+}
+
+priv fn field_selection(mut p: Front, pos: ExprPos, expression: bnaga.ExprId, name: str, meta: bnaga.Span)
+    -> bnaga.ExprId fails { Error } {
+    let resolved = resolve_type(mut p, expression, meta)?
+    let is_pointer = false
+    let ty = resolved
+    if resolved is .Pointer { base, .. } {
+        ty = type_inner(p, base)
+        is_pointer = true
+    } else if resolved is .ValuePointer { size: .Some(size), scalar, .. } {
+        ty = .Vector { size, scalar }
+        is_pointer = true
+    }
+    match ty {
+        .Struct { members, .. } => {
+            let .Some(index) = member_index(p, members, name) else { fail unknown_field(name, meta) }
+            let pointer = add_expression(mut p, .AccessIndex { base: expression, index }, meta)?
+            if pos is .Rhs && is_pointer { add_expression(mut p, .Load { pointer }, meta)? } else { pointer }
+        }
+        .Vector { size, .. } => swizzle_selection(mut p, pos, expression, name, meta, size.count(), is_pointer)?
+        _ => fail semantic("Can't lookup field on this type \"$name\"", meta)
+    }
+}
+
+priv fn swizzle_selection(mut p: Front, pos: ExprPos, expression: bnaga.ExprId, name: str, meta: bnaga.Span, size: u32,
+    is_pointer: bool) -> bnaga.ExprId fails { Error } {
+    let found = swizzle_components(name, "xyzw", size)
+    if found.is_none() { found = swizzle_components(name, "rgba", size) }
+    if found.is_none() { found = swizzle_components(name, "stpq", size) }
+    let .Some(components) = found else { fail semantic("Invalid swizzle for vector \"$name\"", meta) }
+    if pos is .Lhs {
+        let not_unique = false
+        for i in 0..components.len() {
+            for k in i + 1..components.len() {
+                if components[i] == components[k] { not_unique = true }
+            }
+        }
+        if not_unique {
+            push_error(mut p, semantic(
+                "swizzle cannot have duplicate components in left-hand-side expression for \"${quoted(name)}\"", meta))
+        }
+    }
+    let comps: [bnaga.Component; 4] = [.X, .X, .X, .X]
+    for i in 0..std.num.min(components.len(), 4) { comps[i] = components[i] }
+    let source = expression
+    if expr_in_context(p, expression) is .Some(.Swizzle { vector, pattern, .. }) {
+        source = vector
+        for i in 0..4u64 { comps[i] = pattern_at(pattern, comps[i].index().to_u64()) }
+    }
+    let width: bnaga.VectorSize = .Quad
+    match components.len() {
+        1 => {
+            if pos is .Rhs && is_pointer { source = add_expression(mut p, .Load { pointer: source }, meta)? }
+            return add_expression(mut p, .AccessIndex { base: source, index: comps[0].index() }, meta)?
+        }
+        2 => width = .Bi
+        3 => width = .Tri
+        4 => {}
+        _ => push_error(mut p, semantic("Bad swizzle size for \"${quoted(name)}\"", meta))
+    }
+    if is_pointer { source = add_expression(mut p, .Load { pointer: source }, meta)? }
+    let pattern = bnaga.Pattern { x: comps[0], y: comps[1], z: comps[2], w: comps[3] }
+    add_expression(mut p, .Swizzle { size: width, vector: source, pattern }, meta)?
+}
+
+// ---------------------------------------------------------------- declarations
+
+priv fn add_global_var(mut p: Front, mut q: Qualifiers, decl: VarDeclaration) -> Declared fails { Error } {
+    let name = decl.name.clone()
+    let (declared, lookup): (Declared, GlobalLookup) = match q.storage {
+        .Input => add_io_var(mut p, mut q, decl, true)
+        .Output => add_io_var(mut p, mut q, decl, false)
+        .Const => add_const_var(mut p, mut q, decl)?
+        .Space(space) => add_space_var(mut p, mut q, decl, space)
+    }
+    if name is .Some(n) {
+        add_global(mut p, n, lookup)?
+        p.globals.push(GlobalName { name: n.clone(), lookup })
+    }
+    unused_errors(mut p, q)
+    declared
+}
+
+priv fn push_global(mut p: Front, move v: bnaga.GlobalVariable) -> bnaga.GlobalId {
+    p.s.b.m.globals.push(v)
+    bnaga.GlobalId { ix: (p.s.b.m.globals.len() - 1).to_u32() }
+}
+
+priv fn add_io_var(mut p: Front, mut q: Qualifiers, decl: VarDeclaration, input: bool) -> (Declared, GlobalLookup) {
+    let location = uint_qualifier(mut p, mut q, "location") ?? 0
+    let interpolation: Option<bnaga.Interpolation> = .None
+    if q.interpolation is .Some((i, _)) {
+        let value: bnaga.Interpolation = match i { .Flat => .Flat, .Linear => .Linear, .Perspective => .Perspective }
+        interpolation = .Some(value)
+        q.interpolation = .None
+    }
+    let sampling: Option<bnaga.Sampling> = .None
+    if q.sampling is .Some((s, _)) {
+        let value: bnaga.Sampling = match s { .Centroid => .Centroid, .Sample => .Sample }
+        sampling = .Some(value)
+        q.sampling = .None
+    }
+    let global = push_global(mut p, bnaga.GlobalVariable {
+        name: decl.name.clone(), space: .Private, binding: .None, ty: decl.ty, init: decl.init, memory: 0, span: decl.meta,
+    })
+    let blend_src: Option<u32> = .None
+    if take_qualifier(mut q, .Index) is .Some(entry) && entry.value is .Uint(index) { blend_src = .Some(index) }
+    let binding: bnaga.Binding = .Location { location, interpolation, sampling, blend_src, per_primitive: false }
+    let idx = p.entry_args.len()
+    let storage: Storage = if input { .Input } else { .Output }
+    p.entry_args.push(EntryArg { name: decl.name.clone(), binding, global, storage })
+    (.Global(global), GlobalLookup { kind: .Variable(global), entry_arg: .Some(idx), mutable: !input })
+}
+
+priv fn add_const_var(mut p: Front, mut q: Qualifiers, decl: VarDeclaration) -> (Declared, GlobalLookup) fails { Error } {
+    if uint_qualifier(mut p, mut q, "constant_id") is .Some(id) {
+        let small: Option<u16> = .None
+        if id <= 65535 {
+            small = .Some(id.to_u16())
+        } else {
+            push_error(mut p, semantic("constant_id value $id is too high (maximum is 65535)", decl.meta))
+        }
+        p.s.b.m.overrides.push(bnaga.Override { name: decl.name.clone(), id: small, ty: decl.ty, init: decl.init, span: decl.meta })
+        let handle = bnaga.OverrideId { ix: (p.s.b.m.overrides.len() - 1).to_u32() }
+        return (.Override(handle), GlobalLookup { kind: .Override { id: handle, ty: decl.ty }, entry_arg: .None, mutable: false })
+    }
+    let .Some(init) = decl.init else { fail semantic_str("const values must have an initializer", decl.meta) }
+    p.s.b.m.constants.push(bnaga.Constant { name: decl.name.clone(), ty: decl.ty, init, span: decl.meta })
+    let handle = bnaga.ConstId { ix: (p.s.b.m.constants.len() - 1).to_u32() }
+    (.Constant(handle), GlobalLookup { kind: .Constant { id: handle, ty: decl.ty }, entry_arg: .None, mutable: false })
+}
+
+priv fn add_space_var(mut p: Front, mut q: Qualifiers, decl: VarDeclaration, given: bnaga.AddressSpace)
+    -> (Declared, GlobalLookup) {
+    let space = given
+    let ty = decl.ty
+    let meta = decl.meta
+    if space is .Storage { .. } {
+        if q.storage_access is .Some((allowed, _)) {
+            space = .Storage { access: allowed }
+            q.storage_access = .None
+        }
+    } else if space is .Uniform {
+        match type_inner(p, ty) {
+            .Image { dim, arrayed, class } => {
+                if class is .Storage { format: guess, access: usual } {
+                    let format = guess
+                    let access = usual
+                    if q.storage_access is .Some((allowed, _)) {
+                        access = allowed
+                        q.storage_access = .None
+                    }
+                    if take_qualifier(mut q, .Format) is .Some(entry) && entry.value is .Format(f) {
+                        format = f
+                    } else {
+                        push_error(mut p, semantic_str("image types require a format layout qualifier", meta))
+                    }
+                    ty = insert_type(mut p, .None, .Image { dim, arrayed, class: .Storage { format, access } }, meta)
+                }
+                space = .Handle
+            }
+            .Sampler { .. } => space = .Handle
+            _ => {
+                if none_qualifier(mut p, mut q, "push_constant") { space = .Immediate }
+            }
+        }
+    } else if space is .Function {
+        space = .Private
+    }
+    let binding: Option<bnaga.ResourceBinding> = .None
+    if space is .Uniform | .Storage { .. } | .Handle {
+        let found = uint_qualifier(mut p, mut q, "binding")
+        if found.is_none() { push_error(mut p, semantic_str("uniform/buffer blocks require layout(binding=X)", meta)) }
+        let set = uint_qualifier(mut p, mut q, "set")
+        if found is .Some(b) { binding = .Some(bnaga.ResourceBinding { group: set ?? 0, binding: b }) }
+    }
+    let global = push_global(mut p, bnaga.GlobalVariable {
+        name: decl.name.clone(), space, binding, ty, init: decl.init, memory: 0, span: meta,
+    })
+    (.Global(global), GlobalLookup { kind: .Variable(global), entry_arg: .None, mutable: true })
+}
+
+priv fn add_local_var(mut p: Front, mut q: Qualifiers, decl: VarDeclaration) -> bnaga.ExprId fails { Error } {
+    let mutable = true
+    match q.storage {
+        .Space(.Function) => {}
+        .Const => mutable = false
+        _ => push_error(mut p, semantic_str("Locals cannot have a storage qualifier", q.storage_meta))
+    }
+    p.s.b.f.locals.push(bnaga.LocalVariable { name: decl.name.clone(), ty: decl.ty, init: decl.init, span: decl.meta })
+    let local = bnaga.LocalId { ix: (p.s.b.f.locals.len() - 1).to_u32() }
+    let expr = add_expression(mut p, .LocalVariable(local), decl.meta)?
+    if decl.name is .Some(name) {
+        let taken = add_symbol(mut p, name, VarRef { expr, load: true, mutable, constant: .None, entry_arg: .None })
+        if taken { push_error(mut p, already_declared(name, decl.meta)) }
+    }
+    unused_errors(mut p, q)
+    expr
+}

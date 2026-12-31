@@ -1,0 +1,267 @@
+/// Statements.
+namespace bnaga.wgsl_out
+
+priv fn baked(e: bnaga.ExprId) -> str { "_e${e.ix}" }
+
+/// Writes `let name = `, with the type between if asked for.
+priv fn start_let(mut w: Writer, fx: Context, e: bnaga.ExprId, name: str) fails { Error } {
+    put(mut w, "let ")
+    put(mut w, name)
+    if w.flags & EXPLICIT_TYPES != 0 {
+        put(mut w, ": ")
+        write_resolution(mut w.out, fx.m, w.names, fx.info.types[e.ix.to_u64()])?
+    }
+    put(mut w, " = ")
+}
+
+/// [[start_let]] for the result of a statement, which has its name from then on.
+priv fn bind_result(mut w: Writer, fx: Context, e: bnaga.ExprId) fails { Error } {
+    let name = baked(e)
+    start_let(mut w, fx, e, name)?
+    w.named[e.ix.to_u64()] = name
+}
+
+/// The expressions of an `Emit` that get a `let` of their own.
+priv fn write_emit(mut w: Writer, fx: Context, start: u32, end: u32, level: u32) fails { Error } {
+    for i in start..end {
+        let e = bnaga.ExprId { ix: i }
+        let at = i.to_u64()
+        let name: str = ""
+        if w.given[at] != 0 {
+            name = w.namer.call(fx.f.named[(w.given[at] - 1).to_u64()].name)
+        } else {
+            let x = fx.f.exprs.get(e)
+            let required = x is .ImageLoad { .. } | .ImageQuery { .. } | .ImageSample { .. }
+            if !required && !w.cut[at] && bnaga.back.bake_count(x) > fx.info.exprs[at].refs { continue }
+            name = baked(e)
+        }
+        put_indent(mut w, level)
+        start_let(mut w, fx, e, name)?
+        write_expr(mut w, fx, e)?
+        w.named[at] = name
+        put(mut w, ";\n")
+    }
+}
+
+priv fn statement_of(fx: Context, i: u32) -> bnaga.Stmt { fx.f.body.stmts[fx.f.body.lists[i.to_u64()].to_u64()] }
+
+priv fn write_block(mut w: Writer, fx: Context, block: bnaga.Run, level: u32) fails { Error } {
+    for i in block.start..block.start + block.len { write_stmt(mut w, fx, statement_of(fx, i), level)? }
+}
+
+/// `name(a, b);` without the indent.
+priv fn write_statement_call(mut w: Writer, fx: Context, name: str, arguments: [bnaga.ExprId]) fails { Error } {
+    put(mut w, name)
+    put(mut w, "(")
+    for i in 0..arguments.len() {
+        if i != 0 { put(mut w, ", ") }
+        write_expr(mut w, fx, arguments[i])?
+    }
+    put(mut w, ");\n")
+}
+
+priv fn close_brace(mut w: Writer, level: u32) {
+    put_indent(mut w, level)
+    put(mut w, "}\n")
+}
+
+priv fn write_switch(mut w: Writer, fx: Context, selector: bnaga.ExprId, cases: bnaga.Run, level: u32) fails { Error } {
+    put(mut w, "switch ")
+    write_expr(mut w, fx, selector)?
+    put(mut w, " {\n")
+    let inner = level + 1
+    let new_case = true
+    for i in cases.start..cases.start + cases.len {
+        let case = fx.f.body.cases[i.to_u64()]
+        if case.fall_through && case.body.len != 0 { fail .Unimplemented("fall-through switch case block") }
+        if new_case {
+            put_indent(mut w, inner)
+            // A lone `default` needs no `case`.
+            if !(case.value is .Default) || case.fall_through { put(mut w, "case ") }
+        }
+        match case.value {
+            .I32(v) => std.text.push_i64(mut w.out, v.to_i64())
+            .U32(v) => {
+                put_u32(mut w, v)
+                put(mut w, "u")
+            }
+            .Default => put(mut w, "default")
+        }
+        new_case = !case.fall_through
+        put(mut w, if case.fall_through { ", " } else { ": {\n" })
+        write_block(mut w, fx, case.body, inner + 1)?
+        if !case.fall_through { close_brace(mut w, inner) }
+    }
+    close_brace(mut w, level)
+}
+
+priv fn write_loop(mut w: Writer, fx: Context, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>, level: u32) fails { Error } {
+    put(mut w, "loop {\n")
+    let inner = level + 1
+    write_block(mut w, fx, body, inner)?
+    if continuing.len != 0 || break_if.is_some() {
+        put_indent(mut w, inner)
+        put(mut w, "continuing {\n")
+        write_block(mut w, fx, continuing, inner + 1)?
+        if break_if is .Some(condition) {
+            put_indent(mut w, inner + 1)
+            put(mut w, "break if ")
+            write_expr(mut w, fx, condition)?
+            put(mut w, ";\n")
+        }
+        close_brace(mut w, inner)
+    }
+    close_brace(mut w, level)
+}
+
+priv fn atomic_name(f: bnaga.AtomicFunction) -> str {
+    match f {
+        .Add => "Add"
+        .Subtract => "Sub"
+        .And => "And"
+        .InclusiveOr => "Or"
+        .ExclusiveOr => "Xor"
+        .Min => "Min"
+        .Max => "Max"
+        .Exchange { compare } => if compare.is_some() { "CompareExchangeWeak" } else { "Exchange" }
+    }
+}
+
+priv fn write_barriers(mut w: Writer, barrier: u32, level: u32) {
+    let kinds = [bnaga.BARRIER_STORAGE, bnaga.BARRIER_WORK_GROUP, bnaga.BARRIER_SUB_GROUP, bnaga.BARRIER_TEXTURE]
+    let calls: [str; 4] = ["storageBarrier();\n", "workgroupBarrier();\n", "subgroupBarrier();\n", "textureBarrier();\n"]
+    for i in 0..4 {
+        if barrier & kinds[i] == 0 { continue }
+        put_indent(mut w, level)
+        put(mut w, calls[i])
+    }
+}
+
+priv fn write_stmt(mut w: Writer, fx: Context, s: bnaga.Stmt, level: u32) fails { Error } {
+    match s {
+        .Emit { start, end } => write_emit(mut w, fx, start, end, level)?
+        .ControlBarrier(barrier) => write_barriers(mut w, barrier, level)
+        .MemoryBarrier(barrier) => write_barriers(mut w, barrier, level)
+        .SubgroupBallotFindBit { order, argument, result } => write_find_bit(mut w, fx, order, argument, result, level)?
+        .RayQuery { .. } => fail .Unimplemented("naga cannot write ray queries as WGSL")
+        _ => {
+            put_indent(mut w, level)
+            write_simple(mut w, fx, s, level)?
+        }
+    }
+}
+
+/// A statement that starts on the line already indented.
+priv fn write_simple(mut w: Writer, fx: Context, s: bnaga.Stmt, level: u32) fails { Error } {
+    match s {
+        .Block(block) => {
+            put(mut w, "{\n")
+            write_block(mut w, fx, block, level + 1)?
+            close_brace(mut w, level)
+        }
+        .If { condition, accept, reject } => {
+            put(mut w, "if ")
+            write_expr(mut w, fx, condition)?
+            put(mut w, " {\n")
+            write_block(mut w, fx, accept, level + 1)?
+            if reject.len != 0 {
+                put_indent(mut w, level)
+                put(mut w, "} else {\n")
+                write_block(mut w, fx, reject, level + 1)?
+            }
+            close_brace(mut w, level)
+        }
+        .Switch { selector, cases } => write_switch(mut w, fx, selector, cases, level)?
+        .Loop { body, continuing, break_if } => write_loop(mut w, fx, body, continuing, break_if, level)?
+        .Break => put(mut w, "break;\n")
+        .Continue => put(mut w, "continue;\n")
+        .Return { value } => {
+            put(mut w, "return")
+            if value is .Some(v) {
+                put(mut w, " ")
+                write_expr(mut w, fx, v)?
+            }
+            put(mut w, ";\n")
+        }
+        .Kill => put(mut w, "discard;\n")
+        .Store { pointer, value } => {
+            if is_atomic_pointer(fx, pointer) {
+                write_statement_call(mut w, fx, "atomicStore", [pointer, value])?
+            } else {
+                write_indirected(mut w, fx, pointer, .Reference)?
+                put(mut w, " = ")
+                write_expr(mut w, fx, value)?
+                put(mut w, ";\n")
+            }
+        }
+        .Call { function, arguments, result } => {
+            if result is .Some(r) { bind_result(mut w, fx, r)? }
+            w.out.push(w.names.functions[function.ix.to_u64()].name)
+            let ids = Vec.with_capacity<bnaga.ExprId>(arguments.len.to_u64())
+            for i in arguments.start..arguments.start + arguments.len { ids.push(bnaga.ExprId { ix: fx.f.body.lists[i.to_u64()] }) }
+            write_statement_call(mut w, fx, "", ids)?
+        }
+        .Atomic { pointer, fun, value, result } => {
+            if result is .Some(r) { bind_result(mut w, fx, r)? }
+            put(mut w, "atomic")
+            let name = atomic_name(fun)
+            if fun is .Exchange { compare: .Some(compare) } {
+                write_statement_call(mut w, fx, name, [pointer, compare, value])?
+            } else {
+                write_statement_call(mut w, fx, name, [pointer, value])?
+            }
+        }
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            put(mut w, "textureAtomic")
+            let name = atomic_name(fun)
+            if array_index is .Some(a) {
+                write_statement_call(mut w, fx, name, [image, coordinate, a, value])?
+            } else {
+                write_statement_call(mut w, fx, name, [image, coordinate, value])?
+            }
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            if array_index is .Some(a) {
+                write_statement_call(mut w, fx, "textureStore", [image, coordinate, a, value])?
+            } else {
+                write_statement_call(mut w, fx, "textureStore", [image, coordinate, value])?
+            }
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            bind_result(mut w, fx, result)?
+            write_statement_call(mut w, fx, "workgroupUniformLoad", [pointer])?
+        }
+        .SubgroupBallot { result, predicate } => {
+            bind_result(mut w, fx, result)?
+            write_statement_call(mut w, fx, "subgroupBallot", [predicate])?
+        }
+        .SubgroupCollective { op, collective_op, argument, result } => {
+            bind_result(mut w, fx, result)?
+            let name = collective_name(collective_op, op)?
+            write_statement_call(mut w, fx, name, [argument])?
+        }
+        .SubgroupGather { mode, argument, result } => {
+            bind_result(mut w, fx, result)?
+            write_gather(mut w, fx, mode, argument)?
+        }
+        .CooperativeStore { target, data } => {
+            let name: str = if data.row_major { "coopStoreT" } else { "coopStore" }
+            write_statement_call(mut w, fx, name, [target, data.pointer, data.stride])?
+        }
+        .RayPipeline(fun) => match fun {
+            .TraceRay { acceleration_structure, descriptor, payload } => {
+                write_statement_call(mut w, fx, "traceRay", [acceleration_structure, descriptor, payload])?
+            }
+            .ReorderThread { hint, bits } => write_statement_call(mut w, fx, "reorderThread", [hint, bits])?
+        }
+        .HitObject { hit_object, fun } => write_hit_object(mut w, fx, hit_object, fun)?
+        .DebugPrintf { format, arguments } => {
+            put(mut w, "debugPrintf(\"")
+            w.out.push(fx.f.body.formats[format.to_u64()])
+            put(mut w, "\"")
+            for i in arguments.start..arguments.start + arguments.len { write_argument(mut w, fx, bnaga.ExprId { ix: fx.f.body.lists[i.to_u64()] })? }
+            put(mut w, ");\n")
+        }
+        .Emit { .. } | .ControlBarrier(_) | .MemoryBarrier(_) | .SubgroupBallotFindBit { .. } | .RayQuery { .. } => {}
+    }
+}

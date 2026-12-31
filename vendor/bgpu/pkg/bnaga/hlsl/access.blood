@@ -1,0 +1,155 @@
+/// Reading parts of values and memory.
+namespace bnaga.hlsl
+
+/// An array of samplers. It stands for a run of the indices into the sampler heap that a buffer has.
+priv struct SamplerArray { heap: str, indices: str, first: str }
+
+priv fn sampler_array(c: Ctx, base: bnaga.ExprId) -> Option<SamplerArray> {
+    let .BindingArray { base: element, .. } = target_type(c, base) else { return .None }
+    let .Sampler { comparison } = c.m.types.inner(element) else { return .None }
+    let .GlobalVariable(g) = c.f.exprs.get(base) else { return .None }
+    let .Some(b) = c.m.globals[g.ix.to_u64()].binding else { return .None }
+    let indices: view str = c.shared.sampler_arrays.get_view(b.group) ?? ""
+    let heap = if comparison { "nagaComparisonSamplerHeap" } else { "nagaSamplerHeap" }
+    .Some(SamplerArray { heap, indices: indices.to_owned(), first: c.names.global(g).to_owned() })
+}
+
+priv fn put_access(mut w: Writer, c: Ctx, e: bnaga.ExprId, base: bnaga.ExprId, index: bnaga.ExprId) fails { Error } {
+    // Loads and stores write these.
+    if in_storage(c, e) { return }
+    if split_matrix_at(c, base, true) is .Some(k) {
+        put(mut w, "__get_col_of_mat")
+        put_split_suffix(mut w, k)
+        return put_two(mut w, c, "(@, #)", base, index)?
+    }
+    let of_bindings = inner(c, base) is .BindingArray { .. }
+    let samplers = sampler_array(c, base)
+    put_expr(mut w, c, base)?
+    if samplers is .Some(s) { put(mut w, s.heap) }
+    put(mut w, "[")
+    if !of_bindings && is_restricted(mut w, c, base)? && limit_of(c, base, index)? is .Some(n) {
+        put_with(mut w, c, "min(uint(@), ", index)?
+        number(mut w, n - 1)
+        return put(mut w, "u)]")
+    }
+    let varies = of_bindings && c.info.exprs[index.ix.to_u64()].non_uniform.is_some()
+    if varies { put(mut w, "NonUniformResourceIndex(") }
+    if samplers is .Some(s) { fill(mut w, "@[# + ", [s.indices, s.first]) }
+    put_expr(mut w, c, index)?
+    if samplers.is_some() { put(mut w, "]") }
+    if varies { put(mut w, ")") }
+    put(mut w, "]")
+}
+
+/// Whether indices into `base` are clamped.
+priv fn is_restricted(mut w: Writer, c: Ctx, base: bnaga.ExprId) -> bool fails { Error } {
+    if !c.o.restrict_indexing { return false }
+    match inner(c, base).space() {
+        .Some(.Uniform) => {
+            let g = fill_chain(mut w, c, base)?
+            let .Some(target) = c.places[g.ix.to_u64()].target else { fail unsupported("A uniform buffer without a binding") }
+            target.restrict_indexing
+        }
+        .Some(.Handle) | .Some(.Storage { .. }) => fail unsupported("Indexing a resource")
+        _ => true
+    }
+}
+
+priv fn put_access_index(mut w: Writer, c: Ctx, e: bnaga.ExprId, base: bnaga.ExprId, index: u32) fails { Error } {
+    if in_storage(c, e) { return }
+    if split_matrix_at(c, base, true).is_some() {
+        put_expr(mut w, c, base)?
+        put(mut w, "._")
+        return number(mut w, index)
+    }
+    let kind = target_type(c, base)
+    if kind is .Struct { members, .. } && splits(c, c.m.types.member(members, index)) {
+        let id: Option<bnaga.TypeId> = if inner(c, base) is .Pointer { base: b, .. } { .Some(b) } else { stored(c, base) }
+        let .Some(ty) = id else { fail unsupported("This struct") }
+        fill(mut w, "GetMat@On#(", [c.names.member(members, index), c.names.ty(ty)])
+        return put_with(mut w, c, "@)", base)?
+    }
+    let samplers = sampler_array(c, base)
+    if samplers is .Some(s) { fill(mut w, "@[#", [s.heap, s.indices]) }
+    put_expr(mut w, c, base)?
+    match kind {
+        .Vector { .. } | .ValuePointer { .. } => {
+            put(mut w, ".")
+            put_component(mut w, index)
+        }
+        .Matrix { .. } | .Array { .. } | .BindingArray { .. } => {
+            put(mut w, "[")
+            if samplers is .Some(s) { fill(mut w, "@ + ", [s.first]) }
+            number(mut w, index)
+            put(mut w, "]")
+        }
+        .Struct { members, .. } => {
+            put(mut w, ".")
+            put(mut w, c.names.member(members, index))
+        }
+        _ => fail .Custom("Cannot index ${c.m.type_debug(kind)}")
+    }
+    if samplers.is_some() { put(mut w, "]") }
+}
+
+priv fn put_load(mut w: Writer, c: Ctx, e: bnaga.ExprId, pointer: bnaga.ExprId) fails { Error } {
+    if in_storage(c, pointer) {
+        let g = fill_chain(mut w, c, pointer)?
+        return put_storage_load(mut w, c, g, c.info.types[e.ix.to_u64()])?
+    }
+    if split_matrix_at(c, pointer, false).is_none() { return put_expr(mut w, c, pointer)? }
+    put(mut w, "((")
+    let kind = inner(c, pointer)
+    if kind.pointee() is .Some(r) { kind = c.m.types.resolve(r) }
+    if kind is .Array { base, size, .. } {
+        put_type(mut w, c, base)?
+        put_array_size(mut w, c, base, size)?
+    } else { put_inner(mut w, c, kind)? }
+    put_with(mut w, c, ")@)", pointer)?
+}
+
+priv fn put_array_length(mut w: Writer, c: Ctx, array: bnaga.ExprId) fails { Error } {
+    let g = array_owner(c, array)?
+    let v = c.m.globals[g.ix.to_u64()]
+    let kind = c.m.types.inner(v.ty)
+    let offset: u32 = 0
+    if kind is .Struct { members, .. } {
+        let last = c.m.types.member(members, members.len - 1)
+        offset = last.offset
+        kind = c.m.types.inner(last.ty)
+    }
+    let .Array { stride, .. } = kind else { fail unsupported("The length of something else than an array") }
+    fill(mut w, "((@(#) - ", [if is_writable(v) { "NagaBufferLengthRW" } else { "NagaBufferLength" }, c.names.global(g)])
+    number(mut w, offset)
+    put(mut w, ") / ")
+    number(mut w, stride)
+    put(mut w, ")")
+}
+
+/// The buffer that `array` is or ends.
+priv fn array_owner(c: Ctx, array: bnaga.ExprId) -> bnaga.GlobalId fails { Error } {
+    let at = if c.f.exprs.get(array) is .AccessIndex { base, .. } { base } else { array }
+    let x = c.f.exprs.get(at)
+    if x is .GlobalVariable(g) { return g }
+    if at == array { fail unsupported("The length of this array") }
+    fail .Unimplemented("Array length of base ${bnaga.rust_debug("$x")}")
+}
+
+priv fn is_writable(v: bnaga.GlobalVariable) -> bool { v.space is .Storage { access } && access & bnaga.ACCESS_STORE != 0 }
+
+/// The length of what `base` is or points at, unless `index` is known to be inside.
+priv fn limit_of(c: Ctx, base: bnaga.ExprId, index: bnaga.ExprId) -> Option<u32> fails { Error } {
+    let kind = inner(c, base)
+    let length: Option<u32> = match kind {
+        .ValuePointer { size: .Some(size), .. } => .Some(size.count())
+        _ => match target_type(c, base) {
+            .Vector { size, .. } => .Some(size.count())
+            .Matrix { columns, .. } => .Some(columns.count())
+            .Array { size, .. } => array_length(c, size)?
+            .BindingArray { size, .. } => array_length(c, size)?
+            _ => .None
+        }
+    }
+    let .Some(n) = length else { fail unsupported("Indexing an array of any length outside of a buffer") }
+    if c.m.const_u32(c.f.exprs, index) is .Some(i) && i < n { .None } else { .Some(n) }
+}

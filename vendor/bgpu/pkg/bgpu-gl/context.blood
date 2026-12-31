@@ -1,0 +1,177 @@
+/// A context, and the small things that every program needs to do with one.
+namespace bgpu_gl
+
+/// The functions of a context, and what it said of itself when they were loaded.
+///
+/// It must be current on the thread that calls them, and stay so. Nothing here checks that.
+pub struct Context {
+    pub gl: Gl
+    pub version: Version
+    pub extensions: Vec<str>
+}
+
+/// Loads the functions of the current context through `find`, which gives the address of one or zero. `.None` if it does
+/// not say which version of OpenGL it has, as when none is current.
+pub fn Context.load(find: |std.ffi.CStr| -> u64 from { find }) -> Option<Context> needs { GlCalls, Memory } {
+    let gl = Gl.load(find)
+    if gl.get_string_fp == 0 || gl.get_integerv_fp == 0 { return .None }
+    let text = gl.get_string(VERSION)
+    let version = try { Version.parse(text.to_str())? } catch { NoVersion {} => return .None }
+    gl.use_older_names(version)
+    let extensions: Vec<str> = []
+    if version.at_least(3, 0) {
+        for i in 0..gl.integer(NUM_EXTENSIONS) { let name = gl.get_stringi(EXTENSIONS, i.to_u32()); extensions.push(name.to_str()) }
+    } else {
+        let names = gl.get_string(EXTENSIONS)
+        extensions = names.to_str().split(" ")
+    }
+    .Some(Context { gl: move gl, version: move version, extensions: move extensions })
+}
+
+/// The function of an extension for the same as `own`, if the context lacks that or must be called by the other name.
+priv fn either(own: u64, older: u64, prefers_older: bool) -> u64 { if own == 0 || (prefers_older && older != 0) { older } else { own } }
+
+/// Where a context lacks a function and has one for the same of an extension, that is used in its place. Some give an address
+/// for names that belong to a later version, and then refuse the call.
+priv fn Gl.use_older_names(mut g: Gl, version: Version) {
+    let before_3_2 = version.is_embedded && !version.at_least(3, 2)
+    let is_mac = std.os.target() is std.os.Os.MacOs
+    if g.gen_queries_fp == 0 { g.gen_queries_fp = g.gen_queries_ext_fp }
+    if g.delete_queries_fp == 0 { g.delete_queries_fp = g.delete_queries_ext_fp }
+    if g.begin_query_fp == 0 { g.begin_query_fp = g.begin_query_ext_fp }
+    if g.end_query_fp == 0 { g.end_query_fp = g.end_query_ext_fp }
+    g.query_counter_fp = either(g.query_counter_fp, g.query_counter_ext_fp, version.is_embedded)
+    if g.get_query_objectuiv_fp == 0 { g.get_query_objectuiv_fp = g.get_query_objectuiv_ext_fp }
+    g.get_query_objectui64v_fp = either(g.get_query_objectui64v_fp, g.get_query_objectui64v_ext_fp, version.is_embedded)
+    g.buffer_storage_fp = either(g.buffer_storage_fp, g.buffer_storage_ext_fp, version.is_embedded)
+    if g.gen_vertex_arrays_fp == 0 { g.gen_vertex_arrays_fp = if is_mac { g.gen_vertex_arrays_apple_fp } else { g.gen_vertex_arrays_oes_fp } }
+    if g.delete_vertex_arrays_fp == 0 { g.delete_vertex_arrays_fp = if is_mac { g.delete_vertex_arrays_apple_fp } else { g.delete_vertex_arrays_oes_fp } }
+    if g.bind_vertex_array_fp == 0 { g.bind_vertex_array_fp = if is_mac { g.bind_vertex_array_apple_fp } else { g.bind_vertex_array_oes_fp } }
+    g.debug_message_control_fp = either(g.debug_message_control_fp, g.debug_message_control_khr_fp, before_3_2)
+    g.debug_message_insert_fp = either(g.debug_message_insert_fp, g.debug_message_insert_khr_fp, before_3_2)
+    g.debug_message_callback_fp = either(g.debug_message_callback_fp, g.debug_message_callback_khr_fp, before_3_2)
+    g.get_debug_message_log_fp = either(g.get_debug_message_log_fp, g.get_debug_message_log_khr_fp, before_3_2)
+    g.push_debug_group_fp = either(g.push_debug_group_fp, g.push_debug_group_khr_fp, before_3_2)
+    g.pop_debug_group_fp = either(g.pop_debug_group_fp, g.pop_debug_group_khr_fp, before_3_2)
+    g.object_label_fp = either(g.object_label_fp, g.object_label_khr_fp, before_3_2)
+    g.get_object_label_fp = either(g.get_object_label_fp, g.get_object_label_khr_fp, before_3_2)
+    g.object_ptr_label_fp = either(g.object_ptr_label_fp, g.object_ptr_label_khr_fp, before_3_2)
+    g.get_object_ptr_label_fp = either(g.get_object_ptr_label_fp, g.get_object_ptr_label_khr_fp, before_3_2)
+    if g.max_shader_compiler_threads_khr_fp == 0 { g.max_shader_compiler_threads_khr_fp = g.max_shader_compiler_threads_arb_fp }
+}
+
+/// The functions, lent: there are too many to copy often.
+@inline pub fn Context.calls(c: Context) -> view Gl { c.gl }
+
+pub fn Context.has(c: Context, extension: str) -> bool { c.extensions.contains(extension) }
+
+/// Whether it has debug messages, groups and labels.
+pub fn Context.supports_debug(c: Context) -> bool {
+    if c.has("GL_KHR_debug") { return true }
+    if c.version.is_embedded { c.version.major == 3 && c.version.minor >= 2 } else { c.version.major == 4 && c.version.minor >= 3 }
+}
+
+/// `glGetIntegerv`. Zero if the context does not know the parameter.
+pub fn Gl.integer(g: Gl, parameter: u32) -> i32 needs { GlCalls } {
+    let out: [i32; 1] = [0]
+    g.get_integerv(parameter, mut out)
+    out[0]
+}
+
+pub fn Gl.indexed_integer(g: Gl, parameter: u32, index: u32) -> i32 needs { GlCalls } {
+    let out: [i32; 1] = [0]
+    g.get_integeri_v(parameter, index, mut out)
+    out[0]
+}
+
+// One new object of each kind. Zero means that there was no memory for it.
+pub fn Gl.new_buffer(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_buffers(1, mut n); n[0] }
+pub fn Gl.new_texture(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_textures(1, mut n); n[0] }
+pub fn Gl.new_sampler(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_samplers(1, mut n); n[0] }
+pub fn Gl.new_query(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_queries(1, mut n); n[0] }
+pub fn Gl.new_framebuffer(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_framebuffers(1, mut n); n[0] }
+pub fn Gl.new_renderbuffer(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_renderbuffers(1, mut n); n[0] }
+pub fn Gl.new_vertex_array(g: Gl) -> u32 needs { GlCalls } { let n: [u32; 1] = [0]; g.gen_vertex_arrays(1, mut n); n[0] }
+
+pub fn Gl.delete_buffer(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_buffers(1, n) }
+pub fn Gl.delete_texture(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_textures(1, n) }
+pub fn Gl.delete_sampler(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_samplers(1, n) }
+pub fn Gl.delete_query(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_queries(1, n) }
+pub fn Gl.delete_framebuffer(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_framebuffers(1, n) }
+pub fn Gl.delete_renderbuffer(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_renderbuffers(1, n) }
+pub fn Gl.delete_vertex_array(g: Gl, name: u32) needs { GlCalls } { let n: [u32; 1] = [name]; g.delete_vertex_arrays(1, n) }
+
+/// Gives a shader its source and compiles it. Its log may say something even if it compiled.
+pub fn Gl.compile(g: Gl, shader: u32, source: str) -> Result<str, str> needs { GlCalls, At } {
+    let text: [u8] = source
+    let from_: [CStrPtr; 1] = [CStrPtr { addr: At.bytes(text).addr }]
+    let length: [i32; 1] = [text.len().to_i32()]
+    g.shader_source(shader, 1, from_, length)
+    g.compile_shader(shader)
+    let status: [i32; 1] = [0]
+    g.get_shaderiv(shader, COMPILE_STATUS, mut status)
+    let size: [i32; 1] = [0]
+    g.get_shaderiv(shader, INFO_LOG_LENGTH, mut size)
+    let log: Vec<u8> = Vec.filled(std.num.max(size[0], 0).to_u64(), 0)
+    if size[0] > 0 { g.get_shader_info_log(shader, size[0], mut size, mut log) }
+    result_of(status[0], log, size[0])
+}
+
+/// Links a program with the shaders it has. Its log may say something even if it linked.
+pub fn Gl.link(g: Gl, program: u32) -> Result<str, str> needs { GlCalls } {
+    g.link_program(program)
+    let status: [i32; 1] = [0]
+    g.get_programiv(program, LINK_STATUS, mut status)
+    let size: [i32; 1] = [0]
+    g.get_programiv(program, INFO_LOG_LENGTH, mut size)
+    let log: Vec<u8> = Vec.filled(std.num.max(size[0], 0).to_u64(), 0)
+    if size[0] > 0 { g.get_program_info_log(program, size[0], mut size, mut log) }
+    result_of(status[0], log, size[0])
+}
+
+priv fn result_of(status: i32, log: Vec<u8>, size: i32) -> Result<str, str> {
+    let said = std.text.from_utf8_lossy(log[0..std.num.min(std.num.max(size, 0).to_u64(), log.len())])
+    if status == 1 { .Ok(said) } else { .Err(said) }
+}
+
+/// `.None` if the program has no such uniform, or does not use it.
+pub fn Gl.uniform_location(g: Gl, program: u32, name: str) -> Option<i32> needs { GlCalls, At } {
+    let text = zero_ended(name)
+    let at = g.get_uniform_location(program, CStrPtr { addr: At.bytes(text).addr })
+    keep(text)
+    if at < 0 { .None } else { .Some(at) }
+}
+
+pub fn Gl.uniform_block(g: Gl, program: u32, name: str) -> Option<u32> needs { GlCalls, At } {
+    let text = zero_ended(name)
+    let at = g.get_uniform_block_index(program, CStrPtr { addr: At.bytes(text).addr })
+    keep(text)
+    if at == INVALID_INDEX { .None } else { .Some(at) }
+}
+
+pub fn Gl.storage_block(g: Gl, program: u32, name: str) -> Option<u32> needs { GlCalls, At } {
+    let text = zero_ended(name)
+    let at = g.get_program_resource_index(program, SHADER_STORAGE_BLOCK, CStrPtr { addr: At.bytes(text).addr })
+    keep(text)
+    if at == INVALID_INDEX { .None } else { .Some(at) }
+}
+
+/// Says where an input of a vertex shader goes, before the program is linked.
+pub fn Gl.place_input(g: Gl, program: u32, location: u32, name: str) needs { GlCalls, At } {
+    let text = zero_ended(name)
+    g.bind_attrib_location(program, location, CStrPtr { addr: At.bytes(text).addr })
+    keep(text)
+}
+
+/// The same for an output of a fragment shader.
+pub fn Gl.place_output(g: Gl, program: u32, color: u32, name: str) needs { GlCalls, At } {
+    let text = zero_ended(name)
+    g.bind_frag_data_location(program, color, CStrPtr { addr: At.bytes(text).addr })
+    keep(text)
+}
+
+/// The name that debug messages and debuggers show.
+pub fn Gl.label(g: Gl, kind: u32, name: u32, label: view str) needs { GlCalls } {
+    let text: [u8] = label
+    g.object_label(kind, name, text.len().to_i32(), text)
+}

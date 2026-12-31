@@ -1,0 +1,73 @@
+/// Samplers written into the shader instead of bound to it.
+namespace bnaga.msl
+
+@derive(Copy, Eq, Show) pub enum Coord { Normalized, Pixel }
+@derive(Copy, Eq, Show) pub enum Address { Repeat, MirroredRepeat, ClampToEdge, ClampToZero, ClampToBorder }
+@derive(Copy, Eq, Show) pub enum BorderColor { TransparentBlack, OpaqueBlack, OpaqueWhite }
+@derive(Copy, Eq, Show) pub enum Filter { Nearest, Linear }
+@derive(Copy, Eq, Show) pub enum CompareFunction { Never, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, Always }
+@derive(Copy, Eq, Show) pub struct LodClamp { pub start: f32, pub end: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct InlineSampler {
+    pub coord: Coord = .Normalized
+    /// By axis.
+    pub address: [Address; 3] = [.ClampToEdge, .ClampToEdge, .ClampToEdge]
+    pub border_color: BorderColor = .TransparentBlack
+    pub mag_filter: Filter = .Nearest
+    pub min_filter: Filter = .Nearest
+    pub mip_filter: Option<Filter> = .None
+    pub lod_clamp: Option<LodClamp> = .None
+    pub max_anisotropy: Option<u32> = .None
+    pub compare: CompareFunction = .Never
+}
+
+priv fn address_name(a: Address) -> str {
+    match a {
+        .Repeat => "repeat"
+        .MirroredRepeat => "mirrored_repeat"
+        .ClampToEdge => "clamp_to_edge"
+        .ClampToZero => "clamp_to_zero"
+        .ClampToBorder => "clamp_to_border"
+    }
+}
+
+priv fn filter_name(f: Filter) -> str { if f is .Nearest { "nearest" } else { "linear" } }
+
+priv fn compare_name(f: CompareFunction) -> str {
+    match f {
+        .Never => "never"
+        .Less => "less"
+        .LessEqual => "less_equal"
+        .Greater => "greater"
+        .GreaterEqual => "greater_equal"
+        .Equal => "equal"
+        .NotEqual => "not_equal"
+        .Always => "always"
+    }
+}
+
+/// `constexpr metal::sampler name(...)`.
+priv fn put_inline_sampler(mut w: Writer, s: InlineSampler, name: str, version: Version) {
+    let axes: [str; 3] = ["s", "t", "r"]
+    w.out.push("    constexpr metal::sampler $name(\n")
+    for i in 0..3u64 { w.out.push("        metal::${axes[i]}_address::${address_name(s.address[i])},\n") }
+    w.out.push("        metal::mag_filter::${filter_name(s.mag_filter)},\n")
+    w.out.push("        metal::min_filter::${filter_name(s.min_filter)},\n")
+    if s.mip_filter is .Some(f) { w.out.push("        metal::mip_filter::${filter_name(f)},\n") }
+    if !(s.border_color is .TransparentBlack) {
+        w.out.push("        metal::border_color::${if s.border_color is .OpaqueBlack { "opaque_black" } else { "opaque_white" }},\n")
+    }
+    if !version.before(1, 2) {
+        if s.lod_clamp is .Some(l) {
+            w.out.push("        metal::lod_clamp(")
+            put_float(mut w.out, l.start, false)
+            w.out.push(",")
+            put_float(mut w.out, l.end, false)
+            w.out.push("),\n")
+        }
+        if s.max_anisotropy is .Some(n) { w.out.push("        metal::max_anisotropy($n),\n") }
+    }
+    if !(s.compare is .Never) { w.out.push("        metal::compare_func::${compare_name(s.compare)},\n") }
+    w.out.push("        metal::coord::${if s.coord is .Normalized { "normalized" } else { "pixel" }}\n    );\n")
+}

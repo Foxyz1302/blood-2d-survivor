@@ -1,0 +1,175 @@
+/// Acceleration structures: what rays are traced through. A bottom level structure ([[Blas]]) holds triangles or boxes, and
+/// a top level one ([[Tlas]]) places bottom level ones, which is what a shader is given.
+namespace bgpu
+
+/// A bottom level structure.
+@derive(Copy, Eq, Hash) pub struct Blas { priv id: bgpu_core.BlasId, priv handle: u64 }
+/// What a native API may take in place of the structure, or `.None` if it could not be made.
+pub fn Blas.handle(b: Blas) -> Option<u64> { if b.handle == 0 { .None } else { .Some(b.handle) } }
+
+/// A top level structure.
+@derive(Copy, Eq, Hash) pub struct Tlas { priv id: bgpu_core.TlasId, priv max_instances: u32 }
+/// How many instances it has room for.
+pub fn Tlas.max_instances(t: Tlas) -> u32 { t.max_instances }
+/// The structure, as a bind group takes it.
+pub fn Tlas.as_binding(t: Tlas) -> BindingResource { .AccelerationStructure(t) }
+
+/// What [[Device.create_blas]] takes.
+pub struct BlasDescriptor {
+    pub label: str = ""
+    /// `AccelerationStructureFlags` bits.
+    pub flags: u8 = 0
+    pub update_mode: bgpu_types.AccelerationStructureUpdateMode = .Build
+    /// The most that a build can put in it.
+    pub sizes: bgpu_types.BlasGeometrySizeDescriptors
+}
+
+/// What [[Device.create_tlas]] takes.
+pub struct TlasDescriptor {
+    pub label: str = ""
+    pub max_instances: u32
+    /// `AccelerationStructureFlags` bits.
+    pub flags: u8 = 0
+    pub update_mode: bgpu_types.AccelerationStructureUpdateMode = .Build
+}
+
+/// Triangles to build. They have to fit in what the structure was made for.
+@derive(Copy) pub struct BlasTriangleGeometry {
+    pub size: bgpu_types.BlasTriangleGeometrySizeDescriptor
+    pub vertex_buffer: Buffer
+    pub first_vertex: u32 = 0
+    pub vertex_stride: u64
+    pub index_buffer: Option<Buffer> = .None
+    /// Needed if there is an index buffer.
+    pub first_index: Option<u32> = .None
+    /// Three rows of four numbers that move the triangles. Needs the flag `USE_TRANSFORM`.
+    pub transform_buffer: Option<Buffer> = .None
+    pub transform_buffer_offset: Option<u64> = .None
+}
+
+/// Boxes to build. Each is six numbers: the least corner and the greatest.
+@derive(Copy) pub struct BlasAabbGeometry {
+    pub size: bgpu_types.BlasAABBGeometrySizeDescriptor
+    /// A multiple of 8.
+    pub stride: u64 = bgpu_types.AABB_GEOMETRY_MIN_STRIDE
+    pub aabb_buffer: Buffer
+    /// In bytes, a multiple of 8.
+    pub primitive_offset: u32 = 0
+}
+
+/// What to build a bottom level structure of: one kind or the other, as it was made.
+@derive(Copy) pub enum BlasGeometries { Triangles([BlasTriangleGeometry]), Aabbs([BlasAabbGeometry]) }
+
+/// A bottom level structure to build.
+@derive(Copy) pub struct BlasBuildEntry { pub blas: Blas, pub geometry: BlasGeometries }
+
+/// A bottom level structure at some place.
+@derive(Copy) pub struct TlasInstance {
+    pub blas: Blas
+    /// Three rows of four numbers.
+    pub transform: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    /// Shaders see it. It has 24 bits.
+    pub custom_data: u32 = 0
+    /// A ray whose mask has none of these bits passes by.
+    pub mask: u8 = 0xFF
+    /// Which of the intersections of a ray tracing pipeline deals with what hits it. It has 24 bits.
+    pub intersection_index: u32 = 0
+    /// `AccelerationStructureInstanceFlags` bits.
+    pub flags: u8 = 0
+}
+
+/// What to build a top level structure of: at most as many instances as it was made for. `.None` leaves one out.
+@derive(Copy) pub struct TlasPackage { pub tlas: Tlas, pub instances: [Option<TlasInstance>] }
+
+/// Makes a bottom level structure. It is of use once [[CommandEncoder.build_acceleration_structures]] fills it. Needs
+/// `Features.EXPERIMENTAL_RAY_QUERY` or `Features.EXPERIMENTAL_RAY_TRACING_PIPELINES`, as [[Device.create_tlas]] does.
+pub fn Device.create_blas(d: Device, move desc: BlasDescriptor) -> Blas needs { Gpu, std.Log } {
+    let BlasDescriptor { label, flags, update_mode, sizes } = move desc
+    let id = d.core.create_blas(bgpu_types.CreateBlasDescriptor { label: move label, flags, update_mode }, sizes)
+    d.check()
+    Blas { id, handle: d.core.blas_handle(id) }
+}
+
+/// Makes a top level structure.
+pub fn Device.create_tlas(d: Device, move desc: TlasDescriptor) -> Tlas needs { Gpu, std.Log } {
+    let TlasDescriptor { label, max_instances, flags, update_mode } = move desc
+    let id = d.core.create_tlas(bgpu_types.CreateTlasDescriptor { label: move label, max_instances, flags, update_mode })
+    d.check()
+    Tlas { id, max_instances }
+}
+
+priv fn buffer_id(b: Option<Buffer>) -> Option<bgpu_core.BufferId> { if b is .Some(x) { .Some(x.id) } else { .None } }
+
+/// Builds the bottom level structures, and then the top level ones. The bottom level structures of an instance are built
+/// here or before.
+pub fn CommandEncoder.build_acceleration_structures(mut e: CommandEncoder, blases: [BlasBuildEntry], tlases: [TlasPackage]) {
+    // The lists of all the entries, one after another.
+    let triangles: Vec<bgpu_core.BlasTriangleGeometry> = []
+    let aabbs: Vec<bgpu_core.BlasAabbGeometry> = []
+    let instances: Vec<Option<bgpu_core.TlasInstance>> = []
+    for b in blases {
+        match b.geometry {
+            .Triangles(all) => for g in all {
+                triangles.push(bgpu_core.BlasTriangleGeometry {
+                    size: g.size, vertex_buffer: g.vertex_buffer.id, first_vertex: g.first_vertex, vertex_stride: g.vertex_stride, index_buffer: buffer_id(g.index_buffer), first_index: g.first_index,
+                    transform_buffer: buffer_id(g.transform_buffer), transform_buffer_offset: g.transform_buffer_offset,
+                })
+            },
+            .Aabbs(all) => for g in all { aabbs.push(bgpu_core.BlasAabbGeometry { size: g.size, stride: g.stride, aabb_buffer: g.aabb_buffer.id, primitive_offset: g.primitive_offset }) },
+        }
+    }
+    let count: u64 = 0
+    for t in tlases { count += t.instances.len() }
+    instances.reserve(count)
+    for t in tlases {
+        for i in t.instances {
+            instances.push(if i is .Some(x) {
+                .Some(bgpu_core.TlasInstance { blas: x.blas.id, transform: x.transform, custom_data: x.custom_data, mask: x.mask, intersection_index: x.intersection_index, flags: x.flags })
+            } else {
+                .None
+            })
+        }
+    }
+
+    let (triangle, aabb, instance): (u64, u64, u64) = (0, 0, 0)
+    let bottom: Vec<bgpu_core.BlasBuildEntry> = Vec.with_capacity(blases.len())
+    for b in blases {
+        let geometries: bgpu_core.BlasGeometries = match b.geometry {
+            .Triangles(all) => {
+                triangle += all.len()
+                .Triangles(triangles[triangle - all.len()..triangle])
+            }
+            .Aabbs(all) => {
+                aabb += all.len()
+                .Aabbs(aabbs[aabb - all.len()..aabb])
+            }
+        }
+        bottom.push(bgpu_core.BlasBuildEntry { blas: b.blas.id, geometries })
+    }
+    let top: Vec<bgpu_core.TlasBuildEntry> = Vec.with_capacity(tlases.len())
+    for t in tlases {
+        instance += t.instances.len()
+        top.push(bgpu_core.TlasBuildEntry { tlas: t.tlas.id, instances: instances[instance - t.instances.len()..instance] })
+    }
+    e.core.build_acceleration_structures(bottom, top)
+}
+
+/// Has the size that a structure would have if compacted read back. It must have been made with `ALLOW_COMPACTION`, and
+/// built. [[Device.ready_for_compaction]] says when that is done, which takes a poll. The answer is the submission to wait
+/// for, or `.None` if it cannot be.
+pub fn Device.prepare_compaction_async(d: Device, blas: Blas) -> Option<u64> needs { Gpu } {
+    let index = d.core.prepare_compact_blas(blas.id)
+    d.check()
+    index
+}
+
+/// How far a structure is on its way to [[Device.compact_blas]].
+pub fn Device.compaction_status(d: Device, blas: Blas) -> bgpu_core.CompactionStatus { d.core.compaction_status(blas.id) }
+pub fn Device.ready_for_compaction(d: Device, blas: Blas) -> bool { d.compaction_status(blas) == .Ready }
+
+/// Copies a structure to a new one that takes less memory. The new one cannot be built again or compacted.
+pub fn Device.compact_blas(d: Device, blas: Blas) -> Blas needs { Gpu, std.Log } {
+    let id = d.core.compact_blas(blas.id)
+    d.check()
+    Blas { id, handle: d.core.blas_handle(id) }
+}

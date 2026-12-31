@@ -1,0 +1,205 @@
+/// What wgpu looks at when a render pass begins and when its commands are taken down. All of it comes before any other
+/// mistake, even one of an earlier command.
+namespace bgpu_core
+
+/// [[PassChannel]], checked.
+@derive(Copy) struct Channel<V> { read_only: bool, load: bgpu_types.LoadOp<V>, store: bgpu_types.StoreOp }
+
+@derive(Copy) struct ColorTarget { view: u32, resolve: Option<u32>, depth_slice: Option<u32>, load: bgpu_types.LoadOp<bgpu_types.Color>, store: bgpu_types.StoreOp }
+@derive(Copy) struct DepthTarget { view: u32, depth: Channel<f32>, stencil: Channel<u32> }
+
+/// The attachments of a pass and what else it is begun with, by index. All of it is valid and of this device.
+struct PassTargets {
+    colors: Vec<Option<ColorTarget>> = []
+    depth_stencil: Option<DepthTarget> = .None
+    timestamps: Option<u32> = .None
+    occlusion: Option<u32> = .None
+}
+
+priv fn State.target_view(s: State, g: Gear, m: Tape, n: Name, clock: u64) -> u32 fails { RenderPassErrorInner } {
+    try { s.check_name(g, m, .TextureView, n, clock)? } catch { e => fail RenderPassErrorInner.InvalidResource(move e) }
+    try { s.here(g, m, .TextureView, n)? } catch { e => fail RenderPassErrorInner.Device(move e) }
+}
+
+/// A transient attachment has nothing to load and keeps nothing.
+priv fn is_transient_load<V>(l: bgpu_types.LoadOp<V>, s: bgpu_types.StoreOp) -> bool { s is .Discard && !(l is .Load) }
+
+fn check_targets_of(s: State, g: Gear, run: RenderRun) -> PassTargets fails { RenderPassErrorInner } {
+    let m = run.tape.more
+    let clock = run.clock
+    let given = run.tape.colors.len()
+    let is_strict = s.facts.flags & bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE != 0
+    let most = s.facts.limits.max_color_attachments
+    if given > most.to_u64() { fail RenderPassErrorInner.ColorAttachment(.Limit(.TooMany { given, limit: most.to_u64() })) }
+    let out = PassTargets {}
+    for k in 0..given {
+        let .Some(c) = run.tape.colors[k] else {
+            out.colors.push(.None)
+            continue
+        }
+        let at = s.target_view(g, m, c.view, clock)?
+        if is_strict && c.load is .DontCare(_) { fail RenderPassErrorInner.ColorAttachment(.LoadOpDontCareUnderStrictWebgpuCompliance) }
+        if s.views.items[at.to_u64()].usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 && !is_transient_load(c.load, c.store) {
+            fail RenderPassErrorInner.ColorAttachment(.InvalidTransientAttachmentOp(color_ops_text(c.load, c.store)))
+        }
+        let resolve: Option<u32> = .None
+        if c.resolve is .Some(r) { resolve = .Some(s.target_view(g, m, r, clock)?) }
+        out.colors.push(.Some(ColorTarget { view: at, resolve, depth_slice: c.depth_slice, load: c.load, store: c.store }))
+    }
+    if run.depth_stencil is .Some(d) {
+        let at = s.target_view(g, m, d.view, clock)?
+        out.depth_stencil = .Some(try { check_depth_target(s.views.items[at.to_u64()], at, d, is_strict)? } catch { e => fail RenderPassErrorInner.InvalidAttachment(move e) })
+    }
+    if run.timestamps is .Some(ts) {
+        out.timestamps = .Some(try { check_timestamps(s, g, m, ts, clock)? } catch { e => match e {
+            .Device(x) => fail RenderPassErrorInner.Device(x.clone()),
+            .MissingFeatures(x) => fail RenderPassErrorInner.MissingFeatures(x),
+            .InvalidResource(x) => fail RenderPassErrorInner.InvalidResource(x.clone()),
+            .QueryUse(x) => fail RenderPassErrorInner.QueryUse(x.clone()),
+            .TimestampWrites(x) => fail RenderPassErrorInner.TimestampWrites(x),
+            _ => fail RenderPassErrorInner.Device(.Lost),
+        } })
+    }
+    if run.occlusion is .Some(q) {
+        try { s.check_name(g, m, .QuerySet, q, clock)? } catch { e => fail RenderPassErrorInner.InvalidResource(move e) }
+        let set = try { s.here(g, m, .QuerySet, q)? } catch { e => fail RenderPassErrorInner.Device(move e) }
+        let set_type = SimplifiedQueryType.of(s.query_sets.items[set.to_u64()].ty)
+        if set_type != SimplifiedQueryType.Occlusion { fail RenderPassErrorInner.QueryUse(.IncompatibleType { set_type, query_type: .Occlusion }) }
+        out.occlusion = .Some(set)
+    }
+    out
+}
+
+/// <https://gpuweb.github.io/gpuweb/#abstract-opdef-gpurenderpassdepthstencilattachment-gpurenderpassdepthstencilattachment-valid-usage>
+priv fn check_depth_target(v: TextureView, at: u32, d: NamedDepthStencil, is_strict: bool) -> DepthTarget fails { AttachmentError } {
+    let format = v.format
+    if !format.is_depth_stencil_format() { fail AttachmentError.InvalidDepthStencilAttachmentFormat(format) }
+    let has_depth = format.has_depth_aspect()
+    let has_stencil = format.has_stencil_aspect()
+    if v.usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 {
+        if has_depth {
+            if d.depth.load_op is .Some(l) && d.depth.store_op is .Some(o) {
+                if !is_transient_load(l, o) { fail AttachmentError.InvalidTransientDepthAttachmentOps(depth_ops_text(l, o)) }
+            } else if d.depth.read_only { fail AttachmentError.ReadOnlyTransientDepthAttachment }
+        }
+        if has_stencil {
+            if d.stencil.load_op is .Some(l) && d.stencil.store_op is .Some(o) {
+                if !is_transient_load(l, o) { fail AttachmentError.InvalidTransientStencilAttachmentOps(stencil_ops_text(l, o)) }
+            } else if d.stencil.read_only { fail AttachmentError.ReadOnlyTransientStencilAttachment }
+        }
+    }
+    let depth = Channel<f32> { read_only: true, load: .Load, store: .Store }
+    if has_depth {
+        check_load(d.depth, is_strict)?
+        depth.read_only = d.depth.read_only
+        depth.store = d.depth.store_op ?? .Store
+        match d.depth.load_op {
+            .Some(.Clear(asked)) => {
+                let .Some(value) = asked else { fail AttachmentError.NoClearValue }
+                if !(value >= 0.0 && value <= 1.0) { fail AttachmentError.ClearValueOutOfRange(value) }
+                depth.load = .Clear(value)
+            }
+            .Some(.DontCare(token)) => depth.load = .DontCare(token),
+            _ => (),
+        }
+        check_store(d.depth.read_only, d.depth.store_op)?
+    } else if d.depth.load_op.is_some() || d.depth.store_op.is_some() {
+        fail AttachmentError.DepthOpsWithoutAspect { format, ops: optional_depth_ops_text(d.depth.load_op, d.depth.store_op) }
+    }
+    let stencil = Channel<u32> { read_only: true, load: .Load, store: .Store }
+    if has_stencil {
+        check_load(d.stencil, is_strict)?
+        stencil.read_only = d.stencil.read_only
+        stencil.store = d.stencil.store_op ?? .Store
+        match d.stencil.load_op {
+            // Only the low 8 bits of a stencil value count.
+            .Some(.Clear(asked)) => stencil.load = .Clear((asked ?? 0) & 255),
+            .Some(.DontCare(token)) => stencil.load = .DontCare(token),
+            _ => (),
+        }
+        check_store(d.stencil.read_only, d.stencil.store_op)?
+    } else if d.stencil.load_op.is_some() || d.stencil.store_op.is_some() {
+        fail AttachmentError.StencilOpsWithoutAspect { format, ops: optional_stencil_ops_text(d.stencil.load_op, d.stencil.store_op) }
+    }
+    DepthTarget { view: at, depth, stencil }
+}
+
+/// That a store operation is missing is only told by [[check_store]], after what is wrong with the value to clear to.
+priv fn check_load<V>(c: PassChannel<V>, is_strict: bool) fails { AttachmentError } {
+    if c.read_only {
+        if c.load_op.is_some() { fail AttachmentError.ReadOnlyWithLoad }
+        if c.store_op.is_some() { fail AttachmentError.ReadOnlyWithStore }
+        return
+    }
+    if c.load_op.is_none() { fail AttachmentError.NoLoad }
+    if is_strict && c.load_op is .Some(.DontCare(_)) { fail AttachmentError.LoadOpDontCareUnderStrictWebgpuCompliance }
+}
+
+priv fn check_store(read_only: bool, store: Option<bgpu_types.StoreOp>) fails { AttachmentError } { if !read_only && store.is_none() { fail AttachmentError.NoStore } }
+
+/// Fails if something that a pass names, from the command `from_` on, is not valid, or with the error it was ended with.
+/// From the first on, that includes what it was begun with.
+fn check_render_names(s: State, g: Gear, run: RenderRun, from_: u64, clock: u64) fails { RenderPassError } {
+    if from_ == 0 { try { let _ = check_targets_of(s, g, run)? } catch { inner => fail RenderPassError { scope: .Pass, inner: move inner } } }
+    let now = clock
+    for k in from_..run.tape.commands.len() {
+        let c = run.tape.commands[k]
+        if c is .Clock(n) { now = n } else { check_render_command_names(s, g, run.tape, c, now)? }
+    }
+    if run.error is .Some(e) { fail e.clone() }
+}
+
+/// The scope that errors of a command have.
+fn RenderCommand.scope(c: RenderCommand, t: RenderTape) -> PassErrorScope {
+    match c {
+        .Clock(_) => .Pass,
+        .SetPipeline(_) => .SetPipelineRender,
+        .SetGroup { .. } | .ClearGroup { .. } => .SetBindGroup,
+        .SetVertexBuffer { .. } | .SetVertexBufferPart { .. } | .ClearVertexBuffer { .. } => .SetVertexBuffer,
+        .SetIndexBuffer { .. } | .SetIndexBufferPart { .. } => .SetIndexBuffer,
+        .SetImmediates { .. } => .SetImmediate,
+        .SetBlendConstant(_) => .SetBlendConstant,
+        .SetStencilReference(_) => .SetStencilReference,
+        .SetViewport { .. } => .SetViewport,
+        .SetScissor(_) => .SetScissorRect,
+        .Draw { .. } => .Draw { kind: .Draw, family: .Draw },
+        .DrawIndexed { .. } => .Draw { kind: .Draw, family: .DrawIndexed },
+        .DrawMeshTasks { .. } => .Draw { kind: .Draw, family: .DrawMeshTasks },
+        // Of a mistake that is only found at the end, wgpu says what kind it was by the count.
+        .DrawIndirect { count, family, .. } => .Draw { kind: if count == 1 { .DrawIndirect } else { .MultiDrawIndirect }, family },
+        .DrawIndirectCount(i) => .Draw { kind: .MultiDrawIndirectCount, family: t.counted[i.to_u64()].family },
+        .PushGroup(_) => .PushDebugGroup,
+        .PopGroup => .PopDebugGroup,
+        .Marker(_) => .InsertDebugMarker,
+        .WriteTimestamp { .. } => .WriteTimestamp,
+        .BeginOcclusion(_) => .BeginOcclusionQuery,
+        .EndOcclusion => .EndOcclusionQuery,
+        .BeginStatistics { .. } => .BeginPipelineStatisticsQuery,
+        .EndStatistics => .EndPipelineStatisticsQuery,
+        .ExecuteBundle(_) => .ExecuteBundle,
+    }
+}
+
+@cold
+fn check_render_command_names(s: State, g: Gear, t: RenderTape, c: RenderCommand, clock: u64) fails { RenderPassError } {
+    let m = t.more
+    let scope = c.scope(t)
+    try {
+        match c {
+            .SetPipeline(n) => s.check_name(g, m, .RenderPipeline, n, clock)?,
+            .SetGroup { group, .. } => s.check_name(g, m, .BindGroup, group, clock)?,
+            .SetVertexBuffer { buffer, .. } | .SetVertexBufferPart { buffer, .. } | .SetIndexBuffer { buffer, .. } | .SetIndexBufferPart { buffer, .. } => s.check_name(g, m, .Buffer, buffer, clock)?,
+            .DrawIndirect { buffer, family, is_multi, .. } => {
+                scope = PassErrorScope.Draw { kind: if is_multi { .MultiDrawIndirect } else { .DrawIndirect }, family }
+                s.check_name(g, m, .Buffer, buffer, clock)?
+            }
+            .DrawIndirectCount(i) => {
+                s.check_name(g, m, .Buffer, t.counted[i.to_u64()].buffer, clock)?
+                s.check_name(g, m, .Buffer, t.counted[i.to_u64()].count_buffer, clock)?
+            }
+            .WriteTimestamp { set, .. } | .BeginStatistics { set, .. } => s.check_name(g, m, .QuerySet, set, clock)?,
+            .ExecuteBundle(n) => s.check_name(g, m, .RenderBundle, n, clock)?,
+            _ => (),
+        }
+    } catch { e => fail RenderPassError { scope, inner: .InvalidResource(move e) } }
+}

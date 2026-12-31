@@ -1,0 +1,288 @@
+/// Tracking of textures within a command buffer and on the device.
+namespace bgpu_core
+
+pub fn TextureTracker.new(ordered: u32) -> TextureTracker { TextureTracker { ordered } }
+
+pub fn TextureTracker.reserve(mut t: TextureTracker, size: u32) {
+    let words = (size.to_u64() + 63) / 64
+    grow(mut t.owned, words, 0)
+    grow(mut t.start.state, words * 64, 0)
+    grow(mut t.end.state, words * 64, 0)
+    grow(mut t.extents, words * 64, NO_EXTENT)
+}
+
+/// Forgets everything but keeps the memory. States of textures out of use are never read.
+pub fn TextureTracker.clear(mut t: TextureTracker) {
+    for w in mut t.owned { w = 0 }
+    t.start.pool.clear()
+    t.end.pool.clear()
+    t.barriers.clear()
+}
+
+pub fn TextureTracker.contains(t: TextureTracker, index: u32) -> bool { has_bit(t.owned, index) }
+
+pub fn TextureTracker.add_indices(t: TextureTracker, mut out: Vec<u32>) { push_bits(mut out, t.owned) }
+pub fn TextureTracker.indices(t: TextureTracker) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_bits(mut out, t.owned)
+    out
+}
+
+/// Puts a part of a texture in a state. The barriers it takes are added to `barriers`.
+pub fn TextureTracker.set_single(mut t: TextureTracker, use_: TextureUse) {
+    let i = use_.index.to_u64()
+    if i >= t.end.state.len() { t.reserve(use_.index + 1) }
+    let parts: [Part; 1] = [Part { selector: use_.selector, state: use_.state }]
+    let state = if use_.selector == use_.extent.selector() { use_.state } else { SPLIT }
+    if !t.contains(use_.index) {
+        t.start.insert(i, use_.extent, state, parts)
+        t.end.insert(i, use_.extent, state, parts)
+        t.extents[i] = use_.extent
+        t.owned[i / 64] |= 1u64 << (use_.index % 64)
+        return
+    }
+    t.end.barriers(mut t.barriers, i, use_.extent, state, parts, t.ordered)
+    t.start.backfill(i, use_.extent, t.end, state, parts)
+    t.end.update(i, use_.extent, state, parts)
+}
+
+/// Puts the textures of `scope` in its states.
+pub fn TextureTracker.set_from_scope(mut t: TextureTracker, scope: TextureScope) {
+    t.advance(scope.owned, scope.extents, scope.set, scope.set, true)
+}
+
+/// Follows the commands of another tracker.
+pub fn TextureTracker.set_from_tracker(mut t: TextureTracker, other: TextureTracker) {
+    t.advance(other.owned, other.extents, other.start, other.end, false)
+}
+
+/// Goes to the states in `first`, and from there to those in `last` without barriers of its own. `same` says that both
+/// are the same.
+priv fn TextureTracker.advance(mut t: TextureTracker, owned: [u64], extents: [TextureExtent], first: TextureStates, last: TextureStates, same: bool) {
+    t.reserve((owned.len() * 64).to_u32())
+    for w in 0..owned.len() {
+        let bits = owned[w]
+        if bits == 0 { continue }
+        let new = bits & ~t.owned[w]
+        let at = w * 64
+        if bits.popcount() < DENSE || any_split(first.state, at) || any_split(last.state, at) || t.has_split(w) {
+            let left = bits
+            while left != 0 {
+                let i = at + left.trailing_zeros()
+                t.advance_one(i, new & (1u64 << (i % 64)) != 0, extents[i], first, last, same)
+                left &= left - 1
+            }
+        } else {
+            if new != 0 { keep32(mut t.start.state[..], first.state, at, new) }
+            step_word32(mut t.end.state[..], mut t.barriers, t.ordered, at, bits, bits ^ new, first.state, last.state, extents)
+        }
+        keep_extents(mut t.extents[..], extents, at, new)
+        t.owned[w] |= new
+    }
+}
+
+/// Whether a texture of word `w` that is in use is split.
+@inline priv fn TextureTracker.has_split(t: TextureTracker, w: u64) -> bool {
+    if t.owned[w] == 0 || !any_split(t.end.state, w * 64) { return false }
+    let left = t.owned[w]
+    while left != 0 {
+        if t.end.state[w * 64 + left.trailing_zeros()] & SPLIT != 0 { return true }
+        left &= left - 1
+    }
+    false
+}
+
+priv fn TextureTracker.advance_one(mut t: TextureTracker, i: u64, new: bool, extent: TextureExtent, first: TextureStates, last: TextureStates, same: bool) {
+    if new {
+        t.start.insert_from(i, extent, first)
+        t.end.insert_from(i, extent, last)
+        return
+    }
+    let state = first.state[i]
+    if (state | last.state[i] | t.end.state[i]) & SPLIT == 0 {
+        if needs_barrier32(t.end.state[i], state, t.ordered) {
+            t.barriers.push(TextureBarrier { index: i.to_u32(), selector: extent.selector(), from: t.end.state[i], to: state })
+        }
+        t.end.state[i] = last.state[i]
+        return
+    }
+    if state & SPLIT != 0 {
+        first.collect(i, extent, mut t.parts)
+        state = SPLIT
+    }
+    t.end.barriers(mut t.barriers, i, extent, state, t.parts, t.ordered)
+    t.start.backfill(i, extent, t.end, state, t.parts)
+    if !same {
+        state = last.state[i]
+        if state & SPLIT != 0 {
+            last.collect(i, extent, mut t.parts)
+            state = SPLIT
+        }
+    }
+    t.end.update(i, extent, state, t.parts)
+}
+
+@inline priv fn any_split(state: [u32], at: u64) -> bool {
+    let all = std.simd.u32x8.splat(0)
+    for k in 0..8 { all = all | std.simd.u32x8.load_slice(state, at + k * 8) }
+    ((all & std.simd.u32x8.splat(SPLIT)) != std.simd.u32x8.splat(0)).any()
+}
+
+/// Copies the states that `bits` selects among 64.
+@inline priv fn keep32(mut to: [u32], from: [u32], at: u64, bits: u64) {
+    if bits.popcount() < DENSE {
+        let left = bits
+        while left != 0 {
+            let i = at + left.trailing_zeros()
+            to[i] = from[i]
+            left &= left - 1
+        }
+        return
+    }
+    for k in 0..8 {
+        let old = std.simd.u32x8.load_slice(to, at + k * 8)
+        let v = std.simd.u32x8.select(lanes8((bits >> (k * 8)) & 0xFF), std.simd.u32x8.load_slice(from, at + k * 8), old)
+        std.simd.u32x8.store_slice(v, mut to, at + k * 8)
+    }
+}
+
+/// Takes the textures of `bits`, among 64 of which none is split, from their state to that in `first`, with barriers for
+/// those in `known`, and leaves them in that in `last`.
+@inline
+priv fn step_word32(mut state: [u32], mut barriers: Vec<TextureBarrier>, ordered: u32, at: u64, bits: u64, known: u64, first: [u32], last: [u32], extents: [TextureExtent]) {
+    let mask = std.simd.u32x8.splat(~ASPECT_SAMPLED)
+    let unordered = std.simd.u32x8.splat(~ASPECT_SAMPLED & ~ordered)
+    let zero = std.simd.u32x8.splat(0)
+    let need: u64 = 0
+    for k in 0..8 {
+        let from = std.simd.u32x8.load_slice(state, at + k * 8)
+        let to = std.simd.u32x8.load_slice(first, at + k * 8)
+        need |= ((((from ^ to) & mask) != zero) | ((from & unordered) != zero)).bitmask().to_u64() << (k * 8)
+    }
+    need &= known
+    while need != 0 {
+        let i = at + need.trailing_zeros()
+        barriers.push(TextureBarrier { index: i.to_u32(), selector: extents[i].selector(), from: state[i], to: first[i] })
+        need &= need - 1
+    }
+    keep32(mut state, last, at, bits)
+}
+
+/// Puts each texture of `uses` that is still in `scope` in its state there, and takes it out of the scope: the barriers
+/// before a dispatch, without going through the whole scope.
+pub fn TextureTracker.set_and_remove_from_scope(mut t: TextureTracker, mut scope: TextureScope, uses: [TextureUse]) {
+    t.reserve((scope.owned.len() * 64).to_u32())
+    for u in uses {
+        let i = u.index.to_u64()
+        if i >= scope.set.state.len() { continue }
+        let w = i / 64
+        let bit = 1u64 << (u.index % 64)
+        if scope.owned[w] & bit == 0 { continue }
+        scope.owned[w] &= ~bit
+        let state = scope.set.state[i]
+        let from = t.end.state[i]
+        if t.owned[w] & bit != 0 && (state | from) & SPLIT == 0 {
+            if needs_barrier32(from, state, t.ordered) { t.barriers.push(TextureBarrier { index: u.index, selector: u.extent.selector(), from, to: state }) }
+            t.end.state[i] = state
+            scope.set.state[i] = 0
+            continue
+        }
+        t.advance_one(i, t.owned[w] & bit == 0, u.extent, scope.set, scope.set, true)
+        t.extents[i] = u.extent
+        t.owned[w] |= bit
+        scope.set.release(i, u.extent)
+    }
+}
+
+pub fn DeviceTextureTracker.new(ordered: u32) -> DeviceTextureTracker { DeviceTextureTracker { ordered } }
+
+/// Starts to track a texture, which replaces any other that had the index.
+pub fn DeviceTextureTracker.insert(mut t: DeviceTextureTracker, index: u32, extent: TextureExtent, state: u32) {
+    t.remove(index)
+    let words = (index / 64).to_u64() + 1
+    grow(mut t.owned, words, 0)
+    grow(mut t.set.state, words * 64, 0)
+    grow(mut t.extents, words * 64, NO_EXTENT)
+    t.owned[words - 1] |= 1u64 << (index % 64)
+    t.set.state[index.to_u64()] = state
+    t.extents[index.to_u64()] = extent
+}
+
+pub fn DeviceTextureTracker.remove(mut t: DeviceTextureTracker, index: u32) {
+    if !has_bit(t.owned, index) { return }
+    t.set.release(index.to_u64(), t.extents[index.to_u64()])
+    t.owned[(index / 64).to_u64()] &= ~(1u64 << (index % 64))
+}
+
+pub fn DeviceTextureTracker.contains(t: DeviceTextureTracker, index: u32) -> bool { has_bit(t.owned, index) }
+
+pub fn DeviceTextureTracker.indices(t: DeviceTextureTracker) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_bits(mut out, t.owned)
+    out
+}
+
+/// Puts a part of a tracked texture in a state. The barriers it takes are added to `barriers`.
+pub fn DeviceTextureTracker.set_single(mut t: DeviceTextureTracker, use_: TextureUse) {
+    let i = use_.index.to_u64()
+    let parts: [Part; 1] = [Part { selector: use_.selector, state: use_.state }]
+    let state = if use_.selector == use_.extent.selector() { use_.state } else { SPLIT }
+    t.set.barriers(mut t.barriers, i, use_.extent, state, parts, t.ordered)
+    t.set.update(i, use_.extent, state, parts)
+}
+
+/// Whether all of a tracked texture is in a state.
+pub fn DeviceTextureTracker.is_all(t: DeviceTextureTracker, index: u32, state: u32) -> bool { t.set.state[index.to_u64()] == state }
+
+/// Follows the commands of a command buffer, all of whose textures must be tracked. The barriers go before it.
+pub fn DeviceTextureTracker.set_from_tracker(mut t: DeviceTextureTracker, other: TextureTracker) {
+    t.advance(other.owned, other.start, other.end, false)
+}
+
+/// Puts the textures of `scope`, all of which must be tracked, in its states.
+pub fn DeviceTextureTracker.set_from_scope(mut t: DeviceTextureTracker, scope: TextureScope) {
+    t.advance(scope.owned, scope.set, scope.set, true)
+}
+
+priv fn DeviceTextureTracker.advance(mut t: DeviceTextureTracker, owned: [u64], first: TextureStates, last: TextureStates, same: bool) {
+    for w in 0..owned.len() {
+        let bits = owned[w]
+        if bits == 0 { continue }
+        let at = w * 64
+        if bits.popcount() >= DENSE && !any_split(first.state, at) && !any_split(last.state, at) && !any_split(t.set.state, at) {
+            step_word32(mut t.set.state[..], mut t.barriers, t.ordered, at, bits, bits, first.state, last.state, t.extents)
+            continue
+        }
+        let left = bits
+        while left != 0 {
+            let i = at + left.trailing_zeros()
+            t.advance_one(i, first, last, same)
+            left &= left - 1
+        }
+    }
+}
+
+priv fn DeviceTextureTracker.advance_one(mut t: DeviceTextureTracker, i: u64, first: TextureStates, last: TextureStates, same: bool) {
+    let extent = t.extents[i]
+    let state = first.state[i]
+    if (state | last.state[i] | t.set.state[i]) & SPLIT == 0 {
+        if needs_barrier32(t.set.state[i], state, t.ordered) {
+            t.barriers.push(TextureBarrier { index: i.to_u32(), selector: extent.selector(), from: t.set.state[i], to: state })
+        }
+        t.set.state[i] = last.state[i]
+        return
+    }
+    if state & SPLIT != 0 {
+        first.collect(i, extent, mut t.parts)
+        state = SPLIT
+    }
+    t.set.barriers(mut t.barriers, i, extent, state, t.parts, t.ordered)
+    if !same {
+        state = last.state[i]
+        if state & SPLIT != 0 {
+            last.collect(i, extent, mut t.parts)
+            state = SPLIT
+        }
+    }
+    t.set.update(i, extent, state, t.parts)
+}

@@ -1,0 +1,413 @@
+/// Types and the declarations of a module, field by field as naga's structs hold them.
+namespace bnaga.bin
+
+fn Encoder.scalar(mut e: Encoder, s: bnaga.Scalar) {
+    e.variant(SCALAR_KIND[0..SCALAR_KIND.len()], s.kind)
+    e.byte(s.width)
+}
+
+fn Encoder.expr_id(mut e: Encoder, id: bnaga.ExprId) { e.small(id.ix) }
+
+fn Encoder.type_id(mut e: Encoder, id: bnaga.TypeId) { e.small(id.ix) }
+
+fn Encoder.optional_expr(mut e: Encoder, id: Option<bnaga.ExprId>) {
+    e.optional_number(if id is .Some(v) { .Some(v.ix) } else { .None })
+}
+
+fn Encoder.optional_type(mut e: Encoder, id: Option<bnaga.TypeId>) {
+    e.optional_number(if id is .Some(v) { .Some(v.ix) } else { .None })
+}
+
+fn Encoder.optional_global(mut e: Encoder, id: Option<bnaga.GlobalId>) {
+    e.optional_number(if id is .Some(v) { .Some(v.ix) } else { .None })
+}
+
+fn Encoder.optional_text(mut e: Encoder, s: Option<str>) {
+    if s is .Some(v) {
+        e.byte(1)
+        e.text(v)
+    } else {
+        e.byte(0)
+    }
+}
+
+fn Encoder.built_in(mut e: Encoder, b: bnaga.BuiltIn) {
+    match b {
+        .Position { invariant } => {
+            e.variant(BUILT_IN[0..BUILT_IN.len()], .Position { invariant: false })
+            e.boolean(invariant)
+        }
+        .Barycentric { perspective } => {
+            e.variant(BUILT_IN[0..BUILT_IN.len()], .Barycentric { perspective: false })
+            e.boolean(perspective)
+        }
+        _ => e.variant(BUILT_IN[0..BUILT_IN.len()], b)
+    }
+}
+
+fn Encoder.binding(mut e: Encoder, b: Option<bnaga.Binding>) {
+    let .Some(found) = b else { return e.byte(0) }
+    e.byte(1)
+    match found {
+        .BuiltIn(x) => {
+            e.number(0)
+            e.built_in(x)
+        }
+        .Location { location, interpolation, sampling, blend_src, per_primitive } => {
+            e.number(1)
+            e.small(location)
+            if interpolation is .Some(v) {
+                e.byte(1)
+                e.variant(INTERPOLATION[0..INTERPOLATION.len()], v)
+            } else {
+                e.byte(0)
+            }
+            if sampling is .Some(v) {
+                e.byte(1)
+                e.variant(SAMPLING[0..SAMPLING.len()], v)
+            } else {
+                e.byte(0)
+            }
+            e.optional_number(blend_src)
+            e.boolean(per_primitive)
+        }
+    }
+}
+
+fn Encoder.space(mut e: Encoder, s: bnaga.AddressSpace) {
+    match s {
+        .Function => e.number(0)
+        .Private => e.number(1)
+        .WorkGroup => e.number(2)
+        .Uniform => e.number(3)
+        .Storage { access } => {
+            e.number(4)
+            e.small(access)
+        }
+        .Handle => e.number(5)
+        .Immediate => e.number(6)
+        .TaskPayload => e.number(7)
+        .RayPayload => e.number(8)
+        .IncomingRayPayload => e.number(9)
+    }
+}
+
+fn Encoder.array_size(mut e: Encoder, s: bnaga.ArraySize) {
+    match s {
+        .Constant(n) => {
+            e.number(0)
+            e.small(n)
+        }
+        .Pending(o) => {
+            e.number(1)
+            e.small(o.ix)
+        }
+        .Dynamic => e.number(2)
+    }
+}
+
+fn Encoder.image_class(mut e: Encoder, c: bnaga.ImageClass) {
+    match c {
+        .Sampled { kind, multi } => {
+            e.number(0)
+            e.variant(SCALAR_KIND[0..SCALAR_KIND.len()], kind)
+            e.boolean(multi)
+        }
+        .Depth { multi } => {
+            e.number(1)
+            e.boolean(multi)
+        }
+        .External => e.number(2)
+        .Storage { format, access } => {
+            e.number(3)
+            e.variant(STORAGE_FORMAT[0..STORAGE_FORMAT.len()], format)
+            e.small(access)
+        }
+    }
+}
+
+fn Encoder.inner(mut e: Encoder, t: bnaga.Types, i: bnaga.TypeInner) {
+    match i {
+        .Scalar(s) => {
+            e.number(0)
+            e.scalar(s)
+        }
+        .Vector { size, scalar } => {
+            e.number(1)
+            e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], size)
+            e.scalar(scalar)
+        }
+        .Matrix { columns, rows, scalar } => {
+            e.number(2)
+            e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], columns)
+            e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], rows)
+            e.scalar(scalar)
+        }
+        .CooperativeMatrix { columns, rows, scalar, role } => {
+            e.number(3)
+            e.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()], columns)
+            e.variant(COOPERATIVE_SIZE[0..COOPERATIVE_SIZE.len()], rows)
+            e.scalar(scalar)
+            e.variant(COOPERATIVE_ROLE[0..COOPERATIVE_ROLE.len()], role)
+        }
+        .Atomic(s) => {
+            e.number(4)
+            e.scalar(s)
+        }
+        .Pointer { base, space } => {
+            e.number(5)
+            e.type_id(base)
+            e.space(space)
+        }
+        .ValuePointer { size, scalar, space } => {
+            e.number(6)
+            if size is .Some(v) {
+                e.byte(1)
+                e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], v)
+            } else {
+                e.byte(0)
+            }
+            e.scalar(scalar)
+            e.space(space)
+        }
+        .Array { base, size, stride } => {
+            e.number(7)
+            e.type_id(base)
+            e.array_size(size)
+            e.small(stride)
+        }
+        .Struct { members, span } => {
+            e.number(8)
+            e.small(members.len)
+            for k in 0..members.len {
+                let m = t.member(members, k)
+                e.optional_text(m.name.clone())
+                e.type_id(m.ty)
+                e.binding(m.binding)
+                e.small(m.offset)
+            }
+            e.small(span)
+        }
+        .Image { dim, arrayed, class } => {
+            e.number(9)
+            e.variant(IMAGE_DIMENSION[0..IMAGE_DIMENSION.len()], dim)
+            e.boolean(arrayed)
+            e.image_class(class)
+        }
+        .Sampler { comparison } => {
+            e.number(10)
+            e.boolean(comparison)
+        }
+        .AccelerationStructure { vertex_return } => {
+            e.number(11)
+            e.boolean(vertex_return)
+        }
+        .RayQuery { vertex_return } => {
+            e.number(12)
+            e.boolean(vertex_return)
+        }
+        .HitObject => e.number(13)
+        .BindingArray { base, size } => {
+            e.number(14)
+            e.type_id(base)
+            e.array_size(size)
+        }
+    }
+}
+
+fn Encoder.special_types(mut e: Encoder, s: bnaga.SpecialTypes) {
+    e.optional_type(s.ray_desc)
+    e.optional_type(s.ray_intersection)
+    e.optional_type(s.ray_vertex_return)
+    e.optional_type(s.external_texture_params)
+    e.optional_type(s.external_texture_transfer_function)
+    e.number(s.predeclared.len())
+    for x in s.predeclared {
+        match x.kind {
+            .AtomicCompareExchangeWeakResult(scalar) => {
+                e.number(0)
+                e.scalar(scalar)
+            }
+            .ModfResult { size, scalar } => e.sized_result(1, size, scalar)
+            .FrexpResult { size, scalar } => e.sized_result(2, size, scalar)
+        }
+        e.type_id(x.ty)
+    }
+}
+
+fn Encoder.sized_result(mut e: Encoder, variant: u64, size: Option<bnaga.VectorSize>, scalar: bnaga.Scalar) {
+    e.number(variant)
+    if size is .Some(v) {
+        e.byte(1)
+        e.variant(VECTOR_SIZE[0..VECTOR_SIZE.len()], v)
+    } else {
+        e.byte(0)
+    }
+    e.scalar(scalar)
+}
+
+fn Encoder.lines(mut e: Encoder, lines: Vec<str>) {
+    e.number(lines.len())
+    for line in lines { e.text(line) }
+}
+
+fn Encoder.doc_comments(mut e: Encoder, d: bnaga.DocComments) {
+    e.number(d.types.len())
+    for x in d.types {
+        e.type_id(x.ty)
+        e.lines(x.lines)
+    }
+    e.number(d.struct_members.len())
+    for x in d.struct_members {
+        e.type_id(x.ty)
+        e.number(x.index)
+        e.lines(x.lines)
+    }
+    e.number(d.entry_points.len())
+    for x in d.entry_points {
+        e.number(x.index)
+        e.lines(x.lines)
+    }
+    e.number(d.functions.len())
+    for x in d.functions {
+        e.small(x.function.ix)
+        e.lines(x.lines)
+    }
+    e.number(d.constants.len())
+    for x in d.constants {
+        e.small(x.constant.ix)
+        e.lines(x.lines)
+    }
+    e.number(d.global_variables.len())
+    for x in d.global_variables {
+        e.small(x.global.ix)
+        e.lines(x.lines)
+    }
+    e.lines(d.module)
+}
+
+fn Encoder.declarations(mut e: Encoder, m: bnaga.Module) {
+    e.number(m.constants.len())
+    for i in 0..m.constants.len() {
+        e.optional_text(m.constants[i].name.clone())
+        e.type_id(m.constants[i].ty)
+        e.expr_id(m.constants[i].init)
+    }
+    e.number(m.overrides.len())
+    for i in 0..m.overrides.len() {
+        e.optional_text(m.overrides[i].name.clone())
+        if m.overrides[i].id is .Some(id) {
+            e.byte(1)
+            e.number(id.to_u64())
+        } else {
+            e.byte(0)
+        }
+        e.type_id(m.overrides[i].ty)
+        e.optional_expr(m.overrides[i].init)
+    }
+    e.number(m.globals.len())
+    for i in 0..m.globals.len() {
+        e.optional_text(m.globals[i].name.clone())
+        e.space(m.globals[i].space)
+        if m.globals[i].binding is .Some(b) {
+            e.byte(1)
+            e.small(b.group)
+            e.small(b.binding)
+        } else {
+            e.byte(0)
+        }
+        e.type_id(m.globals[i].ty)
+        e.optional_expr(m.globals[i].init)
+        e.byte(m.globals[i].memory)
+    }
+}
+
+fn Encoder.entry_point(mut e: Encoder, p: bnaga.EntryPoint) {
+    e.text(p.name)
+    e.variant(SHADER_STAGE[0..SHADER_STAGE.len()], p.stage)
+    if p.early_depth_test is .Some(depth) {
+        e.byte(1)
+        match depth {
+            .Force => e.number(0)
+            .Allow { conservative } => {
+                e.number(1)
+                e.variant(CONSERVATIVE_DEPTH[0..CONSERVATIVE_DEPTH.len()], conservative)
+            }
+        }
+    } else {
+        e.byte(0)
+    }
+    e.small(p.workgroup_size.x)
+    e.small(p.workgroup_size.y)
+    e.small(p.workgroup_size.z)
+    if p.workgroup_overrides is .Some(o) {
+        e.byte(1)
+        e.optional_expr(o.x)
+        e.optional_expr(o.y)
+        e.optional_expr(o.z)
+    } else {
+        e.byte(0)
+    }
+    e.function(p.function)
+    if p.mesh_info is .Some(i) {
+        e.byte(1)
+        e.variant(MESH_OUTPUT_TOPOLOGY[0..MESH_OUTPUT_TOPOLOGY.len()], i.topology)
+        e.small(i.max_vertices)
+        e.optional_expr(i.max_vertices_override)
+        e.small(i.max_primitives)
+        e.optional_expr(i.max_primitives_override)
+        e.type_id(i.vertex_output_type)
+        e.type_id(i.primitive_output_type)
+        e.small(i.output_variable.ix)
+    } else {
+        e.byte(0)
+    }
+    e.optional_global(p.task_payload)
+    e.optional_global(p.incoming_ray_payload)
+}
+
+/// The bytes naga's command line writes into a `.bin`.
+pub fn write(m: bnaga.Module) -> Vec<u8> {
+    let e = Encoder {}
+    e.number(m.types.items.len())
+    for i in 0..m.types.items.len() {
+        e.optional_text(m.types.items[i].name.clone())
+        e.inner(m.types, m.types.items[i].inner)
+    }
+    e.special_types(m.special)
+    e.declarations(m)
+    e.expressions(m.global_exprs)
+    e.number(m.functions.len())
+    for i in 0..m.functions.len() { e.function(m.functions[i]) }
+    e.number(m.entry_points.len())
+    for p in m.entry_points { e.entry_point(p) }
+    e.number(m.filters.len())
+    for i in 0..m.filters.len() {
+        e.variant(SEVERITY[0..SEVERITY.len()], m.filters[i].severity)
+        match m.filters[i].rule {
+            .Standard(_) => {
+                e.number(0)
+                e.number(0)
+            }
+            .Unknown(name) => {
+                e.number(1)
+                e.text(name)
+            }
+            .User { owner, rule } => {
+                e.number(2)
+                e.text(owner)
+                e.text(rule)
+            }
+        }
+        e.optional_number(m.filters[i].parent)
+    }
+    e.optional_number(m.filter)
+    if m.doc_comments is .Some(d) {
+        e.byte(1)
+        e.doc_comments(d)
+    } else {
+        e.byte(0)
+    }
+    let Encoder { out } = e
+    out
+}

@@ -1,0 +1,337 @@
+/// Expressions, apart from textures and mathematical functions.
+namespace bnaga.glsl_out
+
+priv fn put_literal(mut out: str, l: bnaga.Literal) fails { Error } {
+    match l {
+        .F64(v) => {
+            bnaga.back.push_f64_debug(mut out, v)
+            out.push("LF")
+        }
+        .F32(v) => bnaga.back.push_f32_debug(mut out, v)
+        .F16(_) => fail custom("GLSL has no 16-bit float type")
+        .U16(v) => out.push("uint16_t($v)")
+        .I16(v) => out.push("int16_t($v)")
+        .U32(v) => {
+            number(mut out, v)
+            out.push("u")
+        }
+        .I32(v) => std.text.push_i64(mut out, v.to_i64())
+        .Bool(v) => out.push(if v { "true" } else { "false" })
+        .U64(_) | .I64(_) => fail custom("GLSL has no 64-bit integer type")
+        .AbstractInt(_) | .AbstractFloat(_) => fail custom("Abstract types should not appear in IR presented to backends")
+    }
+}
+
+/// A constant expression, of module scope if `global` and of the function otherwise.
+priv fn put_const(mut w: Writer, c: Ctx, e: bnaga.ExprId, global: bool) fails { Error } {
+    match (if global { c.m.global_exprs.get(e) } else { c.f.exprs.get(e) }) {
+        .Literal(l) => put_literal(mut w.out, l)?
+        .Constant(k) => put_named_constant(mut w, c, k)?
+        .ZeroValue(ty) => put_zero(mut w, c, ty)?
+        .Compose { ty, components } => {
+            put_type(mut w, c, ty)?
+            put_lengths_of(mut w.out, c, ty)?
+            w.out.push("(")
+            for k in 0..components.len {
+                if k > 0 { w.out.push(", ") }
+                put_const(mut w, c, if global { c.m.global_exprs.item(components, k) } else { c.f.exprs.item(components, k) }, global)?
+            }
+            w.out.push(")")
+        }
+        .Splat { value, .. } => {
+            // Even for an expression of the function, naga looks for the type among those of module scope. So
+            // the offset `vec2i(1)` gets a wrong type, or makes it panic if there are too few.
+            if e.ix.to_u64() >= c.info.global_types.len() { fail unsupported("an offset made from a single number") }
+            put_resolution(mut w, c, c.info.global_types[e.ix.to_u64()])?
+            w.out.push("(")
+            put_const(mut w, c, value, global)?
+            w.out.push(")")
+        }
+        _ => fail .Override
+    }
+}
+
+priv fn put_named_constant(mut w: Writer, c: Ctx, k: bnaga.ConstId) fails { Error } {
+    let constant = c.m.constants[k.ix.to_u64()]
+    if constant.name.is_some() { w.out.push(w.names.constant(k)) } else { put_const(mut w, c, constant.init, true)? }
+}
+
+/// The value of an expression, by name if it has a variable.
+priv fn put_expr(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    match w.held[e.ix.to_u64()] {
+        .No => {}
+        .Number => return put_held_number(mut w.out, e)
+        .Named(i) => return w.out.push(w.held_names[i.to_u64()])
+    }
+    match c.f.exprs.get(e) {
+        .Load { pointer } => put_load(mut w, c, pointer)?
+        .AccessIndex { base, index } => put_member(mut w, c, base, index)?
+        .Binary { op, left, right } => put_binary(mut w, c, op, left, right)?
+        .Swizzle { size, vector, pattern } => put_swizzle(mut w, c, size, vector, pattern)?
+        .Unary { op, expr } => put_unary(mut w, c, op, expr)?
+        _ => put_other(mut w, c, e)?
+    }
+}
+
+/// The rest of [[put_expr]], apart because calls to it nest deeply and most need little of this.
+@inline(never)
+priv fn put_other(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    match c.f.exprs.get(e) {
+        .Literal(l) => put_literal(mut w.out, l)?
+        .Constant(k) => put_named_constant(mut w, c, k)?
+        .ZeroValue(ty) => put_zero(mut w, c, ty)?
+        .Compose { ty, components } => {
+            put_type(mut w, c, ty)?
+            put_lengths_of(mut w.out, c, ty)?
+            w.out.push("(")
+            for k in 0..components.len {
+                if k > 0 { w.out.push(", ") }
+                put_expr(mut w, c, c.f.exprs.item(components, k))?
+            }
+            w.out.push(")")
+        }
+        .Splat { value, .. } => {
+            put_resolution(mut w, c, c.i.types[e.ix.to_u64()])?
+            put_call(mut w, c, "(", [value], ")")?
+        }
+        .Override(_) => fail .Override
+        .Access { base, index } => {
+            put_expr(mut w, c, base)?
+            put_call(mut w, c, "[", [index], "]")?
+        }
+        .AccessIndex { base, index } => put_member(mut w, c, base, index)?
+        .Swizzle { size, vector, pattern } => put_swizzle(mut w, c, size, vector, pattern)?
+        .FunctionArgument(i) => w.out.push(w.names.of(c.owner).arguments[i.to_u64()])
+        .GlobalVariable(g) => put_global_name(mut w, c, g)?
+        .LocalVariable(l) => w.out.push(w.names.of(c.owner).locals[l.ix.to_u64()])
+        .Load { pointer } => put_load(mut w, c, pointer)?
+        .ImageSample { image, gather, coordinate, array_index, offset, level, depth_ref, .. } => {
+            put_image_sample(mut w, c, Sample { image, gather, coordinate, array_index, offset, level, depth_ref })?
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => put_image_load(mut w, c, e, Fetch { image, coordinate, array_index, sample, level })?
+        .ImageQuery { image, query } => put_image_query(mut w, c, image, query)?
+        .Unary { op, expr } => put_unary(mut w, c, op, expr)?
+        .Binary { op, left, right } => put_binary(mut w, c, op, left, right)?
+        .Select { condition, accept, reject } => put_select(mut w, c, condition, accept, reject)?
+        .Derivative { axis, ctrl, expr } => {
+            w.out.push(match axis { .X => "dFdx", .Y => "dFdy", .Width => "fwidth" })
+            if c.o.version is .Desktop(n) && n >= 450 { w.out.push(match ctrl { .Coarse => "Coarse", .Fine => "Fine", .None => "" }) }
+            put_call(mut w, c, "(", [expr], ")")?
+        }
+        .Relational { fun, argument } => {
+            let name = match fun { .All => "all(", .Any => "any(", .IsNan => "isnan(", .IsInf => "isinf(" }
+            put_call(mut w, c, name, [argument], ")")?
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => put_math(mut w, c, fun, arg, arg1, arg2, arg3)?
+        .As { expr, target } => {
+            match type_at(c, expr) {
+                .Matrix { columns, rows, .. } => put_matrix(mut w.out, columns, rows, target)?
+                .Vector { size, .. } => put_vector(mut w.out, size, target)?
+                _ => w.out.push(scalar_text(target)?)
+            }
+            put_call(mut w, c, "(", [expr], ")")?
+        }
+        .Bitcast { expr, ty } => put_bitcast(mut w, c, expr, ty)?
+        .ArrayLength(array) => put_call(mut w, c, "uint(", [array], ".length())")?
+        .CallResult(_) | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .SubgroupBallotResult | .SubgroupOperationResult { .. } => {
+            fail unsupported("a result before the statement it comes from")
+        }
+        .RayQueryVertexPositions { .. } | .RayQueryProceedResult | .RayQueryGetIntersection { .. } | .RayQueryGetCurrentTMax { .. } | .HitObjectQuery { .. } => {
+            fail unsupported("ray tracing")
+        }
+        .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => fail unsupported("cooperative matrices")
+    }
+}
+
+@inline(never)
+priv fn put_unary(mut w: Writer, c: Ctx, op: bnaga.UnaryOp, e: bnaga.ExprId) fails { Error } {
+    let name = match op {
+        .Negate => "-("
+        .LogicalNot => if type_at(c, e) is .Vector { .. } { "not(" } else { "!(" }
+        .BitwiseNot => "~("
+    }
+    put_call(mut w, c, name, [e], ")")?
+}
+
+@inline(never)
+priv fn put_swizzle(mut w: Writer, c: Ctx, size: bnaga.VectorSize, vector: bnaga.ExprId, pattern: bnaga.Pattern) fails { Error } {
+    put_expr(mut w, c, vector)?
+    w.out.push(".")
+    let parts: [bnaga.Component; 4] = [pattern.x, pattern.y, pattern.z, pattern.w]
+    for k in 0..size.count() { put_component(mut w.out, parts[k.to_u64()].index()) }
+}
+
+/// `x`, `y`, `z` or `w`.
+priv fn put_component(mut out: str, i: u32) { out.push(match i { 0 => "x", 1 => "y", 2 => "z", _ => "w" }) }
+
+priv fn put_member(mut w: Writer, c: Ctx, base: bnaga.ExprId, index: u32) fails { Error } {
+    put_expr(mut w, c, base)?
+    let i = type_at(c, base)
+    if i is .Pointer { base: to, .. } { i = c.m.types.inner(to) }
+    match i {
+        .Vector { .. } => {
+            w.out.push(".")
+            put_component(mut w.out, index)
+        }
+        .Matrix { .. } | .Array { .. } | .ValuePointer { .. } => {
+            w.out.push("[")
+            number(mut w.out, index)
+            w.out.push("]")
+        }
+        .Struct { members, .. } => {
+            w.out.push(".")
+            w.out.push(w.names.member(members, index))
+        }
+        _ => fail custom("Cannot index ${c.m.type_debug(i)}")
+    }
+}
+
+priv fn put_load(mut w: Writer, c: Ctx, pointer: bnaga.ExprId) fails { Error } {
+    if type_at(c, pointer) is .Pointer { base, .. } && c.m.types.inner(base) is .Atomic(s) {
+        // GLSL can only read an atomic by changing it.
+        let zero = match s.kind {
+            .Uint => if s.width == 8 { ", 0ul)" } else { ", 0u)" }
+            .Sint if s.width == 8 => ", 0l)"
+            _ => ", 0)"
+        }
+        return put_call(mut w, c, "atomicOr(", [pointer], zero)?
+    }
+    put_expr(mut w, c, pointer)?
+}
+
+@inline(never)
+priv fn put_binary(mut w: Writer, c: Ctx, op_: bnaga.BinaryOp, left: bnaga.ExprId, right: bnaga.ExprId) fails { Error } {
+    let op = op_
+    let a = type_at(c, left)
+    let b = type_at(c, right)
+    let left_kind: Option<bnaga.ScalarKind> = if a.scalar() is .Some(s) { .Some(s.kind) } else { .None }
+    let right_kind: Option<bnaga.ScalarKind> = if b.scalar() is .Some(s) { .Some(s.kind) } else { .None }
+    if a is .Vector { size, scalar } && b is .Vector { .. } {
+        let compare: Option<view str> = match op {
+            .Less => .Some("lessThan(")
+            .LessEqual => .Some("lessThanEqual(")
+            .Greater => .Some("greaterThan(")
+            .GreaterEqual => .Some("greaterThanEqual(")
+            .Equal => .Some("equal(")
+            .NotEqual => .Some("notEqual(")
+            _ => .None
+        }
+        if compare is .Some(name) { return put_call(mut w, c, name, [left, right], ")")? }
+        if scalar.kind is .Bool && op is .And | .InclusiveOr {
+            // `&&` only takes scalars.
+            let text: view str = if op is .And { " && " } else { " || " }
+            put_inner(mut w.out, c, a)?
+            w.out.push("(")
+            for k in 0..size.count() {
+                if k > 0 { w.out.push(", ") }
+                put_part(mut w, c, left, k)?
+                w.out.push(text)
+                put_part(mut w, c, right, k)?
+            }
+            return w.out.push(")")
+        }
+    } else if left_kind is .Some(.Bool) && right_kind is .Some(.Bool) {
+        if op is .And { op = .LogicalAnd }
+        if op is .InclusiveOr { op = .LogicalOr }
+    }
+    if c.pipeline.int_div_checks && op is .Divide | .Modulo && a.scalar() is .Some(s) && s.kind is .Sint | .Uint {
+        let name = if op is .Divide { w.div_name } else { w.mod_name }
+        return put_call(mut w, c, "$name(", [left, right], ")")?
+    }
+    if op is .Modulo {
+        // For vectors only the left side counts.
+        let vectors = a is .Vector { .. } && b is .Vector { .. }
+        let float = left_kind is .Some(.Float) || !vectors && right_kind is .Some(.Float)
+        let int = left_kind is .Some(.Sint) | .Some(.Uint) || !vectors && right_kind is .Some(.Sint) | .Some(.Uint)
+        if float || int {
+            // GLSL's `%` is undefined for negative numbers, and only for integers. Division truncates.
+            put_call(mut w, c, "(", [left], " - ")?
+            put_call(mut w, c, "", [right], if float { " * trunc(" } else { " * (" })?
+            put_call(mut w, c, "", [left], " / ")?
+            return put_call(mut w, c, "", [right], "))")?
+        }
+    }
+    put_call(mut w, c, "(", [left], " ")?
+    w.out.push(operator(op))
+    put_call(mut w, c, " ", [right], ")")?
+}
+
+/// [[bnaga.back.binary_text]], without making a new string.
+priv fn operator(op: bnaga.BinaryOp) -> view str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Modulo => "%"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .And => "&"
+        .ExclusiveOr => "^"
+        .InclusiveOr => "|"
+        .LogicalAnd => "&&"
+        .LogicalOr => "||"
+        .ShiftLeft => "<<"
+        .ShiftRight => ">>"
+    }
+}
+
+/// `e.x`, for component `k`.
+priv fn put_part(mut w: Writer, c: Ctx, e: bnaga.ExprId, k: u32) fails { Error } {
+    put_expr(mut w, c, e)?
+    w.out.push(".")
+    put_component(mut w.out, k)
+}
+
+priv fn put_select(mut w: Writer, c: Ctx, condition: bnaga.ExprId, accept: bnaga.ExprId, reject: bnaga.ExprId) fails { Error } {
+    if !(type_at(c, condition) is .Vector { .. }) {
+        put_call(mut w, c, "(", [condition], " ? ")?
+        put_call(mut w, c, "", [accept], " : ")?
+        return put_call(mut w, c, "", [reject], ")")?
+    }
+    let i = type_at(c, accept)
+    let .Vector { size, scalar } = i else { fail unsupported("a choice between values that are not vectors") }
+    if scalar.kind is .Float || c.o.version.has_integer_mix() { return put_call(mut w, c, "mix(", [reject, accept, condition], ")")? }
+    put_inner(mut w.out, c, i)?
+    w.out.push("(")
+    for k in 0..size.count() {
+        if k > 0 { w.out.push(", ") }
+        put_part(mut w, c, condition, k)?
+        w.out.push(" ? ")
+        put_part(mut w, c, accept, k)?
+        w.out.push(" : ")
+        put_part(mut w, c, reject, k)?
+    }
+    w.out.push(")")
+}
+
+priv fn size_of(i: bnaga.TypeInner) -> u32 {
+    match i { .Scalar(_) => 1, .Vector { size, .. } => size.count(), _ => 0 }
+}
+
+priv fn put_bitcast(mut w: Writer, c: Ctx, e: bnaga.ExprId, ty: bnaga.TypeId) fails { Error } {
+    let from = type_at(c, e)
+    let to = c.m.types.inner(ty)
+    if from == to { return put_expr(mut w, c, e)? }
+    let name: view str = ""
+    if size_of(from) != 0 && size_of(from) == size_of(to) && from.scalar() is .Some(a) && to.scalar() is .Some(b) {
+        let ints = a.kind is .Sint | .Uint && b.kind is .Sint | .Uint && a.kind != b.kind
+        if ints {
+            // A conversion keeps the bits.
+            put_inner(mut w.out, c, to)?
+            return put_call(mut w, c, "(", [e], ")")?
+        }
+        if a.width == 4 {
+            if a.kind is .Float && b.kind is .Sint { name = "floatBitsToInt(" }
+            if a.kind is .Float && b.kind is .Uint { name = "floatBitsToUint(" }
+            if a.kind is .Sint && b.kind is .Float { name = "intBitsToFloat(" }
+            if a.kind is .Uint && b.kind is .Float { name = "uintBitsToFloat(" }
+        }
+    }
+    if name == "" { fail custom("GLSL cannot bitcast from ${c.m.type_debug(from)} to ${c.m.type_debug(to)}") }
+    put_call(mut w, c, name, [e], ")")?
+}

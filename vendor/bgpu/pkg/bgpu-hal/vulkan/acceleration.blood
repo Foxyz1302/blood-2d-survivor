@@ -1,0 +1,228 @@
+/// Acceleration structures: how large they are, making them and building them. And tracing rays.
+namespace bgpu_hal.vulkan
+
+/// The geometries of a structure for Vulkan. `counts` has how many primitives each has.
+struct Geometries { items: Vec<bgpu_vk.AccelerationStructureGeometryKHR> = [], ranges: Vec<bgpu_vk.AccelerationStructureBuildRangeInfoKHR> = [], counts: Vec<u32> = [] }
+
+/// What asks for the addresses of buffers: a build, or a question about sizes, which only looks at the transform.
+@derive(Copy, Eq) enum Purpose { Build, Size, SizeWithTransform }
+
+priv fn Context.data_at(c: Context, buffer: Option<bgpu_hal.Buffer>, purpose: Purpose) -> u64 needs { bgpu_hal.Gpu } {
+    if purpose != Purpose.Build { return 0 }
+    // Buffers are required to build acceleration structures.
+    assert buffer is .Some
+    c.address_of((buffer ?? bgpu_hal.Buffer {}).raw)
+}
+
+@inline priv fn device_address(address: u64) -> bgpu_vk.DeviceOrHostAddressConstKHR { bgpu_vk.DeviceOrHostAddressConstKHR { device_address: address } }
+
+priv fn Geometries.push(mut g: Geometries, ty: bgpu_vk.GeometryTypeKHR, data: bgpu_vk.AccelerationStructureGeometryDataKHR, flags: u8, range: bgpu_vk.AccelerationStructureBuildRangeInfoKHR) {
+    g.items.push(bgpu_vk.AccelerationStructureGeometryKHR { geometry_type: ty, geometry: data, flags: map_acceleration_structure_geometry_flags(flags) })
+    g.ranges.push(range)
+    g.counts.push(range.primitive_count)
+}
+
+priv fn Geometries.push_triangles(mut g: Geometries, c: Context, t: bgpu_hal.AccelerationStructureTriangles, purpose: Purpose) needs { bgpu_hal.Gpu } {
+    let data = bgpu_vk.AccelerationStructureGeometryTrianglesDataKHR {
+        vertex_format: map_vertex_format(t.vertex_format), max_vertex: t.vertex_count, vertex_stride: t.vertex_stride, index_type: bgpu_vk.IndexType.NONE_KHR,
+        vertex_data: device_address(c.data_at(t.vertex_buffer, purpose) + if purpose == Purpose.Build { t.first_vertex.to_u64() * t.vertex_stride } else { 0u64 }),
+    }
+    let range = bgpu_vk.AccelerationStructureBuildRangeInfoKHR { primitive_count: t.vertex_count / 3 }
+    if t.indices is .Some(i) {
+        data.index_type = map_index_format(i.format)
+        data.index_data = device_address(c.data_at(i.buffer, purpose))
+        range.primitive_count = i.count / 3
+        range.primitive_offset = i.offset
+    }
+    if t.transform is .Some(m) {
+        if purpose != Purpose.Size { data.transform_data = device_address(c.address_of(m.buffer.raw)) }
+        range.transform_offset = m.offset
+    }
+    g.push(bgpu_vk.GeometryTypeKHR.TRIANGLES, bgpu_vk.AccelerationStructureGeometryDataKHR { triangles: data }, t.flags, range)
+}
+
+priv fn Context.geometries(c: Context, entries: bgpu_hal.AccelerationStructureEntries, purpose: Purpose) -> Geometries needs { bgpu_hal.Gpu } {
+    let g = Geometries {}
+    match entries {
+        .Instances(i) => {
+            let data = bgpu_vk.AccelerationStructureGeometryInstancesDataKHR { data: device_address(c.data_at(i.buffer, purpose)) }
+            let range = bgpu_vk.AccelerationStructureBuildRangeInfoKHR { primitive_count: i.count, primitive_offset: i.offset }
+            g.push(bgpu_vk.GeometryTypeKHR.INSTANCES, bgpu_vk.AccelerationStructureGeometryDataKHR { instances: data }, 0, range)
+        }
+        .Triangles(all) => for i in 0..all.len() { g.push_triangles(c, all[i], purpose) },
+        .AABBs(all) => for i in 0..all.len() {
+            let a = all[i]
+            let data = bgpu_vk.AccelerationStructureGeometryAabbsDataKHR { data: device_address(c.data_at(a.buffer, purpose)), stride: a.stride }
+            let range = bgpu_vk.AccelerationStructureBuildRangeInfoKHR { primitive_count: a.count, primitive_offset: a.offset }
+            g.push(bgpu_vk.GeometryTypeKHR.AABBS, bgpu_vk.AccelerationStructureGeometryDataKHR { aabbs: data }, a.flags, range)
+        },
+    }
+    g
+}
+
+priv fn structure_type(entries: bgpu_hal.AccelerationStructureEntries) -> bgpu_vk.AccelerationStructureTypeKHR {
+    if entries is .Instances(_) { bgpu_vk.AccelerationStructureTypeKHR.TOP_LEVEL } else { bgpu_vk.AccelerationStructureTypeKHR.BOTTOM_LEVEL }
+}
+
+fn Device.get_acceleration_structure_build_sizes(d: Device, desc: bgpu_hal.GetAccelerationStructureBuildSizesDescriptor) -> bgpu_hal.AccelerationStructureBuildSizes needs { bgpu_hal.Gpu } {
+    // Feature `RAY_TRACING` not enabled.
+    assert d.c.acceleration_structure.get_acceleration_structure_build_sizes_fp != 0
+    let purpose: Purpose = if desc.flags & bgpu_types.AccelerationStructureFlags.USE_TRANSFORM != 0 { .SizeWithTransform } else { .Size }
+    let g = d.c.geometries(desc.entries, purpose)
+    defer bgpu_vk.keep(g)
+    let info = bgpu_vk.AccelerationStructureBuildGeometryInfoKHR { ty: structure_type(desc.entries), flags: map_acceleration_structure_flags(desc.flags) }
+    info.set_geometries(g.items)
+    let out = bgpu_vk.AccelerationStructureBuildSizesInfoKHR {}
+    d.c.acceleration_structure.get_acceleration_structure_build_sizes(bgpu_vk.AccelerationStructureBuildTypeKHR.DEVICE, info, g.counts, mut out)
+    bgpu_hal.AccelerationStructureBuildSizes {
+        acceleration_structure_size: out.acceleration_structure_size, update_scratch_size: out.update_scratch_size, build_scratch_size: out.build_scratch_size,
+    }
+}
+
+fn Device.get_acceleration_structure_device_address(d: Device, structure: bgpu_hal.AccelerationStructure) -> u64 needs { bgpu_hal.Gpu } {
+    // Feature `RAY_TRACING` not enabled.
+    assert d.c.acceleration_structure.get_acceleration_structure_device_address_fp != 0
+    d.c.acceleration_structure.get_acceleration_structure_device_address(bgpu_vk.AccelerationStructureDeviceAddressInfoKHR { acceleration_structure: bgpu_vk.AccelerationStructureKHR { raw: structure.raw } })
+}
+
+fn Device.create_acceleration_structure(d: Device, desc: bgpu_hal.AccelerationStructureDescriptor) -> bgpu_hal.AccelerationStructure needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    // Feature `RAY_TRACING` not enabled.
+    assert d.c.acceleration_structure.create_acceleration_structure_fp != 0
+    let usage = bgpu_vk.BufferUsageFlags.ACCELERATION_STRUCTURE_STORAGE_KHR.or(bgpu_vk.BufferUsageFlags.SHADER_DEVICE_ADDRESS)
+    // One that is compacted is soon replaced by the smaller copy.
+    let flags = if desc.allow_compaction { bgpu_hal.MemoryFlags.TRANSIENT } else { 0u32 }
+    let buffer = d.create_bound_buffer(desc.size, usage, .GpuOnly, 1, u32.MAX, flags, name_or(desc.label, "Unlabeled acceleration structure buffer"))?
+    errdefer d.destroy_buffer(buffer)
+    d.c.set_label(bgpu_vk.ObjectType.BUFFER, buffer.raw, desc.label)
+    let info = bgpu_vk.AccelerationStructureCreateInfoKHR { buffer: bgpu_vk.Buffer { raw: buffer.raw }, size: desc.size, ty: map_acceleration_structure_format(desc.format) }
+    let raw = try { d.c.acceleration_structure.create_acceleration_structure(info)? } catch { e => fail oom_error(e) }
+    errdefer d.c.acceleration_structure.destroy_acceleration_structure(raw)
+    d.c.set_label(bgpu_vk.ObjectType.ACCELERATION_STRUCTURE_KHR, raw.raw, desc.label)
+    let size_query = bgpu_vk.QueryPool {}
+    if desc.allow_compaction {
+        let query = bgpu_vk.QueryPoolCreateInfo { query_type: bgpu_vk.QueryType.ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, query_count: 1 }
+        size_query = try { d.c.raw.create_query_pool(query)? } catch { e => fail oom_error(e) }
+    }
+    bgpu_hal.AccelerationStructure { raw: raw.raw, buffer: buffer.raw, size_query: size_query.raw, memory: buffer.memory }
+}
+
+fn Device.destroy_acceleration_structure(d: Device, s: bgpu_hal.AccelerationStructure) needs { bgpu_hal.Gpu } {
+    d.c.acceleration_structure.destroy_acceleration_structure(bgpu_vk.AccelerationStructureKHR { raw: s.raw })
+    d.destroy_buffer(bgpu_hal.Buffer { raw: s.buffer, memory: s.memory })
+    if s.size_query != 0 { d.c.raw.destroy_query_pool(bgpu_vk.QueryPool { raw: s.size_query }) }
+}
+
+priv fn map_instance_flags(flags: u8) -> u32 {
+    let out = bgpu_vk.GeometryInstanceFlagsKHR {}
+    if flags & bgpu_types.AccelerationStructureInstanceFlags.FRONT_FACE_CCW != 0 { out = out.or(bgpu_vk.GeometryInstanceFlagsKHR.TRIANGLE_FLIP_FACING) }
+    if flags & bgpu_types.AccelerationStructureInstanceFlags.FORCE_OPAQUE != 0 { out = out.or(bgpu_vk.GeometryInstanceFlagsKHR.FORCE_OPAQUE) }
+    if flags & bgpu_types.AccelerationStructureInstanceFlags.FORCE_NO_OPAQUE != 0 { out = out.or(bgpu_vk.GeometryInstanceFlagsKHR.FORCE_NO_OPAQUE) }
+    out.bits
+}
+
+/// Adds `VkAccelerationStructureInstanceKHR` to `out`.
+fn tlas_instance_to_bytes(i: bgpu_hal.TlasInstance, mut out: Vec<u8>) {
+    let low_24: u32 = 0x00FF_FFFF
+    // Two words at a time, because there can be very many instances.
+    for k in 0..6 { out.push_u64_le(i.transform[k * 2].to_bits().to_u64() | i.transform[k * 2 + 1].to_bits().to_u64() << 32) }
+    let custom = (i.custom_data & low_24) | (i.mask.to_u32() << 24)
+    let table = (i.pipeline_intersection_data_offset & low_24) | (map_instance_flags(i.flags) << 24)
+    out.push_u64_le(custom.to_u64() | table.to_u64() << 32)
+    out.push_u64_le(i.blas_address)
+}
+
+fn CommandEncoder.build_acceleration_structures(e: CommandEncoder, descriptors: [bgpu_hal.BuildAccelerationStructureDescriptor]) needs { bgpu_hal.Gpu } {
+    // Feature `RAY_TRACING` not enabled.
+    assert e.c.acceleration_structure.cmd_build_acceleration_structures_fp != 0
+    let all: Vec<Geometries> = []
+    defer bgpu_vk.keep(all)
+    let infos: Vec<bgpu_vk.AccelerationStructureBuildGeometryInfoKHR> = []
+    let ranges: Vec<bgpu_vk.AccelerationStructureBuildRangeInfoKHRPtr> = []
+    for i in 0..descriptors.len() {
+        let b = descriptors[i]
+        let g = e.c.geometries(b.entries, .Build)
+        let info = bgpu_vk.AccelerationStructureBuildGeometryInfoKHR {
+            ty: structure_type(b.entries),
+            flags: map_acceleration_structure_flags(b.flags),
+            mode: map_acceleration_structure_build_mode(b.mode),
+            dst_acceleration_structure: bgpu_vk.AccelerationStructureKHR { raw: b.destination_acceleration_structure.raw },
+            scratch_data: bgpu_vk.DeviceOrHostAddressKHR { device_address: e.c.address_of(b.scratch_buffer.raw) + b.scratch_buffer_offset },
+        }
+        if b.mode == bgpu_hal.AccelerationStructureBuildMode.Update {
+            info.src_acceleration_structure = bgpu_vk.AccelerationStructureKHR { raw: (b.source_acceleration_structure ?? b.destination_acceleration_structure).raw }
+        }
+        info.set_geometries(g.items)
+        infos.push(info)
+        ranges.push(bgpu_vk.At.acceleration_structure_build_range_info_khr_slice(g.ranges))
+        all.push(move g)
+    }
+    e.c.acceleration_structure.cmd_build_acceleration_structures(e.active, infos, ranges)
+}
+
+fn CommandEncoder.place_acceleration_structure_barrier(e: CommandEncoder, b: bgpu_hal.AccelerationStructureBarrier) needs { bgpu_hal.Gpu } {
+    let from_ = map_acceleration_structure_usage_to_barrier(b.usage.from, e.c.features, e.c.queue_flags)
+    let to = map_acceleration_structure_usage_to_barrier(b.usage.to, e.c.features, e.c.queue_flags)
+    let memory: [bgpu_vk.MemoryBarrier; 1] = [bgpu_vk.MemoryBarrier { src_access_mask: from_.access, dst_access_mask: to.access }]
+    let buffers: [bgpu_vk.BufferMemoryBarrier; 0] = []
+    let images: [bgpu_vk.ImageMemoryBarrier; 0] = []
+    e.c.raw.cmd_pipeline_barrier(
+        e.active, from_.stages.or(bgpu_vk.PipelineStageFlags.TOP_OF_PIPE), to.stages.or(bgpu_vk.PipelineStageFlags.BOTTOM_OF_PIPE), bgpu_vk.DependencyFlags {}, memory, buffers, images,
+    )
+}
+
+fn CommandEncoder.copy_acceleration_structure_to_acceleration_structure(e: CommandEncoder, src: bgpu_hal.AccelerationStructure, dst: bgpu_hal.AccelerationStructure, copy: bgpu_types.AccelerationStructureCopy) needs { bgpu_hal.Gpu } {
+    // Feature `RAY_TRACING` not enabled.
+    assert e.c.acceleration_structure.cmd_copy_acceleration_structure_fp != 0
+    e.c.acceleration_structure.cmd_copy_acceleration_structure(e.active, bgpu_vk.CopyAccelerationStructureInfoKHR {
+        src: bgpu_vk.AccelerationStructureKHR { raw: src.raw },
+        dst: bgpu_vk.AccelerationStructureKHR { raw: dst.raw },
+        mode: match copy {
+            .Clone => bgpu_vk.CopyAccelerationStructureModeKHR.CLONE,
+            .Compact => bgpu_vk.CopyAccelerationStructureModeKHR.COMPACT,
+        },
+    })
+}
+
+fn CommandEncoder.read_acceleration_structure_compact_size(e: CommandEncoder, s: bgpu_hal.AccelerationStructure, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    // Feature `RAY_TRACING` not enabled, or a structure that does not allow compaction.
+    assert e.c.acceleration_structure.cmd_write_acceleration_structures_properties_fp != 0 && s.size_query != 0
+    let query = bgpu_vk.QueryPool { raw: s.size_query }
+    e.c.raw.cmd_reset_query_pool(e.active, query, 0, 1)
+    let structures: [bgpu_vk.AccelerationStructureKHR; 1] = [bgpu_vk.AccelerationStructureKHR { raw: s.raw }]
+    e.c.acceleration_structure.cmd_write_acceleration_structures_properties(e.active, structures, bgpu_vk.QueryType.ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, query, 0)
+    e.c.raw.cmd_copy_query_pool_results(
+        e.active, query, 0, 1, bgpu_vk.Buffer { raw: buffer.raw }, 0, bgpu_hal.QUERY_SIZE, bgpu_vk.QueryResultFlags.TYPE_64.or(bgpu_vk.QueryResultFlags.WAIT),
+    )
+}
+
+fn CommandEncoder.begin_ray_tracing_pass(mut e: CommandEncoder, desc: bgpu_hal.RayTracingPassDescriptor) needs { bgpu_hal.Gpu } {
+    e.bind_point = bgpu_vk.PipelineBindPoint.RAY_TRACING_KHR
+    e.begin_pass_label(desc.label)
+}
+
+fn CommandEncoder.end_ray_tracing_pass(mut e: CommandEncoder) needs { bgpu_hal.Gpu } { e.end_pass() }
+
+fn CommandEncoder.set_ray_tracing_pipeline(e: CommandEncoder, pipeline: bgpu_hal.RayTracingPipeline) needs { bgpu_hal.Gpu } {
+    e.c.raw.cmd_bind_pipeline(e.active, bgpu_vk.PipelineBindPoint.RAY_TRACING_KHR, bgpu_vk.Pipeline { raw: pipeline.raw })
+}
+
+/// Where `count` records of a group's shaders are.
+priv fn CommandEncoder.table(e: CommandEncoder, g: bgpu_hal.PipelineGroupData, count: u64) -> bgpu_vk.StridedDeviceAddressRegionKHR needs { bgpu_hal.Gpu } {
+    bgpu_vk.StridedDeviceAddressRegionKHR { device_address: e.c.address_of(g.buffer.raw) + g.offset, stride: g.stride, size: g.stride * count }
+}
+
+fn CommandEncoder.trace_rays(e: CommandEncoder, count: [u32; 3], ray_generation: bgpu_hal.PipelineGroupData, miss: bgpu_hal.PipelineGroupData, intersection: bgpu_hal.PipelineGroupData) needs { bgpu_hal.Gpu } {
+    // Feature `EXPERIMENTAL_RAY_TRACING_PIPELINES` not enabled.
+    assert e.c.ray_tracing_pipeline.cmd_trace_rays_fp != 0
+    e.c.ray_tracing_pipeline.cmd_trace_rays(
+        e.active, e.table(ray_generation, 1), e.table(miss, miss.count), e.table(intersection, intersection.count), bgpu_vk.StridedDeviceAddressRegionKHR {}, count[0], count[1], count[2],
+    )
+}
+
+fn CommandEncoder.trace_rays_indirect(e: CommandEncoder, buffer: bgpu_hal.Buffer, offset: u64, ray_generation: bgpu_hal.PipelineGroupData, miss: bgpu_hal.PipelineGroupData, intersection: bgpu_hal.PipelineGroupData) needs { bgpu_hal.Gpu } {
+    // Feature `EXPERIMENTAL_RAY_TRACING_PIPELINES` not enabled.
+    assert e.c.ray_tracing_pipeline.cmd_trace_rays_indirect_fp != 0
+    e.c.ray_tracing_pipeline.cmd_trace_rays_indirect(
+        e.active, e.table(ray_generation, 1), e.table(miss, miss.count), e.table(intersection, intersection.count), bgpu_vk.StridedDeviceAddressRegionKHR {}, e.c.address_of(buffer.raw) + offset,
+    )
+}

@@ -1,0 +1,242 @@
+/// A device: what it is made of, and its buffers.
+namespace bgpu_hal.vulkan
+
+/// Several threads may use it at once. Each table has a lock of its own, held only to look something up or to put it in.
+struct Device {
+    c: Context
+    refs: Refs
+    instance: InstanceShared
+    physical: bgpu_vk.PhysicalDevice
+    extensions: Vec<str>
+    /// Tables of extensions for what other APIs made. Only zeros without them.
+    external_memory_win32: bgpu_vk.KhrExternalMemoryWin32Device
+    external_semaphore_win32: bgpu_vk.KhrExternalSemaphoreWin32Device
+    external_memory_fd: bgpu_vk.KhrExternalMemoryFdDevice
+    /// A bit for each type of memory that may be used.
+    valid_memory_types: u32
+    naga_options: bnaga.spv.Options
+    pipeline_cache_validation_key: [u8; 16]
+    general: std.sync.Shared<std.sync.Mutex<Allocator>>
+    /// For what will not live long.
+    transient: std.sync.Shared<std.sync.Mutex<Allocator>>
+    descriptors: std.sync.Shared<std.sync.Mutex<DescriptorAllocator>>
+    samplers: std.sync.Shared<std.sync.Mutex<SamplerCache>>
+    /// Where each layout puts the bindings of a shader.
+    pipeline_layouts: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Vec<bnaga.spv.Remapping>>>>
+    shaders: std.sync.Shared<std.sync.Mutex<ShaderTable>>
+}
+
+fn Device.close(move d: Device) needs { bgpu_hal.Gpu } {
+    let Device { c, refs, general, transient, descriptors, samplers, pipeline_layouts, shaders, .. } = move d
+    std.sync.Shared.release_mutex_with(move general, |move a: Allocator| { a.destroy(c) })
+    std.sync.Shared.release_mutex_with(move transient, |move a: Allocator| { a.destroy(c) })
+    std.sync.Shared.release_mutex(move descriptors)
+    std.sync.Shared.release_mutex(move samplers)
+    std.sync.Shared.release_mutex(move pipeline_layouts)
+    std.sync.Shared.release_mutex_with(move shaders, |move t: ShaderTable| { ShaderTable.close(move t) })
+    Refs.release(move refs, c)
+}
+
+fn Device.share(d: Device) -> Device {
+    Device {
+        c: d.c.clone(), refs: d.refs.share(), instance: d.instance.clone(), physical: d.physical, extensions: d.extensions.clone(),
+        external_memory_win32: d.external_memory_win32, external_semaphore_win32: d.external_semaphore_win32, external_memory_fd: d.external_memory_fd,
+        valid_memory_types: d.valid_memory_types, naga_options: d.naga_options.clone(), pipeline_cache_validation_key: d.pipeline_cache_validation_key,
+        general: d.general.share(), transient: d.transient.share(), descriptors: d.descriptors.share(), samplers: d.samplers.share(),
+        pipeline_layouts: d.pipeline_layouts.share(), shaders: d.shaders.share(),
+    }
+}
+
+/// The Direct3D 12 on the same GPU, made for the first surface that needs it.
+fn Device.interop(d: Device, r: bgpu_hal.dxgi.Runtime) -> bgpu_hal.dxgi.Interop needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
+    std.sync.Shared.with_mutex(d.refs.sync, |mut s: Sync| -> bgpu_hal.dxgi.Interop {
+        if s.interop is .Some(i) { return i }
+        let made = r.create_interop(d.c.private_caps.device_luid)?
+        s.interop = .Some(made)
+        made
+    })
+}
+
+/// Set in the number of an allocation that came from the memory for what is soon gone.
+const TRANSIENT_BIT: u32 = 0x8000_0000
+
+/// The number of the memory of an object that is the caller's to destroy, with that memory.
+const BORROWED: u32 = 0xFFFF_FFFF
+
+/// What an allocation is called in a report.
+fn name_or(label: Option<view str>, otherwise: str) -> str {
+    match label {
+        .Some(name) => name.to_owned(),
+        .None => otherwise.clone(),
+    }
+}
+
+/// Finds memory for a resource. `flags` is `MemoryFlags` bits.
+fn Device.allocate(d: Device, r: Request, flags: u32, name: str) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let is_transient = flags & bgpu_hal.MemoryFlags.TRANSIENT != 0
+    let at = try {
+        if is_transient {
+            std.sync.Shared.with_mutex(d.transient, |mut a: Allocator| -> u32 { a.allocate(d.c, r, name)? })
+        } else {
+            std.sync.Shared.with_mutex(d.general, |mut a: Allocator| -> u32 { a.allocate(d.c, r, name)? })
+        }
+    } catch { e => fail e.to_device() }
+    if is_transient { at | TRANSIENT_BIT } else { at }
+}
+
+fn Device.allocation(d: Device, at: u32) -> Allocation {
+    if at & TRANSIENT_BIT != 0 {
+        std.sync.Shared.with_mutex(d.transient, |mut a: Allocator| -> Allocation { a.get(at & ~TRANSIENT_BIT) })
+    } else {
+        std.sync.Shared.with_mutex(d.general, |mut a: Allocator| -> Allocation { a.get(at) })
+    }
+}
+
+fn Device.release_memory(d: Device, at: u32) needs { bgpu_hal.Gpu } {
+    if at == 0 { return }
+    if at & TRANSIENT_BIT != 0 {
+        std.sync.Shared.with_mutex(d.transient, |mut a: Allocator| { a.release(d.c, at & ~TRANSIENT_BIT) })
+    } else {
+        std.sync.Shared.with_mutex(d.general, |mut a: Allocator| { a.release(d.c, at) })
+    }
+}
+
+/// How much of each heap may be used, and is. `.None` if the driver does not say.
+priv fn Device.memory_budget(d: Device) -> Option<(bgpu_vk.PhysicalDeviceMemoryProperties, bgpu_vk.PhysicalDeviceMemoryBudgetPropertiesEXT)> needs { bgpu_hal.Gpu } {
+    if !d.extensions.contains(bgpu_vk.EXT_MEMORY_BUDGET_NAME) { return .None }
+    let .Some(properties2) = d.instance.properties2 else { return .None }
+    let budget = bgpu_vk.PhysicalDeviceMemoryBudgetPropertiesEXT {}
+    let all = bgpu_vk.PhysicalDeviceMemoryProperties2 { p_next: bgpu_vk.At.physical_device_memory_budget_properties_ext(mut budget) }
+    properties2.get_physical_device_memory_properties2(d.physical, mut all)
+    .Some((all.memory_properties, budget))
+}
+
+priv fn find_heap(m: bgpu_vk.PhysicalDeviceMemoryProperties, type_bits: u32, wanted: bgpu_vk.MemoryPropertyFlags) -> Option<u64> {
+    for i in 0..m.memory_type_count {
+        let t = m.memory_types[i.to_u64()]
+        if type_bits & (1u32 << i) != 0 && t.property_flags.contains(wanted) { return .Some(t.heap_index.to_u64()) }
+    }
+    .None
+}
+
+/// Refuses an allocation that would leave less memory than the instance's threshold for new resources.
+fn Device.check_budget(d: Device, location: MemoryLocation, size: u64, type_bits: u32) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(threshold) = d.instance.memory_budget_thresholds.for_resource_creation else { return }
+    let .Some((memory, budget)) = d.memory_budget() else { return }
+    let found = find_heap(memory, type_bits, location.preferred())
+    if found is .None { found = find_heap(memory, type_bits, location.required()) }
+    let .Some(heap) = found else {
+        std.Log.warn("Failed to find a suitable heap for $size bytes")
+        fail bgpu_hal.DeviceError.OutOfMemory
+    }
+    let used = budget.heap_usage[heap]
+    let most = budget.heap_budget[heap]
+    if used + size < most / 100 * threshold.to_u64() { return }
+    std.Log.warn("Allocation would result in an OOM condition\nRequest: $size bytes\nHeap $heap had ${used}B used of ${most}B total before this request.")
+    fail bgpu_hal.DeviceError.OutOfMemory
+}
+
+fn Device.check_if_oom(d: Device) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let .Some(threshold) = d.instance.memory_budget_thresholds.for_device_loss else { return }
+    let .Some((memory, budget)) = d.memory_budget() else { return }
+    for i in 0..memory.memory_heap_count.to_u64() {
+        if budget.heap_usage[i] >= budget.heap_budget[i] / 100 * threshold.to_u64() { fail bgpu_hal.DeviceError.OutOfMemory }
+    }
+}
+
+fn Device.generate_allocator_report(d: Device) -> bgpu_types.AllocatorReport {
+    let out = bgpu_types.AllocatorReport { allocations: [], blocks: [], total_allocated_bytes: 0, total_reserved_bytes: 0 }
+    std.sync.Shared.with_mutex(d.general, |mut a: Allocator| { a.report(mut out) })
+    std.sync.Shared.with_mutex(d.transient, |mut a: Allocator| { a.report(mut out) })
+    out
+}
+
+fn Device.count_memory(d: Device) -> bgpu_hal.MemoryCount {
+    let out = bgpu_hal.MemoryCount {}
+    std.sync.Shared.with_mutex(d.general, |mut a: Allocator| { a.count(mut out) })
+    std.sync.Shared.with_mutex(d.transient, |mut a: Allocator| { a.count(mut out) })
+    out
+}
+
+fn Device.pipeline_cache_validation_key(d: Device) -> [u8; 16] { d.pipeline_cache_validation_key }
+
+/// Makes a buffer and gives it memory. `alignment` is the least its memory may have.
+fn Device.create_bound_buffer(d: Device, size: u64, usage: bgpu_vk.BufferUsageFlags, location: MemoryLocation, alignment: u64, type_bits: u32, flags: u32, name: str) -> bgpu_hal.Buffer needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let raw = try { d.c.raw.create_buffer(bgpu_vk.BufferCreateInfo { size, usage, sharing_mode: bgpu_vk.SharingMode.EXCLUSIVE })? } catch { e => fail oom_error(e) }
+    errdefer d.c.raw.destroy_buffer(raw)
+    let needed = d.c.raw.get_buffer_memory_requirements(raw)
+    d.check_budget(location, needed.size, needed.memory_type_bits)?
+    let r = Request { size: needed.size, alignment: std.num.max(needed.alignment, alignment), type_bits: needed.memory_type_bits & type_bits, use_: .Linear, location }
+    let memory = d.allocate(r, flags, name)?
+    errdefer d.release_memory(memory)
+    let a = d.allocation(memory)
+    try { d.c.raw.bind_buffer_memory(raw, a.memory, a.offset)? } catch { e => fail oom_error(e) }
+    bgpu_hal.Buffer { raw: raw.raw, memory }
+}
+
+fn Device.create_buffer(d: Device, desc: bgpu_hal.BufferDescriptor) -> (bgpu_hal.Buffer, u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let usage = map_buffer_usage(desc.usage)
+    if desc.usage & bgpu_types.BufferUses.INDIRECT != 0 && has(d.c.features, bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT) {
+        usage = usage.or(bgpu_vk.BufferUsageFlags.SHADER_DEVICE_ADDRESS)
+    }
+    let reads = desc.usage & bgpu_types.BufferUses.MAP_READ != 0
+    let writes = desc.usage & bgpu_types.BufferUses.MAP_WRITE != 0
+    let location: MemoryLocation = if writes { .CpuToGpu } else if reads { .GpuToCpu } else { .GpuOnly }
+    let alignment: u64 = 1
+    if desc.usage & bgpu_types.BufferUses.BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT != 0 { alignment = std.num.max(alignment, bgpu_types.TRANSFORM_BUFFER_ALIGNMENT) }
+    if desc.usage & bgpu_types.BufferUses.TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT != 0 { alignment = std.num.max(alignment, bgpu_types.INSTANCE_BUFFER_ALIGNMENT) }
+    if desc.usage & bgpu_types.BufferUses.ACCELERATION_STRUCTURE_SCRATCH != 0 { alignment = std.num.max(alignment, d.c.private_caps.scratch_buffer_alignment.to_u64()) }
+    if desc.usage & bgpu_types.BufferUses.RAY_TRACING_PIPELINE_SHADER_DATA != 0 { alignment = std.num.max(alignment, d.c.private_caps.shader_binding_table_alignment.to_u64()) }
+    let buffer = d.create_bound_buffer(desc.size, usage, location, alignment, d.valid_memory_types, desc.memory_flags, name_or(desc.label, "Unlabeled buffer"))?
+    d.c.set_label(bgpu_vk.ObjectType.BUFFER, buffer.raw, desc.label)
+    (buffer, desc.size)
+}
+
+fn Device.destroy_buffer(d: Device, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
+    if buffer.memory == BORROWED { return }
+    d.c.raw.destroy_buffer(bgpu_vk.Buffer { raw: buffer.raw })
+    d.release_memory(buffer.memory)
+}
+
+fn Device.map_buffer(d: Device, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping needs { std.Log } fails { bgpu_hal.DeviceError } {
+    if buffer.memory == 0 || buffer.memory == BORROWED { usage_error("tried to map external buffer") }
+    let a = d.allocation(buffer.memory)
+    if a.mapped.is_null() { usage_error("tried to map a buffer that the CPU cannot reach") }
+    bgpu_hal.BufferMapping { ptr: a.mapped.add(range.start), is_coherent: a.is_coherent }
+}
+
+/// The memory is mapped as long as it lives.
+fn Device.unmap_buffer(_d: Device, _buffer: bgpu_hal.Buffer) {}
+
+/// The parts of memory that hold `ranges` of a buffer, rounded out to what a flush can tell apart.
+priv fn Device.memory_ranges(d: Device, buffer: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) -> Vec<bgpu_vk.MappedMemoryRange> {
+    let out: Vec<bgpu_vk.MappedMemoryRange> = Vec.with_capacity(ranges.len())
+    if buffer.memory == 0 || buffer.memory == BORROWED { return out }
+    let a = d.allocation(buffer.memory)
+    let mask = d.c.private_caps.non_coherent_map_mask
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        out.push(bgpu_vk.MappedMemoryRange { memory: a.memory, offset: (a.offset + r.start) & ~mask, size: (r.end - r.start + mask) & ~mask })
+    }
+    out
+}
+
+fn Device.flush_mapped_ranges(d: Device, buffer: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) needs { bgpu_hal.Gpu } {
+    let all = d.memory_ranges(buffer, ranges)
+    if all.is_empty() { return }
+    let done = try {
+        d.c.raw.flush_mapped_memory_ranges(all)?
+        true
+    } catch { bgpu_vk.Error { .. } => false }
+    assert done
+}
+
+fn Device.invalidate_mapped_ranges(d: Device, buffer: bgpu_hal.Buffer, ranges: [bgpu_hal.MemoryRange]) needs { bgpu_hal.Gpu } {
+    let all = d.memory_ranges(buffer, ranges)
+    if all.is_empty() { return }
+    let done = try {
+        d.c.raw.invalidate_mapped_memory_ranges(all)?
+        true
+    } catch { bgpu_vk.Error { .. } => false }
+    assert done
+}

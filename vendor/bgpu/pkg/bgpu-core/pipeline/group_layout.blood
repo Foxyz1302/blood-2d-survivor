@@ -1,0 +1,65 @@
+/// The bind group layouts of pipelines.
+namespace bgpu_core
+
+/// The layout of a group of a pipeline, which is empty if the pipeline has none. If the pipeline was given no layout, only
+/// bind groups made with this one go with it.
+pub fn Device.compute_pipeline_bind_group_layout(d: Device, id: ComputePipelineId, group: u32) -> BindGroupLayoutId needs { bgpu_hal.Gpu } {
+    d.group_layout(.ComputePipeline, id.at, group, "ComputePipeline::get_bind_group_layout")
+}
+
+/// See [[Device.compute_pipeline_bind_group_layout]].
+pub fn Device.render_pipeline_bind_group_layout(d: Device, id: RenderPipelineId, group: u32) -> BindGroupLayoutId needs { bgpu_hal.Gpu } {
+    d.group_layout(.RenderPipeline, id.at, group, "RenderPipeline::get_bind_group_layout")
+}
+
+/// See [[Device.compute_pipeline_bind_group_layout]].
+pub fn Device.ray_tracing_pipeline_bind_group_layout(d: Device, id: RayTracingPipelineId, group: u32) -> BindGroupLayoutId needs { bgpu_hal.Gpu } {
+    d.group_layout(.RayTracingPipeline, id.at, group, "RayTracingPipeline::get_bind_group_layout")
+}
+
+priv fn Device.group_layout(d: Device, kind: ResourceKind, at: Ref, group: u32, fn_ident: str) -> BindGroupLayoutId needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> BindGroupLayoutId {
+        let i = add_group_layout(mut l.state[0], l.gear[0], kind, at, group, fn_ident)
+        if l.state[0].trace.is_on { l.state[0].trace_derived_layout(i, kind, at, group) }
+        BindGroupLayoutId { at: l.state[0].layouts.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_group_layout(mut s: State, g: Gear, kind: ResourceKind, at: Ref, group: u32, fn_ident: str) -> u32 {
+    try {
+        let (layout, pipeline) = s.pipeline_layout_of(g, kind, at)?
+        let max = s.facts.limits.max_bind_groups
+        if group >= max { fail GetBindGroupLayoutError.IndexOutOfRange { index: group, max } }
+        if group < 8 && s.pipeline_layouts.items[layout.to_u64()].bound.groups[group] is .Some(i) {
+            // The caller gives this one up like any that it made.
+            s.layouts.slots[i.to_u64()].users += 1
+            s.layouts.slots[i.to_u64()].dropped_at = u64.MAX
+            return i
+        }
+        s.layouts.insert(GroupLayout { raw: s.internals.empty_layout, exclusive: pipeline, origin: .Empty }, true)
+    } catch { e => {
+        s.handle_error(ErrorSource.GetBindGroupLayout(move e), "", fn_ident)
+        s.layouts.insert(GroupLayout {}, false)
+    } }
+}
+
+priv fn State.pipeline_layout_of(s: State, g: Gear, kind: ResourceKind, at: Ref) -> (u32, Exclusive) fails { GetBindGroupLayoutError } {
+    let .Some(i) = s.find(kind, at) else {
+        match s.bad_id(g, kind, at, .None, true) {
+            .Invalid(e) => fail GetBindGroupLayoutError.InvalidResource(e),
+            .Destroyed(e) => fail GetBindGroupLayoutError.InvalidResource(InvalidResource { res: e.res.clone() }),
+            // wgpu asks the device of the pipeline, which here has to be asked by whoever has it.
+            .Device(_) => fail GetBindGroupLayoutError.InvalidResource(InvalidResource { res: ResourceIdent { kind, label: "" } }),
+        }
+    }
+    if kind is .RenderPipeline {
+        if !s.render_pipelines.is_valid(i) { fail GetBindGroupLayoutError.InvalidResource(InvalidResource { res: s.render_pipeline_ident(i) }) }
+        return (s.render_pipelines.items[i.to_u64()].layout, Exclusive.Render(s.render_pipelines.weak(i)))
+    }
+    if kind is .RayTracingPipeline {
+        if !s.ray_pipelines.is_valid(i) { fail GetBindGroupLayoutError.InvalidResource(InvalidResource { res: s.ray_pipeline_ident(i) }) }
+        return (s.ray_pipelines.items[i.to_u64()].layout, Exclusive.RayTracing(s.ray_pipelines.weak(i)))
+    }
+    if !s.compute_pipelines.is_valid(i) { fail GetBindGroupLayoutError.InvalidResource(InvalidResource { res: s.compute_pipeline_ident(i) }) }
+    (s.compute_pipelines.items[i.to_u64()].layout, Exclusive.Compute(s.compute_pipelines.weak(i)))
+}

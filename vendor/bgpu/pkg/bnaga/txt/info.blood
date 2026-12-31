@@ -1,0 +1,155 @@
+/// What validation found out, as naga's `{:#?}` writes its `ModuleInfo`, and the whole text of a `.txt`.
+namespace bnaga.txt
+
+priv const STAGES: [str; 9] = ["VERTEX", "FRAGMENT", "COMPUTE", "MESH", "TASK", "RAY_GENERATION", "ANY_HIT", "CLOSEST_HIT", "MISS"]
+
+fn Printer.uniformity(mut p: Printer, non_uniform: Option<bnaga.ExprId>, requirements: u8) {
+    p.record("Uniformity")
+    p.field("non_uniform_result")
+    p.optional_expr(non_uniform)
+    p.field("requirements")
+    p.flags("UniformityRequirements", requirements.to_u64(), ["WORK_GROUP_BARRIER", "", "", "COOP_OPS"])
+    p.end()
+}
+
+fn Printer.resolution(mut p: Printer, t: bnaga.Types, r: bnaga.Resolution) {
+    match r {
+        .Stored(id) => p.expr_tuple("Handle", id.ix)
+        .Value(inner) => {
+            p.tuple("Value")
+            p.item()
+            p.inner(t, inner)
+            p.end()
+        }
+    }
+}
+
+fn Printer.participant(mut p: Printer, g: bnaga.GlobalOrArgument) {
+    match g {
+        .Global(id) => p.expr_tuple("Global", id.ix)
+        .Argument(i) => p.value("Argument", "$i")
+    }
+}
+
+fn Printer.function_info(mut p: Printer, t: bnaga.Types, f: bnaga.FunctionInfo) {
+    p.record("FunctionInfo")
+    p.field("flags")
+    p.flags("ValidationFlags", f.flags.to_u64(), [
+        "EXPRESSIONS", "BLOCKS", "CONTROL_FLOW_UNIFORMITY", "STRUCT_LAYOUTS", "CONSTANTS", "BINDINGS",
+    ])
+    p.field("available_stages")
+    p.flags("ShaderStages", f.available_stages.to_u64(), STAGES[0..9])
+    p.field("uniformity")
+    p.uniformity(f.non_uniform, f.requirements)
+    p.field("may_kill")
+    p.boolean(f.may_kill)
+    p.field("sampling_set")
+    p.map()
+    for slot in f.sampling_order.slots {
+        if slot == 0 { continue }
+        let k = f.sampling_set[(slot - 1).to_u64()]
+        p.item()
+        p.record("SamplingKey")
+        p.field("image")
+        p.handle(k.image.ix)
+        p.field("sampler")
+        p.handle(k.sampler.ix)
+        p.end()
+    }
+    p.end()
+    p.field("global_uses")
+    p.list()
+    for u in f.global_uses {
+        p.item()
+        p.flags("GlobalUse", u.to_u64(), ["READ", "WRITE", "QUERY", "ATOMIC"])
+    }
+    p.end()
+    p.field("expressions")
+    p.list()
+    for i in 0..f.exprs.len() {
+        let e = f.exprs[i]
+        p.item()
+        p.record("ExpressionInfo")
+        p.field("uniformity")
+        p.uniformity(e.non_uniform, e.requirements)
+        p.field("ref_count")
+        p.number(e.refs.to_u64())
+        p.field("assignable_global")
+        p.optional_global(e.global)
+        p.field("ty")
+        p.resolution(t, f.types[i])
+        p.end()
+    }
+    p.end()
+    p.field("sampling")
+    p.map()
+    for slot in f.param_order.slots {
+        if slot == 0 { continue }
+        let k = f.sampling[(slot - 1).to_u64()]
+        p.item()
+        p.record("Sampling")
+        p.field("image")
+        p.participant(k.image)
+        p.field("sampler")
+        p.participant(k.sampler)
+        p.end()
+    }
+    p.end()
+    p.field("dual_source_blending")
+    p.boolean(f.dual_source_blending)
+    p.field("diagnostic_filter_leaf")
+    p.optional_handle(f.filter)
+    p.field("inlined_size")
+    p.number(f.inlined_size)
+    p.end()
+}
+
+fn Printer.module_info(mut p: Printer, t: bnaga.Types, i: bnaga.ModuleInfo) {
+    p.record("ModuleInfo")
+    p.field("type_flags")
+    p.list()
+    for f in i.type_flags {
+        p.item()
+        p.flags("TypeFlags", f.to_u64(), [
+            "DATA", "SIZED", "COPY", "IO_SHAREABLE", "HOST_SHAREABLE", "CREATION_RESOLVED", "ARGUMENT", "CONSTRUCTIBLE",
+        ])
+    }
+    p.end()
+    p.field("functions")
+    p.list()
+    for k in 0..i.functions.len() {
+        p.item()
+        p.function_info(t, i.functions[k])
+    }
+    p.end()
+    p.field("entry_points")
+    p.list()
+    for k in 0..i.entry_points.len() {
+        p.item()
+        p.function_info(t, i.entry_points[k])
+    }
+    p.end()
+    p.field("const_expression_types")
+    p.list()
+    for r in i.global_types {
+        p.item()
+        p.resolution(t, r)
+    }
+    p.end()
+    p.end()
+}
+
+/// What naga's command line writes into a `.txt`: the module, and after an empty line what validation
+/// found out, if the module passed it.
+pub fn write(m: bnaga.Module, info: Option<bnaga.ModuleInfo>) -> str {
+    let p = Printer {}
+    p.whole(m)
+    p.atom("\n")
+    if info is .Some(found) {
+        p.atom("\n")
+        p.module_info(m.types, found)
+        p.atom("\n")
+    }
+    let Printer { out, open: _ } = p
+    out
+}

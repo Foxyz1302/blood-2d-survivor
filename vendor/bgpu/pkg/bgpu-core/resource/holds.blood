@@ -1,0 +1,374 @@
+/// When resources go.
+namespace bgpu_core
+
+/// Resources that a command buffer or a submission needs, each once.
+struct Held {
+    buffers: Vec<u32> = []
+    textures: Vec<u32> = []
+    groups: Vec<u32> = []
+    compute_pipelines: Vec<u32> = []
+    query_sets: Vec<u32> = []
+    render_pipelines: Vec<u32> = []
+    /// Those that are drawn on.
+    views: Vec<u32> = []
+    bundles: Vec<u32> = []
+    ray_pipelines: Vec<u32> = []
+    blases: Vec<u32> = []
+    tlases: Vec<u32> = []
+    /// Those that are read through a top level structure. That it can be built with others by now is why they are here.
+    read_blases: Vec<u32> = []
+}
+
+fn Held.clear(mut h: Held) {
+    h.buffers.clear()
+    h.textures.clear()
+    h.groups.clear()
+    h.compute_pipelines.clear()
+    h.query_sets.clear()
+    h.render_pipelines.clear()
+    h.views.clear()
+    h.bundles.clear()
+    h.ray_pipelines.clear()
+    h.blases.clear()
+    h.tlases.clear()
+    h.read_blases.clear()
+}
+
+/// Gives up a hold on a resource. If that was all it had, it goes.
+fn release(mut s: State, mut g: Gear, kind: ResourceKind, i: u32) needs { bgpu_hal.Gpu } {
+    let is_loose = match kind {
+        .Buffer => s.buffers.let_go(i),
+        .Texture => s.textures.let_go(i),
+        .TextureView => s.views.let_go(i),
+        .Sampler => s.samplers.let_go(i),
+        .QuerySet => s.query_sets.let_go(i),
+        .ExternalTexture => s.external_textures.let_go(i),
+        .ShaderModule => s.shaders.let_go(i),
+        .BindGroupLayout => s.layouts.let_go(i),
+        .PipelineLayout => s.pipeline_layouts.let_go(i),
+        .BindGroup => s.groups.let_go(i),
+        .ComputePipeline => s.compute_pipelines.let_go(i),
+        .CommandBuffer => s.command_buffers.let_go(i),
+        .RenderPipeline => s.render_pipelines.let_go(i),
+        .PipelineCache => s.caches.let_go(i),
+        .RenderBundle => s.bundles.let_go(i),
+        .RayTracingPipeline => s.ray_pipelines.let_go(i),
+        .Blas => s.blases.let_go(i),
+        .Tlas => s.tlases.let_go(i),
+        _ => false,
+    }
+    if is_loose { retire(mut s, mut g, kind, i) }
+}
+
+/// Frees a resource that nothing needs, or puts that off until no open encoder can name it.
+fn retire(mut s: State, mut g: Gear, kind: ResourceKind, i: u32) needs { bgpu_hal.Gpu } {
+    let .Some(dropped_at) = s.slot(kind, i, |mut x: Slot| -> u64 { x.dropped_at }) else { return }
+    if s.clock.is_awaited(dropped_at) { s.park(kind, i, dropped_at) } else { free_resource(mut s, mut g, kind, i) }
+}
+
+priv fn State.park(mut s: State, kind: ResourceKind, i: u32, dropped_at: u64) {
+    let _ = s.slot(kind, i, |mut x: Slot| -> u64 { x.parked = true; 0 })
+    s.clock.parked.push_back(Parked { kind, index: i, dropped_at })
+}
+
+/// Does something with the slot of a resource.
+fn State.slot(mut s: State, kind: ResourceKind, i: u32, f: |mut Slot| -> u64 from { f }) -> Option<u64> {
+    match kind {
+        .Buffer => .Some(f(mut s.buffers.slots[i.to_u64()])),
+        .Texture => .Some(f(mut s.textures.slots[i.to_u64()])),
+        .TextureView => .Some(f(mut s.views.slots[i.to_u64()])),
+        .Sampler => .Some(f(mut s.samplers.slots[i.to_u64()])),
+        .QuerySet => .Some(f(mut s.query_sets.slots[i.to_u64()])),
+        .ExternalTexture => .Some(f(mut s.external_textures.slots[i.to_u64()])),
+        .ShaderModule => .Some(f(mut s.shaders.slots[i.to_u64()])),
+        .BindGroupLayout => .Some(f(mut s.layouts.slots[i.to_u64()])),
+        .PipelineLayout => .Some(f(mut s.pipeline_layouts.slots[i.to_u64()])),
+        .BindGroup => .Some(f(mut s.groups.slots[i.to_u64()])),
+        .ComputePipeline => .Some(f(mut s.compute_pipelines.slots[i.to_u64()])),
+        .CommandBuffer => .Some(f(mut s.command_buffers.slots[i.to_u64()])),
+        .RenderPipeline => .Some(f(mut s.render_pipelines.slots[i.to_u64()])),
+        .PipelineCache => .Some(f(mut s.caches.slots[i.to_u64()])),
+        .RenderBundle => .Some(f(mut s.bundles.slots[i.to_u64()])),
+        .RayTracingPipeline => .Some(f(mut s.ray_pipelines.slots[i.to_u64()])),
+        .Blas => .Some(f(mut s.blases.slots[i.to_u64()])),
+        .Tlas => .Some(f(mut s.tlases.slots[i.to_u64()])),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn free_resource(mut s: State, mut g: Gear, kind: ResourceKind, i: u32) needs { bgpu_hal.Gpu } {
+    if s.trace.is_on { s.trace_gone(kind, i) }
+    match kind {
+        .Buffer => free_buffer(mut s, mut g, i),
+        .Texture => free_texture(mut s, mut g, i),
+        .TextureView => free_view(mut s, mut g, i),
+        .Sampler => free_sampler(mut s, g, i),
+        .QuerySet => free_query_set(mut s, g, i),
+        .ExternalTexture => free_external_texture(mut s, mut g, i),
+        .ShaderModule => free_shader(mut s, mut g, i),
+        .BindGroupLayout => free_layout(mut s, g, i),
+        .PipelineLayout => free_pipeline_layout(mut s, mut g, i),
+        .BindGroup => free_group(mut s, mut g, i),
+        .ComputePipeline => free_compute_pipeline(mut s, mut g, i),
+        .CommandBuffer => free_command_buffer(mut s, mut g, i),
+        .RenderPipeline => free_render_pipeline(mut s, mut g, i),
+        .PipelineCache => free_cache(mut s, g, i),
+        .RenderBundle => free_bundle(mut s, mut g, i),
+        .RayTracingPipeline => free_ray_pipeline(mut s, mut g, i),
+        .Blas => free_blas(mut s, g, i),
+        .Tlas => free_tlas(mut s, mut g, i),
+        _ => (),
+    }
+}
+
+/// Frees what waited for an encoder that has just been closed.
+fn unpark(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu } {
+    loop {
+        let .Some(p) = s.clock.next_unparked() else { break }
+        let is_loose = s.slot(p.kind, p.index, |mut x: Slot| -> u64 { x.parked = false; if x.is_loose() { 1 } else { 0 } })
+        // It may have found a user and lost it again since, so that it has to wait once more.
+        if is_loose == .Some(1) { retire(mut s, mut g, p.kind, p.index) }
+    }
+}
+
+fn no_held() -> Vec<Held> { [] }
+fn State.new_held(mut s: State) -> Vec<Held> { s.spare_helds.try_pop() ?? [Held {}] }
+
+fn release_held(mut s: State, mut g: Gear, move h: Vec<Held>) needs { bgpu_hal.Gpu } {
+    h[0].let_go(mut s, mut g)
+    s.spare_helds.push(move h)
+}
+
+/// Lets go of everything in `h`, and empties it.
+fn Held.let_go(mut h: Held, mut s: State, mut g: Gear) needs { bgpu_hal.Gpu } {
+    for i in h.groups { if s.groups.let_go(i) { retire(mut s, mut g, .BindGroup, i) } }
+    for i in h.compute_pipelines { if s.compute_pipelines.let_go(i) { retire(mut s, mut g, .ComputePipeline, i) } }
+    for i in h.render_pipelines { if s.render_pipelines.let_go(i) { retire(mut s, mut g, .RenderPipeline, i) } }
+    for i in h.views { if s.views.let_go(i) { retire(mut s, mut g, .TextureView, i) } }
+    for i in h.bundles { if s.bundles.let_go(i) { retire(mut s, mut g, .RenderBundle, i) } }
+    for i in h.ray_pipelines { if s.ray_pipelines.let_go(i) { retire(mut s, mut g, .RayTracingPipeline, i) } }
+    for i in h.tlases { if s.tlases.let_go(i) { retire(mut s, mut g, .Tlas, i) } }
+    release_blases(mut s, mut g, h.blases)
+    release_blases(mut s, mut g, h.read_blases)
+    for i in h.buffers { if s.buffers.let_go(i) { retire(mut s, mut g, .Buffer, i) } }
+    for i in h.textures { if s.textures.let_go(i) { retire(mut s, mut g, .Texture, i) } }
+    for i in h.query_sets { if s.query_sets.let_go(i) { retire(mut s, mut g, .QuerySet, i) } }
+    h.clear()
+}
+
+/// Notes that submission `index` uses all this.
+fn Held.note_use(h: Held, mut s: State, index: u64) {
+    for i in h.buffers { s.buffers.slots[i.to_u64()].last_use = index }
+    for i in h.textures { s.textures.slots[i.to_u64()].last_use = index }
+    for i in h.query_sets { s.query_sets.slots[i.to_u64()].last_use = index }
+    for i in h.blases { s.blases.slots[i.to_u64()].last_use = index }
+}
+
+/// Where a good id leads.
+@inline(always)
+fn State.find(s: State, kind: ResourceKind, at: Ref) -> Option<u32> { s.find_at(kind, at, s.clock.now) }
+
+/// Where an id led at `now`.
+@inline(always)
+fn State.find_at(s: State, kind: ResourceKind, at: Ref, now: u64) -> Option<u32> {
+    let tag = s.facts.tag
+    match kind {
+        .Buffer => s.buffers.find(at, tag, now),
+        .Texture => s.textures.find(at, tag, now),
+        .TextureView => s.views.find(at, tag, now),
+        .Sampler => s.samplers.find(at, tag, now),
+        .QuerySet => s.query_sets.find(at, tag, now),
+        .ExternalTexture => s.external_textures.find(at, tag, now),
+        .ShaderModule => s.shaders.find(at, tag, now),
+        .BindGroupLayout => s.layouts.find(at, tag, now),
+        .PipelineLayout => s.pipeline_layouts.find(at, tag, now),
+        .BindGroup => s.groups.find(at, tag, now),
+        .ComputePipeline => s.compute_pipelines.find(at, tag, now),
+        .CommandBuffer => s.command_buffers.find(at, tag, now),
+        .RenderPipeline => s.render_pipelines.find(at, tag, now),
+        .PipelineCache => s.caches.find(at, tag, now),
+        .RenderBundle => s.bundles.find(at, tag, now),
+        .RayTracingPipeline => s.ray_pipelines.find(at, tag, now),
+        .Blas => s.blases.find(at, tag, now),
+        .Tlas => s.tlases.find(at, tag, now),
+        _ => .None,
+    }
+}
+
+/// Gives up one hold of whoever made a resource, and says whether nothing needs it any more.
+@inline(always)
+priv fn State.let_user_go(mut s: State, kind: ResourceKind, i: u32, now: u64) -> bool {
+    match kind {
+        .Buffer => s.buffers.let_user_go(i, now),
+        .Texture => s.textures.let_user_go(i, now),
+        .TextureView => s.views.let_user_go(i, now),
+        .Sampler => s.samplers.let_user_go(i, now),
+        .QuerySet => s.query_sets.let_user_go(i, now),
+        .ExternalTexture => s.external_textures.let_user_go(i, now),
+        .ShaderModule => s.shaders.let_user_go(i, now),
+        .BindGroupLayout => s.layouts.let_user_go(i, now),
+        .PipelineLayout => s.pipeline_layouts.let_user_go(i, now),
+        .BindGroup => s.groups.let_user_go(i, now),
+        .ComputePipeline => s.compute_pipelines.let_user_go(i, now),
+        .CommandBuffer => s.command_buffers.let_user_go(i, now),
+        .RenderPipeline => s.render_pipelines.let_user_go(i, now),
+        .PipelineCache => s.caches.let_user_go(i, now),
+        .RenderBundle => s.bundles.let_user_go(i, now),
+        .RayTracingPipeline => s.ray_pipelines.let_user_go(i, now),
+        .Blas => s.blases.let_user_go(i, now),
+        .Tlas => s.tlases.let_user_go(i, now),
+        _ => false,
+    }
+}
+
+/// Gives up one hold of whoever made a resource. All of this is made anew for each kind, so that nothing is left of the
+/// choices between them.
+@inline(always)
+fn Device.drop_resource(d: Device, kind: ResourceKind, at: Ref) needs { bgpu_hal.Gpu } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| { drop_user(mut l.state[0], mut l.gear[0], kind, at) })
+}
+
+@inline(always)
+fn drop_user(mut s: State, mut g: Gear, kind: ResourceKind, at: Ref) needs { bgpu_hal.Gpu } {
+    let .Some(i) = s.find(kind, at) else {
+        s.report_bad_id(g, kind, at, "drop")
+        return
+    }
+    let now = s.clock.now + 1
+    let is_loose = s.let_user_go(kind, i, now)
+    s.clock.now = now
+    std.sync.Shared.with(g.clock, |c: std.sync.Atomic<u64>| { c.store(now, .Release) })
+    if !is_loose { return }
+    if s.clock.is_awaited(now) { s.park(kind, i, now) } else { free_resource(mut s, mut g, kind, i) }
+}
+
+/// Why an id leads nowhere: it is another device's, or what it named is gone. `valid_first` says whether wgpu looks at
+/// whether a resource was made without errors before it looks at whose it is.
+@cold
+fn State.bad_id(s: State, g: Gear, kind: ResourceKind, at: Ref, target: Option<ResourceIdent>, valid_first: bool) -> Unusable {
+    let gone = ResourceIdent { kind, label: "" }
+    if at.device == 0 || at.device == s.facts.tag { return Unusable.Invalid(InvalidResource { res: move gone }) }
+    let .Some(f) = foreign(g, kind, at) else { return Unusable.Invalid(InvalidResource { res: move gone }) }
+    let Foreign { device, label, valid } = move f
+    let res = ResourceIdent { kind, label: move label }
+    if !valid && valid_first { return Unusable.Invalid(InvalidResource { res: move res }) }
+    let theirs = ResourceIdent { kind: .Device, label: move device }
+    let ours = ResourceIdent { kind: .Device, label: s.facts.label.clone() }
+    let mismatch = DeviceMismatch { res: move res, res_device: move theirs, target: target.clone(), target_device: move ours }
+    Unusable.Device(DeviceError.DeviceMismatch(Box.new(move mismatch)))
+}
+
+/// Gives the error of using a bad id where the function has nothing better to do.
+@cold
+fn State.report_bad_id(mut s: State, g: Gear, kind: ResourceKind, at: Ref, fn_ident: str) {
+    let source = match s.bad_id(g, kind, at, .None, true) {
+        .Device(e) => ErrorSource.Device(e),
+        .Invalid(e) => ErrorSource.InvalidResource(e),
+        .Destroyed(e) => ErrorSource.InvalidResource(InvalidResource { res: e.res.clone() }),
+    }
+    s.handle_error(move source, "", fn_ident)
+}
+
+/// A resource of another device of the instance.
+struct Foreign { device: str, label: str, valid: bool }
+
+/// How often a device that is busy is asked for a label. Two devices that ask each other at once would wait for ever.
+priv const PATIENCE: u32 = 1000
+
+@cold
+priv fn foreign(g: Gear, kind: ResourceKind, at: Ref) -> Option<Foreign> {
+    for _ in 0..PATIENCE {
+        let answer = std.sync.Shared.with_mutex(g.instance, |mut i: InstanceState| -> Option<Option<Foreign>> {
+            for n in 0..i.devices.len_linear() {
+                if i.devices[n].tag != at.device { continue }
+                return std.sync.Shared.try_with_mutex(i.devices[n].locked, |mut l: Locked| -> Option<Foreign> { l.state[0].describe(kind, at) })
+            }
+            .Some(.None)
+        })
+        if answer is .Some(f) { return f.clone() }
+    }
+    .None
+}
+
+priv fn State.describe(s: State, kind: ResourceKind, at: Ref) -> Option<Foreign> {
+    let .Some(i) = s.find(kind, at) else { return .None }
+    let device = s.facts.label.clone()
+    match kind {
+        .Buffer => .Some(Foreign { device, label: s.buffers.items[i.to_u64()].label.clone(), valid: s.buffers.is_valid(i) }),
+        .Texture => .Some(Foreign { device, label: s.textures.items[i.to_u64()].desc.label.clone(), valid: s.textures.is_valid(i) }),
+        .TextureView => .Some(Foreign { device, label: s.views.items[i.to_u64()].label.clone(), valid: s.views.is_valid(i) }),
+        .Sampler => .Some(Foreign { device, label: s.samplers.items[i.to_u64()].label.clone(), valid: s.samplers.is_valid(i) }),
+        .QuerySet => .Some(Foreign { device, label: s.query_sets.items[i.to_u64()].label.clone(), valid: s.query_sets.is_valid(i) }),
+        .ExternalTexture => .Some(Foreign { device, label: s.external_textures.items[i.to_u64()].label.clone(), valid: s.external_textures.is_valid(i) }),
+        .ShaderModule => .Some(Foreign { device, label: s.shaders.items[i.to_u64()].label.clone(), valid: s.shaders.is_valid(i) }),
+        .BindGroupLayout => .Some(Foreign { device, label: s.layouts.items[i.to_u64()].label.clone(), valid: s.layouts.is_valid(i) }),
+        .PipelineLayout => .Some(Foreign { device, label: s.pipeline_layouts.items[i.to_u64()].label.clone(), valid: s.pipeline_layouts.is_valid(i) }),
+        .BindGroup => .Some(Foreign { device, label: s.groups.items[i.to_u64()].label.clone(), valid: s.groups.is_valid(i) }),
+        .ComputePipeline => .Some(Foreign { device, label: s.compute_pipelines.items[i.to_u64()].label.clone(), valid: s.compute_pipelines.is_valid(i) }),
+        .CommandBuffer => .Some(Foreign { device, label: s.command_buffers.items[i.to_u64()].label.clone(), valid: true }),
+        .RenderPipeline => .Some(Foreign { device, label: s.render_pipelines.items[i.to_u64()].label.clone(), valid: s.render_pipelines.is_valid(i) }),
+        .PipelineCache => .Some(Foreign { device, label: s.caches.items[i.to_u64()].label.clone(), valid: s.caches.is_valid(i) }),
+        .RenderBundle => .Some(Foreign { device, label: s.bundles.items[i.to_u64()].label.clone(), valid: s.bundles.is_valid(i) }),
+        .RayTracingPipeline => .Some(Foreign { device, label: s.ray_pipelines.items[i.to_u64()].label.clone(), valid: s.ray_pipelines.is_valid(i) }),
+        .Blas => .Some(Foreign { device, label: s.blases.items[i.to_u64()].label.clone(), valid: s.blases.is_valid(i) }),
+        .Tlas => .Some(Foreign { device, label: s.tlases.items[i.to_u64()].label.clone(), valid: s.tlases.is_valid(i) }),
+        _ => .None,
+    }
+}
+
+/// Destroys every resource, whoever needs it. The GPU must be idle.
+fn free_all(mut s: State, mut g: Gear) needs { bgpu_hal.Gpu } {
+    // What is made of others goes first, so that nothing is freed by letting go of it.
+    let kinds: [ResourceKind; 18] = [.CommandBuffer, .RenderBundle, .BindGroup, .Tlas, .Blas, .RayTracingPipeline, .RenderPipeline, .ComputePipeline, .PipelineCache, .PipelineLayout, .BindGroupLayout, .ShaderModule, .ExternalTexture, .TextureView, .Buffer, .Texture, .Sampler, .QuerySet]
+    for k in 0..kinds.len() {
+        for i in 0..s.size_of(kinds[k]) {
+            // Whoever still has a hold does not get to give it up.
+            let is_there = s.slot(kinds[k], i, |mut x: Slot| -> u64 { if x.users + x.holds > 0 || x.parked { 1 } else { 0 } })
+            if is_there == .Some(1) { free_resource(mut s, mut g, kinds[k], i) }
+        }
+    }
+}
+
+priv fn State.size_of(s: State, kind: ResourceKind) -> u32 {
+    match kind {
+        .Buffer => s.buffers.size(),
+        .Texture => s.textures.size(),
+        .TextureView => s.views.size(),
+        .Sampler => s.samplers.size(),
+        .QuerySet => s.query_sets.size(),
+        .ExternalTexture => s.external_textures.size(),
+        .ShaderModule => s.shaders.size(),
+        .BindGroupLayout => s.layouts.size(),
+        .PipelineLayout => s.pipeline_layouts.size(),
+        .BindGroup => s.groups.size(),
+        .ComputePipeline => s.compute_pipelines.size(),
+        .CommandBuffer => s.command_buffers.size(),
+        .RenderPipeline => s.render_pipelines.size(),
+        .PipelineCache => s.caches.size(),
+        .RenderBundle => s.bundles.size(),
+        .RayTracingPipeline => s.ray_pipelines.size(),
+        .Blas => s.blases.size(),
+        .Tlas => s.tlases.size(),
+        _ => 0,
+    }
+}
+
+/// The name that errors give what is at `i`.
+fn State.ident(s: State, kind: ResourceKind, i: u32) -> ResourceIdent {
+    match kind {
+        .Buffer => s.buffer_ident(i),
+        .Texture => s.texture_ident(i),
+        .TextureView => s.view_ident(i),
+        .QuerySet => s.query_set_ident(i),
+        .BindGroup => s.group_ident(i),
+        .ComputePipeline => s.compute_pipeline_ident(i),
+        .RenderPipeline => s.render_pipeline_ident(i),
+        .PipelineCache => s.cache_ident(i),
+        .RenderBundle => s.bundle_ident(i),
+        .RayTracingPipeline => s.ray_pipeline_ident(i),
+        .Blas => s.blas_ident(i),
+        .Tlas => s.tlas_ident(i),
+        _ => ResourceIdent { kind, label: "" },
+    }
+}

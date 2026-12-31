@@ -1,0 +1,225 @@
+/// Views of textures.
+namespace bgpu_core
+
+struct TextureView {
+    raw: bgpu_hal.TextureView = bgpu_hal.TextureView {}
+    /// Held, if there is one. An invalid view may have none.
+    texture: Option<u32> = .None
+    label: str = ""
+    texture_format: bgpu_types.TextureFormat = .R8Unorm
+    format: bgpu_types.TextureFormat = .R8Unorm
+    dimension: bgpu_types.TextureViewDimension = .D2
+    /// `TextureUsages` bits.
+    usage: u32 = 0
+    range: bgpu_types.ImageSubresourceRange = bgpu_types.ImageSubresourceRange {}
+    swizzle: bgpu_types.TextureComponentSwizzle = bgpu_types.TextureComponentSwizzle {}
+    features: bgpu_types.TextureFormatFeatures = bgpu_types.TextureFormatFeatures { allowed_usages: 0, flags: 0 }
+    samples: u32 = 1
+    selector: bgpu_types.TextureSelector = bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: 0, end: 0 }, layers: bgpu_types.MipRange { start: 0, end: 0 } }
+    /// The size of a render pass that draws on it, or why none can.
+    render: Rendering = .Extent(bgpu_types.Extent3d {})
+}
+
+@derive(Copy) enum Rendering { Extent(bgpu_types.Extent3d), No(TextureViewNotRenderableReason) }
+
+/// `FormatAspects` bits.
+fn TextureView.aspects(v: TextureView) -> u8 { bgpu_hal.FormatAspects.new(v.texture_format, v.range.aspect) }
+
+fn State.view_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .TextureView, label: s.views.items[i.to_u64()].label.clone() } }
+
+fn State.check_view_usage(s: State, i: u32, expected: u32) fails { MissingTextureUsage } {
+    let actual = s.views.items[i.to_u64()].usage
+    if actual & expected != expected { fail MissingTextureUsage { res: s.view_ident(i), actual, expected } }
+}
+
+fn State.view_at(s: State, id: TextureViewId) -> Option<u32> { s.views.find(id.at, s.facts.tag, s.clock.now) }
+/// What the back end has for a view that is good, and whose texture is still there.
+fn State.view_for_hal(s: State, id: TextureViewId) -> Option<bgpu_hal.TextureView> {
+    let .Some(i) = s.view_at(id) else { return .None }
+    let v = s.views.items[i.to_u64()]
+    let .Some(t) = v.texture else { return .None }
+    if s.views.is_valid(i) && s.textures.is_usable(t) { .Some(v.raw) } else { .None }
+}
+
+pub fn Device.create_view(d: Device, texture: TextureId, desc: bgpu_types.TextureViewDescriptor) -> TextureViewId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> TextureViewId {
+        let i = add_view(mut l.state[0], l.gear[0], texture, desc)
+        if l.state[0].trace.is_on { l.state[0].trace_view(i, texture, desc) }
+        TextureViewId { at: l.state[0].views.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+fn add_view(mut s: State, g: Gear, texture: TextureId, desc: bgpu_types.TextureViewDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    let parent = s.texture_at(texture)
+    let error = try {
+        let .Some(t) = parent else {
+            match s.bad_id(g, .Texture, texture.at, .None, true) {
+                .Device(e) => fail CreateTextureViewError.Device(e),
+                .Invalid(e) => fail CreateTextureViewError.InvalidResource(e),
+                .Destroyed(e) => fail CreateTextureViewError.DestroyedResource(e),
+            }
+        }
+        return make_view(mut s, g, t, desc)?
+    } catch { e => e }
+    s.handle_error(ErrorSource.CreateTextureView(move error), desc.label, "Texture::create_view failed")
+    let v = TextureView { texture: parent, label: desc.label.clone(), swizzle: desc.swizzle }
+    if parent is .Some(t) {
+        // An external texture looks at all this even so.
+        let from_ = s.textures.items[t.to_u64()].desc
+        v.texture_format = from_.format
+        v.format = desc.format ?? from_.format
+        v.dimension = desc.dimension ?? match from_.dimension { .D1 => .D1, .D2 => .D2, .D3 => .D3 }
+        v.usage = desc.usage ?? from_.usage
+        v.range = bgpu_types.ImageSubresourceRange {
+            aspect: desc.aspect, base_mip_level: desc.base_mip_level, mip_level_count: desc.mip_level_count, base_array_layer: desc.base_array_layer, array_layer_count: desc.array_layer_count,
+        }
+        v.samples = from_.sample_count
+        s.textures.hold(t)
+    }
+    s.views.insert(move v, false)
+}
+
+priv fn make_view(mut s: State, g: Gear, t: u32, desc: bgpu_types.TextureViewDescriptor) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreateTextureViewError } {
+    if !s.valid { fail CreateTextureViewError.Device(.Lost) }
+    let is_identity = desc.swizzle == bgpu_types.TextureComponentSwizzle.default()
+    if !is_identity {
+        if s.lacks(bgpu_types.Features.TEXTURE_COMPONENT_SWIZZLE) is .Some(m) { fail CreateTextureViewError.MissingFeatures(m) }
+    }
+    if !s.textures.is_valid(t) { fail CreateTextureViewError.InvalidResource(InvalidResource { res: s.texture_ident(t) }) }
+    if s.textures.is_destroyed(t) { fail CreateTextureViewError.DestroyedResource(DestroyedResource { res: s.texture_ident(t) }) }
+    let from_ = s.textures.items[t.to_u64()].desc
+    let format = desc.format ?? (from_.format.aspect_specific_format(desc.aspect) ?? from_.format)
+    let dimension = desc.dimension ?? from_.default_view_dimension()
+    let mip_count = desc.mip_level_count ?? from_.mip_level_count.saturating_sub(desc.base_mip_level)
+    let layer_count = desc.array_layer_count ?? match dimension {
+        .D1 | .D2 | .D3 => 1,
+        .Cube => 6,
+        .D2Array | .CubeArray => from_.array_layer_count().saturating_sub(desc.base_array_layer),
+    }
+    let usage = view_usage(from_.usage, desc.usage ?? 0)?
+    let format_features = try { s.describe_format(format)? } catch { e => fail CreateTextureViewError.MissingFeatures(e) }
+    if usage & bgpu_types.TextureUsages.RENDER_ATTACHMENT & ~format_features.allowed_usages != 0 { fail CreateTextureViewError.TextureViewFormatNotRenderable(format) }
+    if usage & bgpu_types.TextureUsages.STORAGE_BINDING & ~format_features.allowed_usages != 0 { fail CreateTextureViewError.TextureViewFormatNotStorage(format) }
+    let aspects = bgpu_hal.FormatAspects.new(from_.format, desc.aspect)
+    if aspects == 0 { fail CreateTextureViewError.InvalidAspect { texture_format: from_.format, requested_aspect: desc.aspect } }
+    check_view_format(from_, desc.aspect, format)?
+    check_view_shape(from_, dimension, layer_count, s.facts.features.contains(bgpu_types.Features.MULTISAMPLE_ARRAY))?
+    let selector = check_view_range(from_, desc, mip_count, layer_count)?
+
+    let render = render_extent(from_, desc, usage, dimension, mip_count, layer_count, aspects, s.facts.features.contains(bgpu_types.Features.MULTIVIEW))
+    let uses = map_texture_usage(usage, bgpu_hal.FormatAspects.of(format), format_features.flags) & view_uses(dimension, mip_count)
+    let range = bgpu_types.ImageSubresourceRange {
+        aspect: desc.aspect,
+        base_mip_level: desc.base_mip_level,
+        mip_level_count: .Some(mip_count),
+        base_array_layer: desc.base_array_layer,
+        array_layer_count: .Some(layer_count),
+    }
+    let hal_desc = bgpu_hal.TextureViewDescriptor {
+        label: s.label(desc.label),
+        // One aspect of a format with several is viewed with the whole format, and `range` says which.
+        format: if format.is_depth_stencil_component(from_.format) { from_.format } else { format },
+        dimension,
+        usage: uses,
+        range,
+        swizzle: desc.swizzle,
+    }
+    let raw = try { g.hal.create_texture_view(s.textures.items[t.to_u64()].raw, hal_desc)? } catch { e => fail CreateTextureViewError.Device(s.hal_error(e)) }
+    let i = s.views.insert(TextureView {
+        raw, texture: .Some(t), label: desc.label.clone(), texture_format: from_.format, format, dimension, usage, range, swizzle: desc.swizzle,
+        features: s.textures.items[t.to_u64()].features, samples: from_.sample_count, selector, render: move render,
+    }, true)
+    s.textures.hold(t)
+    let w = WeakRef { index: i, epoch: s.views.slots[i.to_u64()].epoch }
+    push_weak(mut s.textures.items[t.to_u64()].views, s.views, w)
+    i
+}
+
+priv fn view_usage(of_texture: u32, asked: u32) -> u32 fails { CreateTextureViewError } {
+    if asked == 0 { return of_texture }
+    if asked & ~of_texture != 0 { fail CreateTextureViewError.InvalidTextureViewUsage { view: asked, texture: of_texture } }
+    if of_texture & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 && of_texture != asked {
+        fail CreateTextureViewError.InvalidTransientTextureViewUsage { texture: of_texture, view: asked }
+    }
+    asked
+}
+
+priv fn check_view_format(from_: bgpu_types.TextureDescriptor, aspect: bgpu_types.TextureAspect, format: bgpu_types.TextureFormat) fails { CreateTextureViewError } {
+    if aspect is .All {
+        if format.is_multi_planar_format() { fail CreateTextureViewError.MultiplanarFullTexture(format) }
+        if format != from_.format && !from_.view_formats.contains(format) { fail CreateTextureViewError.FormatReinterpretation { texture: from_.format, view: format } }
+        return
+    }
+    let .Some(aspect_format) = from_.format.aspect_specific_format(aspect) else { return }
+    if aspect_format != format { fail CreateTextureViewError.WrongAspectReinterpretation { texture: from_.format, aspect, aspect_format, requested_format: format } }
+}
+
+priv fn check_view_shape(from_: bgpu_types.TextureDescriptor, dimension: bgpu_types.TextureViewDimension, layers: u32, multisample_array: bool) fails { CreateTextureViewError } {
+    if from_.sample_count > 1 && !(dimension is .D2) && !(dimension is .D2Array && multisample_array) {
+        fail CreateTextureViewError.InvalidMultisampledTextureViewDimension(dimension)
+    }
+    if from_.dimension != dimension.compatible_texture_dimension() { fail CreateTextureViewError.InvalidTextureViewDimension { view: dimension, texture: from_.dimension } }
+    match dimension {
+        .D1 | .D2 | .D3 => if layers != 1 { fail CreateTextureViewError.InvalidArrayLayerCount { requested: layers, dim: dimension } },
+        .Cube => if layers != 6 { fail CreateTextureViewError.InvalidCubemapTextureDepth { depth: layers } },
+        .CubeArray => if layers % 6 != 0 { fail CreateTextureViewError.InvalidCubemapArrayTextureDepth { depth: layers } },
+        .D2Array => (),
+    }
+    if dimension is .Cube | .CubeArray && from_.size.width != from_.size.height { fail CreateTextureViewError.InvalidCubeTextureViewSize }
+}
+
+priv fn check_view_range(from_: bgpu_types.TextureDescriptor, desc: bgpu_types.TextureViewDescriptor, mips: u32, layers: u32) -> bgpu_types.TextureSelector fails { CreateTextureViewError } {
+    if mips == 0 { fail CreateTextureViewError.ZeroMipLevelCount }
+    let mip_end = desc.base_mip_level.saturating_add(mips)
+    if mip_end > from_.mip_level_count {
+        fail CreateTextureViewError.TooManyMipLevels { base_mip_level: desc.base_mip_level, mip_level_count: mips, total: from_.mip_level_count }
+    }
+    if layers == 0 { fail CreateTextureViewError.ZeroArrayLayerCount }
+    let layer_end = desc.base_array_layer.saturating_add(layers)
+    if layer_end > from_.array_layer_count() {
+        fail CreateTextureViewError.TooManyArrayLayers { base_array_layer: desc.base_array_layer, array_layer_count: layers, total: from_.array_layer_count() }
+    }
+    bgpu_types.TextureSelector { mips: bgpu_types.MipRange { start: desc.base_mip_level, end: mip_end }, layers: bgpu_types.MipRange { start: desc.base_array_layer, end: layer_end } }
+}
+
+priv fn render_extent(from_: bgpu_types.TextureDescriptor, desc: bgpu_types.TextureViewDescriptor, usage: u32, dimension: bgpu_types.TextureViewDimension, mips: u32, layers: u32, aspects: u8, multiview: bool) -> Rendering {
+    if usage & bgpu_types.TextureUsages.RENDER_ATTACHMENT == 0 { return .No(TextureViewNotRenderableReason.Usage(usage)) }
+    if !(dimension is .D2 | .D2Array | .D3) { return .No(TextureViewNotRenderableReason.Dimension(dimension)) }
+    if mips != 1 { return .No(TextureViewNotRenderableReason.MipLevelCount(mips)) }
+    if layers != 1 && !multiview { return .No(TextureViewNotRenderableReason.ArrayLayerCount(layers)) }
+    if !from_.format.is_multi_planar_format() && aspects != bgpu_hal.FormatAspects.of(from_.format) { return .No(TextureViewNotRenderableReason.Aspects(aspects)) }
+    if desc.swizzle != bgpu_types.TextureComponentSwizzle.default() { return .No(TextureViewNotRenderableReason.Swizzle(desc.swizzle)) }
+    .Extent(from_.compute_render_extent(desc.base_mip_level, desc.aspect.to_plane()))
+}
+
+/// The `TextureUses` a view can have at all.
+priv fn view_uses(dimension: bgpu_types.TextureViewDimension, mips: u32) -> u32 {
+    let out = ~(bgpu_types.TextureUses.COPY_SRC | bgpu_types.TextureUses.COPY_DST)
+    match dimension {
+        .Cube | .CubeArray => out = out & bgpu_types.TextureUses.RESOURCE,
+        .D3 => out = out & (bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.STORAGE_READ_ONLY | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE),
+        .D1 | .D2 | .D2Array => (),
+    }
+    if mips == 1 { out } else { out & bgpu_types.TextureUses.RESOURCE }
+}
+
+/// Adds to a list of things that may go without notice. Those that did are taken out when the list would have to grow.
+fn push_weak<T>(mut list: Vec<WeakRef>, t: Table<T>, w: WeakRef) {
+    if list.len() >= 8 && list.len() & (list.len() - 1) == 0 { list.retain(|x: WeakRef| -> bool { t.slots[x.index.to_u64()].epoch == x.epoch }) }
+    list.push(w)
+}
+
+/// Destroys the hal's part of a view that may be gone, because its texture was destroyed.
+fn destroy_raw_view(mut s: State, g: Gear, w: WeakRef) needs { bgpu_hal.Gpu } {
+    if s.views.slots[w.index.to_u64()].epoch != w.epoch || !s.views.is_usable(w.index) { return }
+    s.views.slots[w.index.to_u64()].destroyed = true
+    g.hal.destroy_texture_view(s.views.items[w.index.to_u64()].raw)
+}
+
+pub fn Device.drop_view(d: Device, id: TextureViewId) needs { bgpu_hal.Gpu } { d.drop_resource(.TextureView, id.at) }
+
+fn free_view(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    if s.views.is_usable(i) { g.hal.destroy_texture_view(s.views.items[i.to_u64()].raw) }
+    let TextureView { texture, .. } = s.views.remove(i, TextureView {})
+    if texture is .Some(t) { release(mut s, mut g, .Texture, t) }
+}

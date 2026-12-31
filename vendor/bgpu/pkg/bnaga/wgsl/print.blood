@@ -1,0 +1,384 @@
+/// Writes a syntax tree back as WGSL that parses to the same tree. Comments and the original
+/// layout are lost, and every nested operator gets parentheses.
+namespace bnaga.wgsl
+
+priv struct Printer { out: str, indent: u64 = 0 }
+
+pub fn print(a: Ast) -> str {
+    let w = Printer { out: "" }
+    for x in EXTENSIONS {
+        if a.extensions.has(x.ext) { w.out.push("enable ${x.name};\n") }
+    }
+    // Module-scope filters are written before any function adds its own.
+    if a.filter is .Some(last) {
+        for i in 0..last.to_u64() + 1 { w.out.push("${filter_text(a, a.filters[i])};\n") }
+    }
+    for d in a.decls { decl(a, mut w, d.kind) }
+    w.out
+}
+
+priv fn line(mut w: Printer, text: str) {
+    for _ in 0..w.indent { w.out.push("    ") }
+    w.out.push(text)
+    w.out.push("\n")
+}
+
+priv fn word(a: Ast, w: Word) -> str { a.text(w.span).to_owned() }
+
+// ---------------------------------------------------------------- diagnostics and attributes
+
+priv fn filter_text(a: Ast, f: Filter) -> str {
+    let severity = match f.severity {
+        .Off => "off"
+        .Info => "info"
+        .Warning => "warning"
+        .Error => "error"
+    }
+    let rule = match f.rule {
+        .DerivativeUniformity => "derivative_uniformity"
+        .Unknown(s) => a.symbol(s)
+        .User { owner, rule } => "${a.symbol(owner)}.${a.symbol(rule)}"
+    }
+    "diagnostic($severity, $rule)"
+}
+
+priv fn binding_text(a: Ast, b: Option<Binding>) -> str {
+    let .Some(binding) = b else { return "" }
+    match binding {
+        .BuiltIn(.Position(invariant)) => if invariant { "@invariant @builtin(position) " } else { "@builtin(position) " }
+        .BuiltIn(value) => {
+            let s = ""
+            for x in BUILT_INS {
+                if x.value == value { s.push("@builtin(${x.name}) ") }
+            }
+            s
+        }
+        .Location { location, interpolation, sampling, blend_src, per_primitive } => {
+            let s = "@location(${expr(a, location)}) "
+            if blend_src is .Some(e) { s.push("@blend_src(${expr(a, e)}) ") }
+            if per_primitive { s.push("@per_primitive ") }
+            if interpolation is .Some(i) {
+                let how = match i {
+                    .Perspective => "perspective"
+                    .Linear => "linear"
+                    .Flat => "flat"
+                    .PerVertex => "per_vertex"
+                }
+                let at = if sampling is .Some(m) { sampling_text(m) } else { "" }
+                s.push("@interpolate($how$at) ")
+            }
+            s
+        }
+    }
+}
+
+priv fn sampling_text(s: bnaga.Sampling) -> str {
+    match s {
+        .Center => ", center"
+        .Centroid => ", centroid"
+        .Sample => ", sample"
+        .First => ", first"
+        .Either => ", either"
+    }
+}
+
+priv fn entry_text(a: Ast, e: EntryPoint) -> str {
+    let s = match e.stage {
+        .Vertex => "@vertex "
+        .Fragment => "@fragment "
+        .Compute => "@compute "
+        .Task => "@task "
+        .Mesh => "@mesh"
+        .RayGeneration => "@ray_generation "
+        .AnyHit => "@any_hit "
+        .ClosestHit => "@closest_hit "
+        .Miss => "@miss "
+    }
+    if e.mesh_output is .Some(w) { s.push("(${word(a, w)}) ") }
+    if e.workgroup_size is .Some(size) {
+        s.push("@workgroup_size(${expr(a, size.x)}")
+        if size.y is .Some(y) { s.push(", ${expr(a, y)}") }
+        if size.z is .Some(z) { s.push(", ${expr(a, z)}") }
+        s.push(") ")
+    }
+    if e.early_depth_test is .Some(t) {
+        let how = match t {
+            .Force => "force"
+            .Allow(.GreaterEqual) => "greater_equal"
+            .Allow(.LessEqual) => "less_equal"
+            .Allow(.Unchanged) => "unchanged"
+        }
+        s.push("@early_depth_test($how) ")
+    }
+    if e.task_payload is .Some(w) { s.push("@payload(${word(a, w)}) ") }
+    if e.incoming_payload is .Some(w) { s.push("@incoming_payload(${word(a, w)}) ") }
+    s
+}
+
+// ---------------------------------------------------------------- declarations
+
+priv fn typed(a: Ast, name: Word, ty: Option<NameId>) -> str {
+    if ty is .Some(t) { "${word(a, name)}: ${name_text(a, t)}" } else { word(a, name) }
+}
+
+priv fn init_text(a: Ast, init: Option<ExprId>) -> str {
+    if init is .Some(e) { " = ${expr(a, e)}" } else { "" }
+}
+
+priv fn decl(a: Ast, mut w: Printer, kind: DeclKind) {
+    match kind {
+        .Fn(i) => function_text(a, mut w, a.functions[i.to_u64()])
+        .Var(i) => {
+            let g = a.globals[i.to_u64()]
+            let s = ""
+            if g.group is .Some(e) { s.push("@group(${expr(a, e)}) ") }
+            if g.binding is .Some(e) { s.push("@binding(${expr(a, e)}) ") }
+            if g.coherent { s.push("@coherent ") }
+            if g.volatile { s.push("@volatile ") }
+            let space = if g.space.len > 0 { "<${list(a, g.space)}>" } else { "" }
+            line(mut w, "${s}var$space ${typed(a, g.name, g.ty)}${init_text(a, g.init)};")
+        }
+        .Const(i) => {
+            let c = a.consts[i.to_u64()]
+            line(mut w, "const ${typed(a, c.name, c.ty)} = ${expr(a, c.init)};")
+        }
+        .Override(i) => {
+            let o = a.overrides[i.to_u64()]
+            let id = if o.id is .Some(e) { "@id(${expr(a, e)}) " } else { "" }
+            line(mut w, "${id}override ${typed(a, o.name, o.ty)}${init_text(a, o.init)};")
+        }
+        .Struct(i) => {
+            let s = a.structs[i.to_u64()]
+            line(mut w, "struct ${word(a, s.name)} {")
+            w.indent += 1
+            for k in s.members.start..s.members.start + s.members.len {
+                let m = a.members[k.to_u64()]
+                let size = if m.size is .Some(e) { "@size(${expr(a, e)}) " } else { "" }
+                let align = if m.align is .Some(e) { "@align(${expr(a, e)}) " } else { "" }
+                line(mut w, "$size$align${binding_text(a, m.binding)}${typed(a, m.name, .Some(m.ty))},")
+            }
+            w.indent -= 1
+            line(mut w, "}")
+        }
+        .Alias(i) => {
+            let t = a.aliases[i.to_u64()]
+            line(mut w, "alias ${word(a, t.name)} = ${name_text(a, t.ty)};")
+        }
+        .ConstAssert(e) => line(mut w, "const_assert ${expr(a, e)};")
+    }
+}
+
+priv fn function_text(a: Ast, mut w: Printer, f: Function) {
+    // The function's own filters are the ones inside the module's; write the outermost first.
+    let own: Vec<str> = []
+    let at = f.filter
+    while at != a.filter && at is .Some(i) {
+        let filter = a.filters[i.to_u64()]
+        own.push("@${filter_text(a, filter)}")
+        at = filter.parent
+    }
+    own.reverse()
+    for text in own { line(mut w, text) }
+    let s = if f.entry is .Some(e) { entry_text(a, e) } else { "" }
+    if f.result is .Some(r) && r.must_use { s.push("@must_use ") }
+    s.push("fn ${word(a, f.name)}(")
+    for i in f.params.start..f.params.start + f.params.len {
+        let p = a.params[i.to_u64()]
+        let l = a.locals[p.local.ix.to_u64()]
+        if i > f.params.start { s.push(", ") }
+        s.push("${binding_text(a, p.binding)}${typed(a, l.name, l.ty)}")
+    }
+    s.push(")")
+    if f.result is .Some(r) { s.push(" -> ${binding_text(a, r.binding)}${name_text(a, r.ty)}") }
+    s.push(" {")
+    line(mut w, s)
+    body_text(a, mut w, f.body)
+    line(mut w, "}")
+}
+
+// ---------------------------------------------------------------- statements
+
+priv fn body_text(a: Ast, mut w: Printer, body: bnaga.Run) {
+    w.indent += 1
+    for i in 0..body.len { stmt(a, mut w, a.stmts[a.item(body, i).to_u64()].kind) }
+    w.indent -= 1
+}
+
+/// `head {`, the body, and `tail`.
+priv fn braced(a: Ast, mut w: Printer, head: str, body: bnaga.Run, tail: str) {
+    line(mut w, "$head{")
+    body_text(a, mut w, body)
+    line(mut w, tail)
+}
+
+priv fn stmt(a: Ast, mut w: Printer, kind: StmtKind) {
+    match kind {
+        .Block(body) => braced(a, mut w, "", body, "}")
+        .If { condition, accept, reject } => {
+            braced(a, mut w, "if ${expr(a, condition)} ", accept, if reject.len > 0 { "} else {" } else { "}" })
+            if reject.len > 0 {
+                body_text(a, mut w, reject)
+                line(mut w, "}")
+            }
+        }
+        .Switch { selector, cases } => {
+            line(mut w, "switch ${expr(a, selector)} {")
+            w.indent += 1
+            let values = ""
+            for i in 0..cases.len {
+                let c = a.cases[a.item(cases, i).to_u64()]
+                values.push(if c.value is .Some(e) { expr(a, e) } else { "default" })
+                if c.fall_through {
+                    values.push(", ")
+                } else {
+                    braced(a, mut w, "case $values: ", c.body, "}")
+                    values = ""
+                }
+            }
+            w.indent -= 1
+            line(mut w, "}")
+        }
+        .Loop { body, continuing, break_if } => {
+            line(mut w, "loop {")
+            body_text(a, mut w, body)
+            if continuing.len > 0 || break_if.is_some() {
+                w.indent += 1
+                line(mut w, "continuing {")
+                body_text(a, mut w, continuing)
+                if break_if is .Some(e) { line(mut w, "    break if ${expr(a, e)};") }
+                line(mut w, "}")
+                w.indent -= 1
+            }
+            line(mut w, "}")
+        }
+        .While { condition, body, .. } => braced(a, mut w, "while ${expr(a, condition)} ", body, "}")
+        .For { init, condition, update, body, .. } => {
+            let first = if init is .Some(s) { simple(a, a.stmts[s.ix.to_u64()].kind) } else { "" }
+            let check = if condition is .Some(e) { expr(a, e) } else { "" }
+            let step = if update is .Some(s) { simple(a, a.stmts[s.ix.to_u64()].kind) } else { "" }
+            braced(a, mut w, "for ($first; $check; $step) ", body, "}")
+        }
+        _ => line(mut w, "${simple(a, kind)};")
+    }
+}
+
+/// A statement that fits on one line, without its `;`.
+priv fn simple(a: Ast, kind: StmtKind) -> str {
+    match kind {
+        .Local(id) => {
+            let l = a.locals[id.ix.to_u64()]
+            let keyword = match l.kind {
+                .Let => "let"
+                .Const => "const"
+                _ => "var"
+            }
+            "$keyword ${typed(a, l.name, l.ty)}${init_text(a, l.init)}"
+        }
+        .Break => "break"
+        .Continue => "continue"
+        .Return(.Some(e)) => "return ${expr(a, e)}"
+        .Return(.None) => "return"
+        .Discard => "discard"
+        .Call { callee, args } => "${name_text(a, callee)}(${list(a, args)})"
+        .Assign { target, op, value } => {
+            let sign = if op is .Some(o) { op_text(o) } else { "" }
+            "${expr(a, target)} $sign= ${expr(a, value)}"
+        }
+        .Increment(e) => "${expr(a, e)}++"
+        .Decrement(e) => "${expr(a, e)}--"
+        .Phony(e) => "_ = ${expr(a, e)}"
+        .ConstAssert(e) => "const_assert ${expr(a, e)}"
+        _ => ""
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+/// The expressions `run` lists, separated by commas.
+priv fn list(a: Ast, run: bnaga.Run) -> str {
+    let s = ""
+    for i in 0..run.len {
+        if i > 0 { s.push(", ") }
+        s.push(expr(a, ExprId { ix: a.item(run, i) }))
+    }
+    s
+}
+
+priv fn name_text(a: Ast, id: NameId) -> str {
+    let n = a.names[id.ix.to_u64()]
+    if n.args.len > 0 { "${word(a, n.word)}<${list(a, n.args)}>" } else { word(a, n.word) }
+}
+
+priv fn expr(a: Ast, id: ExprId) -> str {
+    match a.exprs[id.ix.to_u64()] {
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(i) => number_text(a.numbers[i.to_u64()])
+        .Text(s) => "\"${a.text(s)}\""
+        .Name(n) => name_text(a, n)
+        .Unary { op, expr: e } => {
+            let sign = match op {
+                .Negate => "-"
+                .LogicalNot => "!"
+                .BitwiseNot => "~"
+            }
+            "($sign${expr(a, e)})"
+        }
+        .AddrOf(e) => "(&${expr(a, e)})"
+        .Deref(e) => "(*${expr(a, e)})"
+        .Binary { op, left, right } => "(${expr(a, left)} ${op_text(op)} ${expr(a, right)})"
+        .Call { callee, args } => "${name_text(a, callee)}(${list(a, args)})"
+        .Index { base, index } => "${expr(a, base)}[${expr(a, index)}]"
+        .Member { base, field } => "${expr(a, base)}.${word(a, field)}"
+    }
+}
+
+priv fn op_text(op: bnaga.BinaryOp) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Modulo => "%"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .And => "&"
+        .ExclusiveOr => "^"
+        .InclusiveOr => "|"
+        .LogicalAnd => "&&"
+        .LogicalOr => "||"
+        .ShiftLeft => "<<"
+        .ShiftRight => ">>"
+    }
+}
+
+/// A literal that lexes back to exactly `n`.
+priv fn number_text(n: Number) -> str {
+    match n.kind {
+        .AbstractInt => "${n.bits}"
+        .I32 => "${n.bits}i"
+        .U32 => "${n.bits}u"
+        .I64 => "${n.bits}li"
+        .U64 => "${n.bits}lu"
+        .AbstractFloat => hex_text(n.bits, 52, 1023)
+        .F32 => "${hex_text(n.bits, 23, 127)}f"
+        .F64 => "${hex_text(n.bits, 52, 1023)}lf"
+        // Hex floats have no `h` suffix here, and an `f32` holds every `f16` exactly.
+        .F16 => "${std.f16.from_bits(n.bits.to_u16()).to_f32()}h"
+        .Invalid | .NotRepresentable => "0"
+    }
+}
+
+/// A non-negative float as an exact hex literal: its mantissa as an integer, then the exponent.
+priv fn hex_text(bits: u64, mant_bits: u64, bias: i64) -> str {
+    let field = bits & ((1u64 << mant_bits) - 1)
+    let biased = (bits >> mant_bits).to_i64()
+    let mant = if biased == 0 { field } else { field | (1u64 << mant_bits) }
+    let exp = (if biased == 0 { 1 } else { biased }) - bias - mant_bits.to_i64()
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(mant, 0, .Lower)
+    "0x${digits.to_str() ?? "0"}p$exp"
+}

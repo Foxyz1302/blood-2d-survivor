@@ -1,0 +1,60 @@
+/// The queue of a browser, and canvases.
+namespace bgpu_hal.web
+
+linear struct Queue { device: u32 }
+fn Queue.close(move q: Queue) { let Queue { .. } = move q }
+
+fn Queue.submit(q: Queue, command_buffers: [bgpu_hal.CommandBuffer], _surface_textures: [bgpu_hal.SurfaceTexture], fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu } {
+    let raws: Vec<u32> = [c.raw.to_u32() for c in command_buffers]
+    Js.submit(q.device, raws, fence.raw.to_u32(), value.to_f64())
+}
+fn Queue.wait_for_idle(q: Queue) needs { bgpu_hal.Gpu } { Js.wait_for_idle(q.device) }
+
+/// The browser shows what is on its canvases when the program stops. It goes on when there is to be another frame, so a loop
+/// that draws and presents runs here as it does anywhere.
+fn Queue.present(_q: Queue) needs { bgpu_hal.Gpu } { Js.next_frame() }
+
+struct Surface { canvas: u32, likes_bgra: bool }
+fn Surface.close(move s: Surface) needs { bgpu_hal.Gpu } { let_go(s.canvas.to_u64()) }
+
+fn Instance.create_surface(_i: Instance, window: bgpu_types.RawWindowHandle) -> Surface needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    let .Web { id } = window else { fail bgpu_hal.InstanceError { message: "a browser only has canvases" } }
+    let canvas = Js.canvas(id)
+    if canvas == 0 { fail bgpu_hal.InstanceError { message: "there is no canvas $id, or it has a context of another kind" } }
+    Surface { canvas, likes_bgra: Js.likes_bgra() != 0 }
+}
+
+fn Surface.capabilities(s: Surface) -> bgpu_hal.SurfaceCapabilities {
+    let first: bgpu_types.TextureFormat = if s.likes_bgra { .Bgra8Unorm } else { .Rgba8Unorm }
+    let second: bgpu_types.TextureFormat = if s.likes_bgra { .Rgba8Unorm } else { .Bgra8Unorm }
+    let spaces = bgpu_types.SurfaceColorSpaces.SRGB
+    bgpu_hal.SurfaceCapabilities {
+        formats: [bgpu_types.SurfaceFormatCapabilities { format: f, color_spaces: spaces } for f in [first, second, .Rgba16Float]],
+        min_frame_latency: 1, max_frame_latency: 3, current_extent: .None,
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC | bgpu_types.TextureUses.COPY_DST | bgpu_types.TextureUses.RESOURCE | bgpu_types.TextureUses.STORAGE_WRITE_ONLY,
+        // The browser says when a frame is shown.
+        present_modes: [.Fifo],
+        composite_alpha_modes: [.Opaque, .PreMultiplied],
+    }
+}
+
+fn Surface.configure(s: Surface, device: bgpu_hal.Device, config: bgpu_hal.SurfaceConfiguration) needs { bgpu_hal.Gpu } {
+    let j = Json.new()
+    j.thing("device", device.web[0].id.to_u64())
+    j.word("format", config.format.name())
+    j.number("usage", texture_usage(config.usage).to_u64())
+    j.word("alphaMode", if config.composite_alpha_mode is .PreMultiplied { "premultiplied" } else { "opaque" })
+    j.list("viewFormats", ["\"${f.name()}\"" for f in config.view_formats])
+    j.number("width", config.extent.width.to_u64())
+    j.number("height", config.extent.height.to_u64())
+    let json = std.bytes.of_str(j.done())
+    Js.configure(s.canvas, json)
+}
+fn Surface.unconfigure(s: Surface, _device: bgpu_hal.Device) needs { bgpu_hal.Gpu } { Js.unconfigure(s.canvas) }
+
+fn Surface.acquire_texture(s: Surface, _timeout: Option<std.time.Duration>, _fence: bgpu_hal.Fence) -> bgpu_hal.AcquiredSurfaceTexture needs { bgpu_hal.Gpu } fails { bgpu_hal.SurfaceError } {
+    let id = Js.frame(s.canvas).to_u64()
+    if id == 0 { fail bgpu_hal.SurfaceError.Lost }
+    bgpu_hal.AcquiredSurfaceTexture { texture: bgpu_hal.SurfaceTexture { texture: bgpu_hal.Texture { raw: id, id } }, suboptimal: false }
+}
+fn Surface.discard_texture(_s: Surface, texture: bgpu_hal.SurfaceTexture) needs { bgpu_hal.Gpu } { let_go(texture.texture.raw) }

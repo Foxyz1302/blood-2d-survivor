@@ -1,0 +1,58 @@
+/// Where an adapter is on the PCI bus, which Direct3D does not say and the system's list of devices does.
+namespace bgpu_hal.dx12
+
+/// Reads a property of a device into `out`, as many bytes as fit. Gives how many bytes the property has.
+priv fn property(s: bgpu_d3d12.SetupapiDll, set: bgpu_d3d12.HDEVINFO, data: bgpu_d3d12.SP_DEVINFO_DATA, which: bgpu_d3d12.SETUP_DI_REGISTRY_PROPERTY, mut out: [u8]) -> (bool, u64) needs { bgpu_hal.Gpu } {
+    let needed: [u32; 1] = [0]
+    let room = out.len()
+    let to = if room == 0 { bgpu_d3d12.Ptr {} } else { bgpu_d3d12.At.u8_slice_mut(mut out) }
+    let read = s.setup_di_get_device_registry_property_w(set, data, which, bgpu_d3d12.Ptr {}, to, room.to_u32(), bgpu_d3d12.At.u32_slice_mut(mut needed))
+    (read, needed[0].to_u64())
+}
+
+/// A property that is one number.
+priv fn number(s: bgpu_d3d12.SetupapiDll, set: bgpu_d3d12.HDEVINFO, data: bgpu_d3d12.SP_DEVINFO_DATA, which: bgpu_d3d12.SETUP_DI_REGISTRY_PROPERTY) -> Option<u32> needs { bgpu_hal.Gpu } {
+    let b: Vec<u8> = Vec.filled(4, 0)
+    let (read, _) = property(s, set, data, which, mut b)
+    if read { .Some(b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)) } else { .None }
+}
+
+priv fn hex(n: u64, digits: u32, case: std.enc.Case) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n, digits.to_u64(), case)
+    out.to_str() ?? ""
+}
+
+/// `domain:bus:device.function` of the first display adapter with these numbers, or nothing if there is none.
+fn pci_bus_id(vendor: u32, device: u32) -> str needs { bgpu_hal.Gpu } {
+    let s = try { bgpu_d3d12.SetupapiDll.load()? } catch { bgpu_d3d12.LoadError { .. } => return "" }
+    let class = bgpu_d3d12.GUID_DEVCLASS_DISPLAY
+    let set = s.setup_di_get_class_devs_w(bgpu_d3d12.At.guid(class), bgpu_d3d12.WStrPtr {}, bgpu_d3d12.HWND {}, bgpu_d3d12.DIGCF_PRESENT)
+    // `INVALID_HANDLE_VALUE`.
+    let found = if set.raw == u64.MAX || set.is_null() { "" } else { find_device(s, set, "PCI\\VEN_${hex(vendor.to_u64(), 4, .Upper)}&DEV_${hex(device.to_u64(), 4, .Upper)}") }
+    if set.raw != u64.MAX && !set.is_null() { let _ = s.setup_di_destroy_device_info_list(set) }
+    s.close()
+    found
+}
+
+priv fn find_device(s: bgpu_d3d12.SetupapiDll, set: bgpu_d3d12.HDEVINFO, wanted: str) -> str needs { bgpu_hal.Gpu } {
+    let nothing: Vec<u8> = []
+    let i: u32 = 0
+    loop {
+        let data = bgpu_d3d12.SP_DEVINFO_DATA { cb_size: std.mem.size_of<bgpu_d3d12.SP_DEVINFO_DATA>().to_u32() }
+        if !s.setup_di_enum_device_info(set, i, mut data) { return "" }
+        i += 1
+        let (_, bytes) = property(s, set, data, bgpu_d3d12.SPDRP_HARDWAREID, mut nothing)
+        if bytes == 0 { continue }
+        let raw: Vec<u8> = Vec.filled(bytes, 0)
+        let (read, _) = property(s, set, data, bgpu_d3d12.SPDRP_HARDWAREID, mut raw)
+        if !read { continue }
+        // Several strings, each with a zero after it.
+        let units: Vec<u16> = [raw[k * 2].to_u16() | (raw[k * 2 + 1].to_u16() << 8) for k in 0..bytes / 2]
+        for k in 0..units.len() { if units[k] == 0 { units[k] = 0x20 } }
+        if !std.text.upper(bgpu_d3d12.wide_text(units)).contains(wanted) { continue }
+        let .Some(bus) = number(s, set, data, bgpu_d3d12.SPDRP_BUSNUMBER) else { continue }
+        let .Some(address) = number(s, set, data, bgpu_d3d12.SPDRP_ADDRESS) else { continue }
+        return "0000:${hex(bus.to_u64(), 2, .Lower)}:${hex((address >> 16).to_u64(), 2, .Lower)}.${hex((address & 0xFFFF).to_u64(), 1, .Lower)}"
+    }
+}

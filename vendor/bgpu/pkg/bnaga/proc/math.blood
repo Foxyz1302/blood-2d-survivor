@@ -1,0 +1,445 @@
+/// Math functions on constants: https://www.w3.org/TR/WGSL/#numeric-builtin-functions
+namespace bnaga
+
+/// The scalar types a function's constant form handles.
+@derive(Copy, Eq)
+priv enum MathClass { Number, Signed, Float, Int32 }
+
+priv fn in_class(s: Scalar, c: MathClass) -> bool {
+    let float = s.kind is .AbstractFloat || (s.kind is .Float && s.width <= 4)
+    match c {
+        .Float => float
+        .Int32 => s == I32 || s == U32
+        .Signed => float || s.kind is .AbstractInt || s == I32
+        .Number => float || s.kind is .AbstractInt || (s.kind is .Sint | .Uint && s.width >= 4)
+    }
+}
+
+priv fn math(mut b: Builder, fun: MathFunction, args: Vec<ExprId>, span: Span) -> ExprId fails { EvalError } {
+    match fun {
+        .Abs | .Min | .Max | .Clamp => component_wise(mut b, fun, .Number, args, span)?
+        .Sign => component_wise(mut b, fun, .Signed, args, span)?
+        .Saturate | .Cos | .Cosh | .Sin | .Sinh | .Tan | .Tanh | .Acos | .Asin | .Atan | .Atan2 | .Asinh | .Acosh | .Atanh
+            | .Radians | .Degrees | .Ceil | .Floor | .Round | .Fract | .Trunc | .Exp | .Exp2 | .Log | .Log2 | .Pow
+            | .Fma | .Step | .Sqrt | .InverseSqrt => component_wise(mut b, fun, .Float, args, span)?
+        .CountTrailingZeros | .CountLeadingZeros | .CountOneBits | .ReverseBits | .FirstTrailingBit | .FirstLeadingBit =>
+            component_wise(mut b, fun, .Int32, args, span)?
+        .ExtractBits => {
+            let offset = bit_count(mut b, args[1], span)?
+            let count = bit_count(mut b, args[2], span)?
+            let e = literals(mut b, args[0], true)?
+            let out: Vec<Literal> = []
+            for l in e { out.push(extract_bits(l, offset, count)?) }
+            from_literals(mut b, out, span)?
+        }
+        .InsertBits => {
+            let offset = bit_count(mut b, args[2], span)?
+            let count = bit_count(mut b, args[3], span)?
+            let e = literals(mut b, args[0], true)?
+            let bits = literals(mut b, args[1], true)?
+            if e.len() != bits.len() { fail bad_math() }
+            let out: Vec<Literal> = []
+            for i in 0..e.len() { out.push(insert_bits(e[i], bits[i], offset, count)?) }
+            from_literals(mut b, out, span)?
+        }
+        .Dot4I8Packed | .Dot4U8Packed => {
+            let .Literal(.U32(x)) = expr_at(b, args[0]) else { fail bad_math() }
+            let .Literal(.U32(y)) = expr_at(b, args[1]) else { fail bad_math() }
+            let signed = fun is .Dot4I8Packed
+            let sum: i32 = 0
+            for i in 0..4u32 {
+                let p = (x >> (i * 8)).to_u8()
+                let q = (y >> (i * 8)).to_u8()
+                sum += if signed { p.to_i8().to_i32() * q.to_i8().to_i32() } else { p.to_i32() * q.to_i32() }
+            }
+            value(mut b, .Literal(if signed { .I32(sum) } else { .U32(sum.to_u32()) }), span)?
+        }
+        .Cross => cross(mut b, args[0], args[1], span)?
+        .Dot => {
+            let x = literals(mut b, args[0], false)?
+            let y = literals(mut b, args[1], false)?
+            if x.len() != y.len() { fail bad_math() }
+            value(mut b, .Literal(dot_literals(x, y)?), span)?
+        }
+        .Length => {
+            let x = floats(literals(mut b, args[0], true)?)?
+            let .Some(v) = x.length() else { fail overflowed("length") }
+            value(mut b, .Literal(float_literal(x.scalar, v)), span)?
+        }
+        .Distance => {
+            let x = floats(literals(mut b, args[0], true)?)?
+            let y = floats(literals(mut b, args[1], true)?)?
+            if x.items.len() != y.items.len() || x.scalar != y.scalar { fail bad_math() }
+            let s = x.scalar
+            let d = Floats { scalar: s, items: [rounded(s, x.items[i] - y.items[i]) for i in 0..x.items.len()] }
+            let v = if d.items.len() == 1 { d.items[0].abs() } else { rounded(s, d.dot(d).sqrt()) }
+            value(mut b, .Literal(float_literal(s, v)), span)?
+        }
+        .Normalize => {
+            let x = floats(literals(mut b, args[0], true)?)?
+            let .Some(n) = x.length() else { fail overflowed("normalize") }
+            if n == 0.0 { fail out_of_range("normalize") }
+            from_floats(mut b, x.scalar, [v / n for v in x.items], span)?
+        }
+        .FaceForward | .Reflect | .Refract => reflections(mut b, fun, args, span)?
+        _ => fail not_implemented("${bare_name("$fun")} built-in function")
+    }
+}
+
+@cold
+priv fn out_of_range(fun: str) -> EvalError { eval_error("$fun built-in function argument is out of valid range") }
+
+/// Applies `fun` to matching components of `args`.
+priv fn component_wise(mut b: Builder, fun: MathFunction, class: MathClass, args: Vec<ExprId>, span: Span) -> ExprId fails { EvalError } {
+    let first = expand(mut b, args[0], span)?
+    if expr_at(b, first) is .Literal(l) {
+        if !in_class(l.scalar(), class) { fail bad_math() }
+        let lits: Vec<Literal> = [l]
+        for i in 1..args.len() {
+            let e = expand(mut b, args[i], span)?
+            let .Literal(r) = expr_at(b, e) else { fail bad_math() }
+            if r.scalar() != l.scalar() { fail bad_math() }
+            lits.push(r)
+        }
+        return value(mut b, .Literal(math_literal(fun, lits)?), span)?
+    }
+    let .Compose { ty, components } = expr_at(b, first) else { fail bad_math() }
+    let .Vector { size, scalar } = b.m.types.inner(ty) else { fail bad_math() }
+    if !in_class(scalar, class) && !(scalar.kind is .Float | .Sint | .Uint) { fail bad_math() }
+    let groups: Vec<Vec<ExprId>> = [flatten(b, ty, components)]
+    for i in 1..args.len() {
+        let e = expand(mut b, args[i], span)?
+        let .Compose { ty: other, components: c } = expr_at(b, e) else { fail bad_math() }
+        if b.m.types.inner(other) != b.m.types.inner(ty) { fail bad_math() }
+        groups.push(flatten(b, other, c))
+    }
+    let out: Vec<ExprId> = []
+    for i in 0..size.count().to_u64() {
+        let one: Vec<ExprId> = [g[i] for g in groups]
+        out.push(component_wise(mut b, fun, class, one, span)?)
+    }
+    let whole = compose(mut b, ty, out)
+    value(mut b, whole, span)?
+}
+
+priv fn math_literal(fun: MathFunction, l: Vec<Literal>) -> Literal fails { EvalError } {
+    let s = l[0].scalar()
+    if literal_float(l[0]).is_some() {
+        let x: Vec<f64> = [literal_float(v) ?? 0.0 for v in l]
+        return float_literal(s, float_math(fun, s, x)?)
+    }
+    let a = literal_bits(l[0]) ?? 0
+    let signed = !(s.kind is .Uint)
+    match fun {
+        .Abs => int_literal(s, if signed && a.to_i64() < 0 { (0u64).wrapping_sub(a) } else { a })
+        .Min => if int_less(signed, literal_bits(l[1]) ?? 0, a) { l[1] } else { l[0] }
+        .Max => if int_less(signed, a, literal_bits(l[1]) ?? 0) { l[1] } else { l[0] }
+        .Clamp => {
+            let lo = literal_bits(l[1]) ?? 0
+            let hi = literal_bits(l[2]) ?? 0
+            if int_less(signed, hi, lo) { fail eval_error("value of `low` is greater than `high` for clamp built-in function") }
+            if int_less(signed, a, lo) { l[1] } else if int_less(signed, hi, a) { l[2] } else { l[0] }
+        }
+        .Sign => int_literal(s, if a == 0 { 0 } else if a.to_i64() < 0 { std.u64.MAX } else { 1 })
+        _ => {
+            let w = a.to_u32()
+            int_literal(s, (match fun {
+                .CountTrailingZeros => w.trailing_zeros()
+                .CountLeadingZeros => w.leading_zeros()
+                .CountOneBits => w.popcount()
+                .ReverseBits => w.reverse_bits()
+                .FirstTrailingBit => if w == 0 { std.u32.MAX } else { w.trailing_zeros() }
+                _ => {
+                    // The highest bit that differs from the sign.
+                    let v = if signed && w >> 31 == 1 { ~w } else { w }
+                    if v == 0 { std.u32.MAX } else { 31 - v.leading_zeros() }
+                }
+            }).to_u64())
+        }
+    }
+}
+
+priv fn int_less(signed: bool, a: u64, b: u64) -> bool { if signed { a.to_i64() < b.to_i64() } else { a < b } }
+
+/// `v` rounded to the precision of `s`.
+priv fn rounded(s: Scalar, v: f64) -> f64 { literal_float(float_literal(s, v)) ?? v }
+
+/// A float function of `x[0]`, in `f64` for abstract floats and in `f32` for the rest.
+priv fn float_math(fun: MathFunction, s: Scalar, x: Vec<f64>) -> f64 fails { EvalError } {
+    let a = x[0]
+    let wide = s.kind is .AbstractFloat
+    let n = a.to_f32()
+    match fun {
+        .Abs => a.abs()
+        .Min => a.min(x[1])
+        .Max => a.max(x[1])
+        .Clamp => {
+            if x[1] > x[2] { fail eval_error("value of `low` is greater than `high` for clamp built-in function") }
+            clamped(a, x[1], x[2])
+        }
+        .Saturate => clamped(a, 0.0, 1.0)
+        .Sign => if a == 0.0 { 0.0 } else if a < 0.0 { -1.0 } else { 1.0 }
+        .Cos => if wide { a.cos() } else { n.cos().to_f64() }
+        .Sin => if wide { a.sin() } else { n.sin().to_f64() }
+        .Tan => if wide { a.tan() } else { n.tan().to_f64() }
+        .Cosh => finite("cosh", s, if wide { a.cosh() } else { n.cosh().to_f64() })?
+        .Sinh => finite("sinh", s, if wide { a.sinh() } else { n.sinh().to_f64() })?
+        .Tanh => if wide { a.tanh() } else { n.tanh().to_f64() }
+        .Acos => {
+            if a.abs() > 1.0 { fail out_of_range("acos") }
+            if wide { a.acos() } else { n.acos().to_f64() }
+        }
+        .Asin => {
+            if a.abs() > 1.0 { fail out_of_range("asin") }
+            if wide { a.asin() } else { n.asin().to_f64() }
+        }
+        .Atan => if wide { a.atan() } else { n.atan().to_f64() }
+        .Atan2 => if wide { a.atan2(x[1]) } else { n.atan2(x[1].to_f32()).to_f64() }
+        .Asinh => asinh(a)
+        .Acosh => {
+            if a < 1.0 { fail out_of_range("acosh") }
+            acosh(a)
+        }
+        .Atanh => {
+            if a.abs() >= 1.0 { fail out_of_range("atanh") }
+            if wide { 0.5 * ((2.0 * a) / (1.0 - a)).log1p() } else { (0.5f32 * ((2.0f32 * n) / (1.0f32 - n)).log1p()).to_f64() }
+        }
+        .Radians => if wide { a * (std.f64.PI / 180.0) } else { (n * (std.f32.PI / 180.0f32)).to_f64() }
+        .Degrees => finite("degrees", s, if wide { a * (180.0 / std.f64.PI) } else { (n * 57.29577951308232f32).to_f64() })?
+        .Ceil => a.ceil()
+        .Floor => a.floor()
+        .Round => a.round_ties_even()
+        .Fract => a - a.floor()
+        .Trunc => a.trunc()
+        .Exp => finite("exp", s, if wide { a.exp() } else { n.exp().to_f64() })?
+        .Exp2 => finite("exp2", s, if wide { a.exp2() } else { n.exp2().to_f64() })?
+        .Log => {
+            if a <= 0.0 { fail out_of_range("log") }
+            if wide { a.ln() } else { n.ln().to_f64() }
+        }
+        .Log2 => {
+            if a <= 0.0 { fail out_of_range("log2") }
+            if wide { a.log2() } else { n.log2().to_f64() }
+        }
+        .Pow => {
+            if a < 0.0 || (a == 1.0 && x[1].is_infinite()) || (a.is_infinite() && x[1] == 0.0) || (a == 0.0 && x[1] == 0.0) {
+                fail out_of_range("pow")
+            }
+            finite("pow", s, if wide { a.pow(x[1]) } else { n.pow(x[1].to_f32()).to_f64() })?
+        }
+        .Fma => if wide { a.fma(x[1], x[2]) } else { n.fma(x[1].to_f32(), x[2].to_f32()).to_f64() }
+        .Step => if a <= x[1] { 1.0 } else { 0.0 }
+        .Sqrt => {
+            if a < 0.0 { fail out_of_range("sqrt") }
+            a.sqrt()
+        }
+        .InverseSqrt => if wide { 1.0 / a.sqrt() } else { (1.0f32 / n.sqrt()).to_f64() }
+        _ => fail bad_math()
+    }
+}
+
+priv fn finite(fun: str, s: Scalar, v: f64) -> f64 fails { EvalError } {
+    if !rounded(s, v).is_finite() { fail overflowed(fun) }
+    v
+}
+
+priv const LN_2: f64 = 0.6931471805599453
+
+/// As in musl, whose version naga uses.
+priv fn asinh(v: f64) -> f64 {
+    let x = v.abs()
+    let r = if x >= 67108864.0 {
+        x.ln() + LN_2
+    } else if x >= 2.0 {
+        (2.0 * x + 1.0 / ((x * x + 1.0).sqrt() + x)).ln()
+    } else if x >= 0.000000014901161193847656 {
+        (x + x * x / ((x * x + 1.0).sqrt() + 1.0)).log1p()
+    } else {
+        x
+    }
+    r.copysign(v)
+}
+
+priv fn acosh(x: f64) -> f64 {
+    if x < 2.0 {
+        let d = x - 1.0
+        (d + (d * d + 2.0 * d).sqrt()).log1p()
+    } else if x < 67108864.0 {
+        (2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())).ln()
+    } else {
+        x.ln() + LN_2
+    }
+}
+
+// ---------------------------------------------------------------- whole vectors
+
+/// The literals `id` is made of, all of one type. A lone scalar counts only if `single` allows it.
+priv fn literals(mut b: Builder, id: ExprId, single: bool) -> Vec<Literal> fails { EvalError } {
+    let e = expand(mut b, id, expr_span(b, id))?
+    match expr_at(b, e) {
+        .Literal(l) if single => [l]
+        .Compose { ty, components } => {
+            let out: Vec<Literal> = []
+            for c in flatten(b, ty, components) {
+                let .Literal(l) = expr_at(b, c) else { fail bad_math() }
+                if out.len() > 0 && out[0].scalar() != l.scalar() { fail bad_math() }
+                out.push(l)
+            }
+            out
+        }
+        _ => fail bad_math()
+    }
+}
+
+/// A scalar or vector of `l`.
+priv fn from_literals(mut b: Builder, l: Vec<Literal>, span: Span) -> ExprId fails { EvalError } {
+    if l.len() == 1 { return value(mut b, .Literal(l[0]), span)? }
+    let ty = intern_type(mut b, .Vector { size: VectorSize.from_count(l.len().to_u32()), scalar: l[0].scalar() }, Span {})
+    let items: Vec<ExprId> = []
+    for v in l { items.push(value(mut b, .Literal(v), span)?) }
+    let whole = compose(mut b, ty, items)
+    value(mut b, whole, span)?
+}
+
+/// Floats of one type.
+priv struct Floats { scalar: Scalar, items: Vec<f64> }
+
+priv fn floats(l: Vec<Literal>) -> Floats fails { EvalError } {
+    let s = l[0].scalar()
+    if !(s.kind is .Float | .AbstractFloat) { fail bad_math() }
+    Floats { scalar: s, items: [literal_float(v) ?? 0.0 for v in l] }
+}
+
+priv fn from_floats(mut b: Builder, s: Scalar, v: Vec<f64>, span: Span) -> ExprId fails { EvalError } {
+    from_literals(mut b, [float_literal(s, x) for x in v], span)?
+}
+
+/// Summed left to right, rounding after every step as the type would.
+priv fn Floats.dot(x: Floats, y: Floats) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..x.items.len() { sum = rounded(x.scalar, sum + rounded(x.scalar, x.items[i] * y.items[i])) }
+    sum
+}
+
+/// `None` when it overflows.
+priv fn Floats.length(x: Floats) -> Option<f64> {
+    if x.items.len() == 1 { return .Some(x.items[0].abs()) }
+    let v = rounded(x.scalar, x.dot(x).sqrt())
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+priv fn dot_literals(x: Vec<Literal>, y: Vec<Literal>) -> Literal fails { EvalError } {
+    let s = x[0].scalar()
+    if y[0].scalar() != s { fail bad_math() }
+    if s.kind is .Float | .AbstractFloat {
+        let v = floats(x)?.dot(floats(y)?)
+        if !v.is_finite() { fail overflowed("in mathfunction::dot") }
+        return float_literal(s, v)
+    }
+    if !(s == I32 || s == U32 || s == ABSTRACT_INT) { fail bad_math() }
+    let sum = int_literal(s, 0)
+    for i in 0..x.len() {
+        sum = try { binary_literal(.Add, sum, binary_literal(.Multiply, x[i], y[i])?)? } catch { _ => fail overflowed("in dot built-in") }
+    }
+    sum
+}
+
+priv fn cross(mut b: Builder, p: ExprId, q: ExprId, span: Span) -> ExprId fails { EvalError } {
+    let e = expand(mut b, p, expr_span(b, p))?
+    let .Compose { ty, .. } = expr_at(b, e) else { fail bad_math() }
+    let x = literals(mut b, e, false)?
+    let y = literals(mut b, q, false)?
+    if x.len() != 3 || y.len() != 3 || x[0].scalar() != y[0].scalar() { fail bad_math() }
+    // Abstract integers give abstract floats here.
+    let s = if x[0].scalar() == ABSTRACT_INT { ABSTRACT_FLOAT } else { x[0].scalar() }
+    let u: Vec<f64> = [number_value(l) for l in x]
+    let v: Vec<f64> = [number_value(l) for l in y]
+    let out: Vec<ExprId> = []
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let c = rounded(s, u[j] * v[k]) - rounded(s, u[k] * v[j])
+        out.push(value(mut b, .Literal(float_literal(s, c)), span)?)
+    }
+    let whole = compose(mut b, ty, out)
+    value(mut b, whole, span)?
+}
+
+/// Any number literal as a float.
+priv fn number_value(l: Literal) -> f64 { literal_float(l) ?? (literal_bits(l) ?? 0).to_i64().to_f64() }
+
+/// `faceForward`, `reflect` and `refract`, all built on one dot product.
+priv fn reflections(mut b: Builder, fun: MathFunction, args: Vec<ExprId>, span: Span) -> ExprId fails { EvalError } {
+    let e1 = floats(literals(mut b, args[0], false)?)?
+    let e2 = floats(literals(mut b, args[1], false)?)?
+    let s = e1.scalar
+    let what = match fun { .FaceForward => "faceforward", .Reflect => "reflect", _ => "refract" }
+    if e1.items.len() != e2.items.len() || e2.scalar != s { fail bad_math() }
+    let out: Vec<f64> = []
+    if fun is .FaceForward {
+        let e3 = floats(literals(mut b, args[2], false)?)?
+        if e3.items.len() != e1.items.len() || e3.scalar != s { fail bad_math() }
+        let d = e2.dot(e3)
+        if !d.is_finite() { fail overflowed("in mathfunction::$what") }
+        for v in e1.items { out.push(if d < 0.0 { v } else { -v }) }
+        return from_floats(mut b, s, out, span)?
+    }
+    let d = e2.dot(e1)
+    if !d.is_finite() { fail overflowed("in mathfunction::$what") }
+    if fun is .Reflect {
+        for i in 0..e1.items.len() {
+            let v = rounded(s, e1.items[i] - rounded(s, rounded(s, 2.0 * d) * e2.items[i]))
+            if !v.is_finite() { fail overflowed("in mathfunction::$what") }
+            out.push(v)
+        }
+        return from_floats(mut b, s, out, span)?
+    }
+    let e3 = floats(literals(mut b, args[2], true)?)?
+    if e3.items.len() != 1 || e3.scalar != s { fail bad_math() }
+    let eta = e3.items[0]
+    let k = rounded(s, 1.0 - rounded(s, rounded(s, eta * eta) * rounded(s, 1.0 - rounded(s, d * d))))
+    if !k.is_finite() { fail overflowed("in mathfunction::$what") }
+    if k < 0.0 { return from_floats(mut b, s, Vec.filled(e1.items.len(), 0.0), span)? }
+    let scale = rounded(s, rounded(s, eta * d) + rounded(s, k.sqrt()))
+    for i in 0..e1.items.len() {
+        let v = rounded(s, rounded(s, eta * e1.items[i]) - rounded(s, scale * e2.items[i]))
+        if !v.is_finite() { fail overflowed("in mathfunction::$what") }
+        out.push(v)
+    }
+    from_floats(mut b, s, out, span)?
+}
+
+// ---------------------------------------------------------------- bit fields
+
+priv fn bit_count(mut b: Builder, id: ExprId, span: Span) -> u32 fails { EvalError } {
+    let e = expand(mut b, id, span)?
+    let .Literal(.U32(n)) = expr_at(b, e) else { fail bad_math() }
+    n
+}
+
+priv fn check_bit_range(fun: str, offset: u32, count: u32, width: u32) fails { EvalError } {
+    if offset.to_u64() + count.to_u64() > width {
+        fail eval_error("`offset` + `count` must be at most $width, the bit width of the operand of the $fun built-in function, but $offset + $count is greater")
+    }
+}
+
+priv fn extract_bits(l: Literal, offset: u32, count: u32) -> Literal fails { EvalError } {
+    let s = l.scalar()
+    let .Some(v) = literal_bits(l) else { fail bad_math() }
+    let width = s.width.to_u32() * 8
+    check_bit_range("extractBits", offset, count, width)?
+    if count == 0 { return int_literal(s, 0) }
+    // Move the field to the top of 64 bits, then bring it down, copying its sign if it has one.
+    let top = v << (64 - offset - count)
+    int_literal(s, if s.kind is .Uint { top >> (64 - count) } else { (top.to_i64() >> (64 - count).to_i64()).to_u64() })
+}
+
+priv fn insert_bits(l: Literal, bits: Literal, offset: u32, count: u32) -> Literal fails { EvalError } {
+    let s = l.scalar()
+    let .Some(v) = literal_bits(l) else { fail bad_math() }
+    if bits.scalar() != s { fail bad_math() }
+    check_bit_range("insertBits", offset, count, s.width.to_u32() * 8)?
+    if count == 0 { return l }
+    let mask = (std.u64.MAX >> (64 - count)) << offset
+    int_literal(s, (v & ~mask) | (((literal_bits(bits) ?? 0) << offset) & mask))
+}

@@ -1,0 +1,131 @@
+/// What DXGI can do with a window.
+namespace bgpu_hal.dxgi
+
+/// Where the images go. A visual is composed with the rest of the desktop, so it can be transparent.
+@derive(Copy, Eq) enum Target { Window(u64), Visual(u64) }
+
+fn Target.hwnd(t: Target) -> u64 {
+    match t {
+        .Window(h) => h
+        .Visual(h) => h
+    }
+}
+
+fn surface_capabilities(target: Target, supports_allow_tearing: bool) -> bgpu_hal.SurfaceCapabilities needs { bgpu_vk.Library, Com, std.Log } {
+    let modes: Vec<bgpu_types.PresentMode> = [.Mailbox, .Fifo]
+    if supports_allow_tearing { modes.push(.Immediate) }
+    let srgb = bgpu_types.SurfaceColorSpaces.SRGB
+    let formats: Vec<bgpu_types.SurfaceFormatCapabilities> = []
+    for format in [bgpu_types.TextureFormat.Bgra8UnormSrgb, .Bgra8Unorm, .Rgba8UnormSrgb, .Rgba8Unorm] { formats.push(bgpu_types.SurfaceFormatCapabilities { format, color_spaces: srgb }) }
+    formats.push(bgpu_types.SurfaceFormatCapabilities { format: .Rgb10a2Unorm, color_spaces: srgb | bgpu_types.SurfaceColorSpaces.BT2100_PQ })
+    formats.push(bgpu_types.SurfaceFormatCapabilities { format: .Rgba16Float, color_spaces: bgpu_types.SurfaceColorSpaces.EXTENDED_SRGB_LINEAR })
+    let alpha: Vec<bgpu_types.CompositeAlphaMode> = [.Opaque]
+    if target is .Visual(_) { alpha = [.Auto, .Inherit, .Opaque, .PostMultiplied, .PreMultiplied] }
+    bgpu_hal.SurfaceCapabilities {
+        formats: move formats, min_frame_latency: 1, max_frame_latency: 16, current_extent: window_size(target.hwnd()),
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC | bgpu_types.TextureUses.COPY_DST, present_modes: move modes, composite_alpha_modes: move alpha,
+    }
+}
+
+priv fn window_size(hwnd: u64) -> Option<bgpu_types.Extent3d> needs { bgpu_vk.Library, Com, std.Log } {
+    let .Some(user) = bgpu_vk.SystemLibrary.open("user32.dll") else { return .None }
+    defer user.close()
+    let r = WindowRect {}
+    if Com.client_rect(user.symbol(c"GetClientRect"), hwnd, mut r) == 0 {
+        std.Log.warn("Unable to get the window client rect")
+        return .None
+    }
+    .Some(bgpu_types.Extent3d { width: (r.right - r.left).to_u32(), height: (r.bottom - r.top).to_u32(), depth_or_array_layers: 1 })
+}
+
+/// How many frames to wait before showing one, and `DXGI_PRESENT_ALLOW_TEARING`. `FifoRelaxed` is never offered.
+fn present_flags(mode: bgpu_types.PresentMode) -> (u32, u32) {
+    match mode {
+        .Immediate => (0, 0x200)
+        .Mailbox => (0, 0)
+        .Fifo => (1, 0)
+        _ => {
+            assert false
+            (1, 0)
+        }
+    }
+}
+
+/// A `DXGI_COLOR_SPACE_TYPE`, for the ones that are offered.
+fn map_color_space(s: bgpu_types.SurfaceColorSpace) -> u32 {
+    match s {
+        .Srgb => 0
+        .ExtendedSrgbLinear => 1
+        .Bt2100Pq => 12
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+/// A `DXGI_FORMAT` without sRGB, for the formats that are offered: DXGI does not make images with it.
+fn map_format(f: bgpu_types.TextureFormat) -> i32 {
+    match f {
+        .Bgra8Unorm | .Bgra8UnormSrgb => 87
+        .Rgba8Unorm | .Rgba8UnormSrgb => 28
+        .Rgb10a2Unorm => 24
+        .Rgba16Float => 10
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+/// A `DXGI_ALPHA_MODE`.
+fn map_alpha_mode(m: bgpu_types.CompositeAlphaMode) -> i32 {
+    match m {
+        .PreMultiplied => 1
+        .PostMultiplied => 2
+        .Opaque => 3
+        .Auto | .Inherit => 0
+    }
+}
+
+/// What puts the images of a visual on the desktop.
+@derive(Copy) struct Composition { library: bgpu_vk.SystemLibrary, device: Object, target: Object, visual: Object }
+
+@cold priv fn composition_failed(what: str, h: HResult) -> bgpu_hal.SurfaceError needs { std.Log } {
+    std.Log.error("$what failed: ${h.text()}")
+    .Other(what.clone())
+}
+
+fn Composition.new(hwnd: u64) -> Composition needs { bgpu_vk.Memory, bgpu_vk.Library, Com, std.Log } fails { bgpu_hal.SurfaceError } {
+    let .Some(library) = bgpu_vk.SystemLibrary.open("dcomp.dll") else {
+        std.Log.error("Error loading dcomp.dll")
+        fail bgpu_hal.SurfaceError.Other("Error loading dcomp.dll")
+    }
+    errdefer library.close()
+    let create = library.symbol(c"DCompositionCreateDevice2")
+    if create == 0 { fail bgpu_hal.SurfaceError.Device(.Unexpected) }
+    let device = Object {}
+    try { HResult.check(Com.interface_of(create, 0, IID_IDCOMPOSITIONDEVICE, mut device.addr))? } catch { h => fail composition_failed("DirectComposition::DCompositionCreateDevice2", h) }
+    errdefer device.release()
+    let target = Object {}
+    try { HResult.check(Com.target_for_window(device.method(6), device.addr, hwnd, 0, mut target.addr))? } catch { h => fail composition_failed("IDCompositionDevice::CreateTargetForHwnd", h) }
+    errdefer target.release()
+    let visual = Object {}
+    try { HResult.check(Com.get_object(device.method(7), device.addr, mut visual.addr))? } catch { h => fail composition_failed("IDCompositionDevice::CreateVisual", h) }
+    errdefer visual.release()
+    try { HResult.check(Com.call_u64(target.method(3), target.addr, visual.addr))? } catch { h => fail composition_failed("IDCompositionTarget::SetRoot", h) }
+    Composition { library, device, target, visual }
+}
+
+/// Shows the images of `swapchain` from now on.
+fn Composition.show(c: Composition, swapchain: Object) needs { bgpu_vk.Memory, Com, std.Log } fails { bgpu_hal.SurfaceError } {
+    try { HResult.check(Com.call_u64(c.visual.method(15), c.visual.addr, swapchain.addr))? } catch { h => fail composition_failed("IDCompositionVisual::SetContent", h) }
+    try { HResult.check(Com.call(c.device.method(3), c.device.addr))? } catch { h => fail composition_failed("IDCompositionDevice::Commit", h) }
+}
+
+fn Composition.release(c: Composition) needs { bgpu_vk.Memory, bgpu_vk.Library, Com } {
+    c.visual.release()
+    c.target.release()
+    c.device.release()
+    c.library.close()
+}

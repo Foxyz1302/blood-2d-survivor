@@ -1,0 +1,76 @@
+/// The header wgpu puts before the data of a pipeline cache, because drivers may crash on data that is not theirs.
+///
+/// All numbers are big-endian:
+///
+/// - `WGPUPLCH`, the version of the header and the bytes of a pointer, 4 bytes each;
+/// - the back end, a byte, and 15 that tell the adapter;
+/// - 16 that the driver gives, which change when old data is of no use any more;
+/// - the length of the data, and room for a hash, 8 bytes each.
+namespace bgpu_core
+
+pub const PIPELINE_CACHE_HEADER_LENGTH: u64 = 64
+
+priv const CACHE_MAGIC: str = "WGPUPLCH"
+priv const CACHE_VERSION: u64 = 1
+priv const CACHE_ABI: u64 = 8
+/// Always there: the data is trusted to be stored well.
+priv const CACHE_HASH: u64 = 0xFEDCBA9876543210
+
+/// Whether the error comes from giving a device the cache of another, which a program can avoid.
+pub fn PipelineCacheValidationError.was_avoidable(e: PipelineCacheValidationError) -> bool { e is .DeviceMismatch }
+
+priv fn push_big_endian(mut out: Vec<u8>, v: u64, bytes: u64) { for i in 0..bytes { out.push(((v >> ((bytes - 1 - i) * 8)) & 0xFF).to_u8()) } }
+
+priv fn big_endian(data: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v = (v << 8) | data[at + i].to_u64() }
+    v
+}
+
+priv fn backend_number(b: bgpu_types.Backend) -> u8 {
+    match b { .Noop => 0, .Vulkan => 1, .Metal => 2, .Dx12 => 3, .Gl => 4, .BrowserWebGpu => 5 }
+}
+
+/// Of the back ends only Vulkan has caches that can be stored.
+priv fn cache_adapter_key(info: bgpu_types.AdapterInfo) -> Option<Vec<u8>> {
+    if !(info.backend is .Vulkan) { return .None }
+    let out: Vec<u8> = [255, 255, 255]
+    push_big_endian(mut out, info.vendor.to_u64(), 4)
+    push_big_endian(mut out, info.device.to_u64(), 4)
+    for _ in 0..4 { out.push(255) }
+    .Some(out)
+}
+
+/// The header for `data` with it after, or `None` if the back end has no key for its adapters.
+pub fn with_cache_header(data: [u8], info: bgpu_types.AdapterInfo, validation_key: [u8; 16]) -> Option<Vec<u8>> {
+    let .Some(key) = cache_adapter_key(info) else { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(PIPELINE_CACHE_HEADER_LENGTH + data.len())
+    for i in 0..CACHE_MAGIC.len() { out.push(CACHE_MAGIC.byte(i)) }
+    push_big_endian(mut out, CACHE_VERSION, 4)
+    push_big_endian(mut out, CACHE_ABI, 4)
+    out.push(backend_number(info.backend))
+    out.append_copy(key)
+    for b in validation_key { out.push(b) }
+    push_big_endian(mut out, data.len(), 8)
+    push_big_endian(mut out, CACHE_HASH, 8)
+    for i in 0..data.len() { out.push(data[i]) }
+    .Some(out)
+}
+
+/// Requires `data` to be what [[with_cache_header]] made for the same adapter and driver. What follows the header is for
+/// the driver.
+pub fn check_cache_data(data: [u8], info: bgpu_types.AdapterInfo, validation_key: [u8; 16]) fails { PipelineCacheValidationError } {
+    let .Some(key) = cache_adapter_key(info) else { fail PipelineCacheValidationError.Unsupported }
+    if data.len() < PIPELINE_CACHE_HEADER_LENGTH { fail PipelineCacheValidationError.Truncated }
+    for i in 0..8 { if data[i] != CACHE_MAGIC.byte(i) { fail PipelineCacheValidationError.Corrupted } }
+    if big_endian(data, 8, 4) != CACHE_VERSION || big_endian(data, 12, 4) != CACHE_ABI { fail PipelineCacheValidationError.Outdated }
+    if data[16] != backend_number(info.backend) { fail PipelineCacheValidationError.DeviceMismatch }
+    for i in 0..15 { if data[17 + i] != key[i] { fail PipelineCacheValidationError.DeviceMismatch } }
+    // The driver has changed since.
+    for i in 0..16 { if data[32 + i] != validation_key[i] { fail PipelineCacheValidationError.Outdated } }
+    let size = big_endian(data, 48, 8)
+    let rest = data.len() - PIPELINE_CACHE_HEADER_LENGTH
+    if rest < size { fail PipelineCacheValidationError.Truncated }
+    if rest > size { fail PipelineCacheValidationError.Extended }
+    if big_endian(data, 56, 8) != CACHE_HASH { fail PipelineCacheValidationError.Corrupted }
+}

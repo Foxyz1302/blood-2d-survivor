@@ -1,0 +1,126 @@
+/// What back ends that write text share.
+namespace bnaga.back
+
+/// The function being written.
+@derive(Copy, Eq, Hash)
+pub enum Owner { Function(bnaga.FnId), Entry(u32) }
+
+pub fn Owner.get(o: Owner, m: bnaga.Module) -> view bnaga.Function {
+    match o {
+        .Function(f) => m.functions[f.ix.to_u64()]
+        .Entry(i) => m.entry_points[i.to_u64()].function
+    }
+}
+
+pub fn Owner.info(o: Owner, info: bnaga.ModuleInfo) -> view bnaga.FunctionInfo {
+    match o {
+        .Function(f) => info.functions[f.ix.to_u64()]
+        .Entry(i) => info.entry_points[i.to_u64()]
+    }
+}
+
+/// The type of expression `e` of a function.
+pub fn inner_of(m: bnaga.Module, i: bnaga.FunctionInfo, e: bnaga.ExprId) -> bnaga.TypeInner { m.types.resolve(i.types[e.ix.to_u64()]) }
+
+/// How many uses it takes for the value of `x` to get a variable of its own. A pointer never does.
+pub fn bake_count(x: bnaga.Expr) -> u32 {
+    match x {
+        .Access { .. } | .AccessIndex { .. } => 0xFFFF_FFFF
+        // Reading later might give something else, and derivatives depend on where they are.
+        .ImageSample { .. } | .ImageLoad { .. } | .Derivative { .. } | .Load { .. } | .RayQueryGetCurrentTMax { .. } => 1
+        _ => 2
+    }
+}
+
+pub fn binary_text(op: bnaga.BinaryOp) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Modulo => "%"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .And => "&"
+        .ExclusiveOr => "^"
+        .InclusiveOr => "|"
+        .LogicalAnd => "&&"
+        .LogicalOr => "||"
+        .ShiftLeft => "<<"
+        .ShiftRight => ">>"
+    }
+}
+
+/// The value the pipeline supplies that `e` reads from an argument of an entry point.
+pub fn built_in_input(m: bnaga.Module, o: Owner, i: bnaga.FunctionInfo, e: bnaga.ExprId) -> Option<bnaga.BuiltIn> {
+    let .Entry(_) = o else { return .None }
+    let f = o.get(m)
+    let found: Option<bnaga.BuiltIn> = .None
+    let at = e
+    loop {
+        match f.exprs.get(at) {
+            .FunctionArgument(a) => return if f.arguments[a.to_u64()].binding is .Some(.BuiltIn(b)) { .Some(b) } else { found }
+            .AccessIndex { base, index } => {
+                let .Struct { members, .. } = inner_of(m, i, base) else { return .None }
+                if m.types.member(members, index).binding is .Some(.BuiltIn(b)) { found = .Some(b) }
+                at = base
+            }
+            _ => return .None
+        }
+    }
+}
+
+/// Arguments of `rayQueryInitialize`.
+pub const RAY_OPAQUE: u32 = 0x1
+pub const RAY_NO_OPAQUE: u32 = 0x2
+pub const RAY_TERMINATE_ON_FIRST_HIT: u32 = 0x4
+pub const RAY_SKIP_CLOSEST_HIT_SHADER: u32 = 0x8
+pub const RAY_CULL_BACK_FACING: u32 = 0x10
+pub const RAY_CULL_FRONT_FACING: u32 = 0x20
+pub const RAY_CULL_OPAQUE: u32 = 0x40
+pub const RAY_CULL_NO_OPAQUE: u32 = 0x80
+pub const RAY_SKIP_TRIANGLES: u32 = 0x100
+pub const RAY_SKIP_AABBS: u32 = 0x200
+
+/// What a ray query has done so far, in the variable that keeps track of it.
+pub const QUERY_INITIALIZED: u32 = 1
+pub const QUERY_PROCEEDED: u32 = 2
+pub const QUERY_FINISHED: u32 = 4
+
+/// What `rayQueryGetCommittedIntersection` says was hit.
+pub const HIT_NONE: u32 = 0
+pub const HIT_TRIANGLE: u32 = 1
+pub const HIT_GENERATED: u32 = 2
+pub const HIT_AABB: u32 = 3
+
+/// What happens when an index is out of bounds.
+@derive(Copy, Eq, Show)
+pub enum BoundsCheck {
+    /// The index is clamped to the last element.
+    Restrict
+    /// Reads give zero, and writes do nothing.
+    ReadZeroSkipWrite
+    /// The shader is trusted.
+    Unchecked
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoundsChecks {
+    /// Vectors, matrices and arrays in memory that shaders own.
+    pub index: BoundsCheck = .Unchecked
+    /// The same in uniform and storage buffers.
+    pub buffer: BoundsCheck = .Unchecked
+    pub image_load: BoundsCheck = .Unchecked
+    pub binding_array: BoundsCheck = .Unchecked
+}
+
+/// Limits on the mesh workgroups a task shader starts.
+@derive(Copy, Eq, Show)
+pub struct TaskDispatchLimits {
+    pub max_mesh_workgroups_per_dim: u32
+    pub max_mesh_workgroups_total: u32
+}

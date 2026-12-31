@@ -1,0 +1,228 @@
+/// Opening an adapter: the device with its extensions and features, and how shaders are written for it.
+namespace bgpu_hal.vulkan
+
+/// Those of the extensions `features` need that the adapter has.
+fn Adapter.required_device_extensions(a: Adapter, features: bgpu_types.Features) -> Vec<str> needs { std.Log } {
+    let supported: Vec<str> = []
+    for name in a.properties.required_extensions(features) {
+        if a.properties.supports(name) { supported.push(name.clone()) } else { std.Log.debug("Missing extension: $name") }
+    }
+    supported
+}
+
+@cold priv fn create_device_error(e: bgpu_vk.Error) -> bgpu_hal.DeviceError needs { std.Log } {
+    if e.result == bgpu_vk.VkResult.ERROR_TOO_MANY_OBJECTS { return .OutOfMemory }
+    if e.result == bgpu_vk.VkResult.ERROR_INITIALIZATION_FAILED { return .Lost }
+    if e.result == bgpu_vk.VkResult.ERROR_EXTENSION_NOT_PRESENT || e.result == bgpu_vk.VkResult.ERROR_FEATURE_NOT_PRESENT { usage_error(e.result.name()) }
+    lost_error(e)
+}
+
+fn Adapter.open(a: Adapter, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints, queue_family: u32, more: Additions) -> bgpu_hal.OpenDevice needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let (device, queue) = a.open_device(features, limits, memory_hints, queue_family, more)?
+    bgpu_hal.OpenDevice.new(bgpu_hal.Device.from_vulkan(move device), bgpu_hal.Queue.from_vulkan(move queue))
+}
+
+/// `more` is what the caller wants the device to have besides.
+fn Adapter.open_device(a: Adapter, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints, queue_family: u32, more: Additions) -> (Device, Queue) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let extensions = a.required_device_extensions(features)
+    let f = a.requested_features(extensions, features)
+    add_missing(mut extensions, more.extensions)
+    let priorities: [f32; 1] = [1.0]
+    let queues = bgpu_vk.DeviceQueueCreateInfo { queue_family_index: queue_family, queue_count: 1, p_queue_priorities: bgpu_vk.At.f32_slice(priorities) }
+    let names = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(names)
+    for e in extensions { names.push(e) }
+    let info = bgpu_vk.DeviceCreateInfo {
+        p_next: chain_before(more.chain, f.chain()),
+        queue_create_info_count: 1,
+        p_queue_create_infos: bgpu_vk.At.device_queue_create_info(queues),
+        enabled_extension_count: extensions.len().to_u32(),
+        pp_enabled_extension_names: names.list(),
+        p_enabled_features: bgpu_vk.At.physical_device_features(f.core),
+    }
+    let handle = try { a.instance.raw.create_device(a.raw, info)? } catch { e => fail create_device_error(e) }
+    let raw = a.load_device(handle)
+    errdefer raw.destroy_device()
+    a.device_from_handle(raw.clone(), false, extensions, features, limits, memory_hints, queue_family, 0)?
+}
+
+fn Adapter.requested_features(a: Adapter, extensions: Vec<str>, features: bgpu_types.Features) -> PhysicalDeviceFeatures {
+    PhysicalDeviceFeatures.requested(a.properties, a.features, extensions, features, a.downlevel, a.private_caps)
+}
+
+fn Adapter.load_device(a: Adapter, handle: bgpu_vk.DeviceHandle) -> bgpu_vk.Device needs { bgpu_hal.Gpu } {
+    bgpu_vk.Device.load_partial(a.instance.raw, handle, std.num.min(a.properties.device_api_version, bgpu_vk.API_VERSION_1_3))
+}
+
+/// The rest of a device, once Vulkan has made it. If this fails, the Vulkan device is still the caller's.
+fn Adapter.device_from_handle(a: Adapter, move raw: bgpu_vk.Device, is_borrowed: bool, extensions: Vec<str>, features: bgpu_types.Features, limits: bgpu_types.Limits, memory_hints: bgpu_types.MemoryHints, queue_family: u32, queue_index: u32) -> (Device, Queue) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let families = a.instance.raw.get_physical_device_queue_family_properties(a.raw)
+    if queue_family.to_u64() >= families.len() { fail bgpu_hal.DeviceError.Unexpected }
+    let queue_flags = families[queue_family.to_u64()].queue_flags
+    let handle = raw.handle
+    let made = raw.clone()
+    let empty = try { raw.create_descriptor_set_layout(bgpu_vk.DescriptorSetLayoutCreateInfo {})? } catch { e => fail oom_error(e) }
+    errdefer made.destroy_descriptor_set_layout(empty)
+
+    let c = a.context(move raw, extensions, features, queue_family, queue_flags)
+    c.empty_descriptor_set_layout = empty
+    c.is_borrowed = is_borrowed
+    c.queue_index = queue_index
+    let signal = c.new_binary_semaphore("RelaySemaphores: 1")?
+    let memory_types = a.instance.raw.get_physical_device_memory_properties(a.raw)
+    let sizes = AllocationSizes.from_memory_hints(memory_hints)
+    let addressable = extensions.contains(bgpu_vk.KHR_BUFFER_DEVICE_ADDRESS_NAME)
+    let granularity = a.properties.properties.limits.buffer_image_granularity
+    let refs = Refs.new()
+    let queue = Queue {
+        c: c.clone(),
+        refs: refs.share(),
+        raw: c.raw.get_device_queue(queue_family, queue_index),
+        order: std.sync.Mutex.new(QueueOrder { relay: RelaySemaphores { signal } }),
+    }
+    let device = Device {
+        c: move c,
+        refs: move refs,
+        instance: a.instance.clone(),
+        physical: a.raw,
+        extensions: extensions.clone(),
+        external_memory_win32: if extensions.contains(bgpu_vk.KHR_EXTERNAL_MEMORY_WIN32_NAME) { bgpu_vk.KhrExternalMemoryWin32Device.load_partial(a.instance.raw, handle) } else { bgpu_vk.KhrExternalMemoryWin32Device {} },
+        external_semaphore_win32: if extensions.contains(bgpu_vk.KHR_EXTERNAL_SEMAPHORE_WIN32_NAME) { bgpu_vk.KhrExternalSemaphoreWin32Device.load_partial(a.instance.raw, handle) } else { bgpu_vk.KhrExternalSemaphoreWin32Device {} },
+        external_memory_fd: if extensions.contains(bgpu_vk.KHR_EXTERNAL_MEMORY_FD_NAME) { bgpu_vk.KhrExternalMemoryFdDevice.load_partial(a.instance.raw, handle) } else { bgpu_vk.KhrExternalMemoryFdDevice {} },
+        valid_memory_types: known_memory_types(memory_types),
+        naga_options: a.naga_options(extensions, features, limits),
+        pipeline_cache_validation_key: validation_key(a.properties.properties.driver_version),
+        general: std.sync.Shared.new_mutex(Allocator.new(memory_types, granularity, addressable, sizes)),
+        transient: std.sync.Shared.new_mutex(Allocator.new(memory_types, granularity, addressable, sizes.for_transient())),
+        descriptors: std.sync.Shared.new_mutex(DescriptorAllocator.new(a.properties.descriptor_indexing.max_update_after_bind_descriptors_in_all_pools)),
+        samplers: std.sync.Shared.new_mutex(SamplerCache.new(a.private_caps.maximum_samplers)),
+        pipeline_layouts: std.sync.Shared.new_mutex(bgpu_hal.Slab.new<Vec<bnaga.spv.Remapping>>()),
+        shaders: std.sync.Shared.new_mutex(ShaderTable.new()),
+    }
+    (move device, move queue)
+}
+
+/// The tables and facts of a device that was just made.
+priv fn Adapter.context(a: Adapter, move raw: bgpu_vk.Device, extensions: Vec<str>, features: bgpu_types.Features, family_index: u32, queue_flags: bgpu_vk.QueueFlags) -> Context needs { bgpu_hal.Gpu } {
+    let i = a.instance.raw
+    let handle = raw.handle
+    let c = Context {
+        raw: move raw, private_caps: a.private_caps, workarounds: a.workarounds, features, queue_flags, shaders: shader_stages(queue_flags, features), family_index,
+        flags: a.instance.flags, vendor_id: a.properties.properties.vendor_id, timestamp_period: a.properties.properties.limits.timestamp_period,
+    }
+    if a.instance.has_debug_utils { c.debug_utils = bgpu_vk.ExtDebugUtilsDevice.load_partial(i, handle) }
+    if extensions.contains(bgpu_vk.KHR_DRAW_INDIRECT_COUNT_NAME) { c.indirect_count = bgpu_vk.KhrDrawIndirectCountDevice.load_partial(i, handle) }
+    if extensions.contains(bgpu_vk.KHR_TIMELINE_SEMAPHORE_NAME) { c.timeline_semaphore = bgpu_vk.KhrTimelineSemaphoreDevice.load_partial(i, handle) }
+    if extensions.contains(bgpu_vk.KHR_ACCELERATION_STRUCTURE_NAME) && extensions.contains(bgpu_vk.KHR_BUFFER_DEVICE_ADDRESS_NAME) {
+        c.acceleration_structure = bgpu_vk.KhrAccelerationStructureDevice.load_partial(i, handle)
+        c.buffer_device_address = bgpu_vk.KhrBufferDeviceAddressDevice.load_partial(i, handle)
+    }
+    if extensions.contains(bgpu_vk.KHR_RAY_TRACING_PIPELINE_NAME) { c.ray_tracing_pipeline = bgpu_vk.KhrRayTracingPipelineDevice.load_partial(i, handle) }
+    if extensions.contains(bgpu_vk.EXT_MESH_SHADER_NAME) { c.mesh_shader = bgpu_vk.ExtMeshShaderDevice.load_partial(i, handle) }
+    c
+}
+
+/// A bit for each memory type whose properties are all ones we know.
+priv fn known_memory_types(m: bgpu_vk.PhysicalDeviceMemoryProperties) -> u32 {
+    let known = bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL.or(bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE).or(bgpu_vk.MemoryPropertyFlags.HOST_COHERENT)
+        .or(bgpu_vk.MemoryPropertyFlags.HOST_CACHED).or(bgpu_vk.MemoryPropertyFlags.LAZILY_ALLOCATED)
+    let bits: u32 = 0
+    for i in 0..m.memory_type_count { if known.contains(m.memory_types[i.to_u64()].property_flags) { bits = bits | (1u32 << i) } }
+    bits
+}
+
+/// What a pipeline cache must have been made with to be of use: the driver's version.
+priv fn validation_key(driver_version: u32) -> [u8; 16] {
+    let key: [u8; 16] = [0; 16]
+    for i in 0..4 { key[i] = ((driver_version >> (24 - 8 * i.to_u32())) & 0xFF).to_u8() }
+    key
+}
+
+/// The capabilities of SPIR-V that shaders may use.
+priv fn Adapter.spirv_capabilities(a: Adapter, features: bgpu_types.Features) -> Vec<u32> {
+    let c: Vec<u32> = [
+        bnaga.spv.CAP_SHADER, MATRIX, bnaga.spv.CAP_SAMPLED_1D, bnaga.spv.CAP_IMAGE_1D, bnaga.spv.CAP_IMAGE_QUERY,
+        bnaga.spv.CAP_DERIVATIVE_CONTROL, bnaga.spv.CAP_STORAGE_IMAGE_EXTENDED_FORMATS,
+    ]
+    if a.downlevel & bgpu_types.DownlevelFlags.CUBE_ARRAY_TEXTURES != 0 { c.push(bnaga.spv.CAP_SAMPLED_CUBE_ARRAY) }
+    if a.downlevel & bgpu_types.DownlevelFlags.MULTISAMPLED_SHADING != 0 { c.push(bnaga.spv.CAP_SAMPLE_RATE_SHADING) }
+    if has(features, bgpu_types.Features.MULTIVIEW) { c.push(bnaga.spv.CAP_MULTI_VIEW) }
+    if has(features, bgpu_types.Features.PRIMITIVE_INDEX) { c.push(bnaga.spv.CAP_GEOMETRY) }
+    if has_any(features, bgpu_types.Features.SUBGROUP.union(bgpu_types.Features.SUBGROUP_VERTEX)) {
+        c.append_copy([
+            bnaga.spv.CAP_GROUP_NON_UNIFORM, bnaga.spv.CAP_GROUP_NON_UNIFORM_VOTE, bnaga.spv.CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+            bnaga.spv.CAP_GROUP_NON_UNIFORM_BALLOT, bnaga.spv.CAP_GROUP_NON_UNIFORM_SHUFFLE, bnaga.spv.CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE,
+            bnaga.spv.CAP_GROUP_NON_UNIFORM_QUAD,
+        ])
+    }
+    let non_uniform = bgpu_types.Features.SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+        .union(bgpu_types.Features.STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING).union(bgpu_types.Features.UNIFORM_BUFFER_BINDING_ARRAYS)
+    if has_any(features, non_uniform) { c.push(bnaga.spv.CAP_SHADER_NON_UNIFORM) }
+    if has(features, bgpu_types.Features.BGRA8UNORM_STORAGE) { c.push(bnaga.spv.CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT) }
+    if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_QUERY) { c.push(bnaga.spv.CAP_RAY_QUERY_KHR) }
+    if has(features, bgpu_types.Features.SHADER_INT64) { c.push(bnaga.spv.CAP_INT64) }
+    if has(features, bgpu_types.Features.SHADER_F16) { c.push(bnaga.spv.CAP_FLOAT16) }
+    if has(features, bgpu_types.Features.SHADER_F64) { c.push(bnaga.spv.CAP_FLOAT64) }
+    if has(features, bgpu_types.Features.SHADER_I16) { c.push(bnaga.spv.CAP_INT16) }
+    let atomics64 = bgpu_types.Features.SHADER_INT64_ATOMIC_ALL_OPS.union(bgpu_types.Features.SHADER_INT64_ATOMIC_MIN_MAX).union(bgpu_types.Features.TEXTURE_INT64_ATOMIC)
+    if has_any(features, atomics64) { c.push(bnaga.spv.CAP_INT64_ATOMICS) }
+    if has(features, bgpu_types.Features.TEXTURE_INT64_ATOMIC) { c.push(bnaga.spv.CAP_INT64_IMAGE_EXT) }
+    if has(features, bgpu_types.Features.SHADER_FLOAT32_ATOMIC) { c.push(bnaga.spv.CAP_ATOMIC_FLOAT32_ADD_EXT) }
+    if has(features, bgpu_types.Features.CLIP_DISTANCES) { c.push(bnaga.spv.CAP_CLIP_DISTANCE) }
+    if has_any(features, bgpu_types.Features.SHADER_BARYCENTRICS.union(bgpu_types.Features.SHADER_PER_VERTEX)) { c.push(bnaga.spv.CAP_FRAGMENT_BARYCENTRIC_KHR) }
+    if has(features, bgpu_types.Features.SHADER_DRAW_INDEX) { c.push(bnaga.spv.CAP_DRAW_PARAMETERS) }
+    if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES) { c.push(bnaga.spv.CAP_RAY_TRACING_KHR) }
+    if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) { c.push(bnaga.spv.CAP_RAY_QUERY_POSITION_FETCH_KHR) }
+    if has(features, bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) { c.push(bnaga.spv.CAP_SHADER_INVOCATION_REORDER_EXT) }
+    if has(features, bgpu_types.Features.EXPERIMENTAL_MESH_SHADER) { c.push(bnaga.spv.CAP_MESH_SHADING_EXT) }
+    if has(features, bgpu_types.Features.EXPERIMENTAL_COOPERATIVE_MATRIX) {
+        c.push(bnaga.spv.CAP_COOPERATIVE_MATRIX_KHR)
+        c.push(bnaga.spv.CAP_VULKAN_MEMORY_MODEL)
+    }
+    if a.private_caps.shader_integer_dot_product {
+        c.append_copy([DOT_PRODUCT_INPUT_ALL, DOT_PRODUCT_INPUT_4X8_BIT, bnaga.spv.CAP_DOT_PRODUCT_INPUT_4X8_BIT_PACKED, bnaga.spv.CAP_DOT_PRODUCT])
+    }
+    if a.private_caps.shader_int8 { c.push(bnaga.spv.CAP_INT8) }
+    c
+}
+
+/// Capabilities that naga never asks for by themselves.
+const MATRIX: u32 = 0
+const DOT_PRODUCT_INPUT_ALL: u32 = 6016
+const DOT_PRODUCT_INPUT_4X8_BIT: u32 = 6017
+
+/// How naga writes shaders for the device.
+priv fn Adapter.naga_options(a: Adapter, extensions: Vec<str>, features: bgpu_types.Features, limits: bgpu_types.Limits) -> bnaga.spv.Options {
+    let v = a.properties.device_api_version
+    let debug = a.instance.flags & bgpu_types.InstanceFlags.DEBUG != 0
+    let flags = bnaga.spv.FORCE_POINT_SIZE
+    if debug { flags = flags | bnaga.spv.DEBUG }
+    if a.properties.properties.vendor_id != bgpu_hal.VENDOR_QUALCOMM { flags = flags | bnaga.spv.LABEL_VARYINGS }
+    // Adreno's ids have the generation of the GPU in the top byte.
+    if a.properties.is_driver(bgpu_vk.DriverId.QUALCOMM_PROPRIETARY) && a.properties.properties.device_id >> 24 == 5 { flags = flags | bnaga.spv.COPY_MATRIX_PARAMETERS }
+    if debug && (a.instance.instance_api_version >= bgpu_vk.API_VERSION_1_3 || extensions.contains(bgpu_vk.KHR_SHADER_NON_SEMANTIC_INFO_NAME)) {
+        flags = flags | bnaga.spv.PRINT_ON_RAY_QUERY_INITIALIZATION_FAIL | bnaga.spv.PRINT_ON_TRACE_RAYS_FAIL
+    }
+    let minor: u8 = if v < bgpu_vk.API_VERSION_1_1 { 0 } else if v < bgpu_vk.API_VERSION_1_2 { 3 } else if v < bgpu_vk.API_VERSION_1_3 { 5 } else { 6 }
+    if extensions.contains(bgpu_vk.KHR_SPIRV_1_4_NAME) { minor = std.num.max(minor, 4) }
+    let caps = a.private_caps
+    bnaga.spv.Options {
+        minor,
+        flags,
+        fake_missing_bindings: false,
+        capabilities: .Some(a.spirv_capabilities(features)),
+        bounds: bnaga.back.BoundsChecks {
+            index: .Restrict,
+            // The driver checks these itself, as the shader would have to.
+            buffer: if caps.robust_buffer_access2 { .Unchecked } else { .Restrict },
+            image_load: if caps.robust_image_access { .Unchecked } else { .Restrict },
+            binding_array: .Unchecked,
+        },
+        zero_initialize: if caps.zero_initialize_workgroup_memory { .Native } else { .Polyfill },
+        storage_input_output_16: has(features, bgpu_types.Features.SHADER_F16) && a.features.supports_storage_input_output_16(),
+        task_dispatch_limits: .Some(bnaga.back.TaskDispatchLimits {
+            max_mesh_workgroups_per_dim: limits.max_mesh_workgroups_per_dimension,
+            max_mesh_workgroups_total: limits.max_mesh_workgroup_total_count,
+        }),
+    }
+}

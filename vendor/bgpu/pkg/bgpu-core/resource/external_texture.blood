@@ -1,0 +1,142 @@
+/// External textures: up to three planes, with what a shader needs to turn them into colors.
+namespace bgpu_core
+
+struct ExternalTexture {
+    label: str = ""
+    /// Views, which are held.
+    planes: Vec<u32> = []
+    /// The buffer with the parameters, which is held.
+    params: u32 = 0
+}
+
+/// With room to spare, because the size of buffers on some back ends must be a multiple of this.
+const EXTERNAL_TEXTURE_PARAMS_BUFFER_SIZE: u64 = 256
+
+fn State.external_texture_ident(s: State, i: u32) -> ResourceIdent { ResourceIdent { kind: .ExternalTexture, label: s.external_textures.items[i.to_u64()].label.clone() } }
+
+/// What a view is if it is taken for an external texture: its colors as they are.
+fn plain_external_texture() -> bgpu_types.ExternalTextureDescriptor {
+    let same = bgpu_types.ExternalTextureTransferFunction {}
+    bgpu_types.ExternalTextureDescriptor {
+        width: 0,
+        height: 0,
+        format: .Rgba,
+        yuv_conversion_matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        gamut_conversion_matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        src_transfer_function: same,
+        dst_transfer_function: same,
+        sample_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        load_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    }
+}
+
+priv fn push_word(mut out: Vec<u8>, v: u32) {
+    let rest = v
+    for _ in 0..4 {
+        out.push((rest & 255).to_u8())
+        rest = rest >> 8
+    }
+}
+
+/// The parameters as shaders read them: `NagaExternalTextureParams`.
+fn external_texture_params(desc: bgpu_types.ExternalTextureDescriptor) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bgpu_hal.EXTERNAL_TEXTURE_PARAMS_SIZE)
+    for x in desc.yuv_conversion_matrix { push_word(mut out, x.to_bits()) }
+    // Each column of three takes the room of four.
+    for column in 0u64..3 {
+        for row in 0u64..3 { push_word(mut out, desc.gamut_conversion_matrix[column * 3 + row].to_bits()) }
+        push_word(mut out, 0)
+    }
+    for f in [desc.src_transfer_function, desc.dst_transfer_function] {
+        for x in [f.a, f.b, f.g, f.k] { push_word(mut out, x.to_bits()) }
+    }
+    for x in desc.sample_transform { push_word(mut out, x.to_bits()) }
+    for x in desc.load_transform { push_word(mut out, x.to_bits()) }
+    push_word(mut out, desc.width)
+    push_word(mut out, desc.height)
+    push_word(mut out, desc.num_planes().to_u32())
+    push_word(mut out, 0)
+    out
+}
+
+/// Makes one of its planes, which are views of the luma and chroma, or of the colors.
+pub fn Device.create_external_texture(d: Device, desc: bgpu_types.ExternalTextureDescriptor, planes: [TextureViewId]) -> ExternalTextureId needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> ExternalTextureId {
+        let i = add_external_texture(mut l.state[0], mut l.gear[0], desc, planes)
+        if l.state[0].trace.is_on { l.state[0].trace_external_texture(i, desc, planes) }
+        ExternalTextureId { at: l.state[0].external_textures.ref_to(i, l.state[0].facts.tag) }
+    })
+}
+
+priv fn add_external_texture(mut s: State, mut g: Gear, desc: bgpu_types.ExternalTextureDescriptor, planes: [TextureViewId]) -> u32 needs { bgpu_hal.Gpu, std.Log } {
+    try { make_external_texture(mut s, mut g, desc, planes)? } catch { e => {
+        s.handle_error(ErrorSource.CreateExternalTexture(move e), desc.label, "Device::create_external_texture")
+        s.external_textures.insert(ExternalTexture { label: desc.label.clone() }, false)
+    } }
+}
+
+priv fn make_external_texture(mut s: State, mut g: Gear, desc: bgpu_types.ExternalTextureDescriptor, planes: [TextureViewId]) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { CreateExternalTextureError } {
+    if s.lacks(bgpu_types.Features.EXTERNAL_TEXTURE) is .Some(m) { fail CreateExternalTextureError.MissingFeatures(m) }
+    if !s.valid { fail CreateExternalTextureError.Device(.Lost) }
+    let expected = desc.num_planes()
+    if planes.len() != expected { fail CreateExternalTextureError.IncorrectPlaneCount { format: desc.format, expected, provided: planes.len() } }
+    let views: Vec<u32> = []
+    for i in 0..planes.len() { views.push(check_plane(s, g, desc.format, i, planes[i])?) }
+    let label = if desc.label.is_empty() { "" } else { "${desc.label} params" }
+    let data = external_texture_params(desc)
+    let buffer = bgpu_types.BufferDescriptor { label, size: data.len(), usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST, mapped_at_creation: false }
+    let params = try { build_buffer(mut s, mut g, buffer)? } catch { e => fail CreateExternalTextureError.CreateBuffer(move e) }
+    // Nobody outside knows the buffer.
+    s.buffers.hold(params)
+    s.buffers.slots[params.to_u64()].users = 0
+    s.buffers.slots[params.to_u64()].dropped_at = 0
+    try { put_bytes(mut s, mut g, params, 0, data)? } catch { e => {
+        release(mut s, mut g, .Buffer, params)
+        fail CreateExternalTextureError.QueueWrite(move e)
+    } }
+    for v in views { s.views.hold(v) }
+    s.external_textures.insert(ExternalTexture { label: desc.label.clone(), planes: views, params }, true)
+}
+
+priv fn check_plane(s: State, g: Gear, format: bgpu_types.ExternalTextureFormat, plane: u64, id: TextureViewId) -> u32 fails { CreateExternalTextureError } {
+    let .Some(i) = s.view_at(id) else {
+        match s.bad_id(g, .TextureView, id.at, .None, false) {
+            .Device(e) => fail CreateExternalTextureError.Device(e),
+            .Invalid(e) => fail CreateExternalTextureError.InvalidResource(e),
+            .Destroyed(e) => fail CreateExternalTextureError.InvalidResource(InvalidResource { res: e.res.clone() }),
+        }
+    }
+    // One that is not valid is told when the external texture is bound, unless nothing is known of it.
+    if s.views.items[i.to_u64()].texture.is_none() { fail CreateExternalTextureError.InvalidResource(InvalidResource { res: s.view_ident(i) }) }
+    let v = s.views.items[i.to_u64()]
+    if v.samples != 1 { fail CreateExternalTextureError.InvalidPlaneMultisample(v.samples) }
+    let sample_type = v.format.sample_type(.Some(v.range.aspect), .Some(s.facts.features)) ?? bgpu_types.TextureSampleType.Float { filterable: false }
+    if !(sample_type is .Float { filterable: true }) { fail CreateExternalTextureError.InvalidPlaneSampleType { format: v.format, sample_type } }
+    if !(v.dimension is .D2) { fail CreateExternalTextureError.InvalidPlaneDimension(v.dimension) }
+    let expected: u8 = match format { .Rgba => 4, .Nv12 => if plane == 0 { 1 } else { 2 }, .Yu12 => 1 }
+    if v.format.components() != expected { fail CreateExternalTextureError.InvalidPlaneFormat { format, plane, expected, provided: v.format } }
+    try { s.check_view_usage(i, bgpu_types.TextureUsages.TEXTURE_BINDING)? } catch { e => fail CreateExternalTextureError.MissingTextureUsage(move e) }
+    i
+}
+
+pub fn Device.drop_external_texture(d: Device, id: ExternalTextureId) needs { bgpu_hal.Gpu } { d.drop_resource(.ExternalTexture, id.at) }
+
+/// Takes the parameters of an external texture away at once, whoever needs them. Its planes stay.
+pub fn Device.destroy_external_texture(d: Device, id: ExternalTextureId) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        let .Some(i) = l.state[0].external_textures.find(id.at, l.state[0].facts.tag, l.state[0].clock.now) else {
+            l.state[0].report_bad_id(l.gear[0], .ExternalTexture, id.at, "ExternalTexture::destroy")
+            return
+        }
+        if l.state[0].trace.is_on { l.state[0].trace_one("DestroyExternalTexture", id.at) }
+        if l.state[0].external_textures.is_valid(i) { discard_buffer(mut l.state[0], mut l.gear[0], l.state[0].external_textures.items[i.to_u64()].params) }
+    })
+}
+
+fn free_external_texture(mut s: State, mut g: Gear, i: u32) needs { bgpu_hal.Gpu } {
+    let was_valid = s.external_textures.is_valid(i)
+    let x = s.external_textures.remove(i, ExternalTexture {})
+    if !was_valid { return }
+    release(mut s, mut g, .Buffer, x.params)
+    for v in x.planes { release(mut s, mut g, .TextureView, v) }
+}

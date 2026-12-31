@@ -1,0 +1,108 @@
+/// Module-scope declarations may come in any order. Lowering takes each after what it uses.
+namespace bnaga
+
+priv struct Orderer {
+    /// By symbol: the declaration of that name, plus one.
+    by_name: Vec<u32>
+    done: Vec<bool>
+    /// On the path from the declaration being visited.
+    open: Vec<bool>
+    path: Vec<Use>
+    out: Vec<u64>
+}
+
+/// One step of a path: something used `decl` at `at`.
+@derive(Copy)
+priv struct Use { decl: u64, at: Span }
+
+/// The name a declaration introduces.
+priv fn decl_name(a: bnaga.wgsl.Ast, i: u64) -> Option<bnaga.wgsl.Word> {
+    match a.decls[i].kind {
+        .Fn(k) => .Some(a.functions[k.to_u64()].name)
+        .Var(k) => .Some(a.globals[k.to_u64()].name)
+        .Const(k) => .Some(a.consts[k.to_u64()].name)
+        .Override(k) => .Some(a.overrides[k.to_u64()].name)
+        .Struct(k) => .Some(a.structs[k.to_u64()].name)
+        .Alias(k) => .Some(a.aliases[k.to_u64()].name)
+        .ConstAssert(_) => .None
+    }
+}
+
+priv fn declaration_order(a: bnaga.wgsl.Ast) -> Vec<u64> fails { bnaga.wgsl.Error } {
+    let n = a.decls.len()
+    let o = Orderer {
+        by_name: Vec.filled(a.symbols.len(), 0), done: Vec.filled(n, false), open: Vec.filled(n, false), path: [], out: [],
+    }
+    for i in 0..n {
+        if decl_name(a, i) is .Some(w) {
+            let old = o.by_name[w.sym.to_u64()]
+            o.by_name[w.sym.to_u64()] = i.to_u32() + 1
+            if old != 0 {
+                let .Some(before) = decl_name(a, (old - 1).to_u64()) else { continue }
+                fail redefinition_in(a, w.span, before.span)
+            }
+        }
+    }
+    for i in 0..n {
+        if !o.done[i] { visit(a, mut o, i)? }
+    }
+    o.out
+}
+
+/// A declaration being visited, and the next of its [[Ast]]`.deps` to look at.
+@derive(Copy)
+priv struct Visit { decl: u64, next: u32 }
+
+/// Adds `first` to the order, after all that it uses. A loop and not a recursion, so a long chain of declarations
+/// takes no stack.
+priv fn visit(a: bnaga.wgsl.Ast, mut o: Orderer, first: u64) fails { bnaga.wgsl.Error } {
+    let visits: Vec<Visit> = [Visit { decl: first, next: a.decls[first].deps.start }]
+    o.open[first] = true
+    while visits.len() > 0 {
+        let top = visits.len() - 1
+        let i = visits[top].decl
+        let k = visits[top].next
+        let deps = a.decls[i].deps
+        if k == deps.start + deps.len {
+            o.open[i] = false
+            o.out.push(i)
+            o.done[i] = true
+            visits.truncate(top)
+            // The first has no step that led to it.
+            if top > 0 { o.path.truncate(top - 1) }
+            continue
+        }
+        visits[top].next = k + 1
+        let w = a.deps[k.to_u64()]
+        let found = o.by_name[w.sym.to_u64()]
+        if found == 0 { continue }
+        let d = (found - 1).to_u64()
+        if o.done[d] { continue }
+        o.path.push(Use { decl: d, at: w.span })
+        if o.open[d] { fail cycle(a, o, i, d, w.span) }
+        o.open[d] = true
+        visits.push(Visit { decl: d, next: a.decls[d].deps.start })
+    }
+}
+
+@cold
+priv fn cycle(a: bnaga.wgsl.Ast, o: Orderer, i: u64, d: u64, at: Span) -> bnaga.wgsl.Error {
+    let .Some(name) = decl_name(a, d) else { return refusal(at, "declaration is cyclic", "") }
+    if i == d {
+        let e = refusal(name.span, "declaration of `${a.text(name.span)}` is recursive", "")
+        e.labels.push(bnaga.wgsl.Label { span: at, text: "uses itself here" })
+        return e
+    }
+    let e = bnaga.wgsl.Error { message: "declaration of `${a.text(name.span)}` is cyclic" }
+    // The cycle runs from the last time the path met `d`, before this one.
+    let from = o.path.len() - 1
+    while from > 0 && o.path[from - 1].decl != d { from -= 1 }
+    if from > 0 { from -= 1 }
+    for k in from..o.path.len() {
+        let .Some(w) = decl_name(a, o.path[k].decl) else { continue }
+        e.labels.push(bnaga.wgsl.Label { span: w.span, text: "" })
+        let text = if k == o.path.len() - 1 { "ending the cycle" } else { "uses `${a.text(w.span)}`" }
+        e.labels.push(bnaga.wgsl.Label { span: o.path[k].at, text })
+    }
+    e
+}

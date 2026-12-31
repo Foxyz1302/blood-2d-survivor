@@ -1,0 +1,245 @@
+/// Textures. OpenGL ES has none with one dimension, so there they have two and a height of 1.
+namespace bnaga.glsl_out
+
+/// The fields of [[bnaga.Expr]]`.ImageSample` that GLSL has a use for.
+@derive(Copy)
+priv struct Sample {
+    image: bnaga.ExprId
+    gather: Option<bnaga.Component>
+    coordinate: bnaga.ExprId
+    array_index: Option<bnaga.ExprId>
+    offset: Option<bnaga.ExprId>
+    level: bnaga.SampleLevel
+    depth_ref: Option<bnaga.ExprId>
+}
+
+/// The fields of [[bnaga.Expr]]`.ImageLoad`.
+@derive(Copy)
+priv struct Fetch {
+    image: bnaga.ExprId
+    coordinate: bnaga.ExprId
+    array_index: Option<bnaga.ExprId>
+    sample: Option<bnaga.ExprId>
+    level: Option<bnaga.ExprId>
+}
+
+/// Whether `dim` is one that the version does not have.
+priv fn as_2d(c: Ctx, dim: bnaga.ImageDimension) -> bool { dim is .D1 && c.o.version.is_es() }
+
+priv fn put_image_sample(mut w: Writer, c: Ctx, s: Sample) fails { Error } {
+    let .Image { dim, arrayed, class } = type_at(c, s.image) else { fail unsupported("sampling something that is not a texture") }
+    let depth = class is .Depth { .. }
+    let problem: view str = ""
+    if dim is .Cube {
+        if s.offset.is_some() { problem = "gsamplerCube[Array][Shadow] doesn't support texture sampling with offsets" }
+        if arrayed && depth && s.level is .Gradient { .. } { problem = "samplerCubeArrayShadow don't support textureGrad" }
+    }
+    if s.gather.is_some() && !(s.level is .Zero) { problem = "textureGather doesn't support LOD parameters" }
+    if problem != "" { fail custom(problem) }
+
+    // `textureLod` does not take these textures, but no gradient is level zero too.
+    let with_grad = (dim is .Cube && !arrayed || dim is .D2 && arrayed) && s.level is .Zero && depth && w.features & FEATURE_TEXTURE_SHADOW_LOD == 0
+    w.out.push(match s.level {
+        .Zero => if s.gather.is_some() { "textureGather" } else if with_grad { "textureGrad" } else { "textureLod" }
+        .Auto | .Bias(_) => "texture"
+        .Exact(_) => "textureLod"
+        .Gradient { .. } => "textureGrad"
+    })
+    put_call(mut w, c, if s.offset.is_some() { "Offset(" } else { "(" }, [s.image], ", ")?
+
+    let n = std.num.max(size_of(type_at(c, s.coordinate)), 1)
+    if s.array_index.is_some() { n += 1 }
+    // The reference goes in the coordinates while there is room for it.
+    let merge = s.depth_ref.is_some() && s.gather.is_none() && n < 4
+    if merge { n += 1 }
+    let flat = as_2d(c, dim)
+    let is_vector = flat || n != 1
+    if is_vector {
+        w.out.push("vec")
+        number(mut w.out, if flat { n + 1 } else { n })
+        w.out.push("(")
+    }
+    put_expr(mut w, c, s.coordinate)?
+    if flat { w.out.push(", 0.0") }
+    put_next(mut w, c, s.array_index)?
+    if merge { put_next(mut w, c, s.depth_ref)? }
+    if is_vector { w.out.push(")") }
+    if !merge { put_next(mut w, c, s.depth_ref)? }
+
+    match s.level {
+        .Zero => {
+            if with_grad { w.out.push(if dim is .Cube { ", vec3(0.0), vec3(0.0)" } else { ", vec2(0.0), vec2(0.0)" }) } else if s.gather.is_none() {
+                w.out.push(", 0.0")
+            }
+        }
+        .Exact(e) => put_next(mut w, c, .Some(e))?
+        .Gradient { x, y } => {
+            if flat {
+                put_call(mut w, c, ", vec2(", [x], ", 0.0)")?
+                put_call(mut w, c, ", vec2(", [y], ", 0.0)")?
+            } else { put_call(mut w, c, ", ", [x, y], "")? }
+        }
+        .Auto | .Bias(_) => {}
+    }
+    if s.offset is .Some(e) {
+        w.out.push(if flat { ", ivec2(" } else { ", " })
+        put_const(mut w, c, e, false)?
+        if flat { w.out.push(", 0)") }
+    }
+    if s.level is .Bias(e) { put_next(mut w, c, .Some(e))? }
+    if s.gather is .Some(part) && s.depth_ref.is_none() {
+        w.out.push(", ")
+        number(mut w.out, part.index())
+    }
+    w.out.push(")")
+}
+
+/// One more argument, if there is one.
+priv fn put_next(mut w: Writer, c: Ctx, e: Option<bnaga.ExprId>) fails { Error } { if e is .Some(x) { put_call(mut w, c, ", ", [x], "")? } }
+
+priv fn put_image_query(mut w: Writer, c: Ctx, image: bnaga.ExprId, query: bnaga.ImageQuery) fails { Error } {
+    let .Image { dim, class, .. } = type_at(c, image) else { fail unsupported("asking about something that is not a texture") }
+    let n: u32 = match dim { .D1 => 1, .D2 | .Cube => 2, .D3 => 3 }
+    let storage = class is .Storage { .. }
+    if class is .External && !(query is .NumLevels) { fail unsupported("external textures") }
+    let multi = class is .Sampled { multi: true, .. } | .Depth { multi: true }
+    let vector = n != 1 || c.o.version.is_es()
+    match query {
+        .Size { level } => {
+            w.out.push(match n { 1 => "uint(", 2 => "uvec2(", _ => "uvec3(" })
+            put_call(mut w, c, if storage { "imageSize(" } else { "textureSize(" }, [image], "")?
+            if level is .Some(e) && !storage {
+                w.out.push(", ")
+                put_as_int(mut w, c, e)?
+            } else if !multi && !storage { w.out.push(", 0") }
+            w.out.push(")")
+            if vector { w.out.push(match n { 1 => ".x", 2 => ".xy", _ => ".xyz" }) }
+        }
+        .NumLevels => put_call(mut w, c, "uint(textureQueryLevels(", [image], ")")?
+        .NumLayers => {
+            put_call(mut w, c, if storage { "uint(imageSize(" } else { "uint(textureSize(" }, [image], if multi { ")" } else { ", 0)" })?
+            if vector {
+                w.out.push(".")
+                put_component(mut w.out, n)
+            }
+        }
+        .NumSamples => put_call(mut w, c, if storage { "uint(imageSamples(" } else { "uint(textureSamples(" }, [image], ")")?
+    }
+    w.out.push(")")
+}
+
+/// `e`, which GLSL wants signed and WGSL does not.
+priv fn put_as_int(mut w: Writer, c: Ctx, e: bnaga.ExprId) fails { Error } {
+    if type_at(c, e) is .Scalar(s) && s.kind is .Uint { put_call(mut w, c, "int(", [e], ")")? } else { put_expr(mut w, c, e)? }
+}
+
+/// How many numbers it takes to say which texel.
+priv fn coordinate_size(c: Ctx, dim: bnaga.ImageDimension, arrayed: bool) -> u32 {
+    let n: u32 = match dim { .D1 => if as_2d(c, dim) { 2 } else { 1 }, .D2 | .Cube => 2, .D3 => 3 }
+    if arrayed { n + 1 } else { n }
+}
+
+/// Which texel, as signed integers. `flat` adds a second dimension.
+priv fn put_coordinate(mut w: Writer, c: Ctx, n: u32, coordinate: bnaga.ExprId, array_index: Option<bnaga.ExprId>, flat: bool) fails { Error } {
+    if array_index is .Some(layer) {
+        w.out.push("ivec")
+        number(mut w.out, n)
+        put_call(mut w, c, "(", [coordinate], if flat { ", 0, " } else { ", " })?
+        return put_call(mut w, c, "", [layer], ")")?
+    }
+    if flat { return put_call(mut w, c, "ivec2(", [coordinate], ", 0)")? }
+    let i = type_at(c, coordinate)
+    if i is .Scalar(_) | .Vector { .. } && i.scalar() is .Some(s) && s.kind is .Uint { return put_call(mut w, c, integers(i, false), [coordinate], ")")? }
+    put_expr(mut w, c, coordinate)?
+}
+
+/// Stores and atomics, which OpenGL ignores out of bounds.
+priv fn put_image_write(mut w: Writer, c: Ctx, name: str, image: bnaga.ExprId, coordinate: bnaga.ExprId, array_index: Option<bnaga.ExprId>, arrayed: bool, value: bnaga.ExprId) fails { Error } {
+    let .Image { dim, .. } = type_at(c, image) else { fail unsupported("writing to something that is not a texture") }
+    put_call(mut w, c, name, [image], ", ")?
+    put_coordinate(mut w, c, coordinate_size(c, dim, arrayed), coordinate, array_index, as_2d(c, dim))?
+    put_call(mut w, c, ", ", [value], ");\n")?
+}
+
+// ---------------------------------------------------------------- loads
+
+/// The variable with the level that `e`, a load, reads from once clamped.
+priv fn put_lod_name(mut out: str, e: bnaga.ExprId) {
+    put_held_number(mut out, e)
+    out.push("_clamped_lod")
+}
+
+priv fn put_clamped_lod(mut w: Writer, c: Ctx, e: bnaga.ExprId, image: bnaga.ExprId, level: bnaga.ExprId) fails { Error } {
+    w.out.push("int ")
+    put_lod_name(mut w.out, e)
+    w.out.push(" = clamp(")
+    put_as_int(mut w, c, level)?
+    put_call(mut w, c, ", 0, textureQueryLevels(", [image], ") - 1);\n")?
+}
+
+priv fn put_image_load(mut w: Writer, c: Ctx, e: bnaga.ExprId, f: Fetch) fails { Error } {
+    let .Image { dim, class, .. } = type_at(c, f.image) else { fail unsupported("loading from something that is not a texture") }
+    let policy: bnaga.back.BoundsCheck = match class {
+        .Sampled { .. } => c.b.image_load
+        // Desktop OpenGL gives zeros out of bounds. OpenGL ES says nothing about the last component.
+        .Storage { .. } => if c.o.version.is_es() { c.b.image_load } else { .Unchecked }
+        .Depth { .. } => fail custom("WGSL `textureLoad` from depth textures is not supported in GLSL")
+        .External => fail unsupported("external textures")
+    }
+    let flat = as_2d(c, dim)
+    let n = coordinate_size(c, dim, f.array_index.is_some())
+    if policy is .ReadZeroSkipWrite {
+        // `&&` stops at the first that is false, so the size is only asked for at a level that exists.
+        w.out.push("(")
+        if f.level is .Some(level) { put_call(mut w, c, "", [level], " < textureQueryLevels(")? }
+        if f.level.is_some() { put_call(mut w, c, "", [f.image], ") && ")? }
+        if f.sample is .Some(sample) { put_call(mut w, c, "", [sample], " < textureSamples(")? }
+        if f.sample.is_some() { put_call(mut w, c, "", [f.image], ") && ")? }
+        if n != 1 { w.out.push("all(lessThan(") }
+        put_coordinate(mut w, c, n, f.coordinate, f.array_index, flat)?
+        put_call(mut w, c, if n != 1 { ", textureSize(" } else { " < textureSize(" }, [f.image], "")?
+        if f.level is .Some(level) {
+            w.out.push(", ")
+            put_as_int(mut w, c, level)?
+        }
+        w.out.push(if n != 1 { "))) ? " } else { ") ? " })
+    }
+
+    put_call(mut w, c, if class is .Storage { .. } { "imageLoad(" } else { "texelFetch(" }, [f.image], ", ")?
+    if policy is .Restrict {
+        w.out.push("clamp(")
+        put_coordinate(mut w, c, n, f.coordinate, f.array_index, flat)?
+        w.out.push(if n == 1 { ", 0" } else { ", ivec$n(0)" })
+        put_call(mut w, c, ", textureSize(", [f.image], "")?
+        if class is .Sampled { multi: false, .. } {
+            w.out.push(", ")
+            put_lod_name(mut w.out, e)
+        }
+        w.out.push(if n == 1 { ") - 1)" } else { ") - ivec$n(1))" })
+        if f.level.is_some() {
+            w.out.push(", ")
+            put_lod_name(mut w.out, e)
+        }
+        if f.sample is .Some(sample) {
+            w.out.push(", clamp(")
+            put_as_int(mut w, c, sample)?
+            put_call(mut w, c, ", 0, textureSamples(", [f.image], ") - 1)\n")?
+        }
+    } else {
+        put_coordinate(mut w, c, n, f.coordinate, f.array_index, flat)?
+        let last: Option<bnaga.ExprId> = if f.sample.is_some() { f.sample } else { f.level }
+        if last is .Some(x) {
+            w.out.push(", ")
+            put_as_int(mut w, c, x)?
+        }
+    }
+    w.out.push(")")
+    if policy is .ReadZeroSkipWrite {
+        let .Sampled { kind, .. } = class else { fail unsupported("checking the bounds of storage textures") }
+        w.out.push(" : ")
+        w.out.push(scalar_prefix(bnaga.Scalar { kind, width: 4 })?)
+        w.out.push("vec4(")
+        put_zero_scalar(mut w.out, kind)?
+        w.out.push("))")
+    }
+}

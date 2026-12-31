@@ -1,0 +1,355 @@
+/// Pointers, memory, and the parts of composites.
+namespace bnaga.spv_in
+
+/// How far an access chain has got.
+@derive(Copy)
+priv struct Chain {
+    base: bnaga.ExprId
+    type_id: u32
+    override_: Option<Override>
+}
+
+priv fn math1(fun: bnaga.MathFunction, arg: bnaga.ExprId) -> bnaga.Expr { .Math { fun, arg, arg1: .None, arg2: .None, arg3: .None } }
+
+/// Loads the matrix at `pointer`, whose rows are columns of the IR's.
+priv fn load_transposed(mut p: Parser, pointer: bnaga.ExprId) -> bnaga.ExprId {
+    let loaded = add(mut p, .Load { pointer })
+    add(mut p, math1(.Transpose, loaded))
+}
+
+priv fn load_override(p: Parser, id: u32) -> Option<Override> {
+    let o = p.load_overrides[at(p, id)]
+    if o.epoch == p.epoch { .Some(o.value) } else { .None }
+}
+
+@cold priv fn bad_access(p: Parser, index: bnaga.ExprId) -> Error { Error.InvalidAccess(p.f.exprs.describe(index)) }
+
+priv fn parse_access_chain(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 4)?
+    let result_type = next(mut p)?
+    let id = next(mut p)?
+    let base_id = next(mut p)?
+    let v = value_of(p, base_id)?
+    // An array of resources is not behind a pointer.
+    let type_id = if inner_of(p, v.type_id)? is .BindingArray { .. } { v.type_id } else { base_of(p, v.type_id)? }
+    let c = Chain { base: reach(mut p, base_id, v)?, type_id, override_: load_override(p, base_id) }
+    for _ in 0..count {
+        let index_id = next(mut p)?
+        let index_value = value_of(p, index_id)?
+        let index = reach(mut p, index_id, index_value)?
+        let known: Option<u32> = .None
+        if p.f.exprs.get(index_value.expr) is .Constant(k) {
+            known = p.m.const_u32(p.m.global_exprs, p.m.constants[k.ix.to_u64()].init)
+            if known.is_none() { fail bad_access(p, index_value.expr) }
+        }
+        let ty = type_of(p, c.type_id)?
+        match p.m.types.inner(ty) {
+            .Struct { members, .. } => {
+                let .Some(n) = known else { fail bad_access(p, index_value.expr) }
+                let member = member_of(p, ty, c.type_id, n)?
+                let base = add(mut p, .AccessIndex { base: c.base, index: n })
+                if p.m.types.member(members, n).binding is .Some(.BuiltIn(b)) { access_built_in(mut p, b) }
+                let o: Option<Override> = .None
+                if member.row_major {
+                    o = .Some(if inner_of(p, member.type_id)? is .Matrix { .. } { .Loaded(load_transposed(mut p, base)) } else { .Pending })
+                }
+                c = Chain { base, type_id: member.type_id, override_: o }
+            }
+            .Matrix { .. } => {
+                let o: Option<Override> = .None
+                if c.override_ is .Some(.Loaded(x)) {
+                    let .Some(n) = known else { fail bad_access(p, index_value.expr) }
+                    o = .Some(.Loaded(add(mut p, .AccessIndex { base: x, index: n })))
+                }
+                let base = add(mut p, if known is .Some(n) { .AccessIndex { base: c.base, index: n } } else { .Access { base: c.base, index } })
+                c = Chain { base, type_id: base_of(p, c.type_id)?, override_: o }
+            }
+            _ => {
+                let base = add(mut p, .Access { base: c.base, index })
+                let o: Option<Override> = match c.override_ {
+                    .None => .None
+                    .Some(.Pending) => .Some(.Loaded(load_transposed(mut p, base)))
+                    .Some(.Loaded(x)) => .Some(.Loaded(add(mut p, .Access { base: x, index })))
+                }
+                c = Chain { base, type_id: base_of(p, c.type_id)?, override_: o }
+            }
+        }
+    }
+    if c.override_ is .Some(o) {
+        let k = slot(mut p, id)
+        p.load_overrides[k] = LoadOverride { epoch: p.epoch, value: o }
+    }
+    define(mut p, id, c.base, result_type)
+}
+
+priv fn access_built_in(mut p: Parser, b: bnaga.BuiltIn) {
+    for old in p.accessed_built_ins { if old == b { return } }
+    p.accessed_built_ins.push(b)
+}
+
+priv fn parse_load(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 4)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let pointer_id = next(mut p)?
+    if i.len != 4 {
+        expect(i, 5)?
+        skip(mut p, 1)?
+    }
+    let v = value_of(p, pointer_id)?
+    let pointer = reach(mut p, pointer_id, v)?
+    let x = if inner_of(p, v.type_id)? is .Image { .. } | .Sampler { .. } {
+        pointer
+    } else if load_override(p, pointer_id) is .Some(.Loaded(loaded)) {
+        loaded
+    } else {
+        add(mut p, .Load { pointer })
+    }
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_store(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 3)?
+    let pointer_id = next(mut p)?
+    let value_id = next(mut p)?
+    if i.len != 3 {
+        expect(i, 4)?
+        skip(mut p, 1)?
+    }
+    let pointer = operand(mut p, pointer_id)?
+    let value = operand(mut p, value_id)?
+    effect(mut p, .Store { pointer, value })
+}
+
+priv fn parse_copy_memory(mut p: Parser, i: Inst) fails { Error } {
+    let _ = at_least(i, 3)?
+    let target = next(mut p)?
+    let source = next(mut p)?
+    if i.len != 3 {
+        expect(i, 4)?
+        if next(mut p)? & ~MEMORY_ACCESS_ALL != 0 { fail .InvalidParameter(i.op) }
+    }
+    let pointer = operand(mut p, target)?
+    let from = operand(mut p, source)?
+    let value = add(mut p, .Load { pointer: from })
+    effect(mut p, .Store { pointer, value })
+}
+
+// ---------------------------------------------------------------- parts of composites
+
+/// Adds a literal that no `Emit` covers, of the integer type `ty`.
+priv fn index_literal(mut p: Parser, n: u32, ty: bnaga.TypeId, type_id: u32) -> bnaga.ExprId fails { Error } {
+    flush(mut p)
+    let kind: bnaga.ScalarKind = if p.m.types.inner(ty).scalar() is .Some(s) { s.kind } else { .Bool }
+    let l: bnaga.Literal = match kind {
+        .Uint => .U32(n)
+        .Sint => .I32(n.to_i32())
+        _ => fail .InvalidIndexType(type_id)
+    }
+    let x = add(mut p, .Literal(l))
+    resume(mut p)
+    x
+}
+
+priv fn vector_length(p: Parser, ty: bnaga.TypeId) -> u32 fails { Error } {
+    let .Vector { size, .. } = p.m.types.inner(ty) else { fail .InvalidVectorType(ty) }
+    size.count()
+}
+
+/// Picks a component by comparing the index with each one's.
+priv fn parse_extract_dynamic(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 5)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let vector_id = next(mut p)?
+    let index_id = next(mut p)?
+    let v = value_of(p, vector_id)?
+    let base = reach(mut p, vector_id, v)?
+    let vector_type = type_of(p, v.type_id)?
+    let iv = value_of(p, index_id)?
+    let wanted = reach(mut p, index_id, iv)?
+    let index_type = type_of(p, iv.type_id)?
+    let n = vector_length(p, vector_type)?
+    let index = index_literal(mut p, 0, index_type, iv.type_id)?
+    let x = add(mut p, .Access { base, index })
+    for k in 1..n {
+        index = index_literal(mut p, k, index_type, iv.type_id)?
+        let accept = add(mut p, .Access { base, index })
+        let condition = add(mut p, .Binary { op: .Equal, left: index, right: wanted })
+        x = add(mut p, .Select { condition, accept, reject: x })
+    }
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_insert_dynamic(mut p: Parser, i: Inst) fails { Error } {
+    expect(i, 6)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let vector_id = next(mut p)?
+    let object_id = next(mut p)?
+    let index_id = next(mut p)?
+    let accept = operand(mut p, object_id)?
+    let v = value_of(p, vector_id)?
+    let base = reach(mut p, vector_id, v)?
+    let ty = type_of(p, v.type_id)?
+    let iv = value_of(p, index_id)?
+    let wanted = reach(mut p, index_id, iv)?
+    let index_type = type_of(p, iv.type_id)?
+    let n = vector_length(p, ty)?
+    let parts: Vec<bnaga.ExprId> = []
+    for k in 0..n {
+        let index = index_literal(mut p, k, index_type, iv.type_id)?
+        let reject = add(mut p, .Access { base, index })
+        let condition = add(mut p, .Binary { op: .Equal, left: index, right: wanted })
+        parts.push(add(mut p, .Select { condition, accept, reject }))
+    }
+    let components = p.f.exprs.list(parts)
+    let x = add(mut p, .Compose { ty, components })
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_composite_extract(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 4)?
+    let result_type = next(mut p)?
+    let id = next(mut p)?
+    let base_id = next(mut p)?
+    let v = value_of(p, base_id)?
+    let base = reach(mut p, base_id, v)?
+    let type_id = v.type_id
+    for _ in 0..count {
+        let index = next(mut p)?
+        let ty = type_of(p, type_id)?
+        type_id = match p.m.types.inner(ty) {
+            .Struct { .. } => member_of(p, ty, type_id, index)?.type_id
+            .Array { .. } | .Vector { .. } | .Matrix { .. } => base_of(p, type_id)?
+            _ => fail .UnsupportedType(ty)
+        }
+        base = add(mut p, .AccessIndex { base, index })
+    }
+    define(mut p, id, base, result_type)
+}
+
+/// A composite taken apart, to be put together again with one part changed.
+@derive(Copy)
+priv struct Taken { ty: bnaga.TypeId, first: u32, count: u32, changed: u32 }
+
+priv fn parse_composite_insert(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 5)?
+    let result_type = next(mut p)?
+    let id = next(mut p)?
+    let object_id = next(mut p)?
+    let base_id = next(mut p)?
+    let selections = take_words(mut p, count)
+    if selections.len() < count { fail .IncompleteData }
+    let object = operand(mut p, object_id)?
+    let base = operand(mut p, base_id)?
+    let type_id = result_type
+    let taken: Vec<Taken> = []
+    for changed in selections {
+        let ty = type_of(p, type_id)?
+        let n: u32 = 0
+        let part_type: u32 = 0
+        match p.m.types.inner(ty) {
+            .Struct { members, .. } => {
+                part_type = member_of(p, ty, type_id, changed)?.type_id
+                n = members.len
+            }
+            .Array { size: .Constant(k), .. } => {
+                part_type = base_of(p, type_id)?
+                n = k
+            }
+            .Vector { size, .. } => {
+                part_type = base_of(p, type_id)?
+                n = size.count()
+            }
+            .Matrix { columns, .. } => {
+                part_type = base_of(p, type_id)?
+                n = columns.count()
+            }
+            _ => fail .InvalidAccessType(type_id)
+        }
+        if p.f.exprs.items.len() + n.to_u64() > MAX_EXPRS { fail malformed("an array is too large to be taken apart") }
+        if changed >= n { fail malformed("a part that is not there is inserted") }
+        let first = p.f.exprs.items.len().to_u32()
+        for index in 0..n { let _ = add(mut p, .AccessIndex { base, index }) }
+        taken.push(Taken { ty, first, count: n, changed })
+        base = bnaga.ExprId { ix: first + changed }
+        type_id = part_type
+    }
+    let x = object
+    for back in 1..=taken.len() {
+        let t = taken[taken.len() - back]
+        let parts: Vec<bnaga.ExprId> = [bnaga.ExprId { ix: t.first + k } for k in 0..t.count]
+        parts[t.changed.to_u64()] = x
+        let components = p.f.exprs.list(parts)
+        x = add(mut p, .Compose { ty: t.ty, components })
+    }
+    define(mut p, id, x, result_type)
+}
+
+priv fn parse_composite_construct(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 3)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let parts: Vec<bnaga.ExprId> = []
+    for _ in 0..count { parts.push(next_operand(mut p)?) }
+    let ty = type_of(p, type_id)?
+    if parts.is_empty() { fail malformed("a composite is made of nothing") }
+    let same = true
+    for part in parts { if part != parts[0] { same = false } }
+    let x = if same && p.m.types.inner(ty) is .Vector { size, .. } && parts.len() == size.count().to_u64() {
+        add(mut p, .Splat { size, value: parts[0] })
+    } else {
+        let components = p.f.exprs.list(parts)
+        add(mut p, .Compose { ty, components })
+    }
+    define(mut p, id, x, type_id)
+}
+
+priv fn parse_shuffle(mut p: Parser, i: Inst) fails { Error } {
+    let count = at_least(i, 5)?
+    let type_id = next(mut p)?
+    let id = next(mut p)?
+    let vectors: [u32; 2] = [next(mut p)?, next(mut p)?]
+    let bases: [bnaga.ExprId; 2] = [bnaga.ExprId { ix: 0 }, bnaga.ExprId { ix: 0 }]
+    let sizes: [u32; 2] = [0, 0]
+    for k in 0..2u64 {
+        let v = value_of(p, vectors[k])?
+        let inner = inner_of(p, v.type_id)?
+        bases[k] = reach(mut p, vectors[k], v)?
+        let .Vector { size, .. } = inner else { fail .InvalidInnerType(v.type_id) }
+        sizes[k] = size.count()
+    }
+    p.bytes.clear()
+    let most: u32 = 0
+    for _ in 0..count {
+        let index = next(mut p)?
+        // Undefined.
+        if index == 0xFFFF_FFFF { index = 0 }
+        most = std.num.max(most, index)
+        p.bytes.push(index.to_u8())
+    }
+    if most < sizes[0] {
+        let picks: [bnaga.Component; 4] = [.X, .X, .X, .X]
+        for k in 0..std.num.min(p.bytes.len(), 4) { picks[k] = match p.bytes[k] { 0 => .X, 1 => .Y, 2 => .Z, _ => .W } }
+        let size: bnaga.VectorSize = match p.bytes.len() { 2 => .Bi, 3 => .Tri, _ => .Quad }
+        let pattern = bnaga.Pattern { x: picks[0], y: picks[1], z: picks[2], w: picks[3] }
+        let x = add(mut p, .Swizzle { size, vector: bases[0], pattern })
+        define(mut p, id, x, type_id)
+        return
+    }
+    let parts: Vec<bnaga.ExprId> = []
+    for k in 0..p.bytes.len() {
+        let index = p.bytes[k].to_u32()
+        if index >= sizes[0] + sizes[1] { fail .InvalidAccessIndex(index) }
+        parts.push(add(mut p, if index < sizes[0] {
+            .AccessIndex { base: bases[0], index }
+        } else {
+            .AccessIndex { base: bases[1], index: index - sizes[0] }
+        }))
+    }
+    let ty = type_of(p, type_id)?
+    let components = p.f.exprs.list(parts)
+    let x = add(mut p, .Compose { ty, components })
+    define(mut p, id, x, type_id)
+}

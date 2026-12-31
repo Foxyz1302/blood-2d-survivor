@@ -1,0 +1,449 @@
+/// Shader modules, and the programs that pipelines are made of. A module waits for a pipeline to say which entry point it needs.
+namespace bgpu_hal.gles
+
+priv enum ShaderSource { Naga(bgpu_hal.NagaShader), Glsl(str) }
+
+struct ShaderModule {
+    source: ShaderSource
+    checks: bgpu_types.ShaderRuntimeChecks
+    name: Option<str>
+    /// Never used twice, for the keys of programs.
+    id: u32
+}
+
+fn Device.create_shader_module(d: Device, desc: bgpu_hal.ShaderModuleDescriptor, move shader: bgpu_hal.ShaderInput) -> bgpu_hal.ShaderModule needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.ShaderError } {
+    let source: ShaderSource = match move shader {
+        .Naga(s) => .Naga(move s),
+        .Glsl(text) => .Glsl(text.to_owned()),
+        _ => {
+            bgpu_hal.vulkan.usage_error("OpenGL takes shaders from naga or as GLSL")
+            fail bgpu_hal.ShaderError.Device(.Unexpected)
+        }
+    }
+    let id = std.sync.Shared.with_mutex(d.next_shader_id, |mut n: u32| -> u32 {
+        n += 1
+        n
+    })
+    let name: Option<str> = if desc.label is .Some(text) { .Some(text.to_owned()) } else { .None }
+    let m = ShaderModule { source: move source, checks: desc.runtime_checks, name: move name, id }
+    bgpu_hal.ShaderModule { entry: std.sync.Shared.with_mutex(d.shaders, |mut t: bgpu_hal.dx12.SharedTable<ShaderModule>| -> u32 { t.insert(move m) }) }
+}
+
+fn Device.destroy_shader_module(d: Device, module: bgpu_hal.ShaderModule) {
+    std.sync.Shared.with_mutex(d.shaders, |mut t: bgpu_hal.dx12.SharedTable<ShaderModule>| { t.remove(module.entry) })
+}
+
+// ---------------------------------------------------------------- the cache
+
+// What recording needs of a program, in words: these, and then its immediates, of `IMMEDIATE_WORDS` each. A pipeline starts with
+// the same words.
+
+const PROGRAM_NAME: u64 = 0
+/// Where the uniform with the first instance is, or -1.
+const PROGRAM_FIRST_INSTANCE: u64 = 1
+const PROGRAM_CLIP_DISTANCES: u64 = 2
+/// How many immediates there are.
+const PROGRAM_IMMEDIATES: u64 = 3
+/// The slot of the sampler that each texture slot is used with, or `NO_SLOT`.
+const PROGRAM_SAMPLERS: u64 = 4
+const PROGRAM_WORDS: u64 = PROGRAM_SAMPLERS + MAX_TEXTURE_SLOTS
+
+/// Of each: the location of its uniform, its type (see `uniform_type`), and its offset and its size in words.
+const IMMEDIATE_WORDS: u64 = 4
+
+priv struct Program { words: Vec<u32>, key: Vec<u8>, refs: u32 }
+
+/// The programs of the pipelines there are, and why others could not be made. Pipelines often share them, and linking is slow.
+struct ProgramCache { programs: bgpu_hal.Slab<Program>, places: Map<Vec<u8>, u32>, failures: Map<Vec<u8>, bgpu_hal.PipelineError> }
+
+fn ProgramCache.new() -> ProgramCache {
+    let places: Map<Vec<u8>, u32> = Map.new()
+    let failures: Map<Vec<u8>, bgpu_hal.PipelineError> = Map.new()
+    ProgramCache { programs: bgpu_hal.Slab.new<Program>(), places: move places, failures: move failures }
+}
+
+/// Deletes the programs of pipelines that were not destroyed. The context is current.
+fn ProgramCache.delete_left(p: ProgramCache, c: Common) needs { bgpu_hal.Gpu } {
+    for x in p.programs.items { if x is .Some(program) { c.gl.delete_program(program.words[PROGRAM_NAME]) } }
+}
+
+/// The place of a program and its words, counted once more.
+priv fn ProgramCache.find(mut p: ProgramCache, key: Vec<u8>) -> Option<(u32, Vec<u32>)> {
+    let place = try { p.places.get(key)? } catch { std.NotFound { .. } => return .None }
+    let .Some(old) = p.programs.remove(place) else { return .None }
+    let Program { words, key: own, refs } = old
+    let copy = words.clone()
+    let again = p.programs.insert(Program { words, key: own, refs: refs + 1 })
+    assert again == place
+    .Some((place, move copy))
+}
+
+priv fn ProgramCache.add(mut p: ProgramCache, move key: Vec<u8>, words: Vec<u32>) -> u32 {
+    let place = p.programs.insert(Program { words: words.clone(), key: key.clone(), refs: 1 })
+    let _ = p.places.insert(move key, place)
+    place
+}
+
+/// Gives up one use, and gives the name of the program if that was the last.
+fn ProgramCache.give_up(mut p: ProgramCache, place: u32) -> Option<u32> {
+    let .Some(old) = p.programs.remove(place) else { return .None }
+    let Program { words, key, refs } = old
+    if refs > 1 {
+        let again = p.programs.insert(Program { words, key, refs: refs - 1 })
+        assert again == place
+        return .None
+    }
+    let _ = p.places.remove(key)
+    p.failures.clear()
+    .Some(words[PROGRAM_NAME])
+}
+
+test "a cached program stays in its place until the last pipeline gives it up" {
+    let cache = ProgramCache.new()
+    let key: Vec<u8> = [1, 2]
+    let words: Vec<u32> = [17]
+    assert cache.find(key) is .None
+    let place = cache.add(key.clone(), words)
+    let .Some((found, copy)) = cache.find(key) else { return assert false }
+    assert found == place && copy == words
+    assert cache.give_up(place) is .None
+    assert cache.give_up(place) is .Some(17)
+    assert cache.find(key) is .None
+}
+
+// ---------------------------------------------------------------- making programs
+
+/// One stage of a pipeline.
+@derive(Copy) struct Stage { kind: bnaga.ShaderStage, stage: bgpu_hal.ProgrammableStage }
+
+priv fn push_u32(mut key: std.bytes.Bytes, n: u32) { key.push_u32_le(n) }
+
+/// Everything that changes what a program is.
+priv fn Device.program_key(d: Device, stages: [Stage], layout: LayoutOptions, multiview: Option<u32>) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    for i in 0..stages.len() {
+        let s = stages[i].stage
+        push_u32(mut key, bgpu_hal.map_naga_stage(stages[i].kind).to_u32())
+        push_u32(mut key, d.with_module(s.module, |m: ShaderModule| -> u32 { m.id }))
+        push_u32(mut key, s.entry_point.len().to_u32())
+        key.push_str(s.entry_point)
+        push_u32(mut key, if s.zero_initialize_workgroup_memory { 1 } else { 0 })
+        push_u32(mut key, s.constants.len().to_u32())
+        for k in 0..s.constants.len() {
+            push_u32(mut key, s.constants[k].key.len().to_u32())
+            key.push_str(s.constants[k].key)
+            key.push_u64_le(s.constants[k].value.to_bits())
+        }
+    }
+    push_u32(mut key, multiview ?? 0)
+    for r in layout.shaders.binding_map {
+        push_u32(mut key, r.from.group)
+        push_u32(mut key, r.from.binding)
+        push_u32(mut key, r.to.to_u32())
+    }
+    std.bytes.Bytes.into_vec(move key)
+}
+
+priv fn Device.with_module<R>(d: Device, module: bgpu_hal.ShaderModule, f: |ShaderModule| -> R from { f }) -> R {
+    let shared = std.sync.Shared.with_mutex(d.shaders, |mut t: bgpu_hal.dx12.SharedTable<ShaderModule>| -> std.sync.Shared<ShaderModule> { t.get(module.entry) })
+    let r = std.sync.Shared.with(shared, f)
+    std.sync.Shared.release(move shared)
+    r
+}
+
+/// The program for these stages, from the cache if it is there: its place, and its words. The context is current.
+fn Device.program(d: Device, stages: [Stage], layout: bgpu_hal.PipelineLayout, label: Option<view str>, multiview: Option<u32>) -> (u32, Vec<u32>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let shared = std.sync.Shared.with_mutex(d.pipeline_layouts, |mut t: bgpu_hal.dx12.SharedTable<LayoutOptions>| -> std.sync.Shared<LayoutOptions> { t.get(layout.entry) })
+    let result = std.sync.Shared.with(shared, |o: LayoutOptions| -> Result<(u32, Vec<u32>), bgpu_hal.PipelineError> { try d.program_with(stages, o, label, multiview) })
+    std.sync.Shared.release(move shared)
+    (move result)?
+}
+
+priv fn Device.program_with(d: Device, stages: [Stage], layout: LayoutOptions, label: Option<view str>, multiview: Option<u32>) -> (u32, Vec<u32>) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let key = d.program_key(stages, layout, multiview)
+    // The context's lock keeps two threads from making the same one.
+    if std.sync.Shared.with_mutex(d.programs, |mut p: ProgramCache| -> Option<(u32, Vec<u32>)> { p.find(key) }) is .Some(found) { return found.clone() }
+    if std.sync.Shared.with_mutex(d.programs, |mut p: ProgramCache| -> Option<bgpu_hal.PipelineError> { if p.failures.get_view(key) is .Some(why) { .Some(why.to_owned()) } else { .None } }) is .Some(why) { fail why.clone() }
+    let words = try { d.create_program(stages, layout, label, multiview)? } catch {
+        why => {
+            let kept = why.clone()
+            std.sync.Shared.with_mutex(d.programs, |mut p: ProgramCache| { let _ = p.failures.insert(key.clone(), kept.clone()) })
+            fail why
+        }
+    }
+    let place = std.sync.Shared.with_mutex(d.programs, |mut p: ProgramCache| -> u32 { p.add(key.clone(), words) })
+    (place, move words)
+}
+
+/// What the shaders of a program say while they are written.
+priv struct Links {
+    samplers: Vec<u32>
+    /// Uniform blocks, storage blocks, and textures and images, by name, with the slot of each.
+    uniform_blocks: Vec<(str, u32)> = []
+    storage_blocks: Vec<(str, u32)> = []
+    textures: Vec<(str, u32)> = []
+    immediates: Vec<bnaga.glsl_out.ImmediateItem> = []
+    clip_distances: u32 = 0
+}
+
+priv fn stage_target(s: bnaga.ShaderStage) -> u32 {
+    match s {
+        .Vertex => bgpu_gl.VERTEX_SHADER,
+        .Fragment => bgpu_gl.FRAGMENT_SHADER,
+        .Compute => bgpu_gl.COMPUTE_SHADER,
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+/// Compiles a shader. Gives its name.
+fn Common.compile(c: Common, kind: bnaga.ShaderStage, source: str, label: Option<view str>) -> u32 needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let shader = c.gl.create_shader(stage_target(kind))
+    if shader == 0 { fail bgpu_hal.PipelineError.Device(.OutOfMemory) }
+    c.label(bgpu_gl.SHADER, shader, label)
+    match c.gl.compile(shader, source) {
+        .Ok(said) => {
+            if said != "" { std.Log.debug("\tCompile message: $said") }
+            shader
+        }
+        .Err(why) => {
+            std.Log.error("\tShader compilation failed: $why")
+            c.gl.delete_shader(shader)
+            fail bgpu_hal.PipelineError.Linkage { stages: bgpu_hal.map_naga_stage(kind), why: why.clone() }
+        }
+    }
+}
+
+/// The GLSL of one entry point. What the program must know of it goes in `links`.
+priv fn Common.write_glsl(c: Common, s: bgpu_hal.NagaShader, checks: bgpu_types.ShaderRuntimeChecks, stage: Stage, layout: LayoutOptions, multiview: Option<u32>, program: u32, mut links: Links) -> str needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stages = bgpu_hal.map_naga_stage(stage.kind)
+    let name = stage.stage.entry_point.to_owned()
+    let entry = bnaga.EntryPointName { stage: stage.kind, name: name.clone() }
+    let special = try { bnaga.specialize(s.module, .Some(move entry), stage.stage.constants)? } catch {
+        e => fail bgpu_hal.PipelineError.PipelineConstants { stages, why: e.text() }
+    }
+    match special {
+        .Some(x) => c.write_with(x.module, x.info, checks, stage, layout, multiview, program, mut links)?,
+        .None => c.write_with(s.module, s.info, checks, stage, layout, multiview, program, mut links)?,
+    }
+}
+
+/// Only desktop GL 4.3 and later can query the number of image levels. GL checks other accesses.
+fn ContextVersion.shader_bounds(v: ContextVersion, checks: bgpu_types.ShaderRuntimeChecks) -> bnaga.back.BoundsChecks {
+    let images = checks.bounds_checks && !v.is_es && v.at_least(4, 3)
+    bnaga.back.BoundsChecks { image_load: if images { .ReadZeroSkipWrite } else { .Unchecked } }
+}
+
+priv fn Common.write_with(c: Common, m: bnaga.Module, info: bnaga.ModuleInfo, checks: bgpu_types.ShaderRuntimeChecks, stage: Stage, layout: LayoutOptions, multiview: Option<u32>, program: u32, mut links: Links) -> str needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let stages = bgpu_hal.map_naga_stage(stage.kind)
+    let name = stage.stage.entry_point.to_owned()
+    let has_entry = false
+    for e in m.entry_points { if e.stage == stage.kind && e.name == name { has_entry = true } }
+    if !has_entry { fail bgpu_hal.PipelineError.EntryPoint(stage.kind) }
+    let bounds = c.version.shader_bounds(checks)
+    let views: Option<u32> = if multiview is .Some(mask) { .Some(mask.popcount()) } else { .None }
+    let how = bnaga.glsl_out.PipelineOptions {
+        shader_stage: stage.kind, entry_point: name, multiview: views,
+        force_loop_bounding: checks.force_loop_bounding, int_div_checks: checks.int_div_checks,
+        preserve_loop_values: true,
+    }
+    let changes = stage.stage.zero_initialize_workgroup_memory != layout.shaders.zero_initialize_workgroup_memory
+    let written = try {
+        if changes {
+            let o = layout.shaders.clone()
+            o.zero_initialize_workgroup_memory = stage.stage.zero_initialize_workgroup_memory
+            bnaga.glsl_out.write(m, info, o, how, bounds)?
+        } else {
+            bnaga.glsl_out.write(m, info, layout.shaders, how, bounds)?
+        }
+    } catch { e => fail bgpu_hal.PipelineError.Linkage { stages, why: e.text() } }
+    let bnaga.glsl_out.Output { text, reflection: r } = written
+    std.Log.debug("Naga generated shader:\n$text")
+
+    for u in r.uniforms {
+        let v = m.globals[u.global.ix.to_u64()]
+        let .Some(binding) = v.binding else { continue }
+        let slot = layout.slot(binding)
+        match v.space {
+            .Uniform => links.uniform_blocks.push((u.name.clone(), slot)),
+            .Storage { .. } => links.storage_blocks.push((u.name.clone(), slot)),
+            _ => (),
+        }
+    }
+    for t in r.textures {
+        let .Some(binding) = m.globals[t.texture.ix.to_u64()].binding else { continue }
+        let slot = layout.slot(binding)
+        links.textures.push((t.name.clone(), slot))
+        let .Some(sampler) = t.sampler else { continue }
+        if m.globals[sampler.ix.to_u64()].binding is .Some(b) { links.samplers[slot.to_u64()] = layout.slot(b) }
+    }
+    for v in r.varyings {
+        assert v.index == 0
+        match stage.kind {
+            .Vertex => c.gl.place_input(program, v.location, v.name),
+            .Fragment => c.gl.place_output(program, v.location, v.name),
+            _ => (),
+        }
+    }
+    for x in r.immediates { links.immediates.push(x.clone()) }
+    if stage.kind is .Vertex { links.clip_distances = r.clip_distance_count }
+    text
+}
+
+/// The type of a uniform: what its numbers are, 0 to 2 for `f32`, `i32` and `u32`, then its rows, and then its columns.
+fn uniform_type(kind: u32, rows: u32, columns: u32) -> u32 { kind | (rows << 4) | (columns << 8) }
+
+priv fn scalar_kind(s: bnaga.Scalar) -> u32 {
+    // Validation lets nothing else be an immediate here.
+    assert s.width == 4
+    match s.kind {
+        .Float => 0,
+        .Sint => 1,
+        .Uint => 2,
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn type_of(ty: bnaga.TypeInner) -> u32 {
+    match ty {
+        .Scalar(s) => uniform_type(scalar_kind(s), 1, 1),
+        .Vector { size, scalar } => uniform_type(scalar_kind(scalar), size.count(), 1),
+        .Matrix { columns, rows, scalar } => uniform_type(scalar_kind(scalar), rows.count(), columns.count()),
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+/// Compiles the stages and links them. Gives the program's words.
+priv fn Device.create_program(d: Device, stages: [Stage], layout: LayoutOptions, label: Option<view str>, multiview: Option<u32>) -> Vec<u32> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let c = d.base()
+    let g = c.calls()
+    let program = g.create_program()
+    if program == 0 { fail bgpu_hal.PipelineError.Device(.OutOfMemory) }
+    c.label(bgpu_gl.PROGRAM, program, label)
+    let shaders: Vec<u32> = []
+    try {
+        let words = d.link_program(program, stages, layout, multiview, mut shaders)?
+        for s in shaders { g.delete_shader(s) }
+        words
+    } catch {
+        why => {
+            for s in shaders { g.delete_shader(s) }
+            g.delete_program(program)
+            fail why
+        }
+    }
+}
+
+priv fn Device.link_program(d: Device, program: u32, stages: [Stage], layout: LayoutOptions, multiview: Option<u32>, mut shaders: Vec<u32>) -> Vec<u32> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let c = d.base()
+    let g = c.calls()
+    let links = Links { samplers: Vec.filled(MAX_TEXTURE_SLOTS, NO_SLOT) }
+    let all = 0u64
+    for i in 0..stages.len() {
+        let stage = stages[i]
+        all |= bgpu_hal.map_naga_stage(stage.kind)
+        let made = d.with_module(stage.stage.module, |m: ShaderModule| -> Result<u32, bgpu_hal.PipelineError> {
+            try {
+                let source = match m.source {
+                    .Naga(s) => c.write_glsl(s, m.checks, stage, layout, multiview, program, mut links)?,
+                    .Glsl(text) => text.clone(),
+                }
+                let name: Option<view str> = if m.name is .Some(n) { .Some(n) } else { .None }
+                c.compile(stage.kind, source, name)?
+            }
+        })
+        shaders.push(made?)
+    }
+    // Some versions want a fragment shader even if it does nothing.
+    if all == bgpu_types.ShaderStages.VERTEX {
+        let version = match c.glsl { .Desktop(n) => "$n", .Embedded { version, .. } => "$version es" }
+        shaders.push(c.compile(.Fragment, "#version $version\n void main(void) {}", .Some("(bgpu internal) dummy fragment shader"))?)
+    }
+    for s in shaders { g.attach_shader(program, s) }
+    match g.link(program) {
+        .Ok(said) => if said != "" { std.Log.debug("\tLink message: $said") },
+        .Err(why) => fail bgpu_hal.PipelineError.Linkage { stages: all, why: why.clone() },
+    }
+    if !c.can(PrivateCapabilities.SHADER_BINDING_LAYOUT) { c.place_bindings(program, links)? }
+
+    let first_instance: Option<i32> = if all & bgpu_types.ShaderStages.VERTEX != 0 { g.uniform_location(program, bnaga.glsl_out.FIRST_INSTANCE_BINDING) } else { .None }
+    let words: Vec<u32> = [program, (first_instance ?? -1).to_u32(), links.clip_distances, 0]
+    words.append_copy(links.samplers)
+    let count = 0u32
+    for x in links.immediates {
+        // One that no shader uses has no location.
+        let .Some(location) = g.uniform_location(program, x.access_path) else { continue }
+        words.append_copy([location.to_u32(), type_of(x.ty), x.offset / 4, x.size / 4])
+        count += 1
+    }
+    words[PROGRAM_IMMEDIATES] = count
+    words
+}
+
+/// Tells the program the slots of its bindings, where the shaders cannot say them. Storage buffers have no way.
+priv fn Common.place_bindings(c: Common, program: u32, links: Links) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.PipelineError } {
+    let g = c.calls()
+    g.use_program(program)
+    for (name, slot) in links.uniform_blocks { if g.uniform_block(program, name) is .Some(block) { g.uniform_block_binding(program, block, slot) } }
+    for (name, slot) in links.storage_blocks {
+        std.Log.error("Unable to re-map shader storage block $name to $slot")
+        fail bgpu_hal.PipelineError.Device(.Lost)
+    }
+    for (name, slot) in links.textures { if g.uniform_location(program, name) is .Some(at) { g.uniform1i(at, slot.to_i32()) } }
+}
+
+// ---------------------------------------------------------------- the program that clears
+
+@derive(Copy) struct ClearProgram { program: u32, color: i32 }
+
+priv const CLEAR_VERTEX: str = """
+// A triangle that fills the whole screen
+vec2[3] TRIANGLE_POS = vec2[](
+  vec2( 0.0, -3.0),
+  vec2(-3.0,  1.0),
+  vec2( 3.0,  1.0)
+);
+void main() {
+  gl_Position = vec4(TRIANGLE_POS[gl_VertexID], 0.0, 1.0);
+}
+"""
+priv const CLEAR_FRAGMENT: str = """
+uniform vec4 color;
+out vec4 frag;
+void main() {
+  frag = color;
+}
+"""
+
+/// Draws one color over everything. `.None` if it does not compile. The context is current.
+fn Common.create_clear_program(c: Common) -> Option<ClearProgram> needs { bgpu_hal.Gpu, std.Log } {
+    let g = c.calls()
+    let start = if c.version.is_es { "#version 300 es\nprecision lowp float;\n" } else { "#version 140\n" }
+    let program = g.create_program()
+    if program == 0 { return .None }
+    let shaders: Vec<u32> = []
+    let color: Option<i32> = try {
+        shaders.push(c.compile(.Vertex, "$start$CLEAR_VERTEX", .None)?)
+        shaders.push(c.compile(.Fragment, "$start$CLEAR_FRAGMENT", .None)?)
+        for s in shaders { g.attach_shader(program, s) }
+        match g.link(program) {
+            .Ok(_) => g.uniform_location(program, "color"),
+            .Err(why) => {
+                std.Log.error("Shader link error: $why")
+                .None
+            }
+        }
+    } catch { bgpu_hal.PipelineError.Linkage { .. } | bgpu_hal.PipelineError.Device(_) | bgpu_hal.PipelineError.EntryPoint(_) | bgpu_hal.PipelineError.PipelineConstants { .. } | bgpu_hal.PipelineError.BinaryArchiveMiss { .. } => .None }
+    for s in shaders { g.delete_shader(s) }
+    if color is .Some(at) { return .Some(ClearProgram { program, color: at }) }
+    g.delete_program(program)
+    .None
+}

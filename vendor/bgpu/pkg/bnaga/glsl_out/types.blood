@@ -1,0 +1,227 @@
+/// The names of types, and values of zero.
+namespace bnaga.glsl_out
+
+/// What starts the name of a vector or matrix of `s`.
+priv fn scalar_prefix(s: bnaga.Scalar) -> view str fails { Error } {
+    match s.kind {
+        .Sint if s.width == 2 => "i16"
+        .Sint if s.width == 4 => "i"
+        .Uint if s.width == 2 => "u16"
+        .Uint if s.width == 4 => "u"
+        .Float if s.width == 4 => ""
+        .Float if s.width == 8 => "d"
+        .Bool => "b"
+        _ => fail .UnsupportedScalar(s)
+    }
+}
+
+priv fn scalar_text(s: bnaga.Scalar) -> view str fails { Error } {
+    match s.kind {
+        .Sint if s.width == 2 => "int16_t"
+        .Sint if s.width == 4 => "int"
+        .Uint if s.width == 2 => "uint16_t"
+        .Uint if s.width == 4 => "uint"
+        .Float if s.width == 4 => "float"
+        .Float if s.width == 8 => "double"
+        .Bool => "bool"
+        _ => fail .UnsupportedScalar(s)
+    }
+}
+
+priv fn put_vector(mut out: str, size: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    out.push(scalar_prefix(s)?)
+    out.push(match size { .Bi => "vec2", .Tri => "vec3", .Quad => "vec4" })
+}
+
+priv fn put_matrix(mut out: str, columns: bnaga.VectorSize, rows: bnaga.VectorSize, s: bnaga.Scalar) fails { Error } {
+    out.push(scalar_prefix(s)?)
+    out.push("mat")
+    number(mut out, columns.count())
+    out.push("x")
+    number(mut out, rows.count())
+}
+
+/// `[n]`, and the lengths of the arrays inside. A runtime array's is empty.
+priv fn put_lengths(mut out: str, c: Ctx, base: bnaga.TypeId, size: bnaga.ArraySize) fails { Error } {
+    out.push("[")
+    match c.m.array_len(size) {
+        .Known(n) => number(mut out, n)
+        .Dynamic => {}
+        .Unresolved => fail .ArraySizeNotResolved
+        .NotPositive => fail .ArraySizeNotPositive
+    }
+    out.push("]")
+    put_lengths_of(mut out, c, base)?
+}
+
+/// The lengths that follow the name of a variable of type `ty`, if it is an array.
+priv fn put_lengths_of(mut out: str, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    if c.m.types.inner(ty) is .Array { base, size, .. } { put_lengths(mut out, c, base, size)? }
+}
+
+/// A type with no name of its own.
+priv fn put_inner(mut out: str, c: Ctx, i: bnaga.TypeInner) fails { Error } {
+    match i {
+        .Scalar(s) => out.push(scalar_text(s)?)
+        .Atomic(s) => out.push(scalar_text(s)?)
+        .ValuePointer { size: .None, scalar, .. } => out.push(scalar_text(scalar)?)
+        .ValuePointer { size: .Some(size), scalar, .. } => put_vector(mut out, size, scalar)?
+        .Vector { size, scalar } => put_vector(mut out, size, scalar)?
+        .Matrix { columns, rows, scalar } => put_matrix(mut out, columns, rows, scalar)?
+        .Array { base, size, .. } => put_lengths(mut out, c, base, size)?
+        _ => fail custom("Unable to write type ${c.m.type_debug(i)}")
+    }
+}
+
+/// Everything of a type that goes before the name of what has it: for an array, its innermost element.
+priv fn put_type(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    let at = ty
+    loop {
+        match c.m.types.inner(at) {
+            .Pointer { base, .. } => at = base
+            .Array { base, .. } => at = base
+            .Struct { .. } => return w.out.push(w.names.ty(at))
+            i => return put_inner(mut w.out, c, i)?
+        }
+    }
+}
+
+priv fn put_resolution(mut w: Writer, c: Ctx, r: bnaga.Resolution) fails { Error } {
+    match r {
+        .Stored(ty) => put_type(mut w, c, ty)?
+        .Value(i) => put_inner(mut w.out, c, i)?
+    }
+}
+
+priv fn put_image_type(mut out: str, c: Ctx, dim: bnaga.ImageDimension, arrayed: bool, class: bnaga.ImageClass) fails { Error } {
+    let (scalar, base, end): (bnaga.Scalar, view str, view str) = match class {
+        .Sampled { kind, multi } => (bnaga.Scalar { kind, width: 4 }, "sampler", "")
+        .Depth { multi } => (bnaga.F32, "sampler", if multi { "" } else { "Shadow" })
+        .Storage { format, .. } => (format.scalar(), "image", "")
+        .External => fail unsupported("external textures")
+    }
+    if c.o.version.is_es() { out.push("highp ") }
+    out.push(scalar_prefix(scalar)?)
+    out.push(base)
+    out.push(match dim { .D1 => "1D", .D2 => "2D", .D3 => "3D", .Cube => "Cube" })
+    if class is .Sampled { multi: true, .. } | .Depth { multi: true } { out.push("MS") }
+    if arrayed { out.push("Array") }
+    out.push(end)
+}
+
+priv fn format_text(f: bnaga.StorageFormat) -> view str fails { Error } {
+    match f {
+        .R8Unorm => "r8"
+        .R8Snorm => "r8_snorm"
+        .R8Uint => "r8ui"
+        .R8Sint => "r8i"
+        .R16Uint => "r16ui"
+        .R16Sint => "r16i"
+        .R16Float => "r16f"
+        .Rg8Unorm => "rg8"
+        .Rg8Snorm => "rg8_snorm"
+        .Rg8Uint => "rg8ui"
+        .Rg8Sint => "rg8i"
+        .R32Uint => "r32ui"
+        .R32Sint => "r32i"
+        .R32Float => "r32f"
+        .Rg16Uint => "rg16ui"
+        .Rg16Sint => "rg16i"
+        .Rg16Float => "rg16f"
+        .Rgba8Unorm => "rgba8"
+        .Rgba8Snorm => "rgba8_snorm"
+        .Rgba8Uint => "rgba8ui"
+        .Rgba8Sint => "rgba8i"
+        .Bgra8Unorm => fail custom("Support format BGRA8 is not implemented")
+        .Rgb10a2Uint => "rgb10_a2ui"
+        .Rgb10a2Unorm => "rgb10_a2"
+        .Rg11b10Ufloat => "r11f_g11f_b10f"
+        .R64Uint => "r64ui"
+        .Rg32Uint => "rg32ui"
+        .Rg32Sint => "rg32i"
+        .Rg32Float => "rg32f"
+        .Rgba16Uint => "rgba16ui"
+        .Rgba16Sint => "rgba16i"
+        .Rgba16Float => "rgba16f"
+        .Rgba32Uint => "rgba32ui"
+        .Rgba32Sint => "rgba32i"
+        .Rgba32Float => "rgba32f"
+        .R16Unorm => "r16"
+        .R16Snorm => "r16_snorm"
+        .Rg16Unorm => "rg16"
+        .Rg16Snorm => "rg16_snorm"
+        .Rgba16Unorm => "rgba16"
+        .Rgba16Snorm => "rgba16_snorm"
+    }
+}
+
+// ---------------------------------------------------------------- zeros
+
+/// Whether [[put_zero]] can write a value of the type.
+priv fn has_zero(t: bnaga.Types, ty: bnaga.TypeId) -> bool {
+    match t.inner(ty) {
+        .Scalar(_) | .Vector { .. } | .Matrix { .. } => true
+        .Array { base, size, .. } => !(size is .Dynamic) && has_zero(t, base)
+        .Struct { members, .. } => for k in 0..members.len { if !has_zero(t, t.member(members, k).ty) { return false } } else { true }
+        _ => false
+    }
+}
+
+priv fn put_zero_scalar(mut out: str, kind: bnaga.ScalarKind) fails { Error } {
+    out.push(match kind {
+        .Bool => "false"
+        .Uint => "0u"
+        .Float => "0.0"
+        .Sint => "0"
+        .AbstractInt | .AbstractFloat => fail custom("Abstract types should not appear in IR presented to backends")
+    })
+}
+
+priv fn put_zero(mut w: Writer, c: Ctx, ty: bnaga.TypeId) fails { Error } {
+    let i = c.m.types.inner(ty)
+    match i {
+        .Scalar(s) => put_zero_scalar(mut w.out, s.kind)?
+        .Atomic(s) => put_zero_scalar(mut w.out, s.kind)?
+        .Vector { scalar, .. } => {
+            put_inner(mut w.out, c, i)?
+            w.out.push("(")
+            put_zero_scalar(mut w.out, scalar.kind)?
+            w.out.push(")")
+        }
+        .Matrix { .. } => {
+            put_inner(mut w.out, c, i)?
+            w.out.push("(0.0)")
+        }
+        .Array { base, size, .. } => {
+            let n: u32 = match c.m.array_len(size) {
+                .Known(n) => n
+                .Dynamic => return
+                .Unresolved => fail .ArraySizeNotResolved
+                .NotPositive => fail .ArraySizeNotPositive
+            }
+            put_type(mut w, c, base)?
+            put_lengths(mut w.out, c, base, size)?
+            w.out.push("(")
+            // Every element is the same text.
+            let start = w.out.len()
+            put_zero(mut w, c, base)?
+            if n > 1 {
+                let element: view str = w.out[start..]
+                let rest = ", ${element}"
+                w.out.reserve(rest.len() * (n - 1).to_u64())
+                for _ in 1..n { w.out.push(rest) }
+            }
+            w.out.push(")")
+        }
+        .Struct { members, .. } => {
+            w.out.push(w.names.ty(ty))
+            w.out.push("(")
+            for k in 0..members.len {
+                if k > 0 { w.out.push(", ") }
+                put_zero(mut w, c, c.m.types.member(members, k).ty)?
+            }
+            w.out.push(")")
+        }
+        _ => fail unsupported("a zero value of type ${c.m.type_debug(i)}")
+    }
+}

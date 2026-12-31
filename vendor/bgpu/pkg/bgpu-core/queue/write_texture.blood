@@ -1,0 +1,107 @@
+/// Writing textures from the CPU, before the next submission.
+namespace bgpu_core
+
+/// Copies `data` into a texture. `layout` says how `data` is laid out, which may be in any way.
+pub fn Device.write_texture(d: Device, to: bgpu_types.TexelCopyTextureInfo<TextureId>, data: [u8], layout: bgpu_types.TexelCopyBufferLayout, size: bgpu_types.Extent3d) needs { bgpu_hal.Gpu, std.Log } {
+    std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| {
+        if l.state[0].trace.is_on { l.state[0].trace_texture_write(to, data, layout, size) }
+        try { put_texture(mut l.state[0], mut l.gear[0], to, data, layout, size)? } catch { e => {
+            let label = l.state[0].facts.queue_label.clone()
+            l.state[0].handle_error(ErrorSource.QueueWrite(move e), label, "Queue::write_texture")
+        } }
+    })
+}
+
+priv fn State.texture_to_write(s: State, g: Gear, id: TextureId) -> u32 fails { QueueWriteError } {
+    let .Some(i) = s.texture_at(id) else {
+        match s.bad_id(g, .Texture, id.at, .Some(s.queue_ident()), false) {
+            .Device(e) => fail QueueWriteError.Queue(e),
+            .Invalid(e) => fail QueueWriteError.InvalidResource(e),
+            .Destroyed(e) => fail QueueWriteError.DestroyedResource(e),
+        }
+    }
+    if !s.textures.is_valid(i) { fail QueueWriteError.InvalidResource(InvalidResource { res: s.texture_ident(i) }) }
+    i
+}
+
+priv fn put_texture(
+    mut s: State, mut g: Gear, to: bgpu_types.TexelCopyTextureInfo<TextureId>, data: [u8], layout: bgpu_types.TexelCopyBufferLayout, size: bgpu_types.Extent3d,
+) needs { bgpu_hal.Gpu, std.Log } fails { QueueWriteError } {
+    if !s.valid { fail QueueWriteError.Queue(.Lost) }
+    let i = s.texture_to_write(g, to.texture)?
+    let place = TexturePlace { texture: Name { index: i, epoch: 0 }, mip: to.mip_level, origin: to.origin, aspect: to.aspect }
+    let (range, linear) = try { check_texture_write(s, i, place, data.len(), layout, size)? } catch { e => fail QueueWriteError.Transfer(move e) }
+    if s.textures.is_destroyed(i) { fail QueueWriteError.DestroyedResource(DestroyedResource { res: s.texture_ident(i) }) }
+    if is_empty_copy(size) { return }
+    let e = try { activate(mut s, mut g)? } catch { x => fail QueueWriteError.Queue(move x) }
+    try { initialize_for_write(mut s, mut g, e, i, place, size)? } catch { x => fail QueueWriteError.MemoryInitFailure(move x) }
+
+    let format = s.textures.items[i.to_u64()].desc.format
+    let (block_width, block_height) = format.block_dimensions()
+    let block_size = format.block_copy_size(.Some(place.aspect)) ?? 1
+    let rows = size.height / block_height
+    let row_bytes = size.width / block_width * block_size
+    let from_ = Rows { offset: layout.offset, stride: (layout.bytes_per_row ?? row_bytes).to_u64(), per_image: layout.rows_per_image ?? rows }
+    let alignment = least_common_multiple(s.facts.alignments.buffer_copy_pitch.to_u32(), block_size)
+    let stride = bgpu_types.align_to(row_bytes.to_u64(), alignment.to_u64())
+    let images = size.depth_or_array_layers
+    let staging_size = if stride == from_.stride { linear.bytes } else { stride * ((images - 1).to_u64() * from_.per_image.to_u64() + rows.to_u64()) }
+    let staging = try { new_staging(mut s, g, staging_size)? } catch { x => fail QueueWriteError.Queue(move x) }
+    if stride == from_.stride {
+        staging.mapping.write(0, data[layout.offset..layout.offset + linear.bytes])
+    } else {
+        write_rows(staging, data, from_, stride, rows, images, row_bytes.to_u64())
+    }
+    staging.flush(g)
+
+    let regions: Vec<bgpu_hal.BufferTextureCopy> = Vec.with_capacity(range.layers.to_u64())
+    for n in 0..range.layers {
+        let offset = n.to_u64() * from_.per_image.to_u64() * stride
+        regions.push(bgpu_hal.BufferTextureCopy {
+            buffer_layout: bgpu_types.TexelCopyBufferLayout { offset, bytes_per_row: .Some(stride.to_u32()), rows_per_image: .Some(from_.per_image) },
+            texture_base: bgpu_hal.TextureCopyBase { array_layer: range.base.array_layer + n, ..range.base }, size: range.extent,
+        })
+    }
+    s.texture_uses.set_single(TextureUse { index: i, extent: s.textures.items[i.to_u64()].extent(), selector: range.selector, state: bgpu_types.TextureUses.COPY_DST })
+    flush_device_barriers(mut s, mut g, e)
+    g.encoders[e].copy_buffer_to_texture(staging.raw, s.textures.items[i.to_u64()].raw, regions)
+    s.pending.staging.push(staging.raw)
+    s.note_pending_texture(i)
+}
+
+priv fn check_texture_write(s: State, i: u32, place: TexturePlace, bytes: u64, layout: bgpu_types.TexelCopyBufferLayout, size: bgpu_types.Extent3d) -> (CopyRange, LinearCopy) fails { TransferError } {
+    try { s.check_texture_usage(i, bgpu_types.TextureUsages.COPY_DST)? } catch { e => fail TransferError.MissingTextureUsage(move e) }
+    let desc = s.textures.items[i.to_u64()].desc
+    let range = check_copy_range(place, desc, .Destination, size)?
+    check_copy_dst_format(desc.format, place.aspect)?
+    check_buffer_layout(s, place, range.base.aspect, desc, layout, false)?
+    let linear = check_linear_data(layout, desc.format, place.aspect, bytes, .Source, size)?
+    s.check_depth_copies(desc.format)?
+    (range, linear)
+}
+
+/// Clears the layers that the write leaves in part as they were, if they never had anything.
+priv fn initialize_for_write(mut s: State, mut g: Gear, e: u64, i: u32, place: TexturePlace, size: bgpu_types.Extent3d) needs { bgpu_hal.Gpu, std.Log } fails { ClearError } {
+    let is_3d = s.textures.items[i.to_u64()].desc.dimension is .D3
+    let layers = if is_3d { bgpu_hal.IndexRange { start: 0, end: 1 } } else { bgpu_hal.IndexRange { start: place.origin.z, end: place.origin.z + size.depth_or_array_layers } }
+    let is_partial = copy_is_partial(size, place.mip, place.aspect, s.textures.items[i.to_u64()].desc)
+    let unwritten: Vec<bgpu_hal.IndexRange> = []
+    s.textures.items[i.to_u64()].init.drain(mut unwritten, place.mip, layers)
+    if !is_partial { return }
+    let mips = bgpu_hal.IndexRange { start: place.mip, end: place.mip + 1 }
+    for l in unwritten { clear_on_device(mut s, mut g, e, i, TextureInitRange { mips, layers: l }, .None)? }
+}
+
+/// How the rows lie in the user's data.
+@derive(Copy) struct Rows { offset: u64, stride: u64, per_image: u32 }
+
+/// Copies row by row to where the GPU wants them, `stride` bytes apart.
+priv fn write_rows(to: Staging, data: [u8], from_: Rows, stride: u64, rows: u32, images: u32, row_bytes: u64) needs { bgpu_hal.Gpu } {
+    for image in 0..images.to_u64() {
+        let first = image * from_.per_image.to_u64()
+        for row in first..first + rows.to_u64() {
+            let at = from_.offset + row * from_.stride
+            to.mapping.write(row * stride, data[at..at + row_bytes])
+        }
+    }
+}

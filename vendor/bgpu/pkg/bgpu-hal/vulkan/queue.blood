@@ -1,0 +1,139 @@
+/// The queue of a device: submissions, in order.
+namespace bgpu_hal.vulkan
+
+/// Several threads may submit at once.
+linear struct Queue {
+    c: Context
+    refs: Refs
+    raw: bgpu_vk.Queue
+    /// Held for a whole submission: Vulkan does not let two threads use a queue at once.
+    order: std.sync.Mutex<QueueOrder>
+}
+
+/// `wait` and `signal` are what the next submission waits for and signals besides its own, and `chain` holds structs for
+/// it, or is null.
+struct QueueOrder { relay: RelaySemaphores, wait: SemaphoreList = SemaphoreList {}, signal: SemaphoreList = SemaphoreList {}, chain: bgpu_vk.Ptr = bgpu_vk.Ptr {} }
+
+/// What each submission waits for and signals, so that it runs after the one before it. One semaphore would do, but
+/// Mesa's driver for Intel could hang with one, so they alternate between two:
+/// https://gitlab.freedesktop.org/mesa/mesa/-/issues/5508
+@derive(Copy) struct RelaySemaphores { wait: Option<bgpu_vk.Semaphore> = .None, signal: bgpu_vk.Semaphore }
+
+/// Gives what this submission waits for and signals, and gets ready for the next.
+priv fn RelaySemaphores.advance(mut r: RelaySemaphores, c: Context) -> RelaySemaphores needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let old = r
+    // The second one is made once there is a second submission.
+    let next = r.wait ?? c.new_binary_semaphore("RelaySemaphores: 2")?
+    r.wait = .Some(old.signal)
+    r.signal = next
+    old
+}
+
+/// Semaphores to wait for or to signal, each with its value if it is a timeline one.
+struct SemaphoreList { semaphores: Vec<bgpu_vk.Semaphore> = [], values: Vec<u64> = [], stages: Vec<bgpu_vk.PipelineStageFlags> = [], has_values: bool = false }
+
+/// `value` is for a timeline semaphore, and `stages` for one to wait for.
+fn SemaphoreList.push(mut l: SemaphoreList, s: bgpu_vk.Semaphore, value: Option<u64>, stages: bgpu_vk.PipelineStageFlags) {
+    l.semaphores.push(s)
+    // Vulkan ignores the values of the others, but there must be one for each: https://github.com/gfx-rs/wgpu/pull/10677
+    l.values.push(value ?? u64.MAX)
+    l.stages.push(stages)
+    if value is .Some { l.has_values = true }
+}
+
+fn SemaphoreList.append(mut l: SemaphoreList, mut other: SemaphoreList) {
+    if other.semaphores.is_empty() { return }
+    l.semaphores.append_copy(other.semaphores)
+    l.values.append_copy(other.values)
+    l.stages.append_copy(other.stages)
+    if other.has_values { l.has_values = true }
+    other.semaphores.clear()
+    other.values.clear()
+    other.stages.clear()
+    other.has_values = false
+}
+
+/// Takes out a semaphore, and says whether it was there.
+fn SemaphoreList.remove(mut l: SemaphoreList, s: bgpu_vk.Semaphore) -> bool {
+    let removed = false
+    let i: u64 = 0
+    while i < l.semaphores.len() {
+        if l.semaphores[i] == s {
+            bgpu_hal.take_at(mut l.semaphores, i)
+            bgpu_hal.take_at(mut l.values, i)
+            bgpu_hal.take_at(mut l.stages, i)
+            removed = true
+        } else {
+            i += 1
+        }
+    }
+    removed
+}
+
+fn Queue.close(move q: Queue) needs { bgpu_hal.Gpu } {
+    let Queue { c, refs, order, .. } = move q
+    let r = std.sync.Mutex.into_inner(move order).relay
+    if r.wait is .Some(s) { c.raw.destroy_semaphore(s) }
+    c.raw.destroy_semaphore(r.signal)
+    Refs.release(move refs, c)
+}
+
+fn Queue.submit(q: Queue, command_buffers: [bgpu_hal.CommandBuffer], surface_textures: [bgpu_hal.SurfaceTexture], fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    std.sync.Mutex.with(q.order, |mut o: QueueOrder| { q.submit_in_order(mut o, command_buffers, surface_textures, fence, value)? })
+}
+
+priv fn Queue.submit_in_order(q: Queue, mut o: QueueOrder, command_buffers: [bgpu_hal.CommandBuffer], surface_textures: [bgpu_hal.SurfaceTexture], fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    let wait = SemaphoreList {}
+    defer bgpu_vk.keep(wait)
+    let signal = SemaphoreList {}
+    defer bgpu_vk.keep(signal)
+    let top = bgpu_vk.PipelineStageFlags.TOP_OF_PIPE
+    if surface_textures.len() > 0 { q.c.use_surface_textures(q.refs, surface_textures, value, mut wait, mut signal)? }
+    signal.append(mut o.signal)
+    wait.append(mut o.wait)
+    let relay = o.relay.advance(q.c)?
+    if relay.wait is .Some(s) { wait.push(s, .None, top) }
+    signal.push(relay.signal, .None, top)
+    if fence.entry == 0 { signal.push(bgpu_vk.Semaphore { raw: fence.raw }, .Some(value), top) }
+
+    let commands: Vec<bgpu_vk.CommandBuffer> = Vec.with_capacity(command_buffers.len())
+    defer bgpu_vk.keep(commands)
+    for i in 0..command_buffers.len() { commands.push(bgpu_vk.CommandBuffer { raw: command_buffers[i].raw }) }
+    let info: [bgpu_vk.SubmitInfo; 1] = [bgpu_vk.SubmitInfo {
+        wait_semaphore_count: wait.semaphores.len().to_u32(),
+        p_wait_semaphores: bgpu_vk.At.semaphore_slice(wait.semaphores),
+        p_wait_dst_stage_mask: bgpu_vk.At.pipeline_stage_flags_slice(wait.stages),
+        command_buffer_count: commands.len().to_u32(),
+        p_command_buffers: bgpu_vk.At.command_buffer_slice(commands),
+        signal_semaphore_count: signal.semaphores.len().to_u32(),
+        p_signal_semaphores: bgpu_vk.At.semaphore_slice(signal.semaphores),
+    }]
+    let timeline = bgpu_vk.TimelineSemaphoreSubmitInfo {}
+    if wait.has_values || signal.has_values {
+        timeline.wait_semaphore_value_count = wait.values.len().to_u32()
+        timeline.p_wait_semaphore_values = bgpu_vk.At.u64_slice(wait.values)
+        timeline.signal_semaphore_value_count = signal.values.len().to_u32()
+        timeline.p_signal_semaphore_values = bgpu_vk.At.u64_slice(signal.values)
+        info[0].p_next = bgpu_vk.At.timeline_semaphore_submit_info(timeline)
+    }
+    info[0].p_next = chain_before(o.chain, info[0].p_next)
+    o.chain = bgpu_vk.Ptr {}
+    if fence.entry != 0 {
+        q.c.submit_with_pool(q.refs, q.raw, info, fence.entry, value)?
+        return
+    }
+    try { q.c.raw.queue_submit(q.raw, info, bgpu_vk.Fence {})? } catch { e => fail lost_error(e) }
+}
+
+fn Queue.wait_for_idle(q: Queue) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    try { q.c.raw.queue_wait_idle(q.raw)? } catch { e => fail lost_error(e) }
+}
+
+/// What a caller adds to the next submission, and takes back. `stage` is where the submission waits.
+fn Queue.wait_next(q: Queue, s: bgpu_vk.Semaphore, value: Option<u64>, stage: bgpu_vk.PipelineStageFlags) { std.sync.Mutex.with(q.order, |mut o: QueueOrder| { o.wait.push(s, value, stage) }) }
+fn Queue.signal_next(q: Queue, s: bgpu_vk.Semaphore, value: Option<u64>) { std.sync.Mutex.with(q.order, |mut o: QueueOrder| { o.signal.push(s, value, bgpu_vk.PipelineStageFlags {}) }) }
+fn Queue.forget_wait(q: Queue, s: bgpu_vk.Semaphore) -> bool { std.sync.Mutex.with(q.order, |mut o: QueueOrder| -> bool { o.wait.remove(s) }) }
+fn Queue.forget_signal(q: Queue, s: bgpu_vk.Semaphore) -> bool { std.sync.Mutex.with(q.order, |mut o: QueueOrder| -> bool { o.signal.remove(s) }) }
+fn Queue.set_next_chain(q: Queue, chain: bgpu_vk.Ptr) { std.sync.Mutex.with(q.order, |mut o: QueueOrder| { o.chain = chain }) }
+
+fn Queue.get_timestamp_period(q: Queue) -> f32 { q.c.timestamp_period }

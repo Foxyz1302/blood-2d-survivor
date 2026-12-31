@@ -1,0 +1,79 @@
+/// Long chains of expressions. Writers of text go down an expression by recursion, and SPIR-V may hold thousands of
+/// operations that each use only the one before.
+namespace bnaga.back
+
+/// How many levels an expression may have before a part of it gets a variable.
+priv const MAX_LEVELS: u32 = 500
+
+/// Marks in `held` the expressions of `f` that need a variable so that none is written more than [[MAX_LEVELS]] levels
+/// deep. Those that have one already are in `held`, or have a name or enough uses.
+pub fn cut_chains(m: bnaga.Module, f: bnaga.Function, info: bnaga.FunctionInfo, mut held: Vec<bool>) {
+    let n = f.exprs.items.len()
+    // Most functions are too small to have such a chain.
+    if n <= MAX_LEVELS.to_u64() { return }
+    let named = Vec.filled(n, false)
+    for x in f.named { named[x.expr.ix.to_u64()] = true }
+    // How many levels are written for each where it is used: none if it has a variable.
+    let levels = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let x = f.exprs.items[i]
+        let own = levels_below(f.exprs, x, levels) + 1
+        let ty = m.types.resolve(info.types[i])
+        let value = ty is .Scalar(_) | .Vector { .. } | .Matrix { .. }
+        if own >= MAX_LEVELS && value { held[i] = true }
+        let has_variable = held[i] || named[i] || bake_count(x) <= info.exprs[i].refs
+        levels.push(if has_variable && ty.space().is_none() { 0 } else { own })
+    }
+}
+
+/// The levels of the highest operand of `x`.
+priv fn levels_below(e: bnaga.Exprs, x: bnaga.Expr, levels: Vec<u32>) -> u32 {
+    match x {
+        .Literal(_) | .Constant(_) | .Override(_) | .ZeroValue(_) | .FunctionArgument(_) | .GlobalVariable(_) | .LocalVariable(_) | .CallResult(_)
+            | .AtomicResult { .. } | .WorkGroupUniformLoadResult { .. } | .RayQueryProceedResult | .SubgroupBallotResult
+            | .SubgroupOperationResult { .. } => 0
+        .Compose { components, .. } => {
+            let most = 0u32
+            for k in 0..components.len { most = std.num.max(most, of(levels, e.item(components, k))) }
+            most
+        }
+        .Access { base, index } => two(levels, base, index)
+        .AccessIndex { base, .. } => of(levels, base)
+        .Splat { value, .. } => of(levels, value)
+        .Swizzle { vector, .. } => of(levels, vector)
+        .Load { pointer } => of(levels, pointer)
+        .ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            let l = match level {
+                .Auto | .Zero => 0
+                .Exact(a) | .Bias(a) => of(levels, a)
+                .Gradient { x: a, y: b } => two(levels, a, b)
+            }
+            let at = std.num.max(two(levels, image, sampler), std.num.max(of(levels, coordinate), l))
+            std.num.max(at, std.num.max(maybe(levels, array_index), std.num.max(maybe(levels, offset), maybe(levels, depth_ref))))
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            std.num.max(two(levels, image, coordinate), std.num.max(maybe(levels, array_index), std.num.max(maybe(levels, sample), maybe(levels, level))))
+        }
+        .ImageQuery { image, query } => std.num.max(of(levels, image), if query is .Size { level } { maybe(levels, level) } else { 0 })
+        .Unary { expr, .. } | .Derivative { expr, .. } | .As { expr, .. } | .Bitcast { expr, .. } => of(levels, expr)
+        .Binary { left, right, .. } => two(levels, left, right)
+        .Select { condition, accept, reject } => std.num.max(of(levels, condition), two(levels, accept, reject))
+        .Relational { argument, .. } => of(levels, argument)
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            std.num.max(std.num.max(of(levels, arg), maybe(levels, arg1)), std.num.max(maybe(levels, arg2), maybe(levels, arg3)))
+        }
+        .ArrayLength(array) => of(levels, array)
+        .RayQueryVertexPositions { query, .. } | .RayQueryGetIntersection { query, .. } | .RayQueryGetCurrentTMax { query } => of(levels, query)
+        .HitObjectQuery { hit_object, .. } => of(levels, hit_object)
+        .CooperativeLoad { data, .. } => two(levels, data.pointer, data.stride)
+        .CooperativeMultiplyAdd { a, b, c } => std.num.max(of(levels, a), two(levels, b, c))
+    }
+}
+
+@inline
+priv fn of(levels: Vec<u32>, e: bnaga.ExprId) -> u32 { levels[e.ix.to_u64()] }
+
+@inline
+priv fn two(levels: Vec<u32>, a: bnaga.ExprId, b: bnaga.ExprId) -> u32 { std.num.max(of(levels, a), of(levels, b)) }
+
+priv fn maybe(levels: Vec<u32>, e: Option<bnaga.ExprId>) -> u32 { if e is .Some(x) { of(levels, x) } else { 0 } }
